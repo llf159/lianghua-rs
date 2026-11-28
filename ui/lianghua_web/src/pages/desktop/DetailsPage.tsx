@@ -252,6 +252,7 @@ type ChartDragState = {
   panelKey: string;
   mode:
     | "pan"
+    | "pan-dismiss"
     | "focus"
     | "tap"
     | "dismiss"
@@ -5992,7 +5993,9 @@ function DetailChart({
               chartLayoutSlotCount,
               event.currentTarget.dataset.reserveCyqWidth === "true",
             )
-            ? useSideIndicator ? panOrTap : "dismiss"
+            ? useSideIndicator && maxVisibleStart > 0
+              ? "pan-dismiss"
+              : "dismiss"
             : "focus"
           : panOrTap;
 
@@ -6151,7 +6154,7 @@ function DetailChart({
       return;
     }
 
-    if (dragState.mode === "pan") {
+    if (dragState.mode === "pan" || dragState.mode === "pan-dismiss") {
       if (!dragState.moved) {
         return;
       }
@@ -6323,7 +6326,7 @@ function DetailChart({
       return;
     }
 
-    if (dragState.mode === "dismiss") {
+    if (dragState.mode === "dismiss" || dragState.mode === "pan-dismiss") {
       if (!dragState.moved) {
         setChartFocus(null);
       }
