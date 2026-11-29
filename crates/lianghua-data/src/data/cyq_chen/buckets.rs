@@ -58,7 +58,9 @@ pub(super) fn apply_weighted_sell(
 
             let target = remaining * entry.weight / total_weight;
             let sell_amount = target.min(available);
-            if sell_amount > EPS {
+            // EPS bounds the total remainder, not each bucket's share of it.
+            // Dropping small allocations can leave their sum above EPS forever.
+            if sell_amount > 0.0 {
                 buckets[entry.bucket_index].apply_trade(entry.holder, -sell_amount)?;
                 removed += sell_amount;
             }
@@ -68,7 +70,7 @@ pub(super) fn apply_weighted_sell(
             }
         }
 
-        if removed <= EPS {
+        if removed <= 0.0 {
             break;
         }
         remaining = (remaining - removed).max(0.0);
@@ -386,6 +388,7 @@ impl ChipBucket {
 
 #[cfg(test)]
 mod tests {
+    use super::{apply_weighted_sell, holder_chip_entries};
     use crate::data::RowData;
     use crate::data::cyq_chen::ChenChipBar;
     use crate::data::cyq_chen::ChipBucket;
@@ -395,6 +398,36 @@ mod tests {
     use crate::data::runtime::row_into_rt;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn weighted_sell_keeps_sub_epsilon_allocations() {
+        for amount in [super::EPS * 2.0, 1.0, 100.0, 101.0] {
+            let mut buckets = (0..4)
+                .map(|_| ChipBucket {
+                    price_low: 9.0,
+                    price_high: 10.0,
+                    main_chip: 25.0,
+                    retail_chip: 0.0,
+                    origin: Some(super::super::ChenChipOrigin {
+                        initial_main: 25.0,
+                        initial_retail: 0.0,
+                    }),
+                    rateo: None,
+                    rateh: None,
+                    ratel: None,
+                    ratec: None,
+                })
+                .collect::<Vec<_>>();
+            let entries = holder_chip_entries(&buckets, super::ChipHolder::Main);
+            let remaining = apply_weighted_sell(&mut buckets, entries, amount).unwrap();
+            assert!((remaining - (amount - 100.0).max(0.0)).abs() < super::EPS * 0.01);
+            for bucket in buckets {
+                let expected = 25.0 - amount.min(100.0) / 4.0;
+                assert!((bucket.main_chip - expected).abs() < super::EPS * 0.01);
+                assert!((bucket.origin.unwrap().initial_main - expected).abs() < super::EPS * 0.01);
+            }
+        }
+    }
 
     #[test]
     fn sell_shortfall_uses_retail_trapped_chips_before_other_fallbacks() {
