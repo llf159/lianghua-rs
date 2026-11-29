@@ -1560,10 +1560,10 @@ mod tests {
                 &row,
                 "20260403",
                 &crate::data::cyq_chen::ChipChangeConfig {
-                    version: 4,
+                    version: 5,
 
                     sell_fallback: None,
-                    independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
+
                     strategy: Vec::new(),
                 }
                 .compile()

@@ -293,7 +293,6 @@ pub(super) fn build_snapshot(
         .ok_or_else(|| "价格分桶为空，无法输出快照".to_string())?;
 
     Ok(ChenChipSnapshot {
-        events: Vec::new(),
         origin: buckets
             .iter()
             .try_fold(super::ChenChipOrigin::default(), |mut total, bucket| {
@@ -433,19 +432,15 @@ mod tests {
     fn sell_shortfall_uses_retail_trapped_chips_before_other_fallbacks() {
         let chip_config = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
+    version = 5
     sell_fallback="retail_first"
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
 
 [[strategy]]
     name = "main sell"
     holder = "main"
     direction = "sell"
     when = "C > 0"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
     "#,
         )
         .expect("config should parse")

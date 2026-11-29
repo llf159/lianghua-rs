@@ -10,8 +10,6 @@ pub struct ChenChipFeatureState {
     pub version: u32,
     pub trade_date: Option<String>,
     pub observed_days: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) events: Vec<lianghua_core::tracking::TrackState>,
     #[serde(default)]
     pub observation_start_date: Option<String>,
     pub(super) buckets: Vec<FeatureBucket>,

@@ -12,7 +12,6 @@ import {
   getCyqChenStrategyPage,
   runCyqChenSingleStockTest,
   type CyqChenBin,
-  type IndependentBuyConfig,
   type CyqChenKlineRow,
   type CyqChenSingleStockData,
   type CyqChenSnapshot,
@@ -2422,13 +2421,16 @@ export default function CyqChenPage() {
   const [warmupDaysInput, setWarmupDaysInput] = useState(persistedDraft.warmupDaysInput)
   const [bucketPctInput, setBucketPctInput] = useState(persistedDraft.bucketPctInput)
   const [requiresReplacement, setRequiresReplacement] = useState(false)
-  const [strategyVersion, setStrategyVersion] = useState(4)
-  const [independentBuy, setIndependentBuy] = useState<IndependentBuyConfig | null>(null)
+  const [strategyVersion, setStrategyVersion] = useState(5)
   const [sellFallback, setSellFallback] = useState<'retail_first' | 'proportional' | null>(null)
 
   const [strategies, setStrategies] = useState<CyqChenStrategyDraft[]>([])
   const [sourcePath, setSourcePath] = useState('')
-  const [stockLookupRows, setStockLookupRows] = useState<StockLookupRow[]>([])
+  const [stockLookup, setStockLookup] = useState<{ sourcePath: string; rows: StockLookupRow[] } | null>(null)
+  const stockLookupRows = useMemo(
+    () => stockLookup?.sourcePath === sourcePath.trim() ? stockLookup.rows : [],
+    [sourcePath, stockLookup],
+  )
   const [stockLookupFocused, setStockLookupFocused] = useState(false)
   const [result, setResult] = useState<CyqChenSingleStockData | null>(null)
   const [chartResultRevision, setChartResultRevision] = useState(0)
@@ -2508,10 +2510,10 @@ export default function CyqChenPage() {
       ...strategy,
       name: strategy.name.trim(),
       when: strategy.when.trim(),
-      effect: { ...strategy.effect, value: Number(strategy.effect.value) },
+      bias: Number(strategy.bias),
     }))
     if (
-      normalizedStrategies.some((strategy) => !strategy.name || !strategy.when || !Number.isFinite(strategy.effect.value))
+      normalizedStrategies.some((strategy) => !strategy.name || !strategy.when || !Number.isFinite(strategy.bias))
     ) {
       throw new Error('策略名称、条件和作用值都必须有效。')
     }
@@ -2533,10 +2535,10 @@ export default function CyqChenPage() {
         setStrategyVersion(page.version)
         setSellFallback(page.sellFallback ?? null)
         setRequiresReplacement(page.requiresReplacement)
-        if (page.requiresReplacement) throw new Error('旧筹码配置已停用，请先到筹码策略页启用V4底座，再打开本页。')
-        setIndependentBuy(page.independentBuy ?? null)
+        if (page.requiresReplacement) throw new Error('旧筹码配置已停用，请先到筹码策略页启用四方偏好底座，再打开本页。')
+
         setStrategies(page.strategies.map((strategy) => ({ ...strategy })))
-        setNotice(page.exists ? '已读取V4筹码策略。' : '策略文件不存在，已载入默认测试配置。')
+        setNotice(page.exists ? '已读取四方偏好筹码策略。' : '策略文件不存在，已载入默认测试配置。')
       } catch (loadError) {
         if (!canceled) {
           setError(`读取筹码策略失败: ${String(loadError)}`)
@@ -2553,7 +2555,6 @@ export default function CyqChenPage() {
 
   useEffect(() => {
     if (!sourcePath.trim()) {
-      setStockLookupRows([])
       return
     }
 
@@ -2562,11 +2563,11 @@ export default function CyqChenPage() {
       try {
         const rows = await listStockLookupRows(sourcePath.trim())
         if (!canceled) {
-          setStockLookupRows(rows)
+          setStockLookup({ sourcePath: sourcePath.trim(), rows })
         }
       } catch {
         if (!canceled) {
-          setStockLookupRows([])
+          setStockLookup(null)
         }
       }
     }
@@ -2601,7 +2602,7 @@ export default function CyqChenPage() {
   }
 
   async function runTest() {
-    if (requiresReplacement) { setError('旧协议不能计算，请先在筹码策略页启用V4底座。'); return }
+    if (requiresReplacement) { setError('旧协议不能计算，请先在筹码策略页启用四方偏好底座。'); return }
     if (resolvedTestTsCode === '') {
       setError(
         tsCodeInput.trim() !== ''
@@ -2642,7 +2643,7 @@ export default function CyqChenPage() {
       const nextResult = await runCyqChenSingleStockTest({
         version: strategyVersion,
         sellFallback,
-        independentBuy,
+
         retention: retentionEnabled ? {
           anchorDate: normalizeDateInput(retentionAnchor),
           evaluationDate: normalizeDateInput(retentionEvaluation),
@@ -2665,7 +2666,7 @@ export default function CyqChenPage() {
       setSavedRuns((items) => [
         {
           id: `${Date.now()}`,
-          label: `V4筹码 ${nextResult.resolvedTsCode} ${nextResult.startDate}-${nextResult.endDate}`,
+          label: `四方偏好筹码 ${nextResult.resolvedTsCode} ${nextResult.startDate}-${nextResult.endDate}`,
           data: nextResult,
         },
         ...items,
@@ -2837,7 +2838,7 @@ export default function CyqChenPage() {
             </div>
             <p>
               {result
-                ? `V4筹码 · ${result.startDate} 至 ${result.endDate} · 输出起点 ${result.outputStartDate ?? '--'}`
+                ? `四方偏好筹码 · ${result.startDate} 至 ${result.endDate} · 输出起点 ${result.outputStartDate ?? '--'}`
                 : '设置单票参数后运行计算'}
             </p>
           </div>
@@ -2884,14 +2885,10 @@ export default function CyqChenPage() {
 
         {selectedSnapshot?.flow ? <div className="cyq-chen-snapshot-strip">
           <div><span>主力买入／卖出（份）</span><strong>{formatNumber(selectedSnapshot.flow.mainBought)} / {formatNumber(selectedSnapshot.flow.mainSold)}</strong></div>
+          <div><span>散户买入／卖出（份）</span><strong>{formatNumber(selectedSnapshot.flow.retailBought)} / {formatNumber(selectedSnapshot.flow.retailSold)}</strong></div>
           <div><span>规则卖出／兜底卖出（份）</span><strong>{`${formatNumber(selectedSnapshot.flow.ruleSold)} / ${formatNumber(selectedSnapshot.flow.fallbackSold)}`}</strong></div>
         </div> : null}
-        {selectedSnapshot?.events?.length ? <details className="cyq-chen-card"><summary>事件记忆 · {selectedSnapshot.events.length} 项</summary>
-          {selectedSnapshot.events.map((event, index) => <div key={index}>
-            <strong>{event.ruleName}</strong><p>{event.active ? event.confirmed ? '已确认' : '观察中' : `已停止：${({ score_ended: '条件结束', invalidated: '条件失效', missing_evidence: '证据缺失', missing_quote: '报价缺失' } as Record<string, string>)[event.stoppedReason ?? ''] ?? '结束'}`} · 年龄 {event.age} 次报价 · 已完成 {event.completedSteps} 步</p>
-            <p>{Object.entries(event.captured).map(([name, value]) => `${name}=${formatNumber(value)}`).join('，')}</p>
-          </div>)}
-        </details> : null}
+
         {selectedSnapshot ? (
           <div className="cyq-chen-comparison" hidden={activeResultView !== 'data'}>
             <h4>模型持仓年龄（报价日） · {selectedSnapshot.tradeDate}</h4>

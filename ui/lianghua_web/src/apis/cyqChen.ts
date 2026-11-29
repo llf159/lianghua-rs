@@ -5,13 +5,6 @@ export type ChipMarketResponse = {
   coefficient: number
 }
 
-export type IndependentBuyConfig = {
-  positive_strength: number
-  negative_strength: number
-  initial_main_pct: number
-  positive_market_response?: ChipMarketResponse | null
-}
-
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import type { DetailKlinePayload } from './details'
@@ -21,25 +14,13 @@ export type CyqChenHolder = 'main' | 'retail'
 export type CyqChenDirection = 'buy' | 'sell'
 
 export type ChipSellFallback = 'retail_first' | 'proportional'
-export type ChipRuleEffect = { kind: 'evidence' | 'sell_weight' | 'strength_adjustment' | 'negative_ceiling'; value: number }
-export type ChipEventConfig = {
-  start: string
-  ttl: number
-  gate?: 'observing' | 'confirmed'
-  capture?: Record<string, string>
-  steps?: { name: string; when: string }[]
-  invalidate?: string | null
-  end?: string | null
-  confirm?: string | null
-}
 
 export type CyqChenStrategyDraft = {
   name: string
   holder: CyqChenHolder
   direction: CyqChenDirection
   when: string
-  effect: ChipRuleEffect
-  event?: ChipEventConfig | null
+  bias: number
   market_response?: ChipMarketResponse | null
 }
 
@@ -100,7 +81,6 @@ export type CyqChenAgeSummary = {
 }
 
 export type CyqChenSnapshot = {
-  events?: { ruleName: string; active: boolean; age: number; completedSteps: number; confirmed: boolean; captured: Record<string, number>; stoppedReason?: string | null }[]
   ageSummary?: CyqChenAgeSummary | null
   origin?: CyqChenOrigin | null
   flow?: CyqChenFlow | null
@@ -146,7 +126,6 @@ export type CyqChenBasis = {
 
 export type CyqChenSingleStockData = {
   version: number
-  independentBuy?: IndependentBuyConfig | null
   sellFallback?: ChipSellFallback | null
 
   basis?: CyqChenBasis | null
@@ -187,7 +166,6 @@ export type CyqChenRetention = {
 export type CyqChenSingleStockRequest = {
   retention?: CyqChenRetentionRequest | null
   version: number
-  independentBuy?: IndependentBuyConfig | null
   sellFallback?: ChipSellFallback | null
 
   sourcePath: string
@@ -214,7 +192,6 @@ export type CyqChenStrategyBackupItem = {
 export type CyqChenStrategyPageData = {
   requiresReplacement: boolean
   version: number
-  independentBuy?: IndependentBuyConfig | null
   sellFallback?: ChipSellFallback | null
 
   filePath: string
@@ -260,19 +237,17 @@ export async function saveCyqChenStrategyFile(
   sourcePath: string,
   strategies: CyqChenStrategyDraft[],
   version: number,
-
-  independentBuy?: IndependentBuyConfig | null,
   sellFallback?: ChipSellFallback | null,
 ) {
   return invoke<CyqChenStrategyPageData>('save_cyq_chen_strategy_file', {
     sourcePath,
-    draft: { version, independentBuy, sellFallback, strategies },
+    draft: { version, sellFallback, strategies },
   })
 }
 
-export async function checkCyqChenStrategyFileDraft(strategies: CyqChenStrategyDraft[], version: number, independentBuy?: IndependentBuyConfig | null, sellFallback?: ChipSellFallback | null) {
+export async function checkCyqChenStrategyFileDraft(strategies: CyqChenStrategyDraft[], version: number, sellFallback?: ChipSellFallback | null) {
   return invoke<string>('check_cyq_chen_strategy_file_draft', {
-    draft: { version, independentBuy, sellFallback, strategies },
+    draft: { version, sellFallback, strategies },
   })
 }
 

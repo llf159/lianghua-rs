@@ -4,18 +4,14 @@ use std::collections::HashMap;
 pub(in crate::data::cyq_chen) fn sample_config() -> ChipChangeConfig {
     ChipChangeConfig::from_toml_str(
         r#"
-version = 4
-[independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+version = 5
 
 [[strategy]]
 name = "main buy"
 holder = "main"
 direction = "buy"
 when = "C > O"
-effect = { kind="evidence", value=1.0 }
+bias = 1.0
 "#,
     )
     .expect("config should parse")

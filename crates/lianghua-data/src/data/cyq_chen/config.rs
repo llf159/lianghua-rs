@@ -52,25 +52,9 @@ impl ChipChangeConfig {
         let age_names = super::ages::age_runtime_keys();
         let age_refs = age_names.iter().map(String::as_str).collect::<Vec<_>>();
         let mut strategies = Vec::with_capacity(self.strategy.len());
-        let events = self
-            .strategy
-            .iter()
-            .enumerate()
-            .map(|(index, strategy)| {
-                strategy
-                    .event
-                    .as_ref()
-                    .map(|event| event.compile(index))
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         for (index, strategy) in self.strategy.iter().enumerate() {
             let n = index + 1;
             let when_ast = parse_strategy_expression(&strategy.when, n, &strategy.name)?;
-            let event_key = strategy
-                .event
-                .as_ref()
-                .map(|_| format!("__CYQ_EVENT_{index}"));
             let direction = strategy.direction;
             if direction == ChipDirection::Buy
                 && program_depends_on_runtime_keys(
@@ -220,26 +204,21 @@ impl ChipChangeConfig {
             }
             let assigned_names = collect_assigned_names_from_expr_program(&optimized_when_ast);
             let sell_uses_dynamic_state = direction == ChipDirection::Sell
-                && (event_key.is_some()
-                    || program_depends_on_runtime_keys(
-                        &when_ast,
-                        &[
-                            &["MAIN_CHIP_RATIO", "MAIN_CHIP_TOTAL", "RETAIL_CHIP_TOTAL"][..],
-                            age_refs.as_slice(),
-                        ]
-                        .concat(),
-                    ));
+                && program_depends_on_runtime_keys(
+                    &when_ast,
+                    &[
+                        &["MAIN_CHIP_RATIO", "MAIN_CHIP_TOTAL", "RETAIL_CHIP_TOTAL"][..],
+                        age_refs.as_slice(),
+                    ]
+                    .concat(),
+                );
             strategies.push(CompiledChipChangeStrategy {
-                event_key,
-                event: strategy.event.clone(),
                 name: strategy.name.trim().to_string(),
                 holder: strategy.holder,
                 direction,
                 when: strategy.when.trim().to_string(),
-                value: strategy.effect_value()?,
-                effect: strategy.effect,
+                value: strategy.bias,
                 market_response: strategy.market_response,
-                response_target: Some(strategy.target()),
                 when_ast,
                 optimized_when_ast,
                 cached_exprs,
@@ -315,8 +294,6 @@ impl ChipChangeConfig {
         Ok(CompiledChipChangeConfig {
             version: self.version,
             sell_fallback: self.sell_fallback,
-            events,
-            independent_buy: self.independent_buy,
             strategies,
             sell_rate_fields,
             buy_rate_fields,
@@ -336,29 +313,16 @@ impl ChipChangeConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.version != 4 {
+        if self.version != 5 {
             return Err(format!(
-                "筹码生成仅支持新协议V4，旧策略不可使用；当前版本为 {}",
+                "筹码生成仅支持新协议V5，旧策略不可使用；当前版本为 {}",
                 self.version
             ));
         }
-        let model = self
-            .independent_buy
-            .ok_or("V4必须显式配置independent_buy")?;
-        if !model.positive_strength.is_finite()
-            || !(0.0..=1.0).contains(&model.positive_strength)
-            || !model.negative_strength.is_finite()
-            || !(0.0..=1.0).contains(&model.negative_strength)
-            || !model.initial_main_pct.is_finite()
-            || !(0.0..=100.0).contains(&model.initial_main_pct)
-        {
-            return Err("正负承接力度须在0—1，初始主力占比须在0—100".into());
-        }
-        if let Some(response) = model.positive_market_response {
-            response.validate()?;
-        }
         for (index, strategy) in self.strategy.iter().enumerate() {
-            let value = strategy.effect_value()?;
+            if !strategy.bias.is_finite() {
+                return Err("偏好系数必须为有限数值".into());
+            }
             if strategy.name.trim().is_empty() || strategy.when.trim().is_empty() {
                 return Err("规则名称和条件不能为空".into());
             }
@@ -366,19 +330,11 @@ impl ChipChangeConfig {
                 return Err("研究标记规则不能导入生产".into());
             }
             parse_strategy_expression(&strategy.when, index + 1, &strategy.name)?;
-            if strategy.target() == super::ChipMarketTarget::NegativeEvidenceCeiling
-                && (value >= 0.0 || strategy.market_response.is_some())
-            {
-                return Err("负证据上限必须为固定负值，不能叠加市场响应".into());
-            }
             if let Some(response) = strategy.market_response {
                 if strategy.direction != ChipDirection::Buy {
-                    return Err("市场响应仅支持主力买方规则".into());
+                    return Err("市场响应仅支持买方规则".into());
                 }
                 response.validate()?;
-            }
-            if let Some(event) = &strategy.event {
-                event.compile(index)?;
             }
         }
         Ok(())
@@ -396,15 +352,12 @@ pub fn load_compiled_chip_change_config(
 }
 
 pub fn collect_chen_chip_runtime_keys(chip_config: &CompiledChipChangeConfig) -> HashSet<String> {
-    let mut programs = chip_config
+    let programs = chip_config
         .strategies
         .iter()
         .map(|strategy| &strategy.when_ast)
         .collect::<Vec<_>>();
 
-    for (_, program) in chip_config.events.iter().flatten() {
-        programs.extend(program.expressions().into_iter().map(|expr| expr.program()));
-    }
     let age_names = super::ages::age_runtime_keys();
     let mut keys = collect_runtime_keys_from_expr_programs(
         &programs,
@@ -432,25 +385,10 @@ pub fn collect_chen_chip_runtime_keys(chip_config: &CompiledChipChangeConfig) ->
             aliases: &[],
         },
     );
-    for strategy in &chip_config.strategies {
-        if let Some(key) = &strategy.event_key {
-            keys.remove(key);
-        }
-    }
-    for (_, program) in chip_config.events.iter().flatten() {
-        for key in &program.context {
-            keys.remove(key);
-        }
-    }
     for response in chip_config
         .strategies
         .iter()
         .filter_map(|strategy| strategy.market_response)
-        .chain(
-            chip_config
-                .independent_buy
-                .and_then(|model| model.positive_market_response),
-        )
     {
         keys.insert(response.runtime_key().to_string());
     }
@@ -466,11 +404,6 @@ pub fn estimate_chen_chip_expression_warmup(
         max_warmup = max_warmup.max(estimate_expression_warmup(&strategy.when_ast)?);
     }
 
-    for (_, program) in chip_config.events.iter().flatten() {
-        for expression in program.expressions() {
-            max_warmup = max_warmup.max(estimate_expression_warmup(expression.program())?);
-        }
-    }
     Ok(max_warmup)
 }
 
@@ -694,25 +627,21 @@ mod tests {
     fn chip_strategy_caches_static_history_subexpressions_but_not_rate_history() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "mixed static history"
     holder = "main"
     direction = "sell"
     when = "M := 2; RATEH > 20 AND HHV(H, M) > REF(C, 1)"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
 
     [[strategy]]
     name = "bucket history"
     holder = "main"
     direction = "sell"
     when = "HHV(RATEO, 10) > 30 AND REF(C, 1) > 0"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
     "#,
         )
         .expect("config should parse")
@@ -732,48 +661,44 @@ initial_main_pct=50.0
     fn mixed_sell_history_cache_preserves_dynamic_rules_and_sum_order() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-version=4
-[independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+version=5
 
 [[strategy]]
 name="static prefix"
 holder="main"
 direction="sell"
 when="RATEC > -5"
-effect = { kind = "sell_weight", value = 0.1 }
+bias = 0.1
 [[strategy]]
 name="age rule"
 holder="main"
 direction="sell"
 when="BUCKET_MAIN_AGE_NEW5 >= 0 AND RATEC < 10"
-effect = { kind = "sell_weight", value = 0.2 }
+bias = 0.2
 [[strategy]]
 name="static history tail"
 holder="main"
 direction="sell"
 when="HHV(RATEH,2) > 0"
-effect = { kind = "sell_weight", value = 0.3 }
+bias = 0.3
 [[strategy]]
 name="inventory rule"
 holder="retail"
 direction="sell"
 when="MAIN_CHIP_RATIO >= 0 AND MAIN_CHIP_TOTAL > 0"
-effect = { kind = "sell_weight", value = 0.4 }
+bias = 0.4
 [[strategy]]
 name="static stock tail"
 holder="retail"
 direction="sell"
 when="C > REF(C,1)"
-effect = { kind = "sell_weight", value = 0.5 }
+bias = 0.5
 [[strategy]]
 name="buy"
 holder="main"
 direction="buy"
 when="C > 0"
-effect = { kind = "evidence", value = 1 }
+bias = 1
 "#,
         )
         .unwrap()
@@ -816,25 +741,21 @@ effect = { kind = "evidence", value = 1 }
     fn cached_static_subexpressions_preserve_chip_results() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "mixed sell"
     holder = "retail"
     direction = "sell"
     when = "M := 2; RATEH > 5 AND HHV(H, M) > REF(C, 1)"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
 
     [[strategy]]
     name = "history buy"
     holder = "main"
     direction = "buy"
     when = "COUNT(C > O, 2) > 0"
-    effect = { kind = "evidence", value = 1.0 }
+    bias = 1.0
     "#,
         )
         .expect("config should parse")
@@ -875,7 +796,9 @@ initial_main_pct=50.0
 
     #[test]
     fn point_rates_preserve_snapshots_and_production_selects_by_replay_span() {
-        let production = ChipChangeConfig::from_toml_str("version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n")
+        let production = ChipChangeConfig::from_toml_str(
+            "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n",
+        )
         .unwrap()
         .compile()
         .unwrap();
@@ -886,42 +809,38 @@ initial_main_pct=50.0
 
         let config = ChipChangeConfig::from_toml_str(
             r#"
-version = 4
-[independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+version = 5
 
 [[strategy]]
 name = "stock main"
 holder = "main"
 direction = "sell"
 when = "C > O"
-effect = { kind = "sell_weight", value = 0.3 }
+bias = 0.3
 [[strategy]]
 name = "bucket main"
 holder = "main"
 direction = "sell"
 when = "R := RATEC; R >= MAX(-5, MIN(5, RATEH)) OR ABS(RATEL) > 1"
-effect = { kind = "sell_weight", value = 0.7 }
+bias = 0.7
 [[strategy]]
 name = "stock retail"
 holder = "retail"
 direction = "sell"
 when = "C > O"
-effect = { kind = "sell_weight", value = 0.9 }
+bias = 0.9
 [[strategy]]
 name = "bucket retail"
 holder = "retail"
 direction = "sell"
 when = "RATEO > REF(C, 1) / C - 1"
-effect = { kind = "sell_weight", value = -0.1 }
+bias = -0.1
 [[strategy]]
 name = "buy"
 holder = "main"
 direction = "buy"
 when = "C > REF(C, 1)"
-effect = { kind = "evidence", value = 0.7 }
+bias = 0.7
 "#,
         )
         .unwrap()
@@ -958,18 +877,14 @@ effect = { kind = "evidence", value = 0.7 }
     fn chip_change_config_parses_and_validates_expression() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "主力低位承接"
     holder = "main"
     direction = "buy"
     when = "RATEL < -8 AND C > O"
-    effect = { kind = "evidence", value = 1.5 }
+    bias = 1.5
     "#,
         )
         .expect("config should parse");
@@ -989,48 +904,40 @@ initial_main_pct=50.0
     "#,
         )
         .expect_err("version should fail");
-        assert!(version_error.contains("V4"));
+        assert!(version_error.contains("V5"));
     }
 
     #[test]
     fn chip_change_config_allows_negative_buy_bias() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "bad"
     holder = "main"
     direction = "buy"
     when = "C > O"
-    effect = { kind = "evidence", value = -0.5 }
+    bias = -0.5
     "#,
         )
         .expect("negative buy bias should parse");
 
-        assert_eq!(config.strategy[0].effect_value().unwrap(), -0.5);
+        assert_eq!(config.strategy[0].bias, -0.5);
     }
 
     #[test]
     fn chip_change_config_rejects_bad_expression() {
         let error = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "bad expr"
     holder = "retail"
     direction = "sell"
     when = "C >"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
     "#,
         )
         .expect_err("expression should fail");
@@ -1038,30 +945,15 @@ initial_main_pct=50.0
     }
 
     #[test]
-    fn independent_buy_requires_explicit_valid_parameters_and_direction_rules() {
+    fn preference_rules_require_finite_bias() {
         let mut config = super::super::test_support::sample_config();
-        config.independent_buy = None;
-        assert!(config.compile().unwrap_err().contains("independent_buy"));
-        config.independent_buy = Some(super::super::IndependentBuyConfig {
-            positive_strength: 0.2,
-            negative_strength: 0.7,
-            initial_main_pct: 20.0,
-            positive_market_response: None,
-        });
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            config.strategy[0].bias = bad;
+            assert!(config.compile().unwrap_err().contains("偏好系数"));
+        }
+        config.strategy[0].bias = -0.5;
         assert!(config.compile().is_ok());
         let restored = ChipChangeConfig::from_toml_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert_eq!(restored.independent_buy, config.independent_buy);
-        for bad in [-1.0, 1.1, f64::NAN, f64::INFINITY] {
-            config.independent_buy.as_mut().unwrap().positive_strength = bad;
-            assert!(config.compile().is_err());
-        }
-        config.independent_buy.as_mut().unwrap().positive_strength = 0.2;
-        config.independent_buy.as_mut().unwrap().initial_main_pct = 101.0;
-        assert!(config.compile().is_err());
-        config.independent_buy.as_mut().unwrap().initial_main_pct = 0.0;
-        config.strategy[0].holder = super::super::ChipHolder::Retail;
-        assert!(config.compile().unwrap_err().contains("不匹配"));
-        config.version = 2;
-        assert!(config.compile().unwrap_err().contains("仅支持新协议V4"));
+        assert_eq!(restored.strategy[0].bias, -0.5);
     }
 }

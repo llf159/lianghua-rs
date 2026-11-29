@@ -379,23 +379,14 @@ pub(super) fn current_chip_change_strategy_hash(source_dir: &str) -> Result<Stri
     let header =
         toml::from_str::<toml::Table>(&text).map_err(|e| format!("读取筹码算法版本失败: {e}"))?;
     let market_response = header
-        .get("independent_buy")
-        .and_then(|model| model.get("positive_market_response"))
-        .is_some()
-        || header
-            .get("strategy")
-            .and_then(toml::Value::as_array)
-            .is_some_and(|rules| {
-                rules
-                    .iter()
-                    .any(|rule| rule.get("market_response").is_some())
-            });
-    let has_events = header
         .get("strategy")
         .and_then(toml::Value::as_array)
-        .is_some_and(|rules| rules.iter().any(|rule| rule.get("event").is_some()));
-    let indicator_path = std::path::Path::new(source_dir).join("ind.toml");
-    let text = if market_response || (has_events && indicator_path.exists()) {
+        .is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule.get("market_response").is_some())
+        });
+    let text = if market_response {
         format!(
             "{text}\n{}",
             read_to_string(std::path::Path::new(source_dir).join("ind.toml"))
@@ -404,10 +395,10 @@ pub(super) fn current_chip_change_strategy_hash(source_dir: &str) -> Result<Stri
     } else {
         text
     };
-    if header.get("version").and_then(toml::Value::as_integer) != Some(4) {
-        return Err("筹码生成仅支持V4，请替换旧策略后重建历史".into());
+    if header.get("version").and_then(toml::Value::as_integer) != Some(5) {
+        return Err("筹码生成仅支持V5，请替换旧策略后重建历史".into());
     }
-    let algorithm = "v4-ledger-t1:";
+    let algorithm = "v5-four-preferences-ledger-t1:";
     Ok((|text: &str| -> String {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for byte in text.as_bytes() {
@@ -802,7 +793,7 @@ mod tests {
         let source_path = source_dir.to_str().unwrap();
         fs::write(
             chip_change_rule_path(source_path),
-            "version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n",
+            "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n",
         )
         .unwrap();
         let db_path = cyq_chen_db_path(source_path);

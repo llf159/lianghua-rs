@@ -35,7 +35,7 @@ impl ChipInventoryLedger {
         let bar = bars[index].as_ref().ok_or("结算日缺少有效报价")?;
         features.align(buckets)?;
         if features.holder_ages.is_none() && features.observed_days > 0 {
-            return Err("V4检查点缺少主散年龄账本，须重建筹码".into());
+            return Err("V5检查点缺少主散年龄账本，须重建筹码".into());
         }
         let day = features.observed_days + 1;
         let ages = features.holder_ages.get_or_insert_with(Default::default);
@@ -85,7 +85,6 @@ impl ChipInventoryLedger {
             bars.len(),
             index,
             bar.turnover_rate,
-            main_before,
         )?;
         ages.update(buckets, day, true)?;
         self.after_buy.clear();
@@ -129,27 +128,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v4_ledger_freezes_pretrade_inventory_and_settles_t1_books() {
+    fn preference_ledger_freezes_pretrade_inventory_and_settles_t1_books() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-version=4
+version=5
 sell_fallback="proportional"
-[independent_buy]
-positive_strength=1.0
-negative_strength=1.0
-initial_main_pct=50.0
 [[strategy]]
 name="卖出昨日主力"
 holder="main"
 direction="sell"
 when="C>0"
-effect={kind="sell_weight",value=1.0}
+bias = 1.0
 [[strategy]]
 name="读取交易前库存"
 holder="main"
 direction="buy"
 when="MAIN_CHIP_TOTAL=50 AND RETAIL_CHIP_TOTAL=50 AND MAIN_CHIP_RATIO=0.5"
-effect={kind="evidence",value=0.25}
+bias = 0.25
 "#,
         )
         .unwrap()
@@ -228,19 +223,28 @@ effect={kind="evidence",value=0.25}
     }
 
     #[test]
-    fn v4_rejects_old_protocols_and_bias_fields() {
-        let baseline = "version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n";
-        for old in [1, 2, 3] {
+    fn preference_rejects_old_protocols_and_removed_rule_fields() {
+        let baseline = "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n";
+        for old in [1, 2, 3, 4] {
             assert!(
                 ChipChangeConfig::from_toml_str(
-                    &baseline.replace("version = 4", &format!("version = {old}"))
+                    &baseline.replace("version = 5", &format!("version = {old}"))
                 )
                 .unwrap_err()
-                .contains("仅支持新协议V4")
+                .contains("仅支持新协议V5")
             );
         }
-        let old_bias = baseline.replace("strategy = []", "")
-            + "\n[[strategy]]\nname=\"old\"\nholder=\"main\"\ndirection=\"buy\"\nwhen=\"C>0\"\nbias=1.0\n";
-        assert!(ChipChangeConfig::from_toml_str(&old_bias).is_err());
+        let old_effect = baseline.replace("strategy = []", "")
+            + "\n[[strategy]]\nname=\"old\"\nholder=\"main\"\ndirection=\"buy\"\nwhen=\"C>0\"\neffect={kind=\"evidence\",value=1.0}\n";
+        assert!(ChipChangeConfig::from_toml_str(&old_effect).is_err());
+        let old_event = old_effect.replace(
+            "effect={kind=\"evidence\",value=1.0}",
+            "bias=1.0\nevent={start=\"C>0\",ttl=5}",
+        );
+        assert!(
+            ChipChangeConfig::from_toml_str(&old_event)
+                .unwrap_err()
+                .contains("event")
+        );
     }
 }

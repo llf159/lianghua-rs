@@ -31,25 +31,21 @@ pub(in crate::data::cyq_chen_data) fn prepare_source_db(source_dir: &Path) {
         fs::write(
             chip_change_rule_path(source_dir.to_str().expect("utf8 path")),
             r#"
-version = 4
-[independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+version = 5
 
 [[strategy]]
 name = "主力买入"
 holder = "main"
 direction = "buy"
 when = "C > O AND ZHANG > 0 AND TOTAL_MV_YI > 0"
-effect = {kind="evidence",value=1.0}
+bias = 1.0
 
 [[strategy]]
 name = "散户卖出"
 holder = "retail"
 direction = "sell"
 when = "RATEC > 1"
-effect = {kind="sell_weight",value=1.0}
+bias = 1.0
 "#,
         )
         .expect("write strategy");

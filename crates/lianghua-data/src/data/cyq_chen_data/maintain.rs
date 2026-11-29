@@ -1698,17 +1698,13 @@ mod tests {
         prepare_source_db(&incremental_dir);
         let incremental_path = incremental_dir.to_str().expect("utf8 path");
         let ratio_strategy = r#"
-[independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
 
 [[strategy]]
 name = "历史主力比例减仓"
 holder = "main"
 direction = "sell"
 when = "REF(MAIN_CHIP_RATIO, 1) > 0"
-effect = { kind = "sell_weight", value = 0.5 }
+bias = 0.5
 "#;
         let incremental_strategy_path = chip_change_rule_path(incremental_path);
         let mut incremental_strategy = fs::read_to_string(&incremental_strategy_path).unwrap();
@@ -1883,10 +1879,10 @@ effect = { kind = "sell_weight", value = 0.5 }
             .unwrap();
         let mut state = crate::data::cyq_chen::ChenChipFeatureState::default();
         let chip = crate::data::cyq_chen::ChipChangeConfig {
-            version: 4,
+            version: 5,
 
             sell_fallback: None,
-            independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
+
             strategy: Vec::new(),
         }
         .compile()
@@ -2017,10 +2013,10 @@ effect = { kind = "sell_weight", value = 0.5 }
                 &row,
                 "20260403",
                 &crate::data::cyq_chen::ChipChangeConfig {
-                    version: 4,
+                    version: 5,
 
                     sell_fallback: None,
-                    independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
+
                     strategy: Vec::new(),
                 }
                 .compile()
@@ -2362,18 +2358,14 @@ effect = { kind = "sell_weight", value = 0.5 }
         fs::write(
             chip_change_rule_path(source_path),
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "改动后的主力买入"
     holder = "main"
     direction = "buy"
     when = "C >= O AND TOTAL_MV_YI > 0"
-    effect = { kind = "evidence", value = 2.0 }
+    bias = 2.0
     "#,
         )
         .expect("rewrite strategy");
@@ -2430,18 +2422,14 @@ initial_main_pct=50.0
         fs::write(
             chip_change_rule_path(source_path),
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "未确认的主力买入改动"
     holder = "main"
     direction = "buy"
     when = "C >= O AND TOTAL_MV_YI > 0"
-    effect = { kind = "evidence", value = 2.0 }
+    bias = 2.0
     "#,
         )
         .expect("rewrite strategy");
@@ -2510,7 +2498,7 @@ initial_main_pct=50.0
         let old_rows = snapshot_rows_for_compare(source_path);
         fs::write(
             chip_change_rule_path(source_path),
-            "version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n",
+            "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n",
         )
         .unwrap();
         assert!(
@@ -2543,7 +2531,7 @@ initial_main_pct=50.0
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(hash.starts_with("v4-ledger-t1:"));
+        assert!(hash.starts_with("v5-preference-ledger-t1:"));
         drop(conn);
         fs::remove_dir_all(source_dir).unwrap();
     }

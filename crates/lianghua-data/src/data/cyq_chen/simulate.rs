@@ -437,7 +437,6 @@ pub(super) fn apply_buy_for_day(
     runtime_len: usize,
     day_index: usize,
     turnover_rate: f64,
-    main_before_sell: f64,
 ) -> Result<(), String> {
     if turnover_rate <= EPS {
         return Ok(());
@@ -448,37 +447,25 @@ pub(super) fn apply_buy_for_day(
     if total_weight <= EPS {
         return Ok(());
     }
-    let (main_bias, _, positive_adjustment) = strategy_biases_at(
+    let (main_bias, retail_bias) = strategy_biases_at(
         buy_runtime,
         chip_config,
         ChipDirection::Buy,
         runtime_len,
         day_index,
     )?;
-    let model = chip_config
-        .independent_buy
-        .expect("compiled V4 buyer config");
-    let (main_share, retail_share) = {
-        let adjustment = positive_adjustment
-            + model.positive_market_response.map_or(0.0, |response| {
-                response.adjustment_at(buy_runtime, runtime_len, day_index)
-            });
-        let positive_strength = if adjustment != 0.0
-            && model.positive_strength > 0.0
-            && model.positive_strength < 1.0
-        {
-            1.0 / (1.0
-                + (-(model.positive_strength / (1.0 - model.positive_strength)).ln() - adjustment)
-                    .exp())
-        } else {
-            model.positive_strength
-        };
-        let main = (main_before_sell / 100.0
-            + positive_strength * (4.0 * main_bias).clamp(0.0, 1.0)
-            - model.negative_strength * (-4.0 * main_bias).clamp(0.0, 1.0))
-        .clamp(0.0, 1.0);
-        (main, 1.0 - main)
+    let main = main_bias.max(0.0);
+    let retail = retail_bias.max(0.0);
+    // Preserve the original four-preference model: absent buy demand belongs to retail.
+    let main_share = if main > EPS && retail > EPS {
+        let scale = main.max(retail);
+        (main / scale) / (main / scale + retail / scale)
+    } else if main > EPS {
+        1.0
+    } else {
+        0.0
     };
+    let retail_share = 1.0 - main_share;
 
     for (bucket_index, weight) in weights {
         let bucket_buy_amount = turnover_rate * weight / total_weight;
@@ -630,28 +617,25 @@ fn strategy_triggered_at(
     len: usize,
     day_index: usize,
 ) -> Result<bool, String> {
-    if strategy.event_key.as_ref().is_some_and(
-        |key| !matches!(runtime.vars.get(key), Some(Value::Num(value)) if *value != 0.0),
-    ) {
-        return Ok(false);
-    }
-    match runtime
-        .eval_program_bool_at(&strategy.optimized_when_ast, day_index)
-        .map_err(|error| format!("策略 {} 表达式计算错误: {}", strategy.name, error.msg))?
-    {
-        Some(triggered) => Ok(triggered),
-        None => {
-            let value = eval_program_scoped(
-                runtime,
-                &strategy.optimized_when_ast,
-                &strategy.assigned_names,
-            )
-            .map_err(|error| format!("策略 {} 表达式计算错误: {}", strategy.name, error.msg))?;
-            let triggers = Value::as_bool_series(&value, len).map_err(|error| {
-                format!("策略 {} 表达式返回值非布尔: {}", strategy.name, error.msg)
-            })?;
-            Ok(triggers.get(day_index).copied().unwrap_or(false))
-        }
+    match runtime.eval_program_bool_at(&strategy.optimized_when_ast, day_index) {
+        Err(error) => Err(format!(
+            "策略 {} 表达式计算错误: {}",
+            strategy.name, error.msg
+        )),
+        Ok(Some(triggered)) => Ok(triggered),
+        Ok(None) => eval_program_scoped(
+            runtime,
+            &strategy.optimized_when_ast,
+            &strategy.assigned_names,
+        )
+        .map_err(|error| format!("策略 {} 表达式计算错误: {}", strategy.name, error.msg))
+        .and_then(|value| {
+            Value::as_bool_series(&value, len)
+                .map_err(|error| {
+                    format!("策略 {} 表达式返回值非布尔: {}", strategy.name, error.msg)
+                })
+                .map(|triggers| triggers.get(day_index).copied().unwrap_or(false))
+        }),
     }
 }
 
@@ -661,11 +645,9 @@ pub(super) fn strategy_biases_at(
     direction: ChipDirection,
     len: usize,
     day_index: usize,
-) -> Result<(f64, f64, f64), String> {
+) -> Result<(f64, f64), String> {
     let mut main_bias = 0.0;
-    let mut positive_adjustment = 0.0;
     let mut retail_bias = 0.0;
-    let mut negative_evidence_ceiling = 0.0;
 
     for strategy in chip_config
         .strategies
@@ -679,13 +661,6 @@ pub(super) fn strategy_biases_at(
                 + strategy.market_response.map_or(0.0, |response| {
                     response.adjustment_at(bucket_runtime, len, day_index)
                 });
-            if strategy.response_target == Some(super::ChipMarketTarget::PositiveStrength) {
-                positive_adjustment += bias;
-                continue;
-            }
-            if strategy.response_target == Some(super::ChipMarketTarget::NegativeEvidenceCeiling) {
-                negative_evidence_ceiling += strategy.value;
-            }
             match strategy.holder {
                 ChipHolder::Main => main_bias += bias,
                 ChipHolder::Retail => retail_bias += bias,
@@ -693,10 +668,10 @@ pub(super) fn strategy_biases_at(
         }
     }
 
-    if negative_evidence_ceiling < 0.0 {
-        main_bias = main_bias.min(negative_evidence_ceiling);
+    if !main_bias.is_finite() || !retail_bias.is_finite() {
+        return Err("买入偏好系数合计必须为有限数值".into());
     }
-    Ok((main_bias, retail_bias, positive_adjustment))
+    Ok((main_bias, retail_bias))
 }
 
 pub(super) fn holder_chip_totals(buckets: &[ChipBucket]) -> (f64, f64) {
@@ -723,18 +698,14 @@ mod tests {
     fn sell_releases_history_before_next_day_update() {
         let compiled = ChipChangeConfig::from_toml_str(
             r#"
-version = 4
-[independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+version = 5
 
 [[strategy]]
 name = "sell"
 holder = "main"
 direction = "sell"
 when = "MAIN_CHIP_RATIO > 0"
-effect = { kind = "sell_weight", value = 1.0 }
+bias = 1.0
 "#,
         )
         .unwrap()
@@ -781,33 +752,32 @@ effect = { kind = "sell_weight", value = 1.0 }
     }
 
     #[test]
-    fn independent_buy_preserves_initialization_and_resume_without_sell_replenishment() {
-        for (evidence, expected_buy) in [(0.0, 2.0), (0.25, 4.0), (-0.25, 0.0)] {
+    fn retail_buy_competes_for_turnover_and_preserves_resume() {
+        for (main_preference, retail_preference, expected_main_buy) in [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 10.0),
+            (0.0, 1.0, 0.0),
+            (2.0, 1.0, 20.0 / 3.0),
+            (20.0, 10.0, 20.0 / 3.0),
+            (-1.0, 1.0, 0.0),
+            (1.0, -1.0, 10.0),
+            (1e308, 1e308, 5.0),
+        ] {
             let config = ChipChangeConfig::from_toml_str(&format!(
                 r#"
-version = 4
-[independent_buy]
-positive_strength = 0.2
-negative_strength = 0.7
-initial_main_pct = 20
+version = 5
 [[strategy]]
-name = "direction"
+name = "main demand"
 holder = "main"
 direction = "buy"
 when = "C > 0"
-effect = {{ kind = "evidence", value = {evidence} }}
+bias = {main_preference:e}
 [[strategy]]
-name = "main sells"
-holder = "main"
-direction = "sell"
-when = "C > 0"
-effect = {{ kind = "sell_weight", value = 1 }}
-[[strategy]]
-name = "retail sells"
+name = "retail demand"
 holder = "retail"
-direction = "sell"
+direction = "buy"
 when = "C > 0"
-effect = {{ kind = "sell_weight", value = 3 }}
+bias = {retail_preference:e}
 "#
             ))
             .unwrap()
@@ -826,231 +796,151 @@ effect = {{ kind = "sell_weight", value = 3 }}
                 compute,
             )
             .unwrap();
-            assert_close(full[0].flow.as_ref().unwrap().main_bought, expected_buy);
             assert_close(
-                full[0].main_total,
-                20.0 - 10.0 * 20.0 / 260.0 + expected_buy,
+                full[0].flow.as_ref().unwrap().main_bought,
+                expected_main_buy,
             );
+            assert_close(
+                full[0].flow.as_ref().unwrap().retail_bought,
+                10.0 - expected_main_buy,
+            );
+            for (index, snapshot) in full.iter().enumerate() {
+                let flow = snapshot.flow.as_ref().unwrap();
+                assert_close(
+                    flow.main_bought + flow.retail_bought,
+                    if index == 2 { 0.0 } else { 10.0 },
+                );
+                assert_close(snapshot.total_chips, 100.0);
+                assert!(
+                    snapshot
+                        .bins
+                        .iter()
+                        .all(|bin| bin.main_chip >= 0.0 && bin.retail_chip >= 0.0)
+                );
+            }
             assert_close(full[2].main_total, full[1].main_total);
             let resumed =
                 super::super::compute_chen_chip_snapshots_from_initial_bins_with_compiled_config(
                     &row,
-                    &row.trade_dates[2],
-                    &full[1].bins,
+                    &row.trade_dates[3],
+                    &full[2].bins,
                     &[],
                     &config,
                     compute,
                 )
                 .unwrap();
-            for (actual, expected) in resumed.iter().zip(&full[2..]) {
+            for (actual, expected) in resumed.iter().zip(&full[3..]) {
                 assert_close(actual.main_total, expected.main_total);
-                assert_close(actual.total_chips, 100.0);
                 assert_close(
-                    actual.origin.unwrap().initial_main,
-                    expected.origin.unwrap().initial_main,
-                );
-                assert!(
-                    actual
-                        .bins
-                        .iter()
-                        .all(|b| b.main_chip >= 0.0 && b.retail_chip >= 0.0)
+                    actual.flow.as_ref().unwrap().retail_bought,
+                    expected.flow.as_ref().unwrap().retail_bought,
                 );
             }
         }
     }
+
     #[test]
-    fn negative_evidence_ceiling_prioritizes_failures_and_preserves_resume() {
+    fn retail_buy_uses_strong_candle_and_market_response() {
+        use super::super::{
+            ChenChipFeatureState, ChipHolder,
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features,
+            compute_chen_chip_snapshots_with_compiled_config_with_features,
+        };
         let config = ChipChangeConfig::from_toml_str(
             r#"
-version = 4
-[independent_buy]
-positive_strength = 0.2
-negative_strength = 0.7
-initial_main_pct = 20.0
+version = 5
 [[strategy]]
-name = "positive evidence"
-holder = "main"
-direction = "buy"
-when = "C > 0"
-effect = { kind = "evidence", value = 1.0 }
-[[strategy]]
-name = "first failure"
-holder = "main"
-direction = "buy"
-when = "C > 10.2 AND C < 11.5"
-effect = { kind = "negative_ceiling", value = -0.06 }
-
-[[strategy]]
-name = "second failure"
-holder = "main"
-direction = "buy"
-when = "C > 11 AND C < 11.5"
-effect = { kind = "negative_ceiling", value = -0.08 }
-
-[[strategy]]
-name = "main sell"
-holder = "main"
-direction = "sell"
-when = "C > 0"
-effect = { kind = "sell_weight", value = 1.0 }
-[[strategy]]
-name = "retail sell"
+name = "retail follows strong candle"
 holder = "retail"
-direction = "sell"
+direction = "buy"
+when = "C / O > 1.04 AND RETAIL_CHIP_TOTAL > 0"
+bias = 0.05
+[strategy.market_response]
+indicator = "f5"
+mean = 0
+std = 1
+coefficient = 0.05
+[[strategy]]
+name = "main baseline"
+holder = "main"
+direction = "buy"
 when = "C > 0"
-effect = { kind = "sell_weight", value = 1.0 }
+bias = 1.0
 "#,
         )
         .unwrap();
         let restored = ChipChangeConfig::from_toml_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert_eq!(restored.strategy[1].target(), config.strategy[1].target());
+        assert_eq!(restored.strategy[0].holder, ChipHolder::Retail);
         let compiled = restored.compile().unwrap();
-        let row = sample_row_data();
-        let compute = ChenChipConfig {
-            warmup_days: 0,
-            bucket_pct: 5.0,
-        };
-        let full = super::super::compute_chen_chip_snapshots_with_compiled_config(
-            &row,
-            &row.trade_dates[0],
-            &compiled,
-            compute,
-        )
-        .unwrap();
         assert!(
-            full[0].flow.as_ref().unwrap().main_bought > full[0].flow.as_ref().unwrap().main_sold
+            super::super::collect_chen_chip_runtime_keys(&compiled).contains("CYQ_MKT_F5_TODAY")
         );
-        assert!(
-            full[2].flow.as_ref().unwrap().main_bought < full[2].flow.as_ref().unwrap().main_sold
-        );
-        assert_close(full[3].flow.as_ref().unwrap().main_bought, 0.0);
-        assert!(
-            full[4].flow.as_ref().unwrap().main_bought > full[4].flow.as_ref().unwrap().main_sold
-        );
-        let resumed =
-            super::super::compute_chen_chip_snapshots_from_initial_bins_with_compiled_config(
-                &row,
-                &row.trade_dates[3],
-                &full[2].bins,
-                &[],
-                &compiled,
-                compute,
-            )
-            .unwrap();
-        for (actual, expected) in resumed.iter().zip(&full[3..]) {
-            assert_close(actual.main_total, expected.main_total);
-            assert_close(
-                actual.flow.as_ref().unwrap().main_bought,
-                expected.flow.as_ref().unwrap().main_bought,
-            );
-        }
-        let mut invalid = config;
-        invalid.strategy[1].effect = super::super::ChipRuleEffect::NegativeCeiling(0.06);
-        assert!(invalid.compile().unwrap_err().contains("固定负值"));
-    }
-
-    #[test]
-    fn market_response_modulates_buying_and_preserves_resume_and_missing_fallback() {
-        use super::super::{ChipMarketIndicator, ChipMarketResponse, IndependentBuyConfig};
-        let mut config = super::super::test_support::sample_config();
-        config.version = 4;
-        config.independent_buy = Some(IndependentBuyConfig {
-            positive_strength: 0.2,
-            negative_strength: 0.7,
-            initial_main_pct: 20.0,
-            positive_market_response: Some(ChipMarketResponse {
-                indicator: ChipMarketIndicator::Is5,
-                mean: 0.0,
-                std: 1.0,
-                coefficient: 2.0_f64.ln(),
-            }),
-        });
-        config.strategy[0].effect = super::super::ChipRuleEffect::Evidence(0.05);
-        config.strategy[0].market_response = Some(ChipMarketResponse {
-            indicator: ChipMarketIndicator::F5,
-            mean: 0.0,
-            std: 1.0,
-            coefficient: 0.1,
-        });
-        let restored = ChipChangeConfig::from_toml_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert_eq!(restored.independent_buy, config.independent_buy);
-        assert_eq!(
-            restored.strategy[0].market_response,
-            config.strategy[0].market_response
-        );
-        let compiled = config.compile().unwrap();
-        let keys = super::super::collect_chen_chip_runtime_keys(&compiled);
-        assert!(keys.contains("CYQ_MKT_IS5_TODAY") && keys.contains("CYQ_MKT_F5_TODAY"));
         let mut row = sample_row_data();
         let compute = ChenChipConfig {
             warmup_days: 0,
             bucket_pct: 5.0,
         };
-        let fallback = super::super::compute_chen_chip_snapshots_with_compiled_config(
+        let missing_market = compute_chen_chip_snapshots_with_compiled_config_with_features(
             &row,
             &row.trade_dates[0],
             &compiled,
             compute,
+            &mut ChenChipFeatureState::default(),
         )
         .unwrap();
-        assert_close(fallback[0].flow.as_ref().unwrap().main_bought, 2.4);
-        row.cols
-            .insert("CYQ_MKT_IS5_TODAY".into(), vec![Some(1.0); 5]);
+        assert_close(
+            missing_market[2].flow.as_ref().unwrap().retail_bought,
+            10.0 * 0.05 / 1.05,
+        );
         row.cols
             .insert("CYQ_MKT_F5_TODAY".into(), vec![Some(1.0); 5]);
-        let full = super::super::compute_chen_chip_snapshots_with_compiled_config(
+        let full = compute_chen_chip_snapshots_with_compiled_config_with_features(
             &row,
             &row.trade_dates[0],
             &compiled,
             compute,
+            &mut ChenChipFeatureState::default(),
         )
         .unwrap();
-        assert_close(full[0].flow.as_ref().unwrap().main_bought, 4.0);
-        let mut gated = config.clone();
-        let mut strength_rule = gated.strategy[0].clone();
-        strength_rule.name = "gated positive strength".into();
-        strength_rule.effect = super::super::ChipRuleEffect::StrengthAdjustment(0.0);
-        strength_rule.market_response = Some(ChipMarketResponse {
-            indicator: ChipMarketIndicator::Is5,
-            mean: 0.0,
-            std: 1.0,
-            coefficient: 2.0_f64.ln(),
-        });
-        gated.strategy.push(strength_rule);
-        let restored = ChipChangeConfig::from_toml_str(&toml::to_string(&gated).unwrap()).unwrap();
-        assert_eq!(restored.strategy[1].target(), gated.strategy[1].target());
-        let gated = super::super::compute_chen_chip_snapshots_with_compiled_config(
-            &row,
+        assert_close(full[0].flow.as_ref().unwrap().retail_bought, 0.0);
+        assert_close(full[1].flow.as_ref().unwrap().retail_bought, 0.0);
+        assert_close(
+            full[2].flow.as_ref().unwrap().retail_bought,
+            10.0 * 0.10 / 1.10,
+        );
+        let mut prefix = row.clone();
+        prefix.trade_dates.truncate(3);
+        for values in prefix.cols.values_mut() {
+            values.truncate(3);
+        }
+        let mut state = ChenChipFeatureState::default();
+        let prefix = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &prefix,
             &row.trade_dates[0],
-            &gated.compile().unwrap(),
+            &compiled,
             compute,
+            &mut state,
         )
         .unwrap();
-        assert_close(gated[0].flow.as_ref().unwrap().main_bought, 5.0);
-
+        let mut restored = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         let resumed =
-            super::super::compute_chen_chip_snapshots_from_initial_bins_with_compiled_config(
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
                 &row,
-                &row.trade_dates[2],
-                &full[1].bins,
+                &row.trade_dates[3],
+                &prefix.last().unwrap().bins,
                 &[],
                 &compiled,
                 compute,
+                &mut restored,
             )
             .unwrap();
-        for (a, b) in resumed.iter().zip(&full[2..]) {
-            assert_close(a.main_total, b.main_total);
-            assert_close(a.total_chips, 100.0);
+        for (actual, expected) in resumed.iter().zip(&full[3..]) {
+            assert_close(actual.main_total, expected.main_total);
+            assert_close(
+                actual.flow.as_ref().unwrap().retail_bought,
+                expected.flow.as_ref().unwrap().retail_bought,
+            );
         }
-        config
-            .independent_buy
-            .as_mut()
-            .unwrap()
-            .positive_market_response
-            .as_mut()
-            .unwrap()
-            .std = 0.0;
-        assert!(config.compile().is_err());
     }
 }
 
@@ -1067,30 +957,23 @@ mod foundation_tests {
     fn chip_foundation_fallback_preserves_turnover_and_reports_rule_share() {
         let row = sample_row_data();
         let bars = super::super::bars::build_validated_bars(&row, 0).unwrap();
-        for (policy, weight, enabled, expected_main, expected_rule) in [
-            ("proportional", 0.0, true, 45.0, 0.0),
-            ("retail_first", 0.0, true, 50.0, 0.0),
-            ("proportional", 1.0, true, 40.0, 10.0),
-            ("proportional", 1.0, false, 45.0, 0.0),
+        for (policy, weight, gate, expected_main, expected_rule) in [
+            ("proportional", 0.0, 1, 45.0, 0.0),
+            ("retail_first", 0.0, 1, 50.0, 0.0),
+            ("proportional", 1.0, 1, 40.0, 10.0),
+            ("proportional", 1.0, 0, 45.0, 0.0),
         ] {
             let chip = ChipChangeConfig::from_toml_str(&format!(
                 r#"
-version = 4
+version = 5
 sell_fallback = "{policy}"
-[independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
 
 [[strategy]]
 name = "主力卖出"
 holder = "main"
 direction = "sell"
-when = "C > 0"
-effect = {{ kind = "sell_weight", value = {weight} }}
-[strategy.event]
-start = "C > 0"
-ttl = 5
+when = "C > 0 AND {gate} = 1"
+bias = {weight}
 "#
             ))
             .unwrap()
@@ -1098,11 +981,6 @@ ttl = 5
             .unwrap();
             let mut buckets = build_initial_buckets(9.8, 10.2, 1.01).unwrap();
             let mut runtime = crate::data::runtime::row_to_shared_rt(&row);
-            // Exercise the uncached event gate on the sell path.
-            runtime.vars.insert(
-                chip.strategies[0].event_key.clone().unwrap(),
-                Value::Num(if enabled { 1.0 } else { 0.0 }),
-            );
             inject_strategy_expression_caches(&mut runtime, &chip, ChipDirection::Sell).unwrap();
             let flow = apply_sell_for_day(
                 &mut buckets,

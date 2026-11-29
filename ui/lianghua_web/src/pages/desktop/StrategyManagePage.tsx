@@ -8,7 +8,6 @@ import {
   type ChipMarketResponse,
   type CyqChenStrategyDraft,
   type CyqChenStrategyPageData,
-  type IndependentBuyConfig,
 } from '../../apis/cyqChen'
 import {
   editStrategyBacktestConfig,
@@ -63,12 +62,9 @@ type SceneEditorMode = 'create' | 'edit'
 type DeleteSceneTarget = Pick<StrategyManageSceneItem, 'name' | 'rule_count'>
 type ChipStrategyDeleteTarget = { index: number; name: string }
 type MarketResponseDraft = { indicator: ChipMarketResponse['indicator']; mean: string; std: string; coefficient: string }
-type ChipStrategyEditorDraft = Omit<CyqChenStrategyDraft, 'effect' | 'market_response'> & {
+type ChipStrategyEditorDraft = Omit<CyqChenStrategyDraft, 'bias' | 'market_response'> & {
   market_response: MarketResponseDraft | null
   bias: string
-  response_target: 'evidence' | 'positive_strength' | 'negative_evidence_ceiling'
-  eventTtlText: string
-  eventCaptures: { name: string; expression: string }[]
 }
 type RefactorSceneDraft = StrategyManageSceneDraft & { id: string }
 type RefactorRuleDraft = StrategyManageRuleDraft
@@ -239,12 +235,8 @@ function buildChipStrategyEditorDraft(strategy: CyqChenStrategyDraft): ChipStrat
     holder: strategy.holder,
     direction: strategy.direction,
     when: strategy.when,
-    bias: String(strategy.effect.value),
-    event: strategy.event,
-    eventTtlText: String(strategy.event?.ttl ?? 20),
-    eventCaptures: Object.entries(strategy.event?.capture ?? {}).map(([name, expression]) => ({ name, expression })),
+    bias: String(strategy.bias),
     market_response: strategy.market_response ? marketResponseDraft(strategy.market_response) : null,
-    response_target: strategy.effect.kind === 'strength_adjustment' ? 'positive_strength' : strategy.effect.kind === 'negative_ceiling' ? 'negative_evidence_ceiling' : 'evidence',
   }
 }
 
@@ -255,15 +247,12 @@ function buildEmptyChipStrategyDraft(): ChipStrategyEditorDraft {
     direction: 'buy',
     when: '',
     bias: '',
-    eventTtlText: '20',
-    eventCaptures: [],
-    response_target: 'evidence',
     market_response: null,
   }
 }
 
 function buildChipStrategySearchText(strategy: CyqChenStrategyDraft) {
-  return `${strategy.name} ${strategy.holder} ${strategy.direction} ${strategy.effect.value} ${strategy.when} ${JSON.stringify(strategy.event ?? {})}`.toLowerCase()
+  return `${strategy.name} ${strategy.holder} ${strategy.direction} ${strategy.bias} ${strategy.when}`.toLowerCase()
 }
 
 function formatChipHolder(holder: CyqChenStrategyDraft['holder']) {
@@ -307,11 +296,9 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   const [sceneDraft, setSceneDraft] = useState<StrategyManageSceneDraft | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<StrategyManageRuleItem | null>(null)
   const [deleteSceneTarget, setDeleteSceneTarget] = useState<DeleteSceneTarget | null>(null)
-  const [chipGlobalResponseDraft, setChipGlobalResponseDraft] = useState<{ response: MarketResponseDraft | null } | null>(null)
   const [chipRequiresReplacement, setChipRequiresReplacement] = useState(false)
   const [chipSellFallback, setChipSellFallback] = useState<'retail_first' | 'proportional' | null>(null)
-  const [chipVersion, setChipVersion] = useState(4)
-  const [chipIndependentBuy, setChipIndependentBuy] = useState<IndependentBuyConfig | null>(null)
+  const [chipVersion, setChipVersion] = useState(5)
 
   const [chipStrategies, setChipStrategies] = useState<CyqChenStrategyDraft[]>([])
   const [chipStrategyFilePath, setChipStrategyFilePath] = useState('')
@@ -393,16 +380,14 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   }, [chipStrategies, normalizedChipStrategySearchKeyword])
   const groupedChipStrategies = useMemo(
     () =>
-      CHIP_STRATEGY_GROUPS.filter(
-        (group) => group.key !== 'retail-buy',
-      ).map((group) => ({
+      CHIP_STRATEGY_GROUPS.map((group) => ({
         ...group,
         items: filteredChipStrategies.filter(
           ({ strategy }) =>
             strategy.holder === group.holder && strategy.direction === group.direction,
         ),
       })),
-    [chipVersion, filteredChipStrategies],
+    [filteredChipStrategies],
   )
   const visibleChipStrategyGroups = groupedChipStrategies.filter(
     (group) => !normalizedChipStrategySearchKeyword || group.items.length > 0,
@@ -517,7 +502,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setChipVersion(page.version)
     setChipSellFallback(page.sellFallback ?? null)
     setChipRequiresReplacement(page.requiresReplacement)
-    setChipIndependentBuy(page.independentBuy ?? null)
     setChipStrategies(page.strategies ?? [])
     setChipStrategyFilePath(page.filePath)
     setChipStrategyFileExists(page.exists)
@@ -794,7 +778,11 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   function openCreateChipStrategyEditor() {
     setChipStrategyEditorMode('create')
     setChipStrategyEditingIndex(null)
-    setChipStrategyDraft(buildEmptyChipStrategyDraft())
+    setChipStrategyDraft({
+      ...buildEmptyChipStrategyDraft(),
+      holder: selectedChipStrategyGroup?.holder ?? 'main',
+      direction: selectedChipStrategyGroup?.direction ?? 'buy',
+    })
     setChipStrategyError('')
     setChipStrategyNotice('')
   }
@@ -817,18 +805,13 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     }
     const biasText = chipStrategyDraft.bias.trim()
     const direction = chipStrategyDraft.direction
-    const holder =
-      chipVersion === 4 && direction === 'buy' ? 'main' : chipStrategyDraft.holder
     const prepared: CyqChenStrategyDraft = {
-      market_response: chipVersion === 4 && direction === 'buy' ? parseMarketResponse(chipStrategyDraft.market_response) : null,
+      market_response: chipVersion === 5 && direction === 'buy' ? parseMarketResponse(chipStrategyDraft.market_response) : null,
       name: chipStrategyDraft.name.trim(),
-      holder,
+      holder: chipStrategyDraft.holder,
       direction,
       when: chipStrategyDraft.when.trim(),
-      effect: {
-        kind: direction === 'sell' ? 'sell_weight' : chipStrategyDraft.response_target === 'positive_strength' ? 'strength_adjustment' : chipStrategyDraft.response_target === 'negative_evidence_ceiling' ? 'negative_ceiling' : 'evidence',
-        value: biasText === '' ? Number.NaN : Number(biasText),
-      },
+      bias: biasText === '' ? Number.NaN : Number(biasText),
     }
     if (!prepared.name) {
       throw new Error('策略名称不能为空')
@@ -836,16 +819,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     if (!prepared.when) {
       throw new Error('表达式不能为空')
     }
-    if (!Number.isFinite(prepared.effect.value)) {
-      throw new Error('作用值必须是合法数字')
-    }
-    if (chipStrategyDraft.event) {
-      const ttlText = chipStrategyDraft.eventTtlText.trim()
-      const ttl = Number(ttlText)
-      if (!ttlText || !Number.isSafeInteger(ttl) || ttl <= 0) throw new Error('事件期限必须为正整数')
-      const captures = chipStrategyDraft.eventCaptures
-      if (new Set(captures.map((item) => item.name)).size !== captures.length) throw new Error('冻结变量名称不能重复')
-      prepared.event = { ...chipStrategyDraft.event, ttl, capture: Object.fromEntries(captures.map((item) => [item.name.trim(), item.expression.trim()])) }
+    if (!Number.isFinite(prepared.bias)) {
+      throw new Error('偏好系数必须是合法数字')
     }
     return prepared
   }
@@ -862,7 +837,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   async function onCheckChipStrategyDraft() {
     try {
       const preparedDraft = buildPreparedChipStrategyDraft()
-      const message = await checkCyqChenStrategyFileDraft(buildNextChipStrategies(preparedDraft), chipVersion, chipIndependentBuy, chipSellFallback)
+      const message = await checkCyqChenStrategyFileDraft(buildNextChipStrategies(preparedDraft), chipVersion, chipSellFallback)
       setChipStrategyNotice(message)
       setChipStrategyError('')
     } catch (checkError) {
@@ -879,7 +854,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setChipStrategySaving(true)
     setChipStrategyError('')
     try {
-      const page = await saveCyqChenStrategyFile(sourcePath, nextStrategies, chipVersion, chipIndependentBuy, chipSellFallback)
+      const page = await saveCyqChenStrategyFile(sourcePath, nextStrategies, chipVersion, chipSellFallback)
       applyChipStrategyPage(page)
       setChipStrategyDraft(null)
       setChipStrategyEditingIndex(null)
@@ -896,7 +871,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     try {
       const preparedDraft = buildPreparedChipStrategyDraft()
       const nextStrategies = buildNextChipStrategies(preparedDraft)
-      await checkCyqChenStrategyFileDraft(nextStrategies, chipVersion, chipIndependentBuy, chipSellFallback)
+      await checkCyqChenStrategyFileDraft(nextStrategies, chipVersion, chipSellFallback)
       await saveChipStrategies(
         nextStrategies,
         chipStrategyEditorMode === 'create' ? '筹码策略已新增。' : '筹码策略已更新。',
@@ -1232,7 +1207,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
             <h2 className="strategy-manage-title">{isChipView ? '筹码变动策略' : '打分策略管理'}</h2>
             <p className="strategy-manage-note">
               {isChipView
-                ? 'V4：交易前库存决定规则输入，T+1结算，统一维护成本、来源和年龄账本。'
+                ? '四方偏好模型：交易前库存决定规则输入，T+1结算，统一维护成本、来源和年龄账本。'
                 : '管理当前生效的打分策略，导入和备份可在策略资产中心处理。'}
             </p>
           </div>
@@ -1279,10 +1254,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                 </button> : null}
               </>
             )}
-            {isChipView && chipVersion === 4 && chipIndependentBuy ? <button className="strategy-manage-toolbar-btn strategy-manage-toolbar-btn-secondary" type="button" onClick={() => {
-              setChipStrategyError(''); setChipStrategyNotice('')
-              setChipGlobalResponseDraft({ response: chipIndependentBuy.positive_market_response ? marketResponseDraft(chipIndependentBuy.positive_market_response) : null })
-            }}>全局市场响应</button> : null}
             {isEditing || chipStrategyDraft ? <span className="strategy-manage-tip">当前有未提交草稿</span> : null}
           </div>
         </div>
@@ -1291,25 +1262,25 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
           {isChipView ? (
             <>
               <div className="strategy-manage-summary-item">
-                <span>V4筹码生成底座</span>
+                <span>四方偏好模型</span>
                 <strong>{chipStrategies.length}</strong>
               </div>
 
               <div className="strategy-manage-summary-item">
-                <span>{chipVersion === 4 ? '主力方向证据' : '主力策略'}</span>
+                <span>{chipVersion === 5 ? '买入规则' : '主力策略'}</span>
                 <strong>
                   {chipStrategies.filter((item) =>
-                    chipVersion === 4
+                    chipVersion === 5
                       ? item.direction === 'buy'
                       : item.holder === 'main',
                   ).length}
                 </strong>
               </div>
               <div className="strategy-manage-summary-item">
-                <span>{chipVersion === 4 ? '卖出规则' : '散户策略'}</span>
+                <span>{chipVersion === 5 ? '卖出规则' : '散户策略'}</span>
                 <strong>
                   {chipStrategies.filter((item) =>
-                    chipVersion === 4
+                    chipVersion === 5
                       ? item.direction === 'sell'
                       : item.holder === 'retail',
                   ).length}
@@ -1534,7 +1505,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
             void (async () => {
               setChipStrategySaving(true)
               try {
-                const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, chipIndependentBuy, policy)
+                const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, policy)
                 applyChipStrategyPage(page)
                 setChipStrategyNotice('已保存卖出兜底方式；需重建筹码历史后生效。')
               } catch (error) { setChipStrategyError(String(error)) }
@@ -1548,11 +1519,11 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
         </label>
 
         {chipRequiresReplacement ? <div className="strategy-manage-note">
-          <p>当前配置属于已停用协议，不能计算。以下是新的V4中性底座草稿，不包含旧规则。</p>
-          <button type="button" disabled={chipStrategySaving} onClick={() => void saveChipStrategies(chipStrategies, '已启用V4中性底座；请重建筹码历史。')}>启用V4中性底座</button>
+          <p>当前配置属于已停用协议，不能计算。以下是新的四方偏好底座草稿，不包含旧规则。</p>
+          <button type="button" disabled={chipStrategySaving} onClick={() => void saveChipStrategies(chipStrategies, '已启用四方偏好底座；请重建筹码历史。')}>启用四方偏好底座</button>
         </div> : null}
         {filteredChipStrategies.length === 0 ? (
-          <div className="strategy-manage-empty">{chipStrategies.length === 0 ? '当前为中性底座，尚未添加行为规则。' : '没有匹配当前搜索条件的筹码策略。'}</div>
+          <div className="strategy-manage-empty">{chipStrategies.length === 0 ? '当前尚未添加行为规则；买入偏好都为0时，成交归散户。' : '没有匹配当前搜索条件的筹码策略。'}</div>
         ) : (
           <div className="strategy-manage-chip-browser">
             <div className="strategy-manage-chip-tabs" role="tablist" aria-label="筹码策略分类">
@@ -1566,8 +1537,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                   onClick={() => setSelectedChipStrategyGroupKey(group.key)}
                 >
                   <span>
-                    {chipVersion === 4 && group.key === 'main-buy'
-                      ? '主力方向证据'
+                    {chipVersion === 5 && group.direction === 'buy'
+                      ? `${formatChipHolder(group.holder)}买入`
                       : group.title}
                   </span>
                   <strong>{group.items.length}</strong>
@@ -1587,8 +1558,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                       <div>
                         <div className="strategy-manage-rule-card-name">{strategy.name}</div>
                         <div className="strategy-manage-rule-card-source">
-                          #{index + 1} · {chipVersion === 4 && strategy.direction === 'buy'
-                            ? '主力方向证据'
+                          #{index + 1} · {chipVersion === 5 && strategy.direction === 'buy'
+                            ? `${formatChipHolder(strategy.holder)}买入`
                             : `${formatChipHolder(strategy.holder)} · ${formatChipDirection(strategy.direction)}`}
                         </div>
                       </div>
@@ -1606,32 +1577,13 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                         </button>
                       </div>
                     </div>
-                    <div className={`strategy-manage-rule-metrics strategy-manage-rule-metrics-recent${chipVersion === 4 && strategy.direction === 'buy' ? ' is-direction' : ''}`}>
-                      {chipVersion === 4 && strategy.direction === 'buy' ? (
-                        <div className="strategy-manage-summary-item">
-                          <span>{strategy.effect.kind === 'strength_adjustment' ? '正向力度调整' : strategy.effect.kind === 'negative_ceiling' ? '失守负证据上限' : '主力方向证据'}</span>
-                          <strong>{`${(strategy.effect.value) > 0 ? '+' : ''}${formatNumber(Number(strategy.effect.value))}`}</strong>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="strategy-manage-summary-item">
-                            <span>持有人</span>
-                            <strong>{formatChipHolder(strategy.holder)}</strong>
-                          </div>
-                          <div className="strategy-manage-summary-item">
-                            <span>方向</span>
-                            <strong>{formatChipDirection(strategy.direction)}</strong>
-                          </div>
-                          <div className="strategy-manage-summary-item">
-                            <span>
-                              {strategy.direction === 'sell' ? '卖出相对权重' : '方向证据'}
-                            </span>
-                            <strong>{formatNumber(Number(strategy.effect.value))}</strong>
-                          </div>
-                        </>
-                      )}
+                    <div className="strategy-manage-rule-metrics">
+                      <div className="strategy-manage-summary-item">
+                        <span>偏好系数</span>
+                        <strong>{formatNumber(strategy.bias)}</strong>
+                      </div>
                     </div>
-                        {strategy.event ? <p className="strategy-manage-note">事件记忆 · {strategy.event.ttl} 次报价 · {strategy.event.gate === 'confirmed' ? '确认后启用' : '观察期间启用'} · 冻结 {Object.keys(strategy.event.capture ?? {}).length} 项 · {strategy.event.steps?.length ?? 0} 步</p> : null}
+
                         <StrategyExpressionPreview expression={strategy.when} />
                       </article>
                     ))}
@@ -1674,28 +1626,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
         </div>
       ) : null}
 
-      {chipGlobalResponseDraft && chipIndependentBuy ? (
-        <div className="strategy-manage-modal-backdrop strategy-manage-modal-backdrop-top" role="presentation"><div className="strategy-manage-modal strategy-manage-editor-modal" role="dialog" aria-modal="true" aria-label="全局市场响应">
-          <div className="strategy-manage-list-head"><strong>全局正向买入力度市场响应</strong></div>
-          {chipStrategyError ? <div className="strategy-manage-message strategy-manage-message-error">{chipStrategyError}</div> : null}
-          <div className="strategy-manage-editor-grid"><MarketResponseFields value={chipGlobalResponseDraft.response} onChange={(response) => setChipGlobalResponseDraft({ response })} /></div>
-          <div className="strategy-manage-editor-actions">
-            <button className="strategy-manage-toolbar-btn strategy-manage-toolbar-btn-primary" type="button" disabled={chipStrategySaving} onClick={() => void (async () => {
-              try {
-                const model = { ...chipIndependentBuy, positive_market_response: parseMarketResponse(chipGlobalResponseDraft.response) }
-                if (!sourcePath.trim()) throw new Error('当前数据目录为空，请先到数据管理页确认目录')
-                setChipStrategySaving(true); setChipStrategyError('')
-                await checkCyqChenStrategyFileDraft(chipStrategies, chipVersion, model, chipSellFallback)
-                const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, model, chipSellFallback)
-                applyChipStrategyPage(page); setChipGlobalResponseDraft(null); setChipStrategyNotice('全局市场响应已保存。')
-              } catch (error) { setChipStrategyError(`保存市场响应失败: ${String(error)}`) }
-              finally { setChipStrategySaving(false) }
-            })()}>保存</button>
-            <button className="strategy-manage-toolbar-btn" type="button" disabled={chipStrategySaving} onClick={() => { setChipGlobalResponseDraft(null); setChipStrategyError('') }}>取消</button>
-          </div>
-        </div></div>
-      ) : null}
-
       {chipStrategyDraft ? (
         <div className="strategy-manage-modal-backdrop strategy-manage-modal-backdrop-top" role="presentation">
           <div className="strategy-manage-modal strategy-manage-editor-modal" role="dialog" aria-modal="true">
@@ -1706,8 +1636,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                   : `编辑筹码策略 · ${chipStrategyDraft.name}`}
               </strong>
               <span>
-                {chipVersion === 4 && chipStrategyDraft.direction === 'buy'
-                  ? '主力方向证据'
+                {chipVersion === 5 && chipStrategyDraft.direction === 'buy'
+                  ? `${formatChipHolder(chipStrategyDraft.holder)}买入`
                   : `${formatChipHolder(chipStrategyDraft.holder)} · ${formatChipDirection(chipStrategyDraft.direction)}`}
               </span>
             </div>
@@ -1739,7 +1669,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                       )
                     }}
                   >
-                    <option value="main-buy">主力方向证据</option>
+                    <option value="main-buy">主力买入</option>
+                    <option value="retail-buy">散户买入</option>
                     <option value="main-sell">主力卖出</option>
                     <option value="retail-sell">散户卖出</option>
                   </select>
@@ -1747,62 +1678,16 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
 
 
               <label className="strategy-manage-field">
-                <span>
-                  {chipVersion === 4 && chipStrategyDraft.direction === 'buy'
-                    ? chipStrategyDraft.response_target === 'positive_strength' ? '正向力度调整值' : chipStrategyDraft.response_target === 'negative_evidence_ceiling' ? '失守负证据上限' : '主力方向证据'
-                    : chipStrategyDraft.direction === 'sell' ? '卖出相对权重（不是卖出比例）' : '买方分配权重'}
-                </span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={chipStrategyDraft.bias}
-                  onChange={(event) =>
-                    setChipStrategyDraft((current) =>
-                      current ? { ...current, bias: event.target.value } : current,
-                    )
-                  }
-                />
-                {chipVersion === 4 &&
-                  chipStrategyDraft.direction === 'buy' &&
-                  Number.isFinite(Number(chipStrategyDraft.bias)) &&
-                  chipStrategyDraft.bias.trim() !== '' ? (
-                    <small className="strategy-manage-field-help">
-                      {Number(chipStrategyDraft.bias) === 0
-                        ? '中性：本条不调整主力承接份额。'
-                        : chipStrategyDraft.response_target === 'positive_strength' ? '调整正向承接力度的logit；不叠加到方向证据。' : chipStrategyDraft.response_target === 'negative_evidence_ceiling' ? '必须为负数；命中后限制最终方向证据，正证据不能覆盖。' : '正向证据提高主力承接份额，负向证据降低；同日证据相加后按策略力度换算。'}
-                    </small>
-                  ) : null}
+                <span>偏好系数</span>
+                <input type="text" inputMode="decimal" value={chipStrategyDraft.bias}
+                  onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, bias: event.target.value } : current)} />
+                <small className="strategy-manage-field-help">
+                  命中规则的系数相加后最低为0。买入按双方偏好比例分配；卖出按库存量乘偏好分配。负值用于削弱同组其他规则。
+                </small>
               </label>
-              {chipVersion === 4 && chipStrategyDraft.direction === 'buy' ? <>
-                <label className="strategy-manage-field strategy-manage-field-span-full"><span>响应目标</span><select value={chipStrategyDraft.response_target ?? 'evidence'} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, response_target: event.target.value as ChipStrategyEditorDraft['response_target'] } : current)}><option value="evidence">方向证据</option><option value="positive_strength">正向买入力度</option><option value="negative_evidence_ceiling">失守负证据上限</option></select></label>
+              {chipStrategyDraft.direction === 'buy' ? (
                 <MarketResponseFields value={chipStrategyDraft.market_response} onChange={(value) => setChipStrategyDraft((current) => current ? { ...current, market_response: value } : current)} />
-              </> : null}
-              <label className="strategy-manage-field strategy-manage-field-span-full">
-                <span><input type="checkbox" checked={!!chipStrategyDraft.event} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, event: event.target.checked ? { start: 'C > 0', ttl: 20, gate: 'observing' } : null } : current)} /> 启用事件记忆</span>
-                <small>每条规则保留一个事件；重复起点不续期，报价日计时。事件条件使用行情／市场指标，实时库存条件写在下方规则表达式中。</small>
-              </label>
-              {chipStrategyDraft.event ? <>
-                <label className="strategy-manage-field strategy-manage-field-span-full"><span>事件起点</span><textarea rows={2} value={chipStrategyDraft.event.start} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, start: event.target.value } } : current)} /></label>
-                <label className="strategy-manage-field"><span>期限（后续有效报价次数）</span><input type="text" inputMode="numeric" value={chipStrategyDraft.eventTtlText} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, eventTtlText: event.target.value } : current)} /></label>
-                <label className="strategy-manage-field"><span>何时允许规则生效</span><select value={chipStrategyDraft.event.gate ?? 'observing'} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, gate: event.target.value as 'observing' | 'confirmed' } } : current)}><option value="observing">事件观察期间（含起点）</option><option value="confirmed">完成步骤并确认后</option></select></label>
-                {(['invalidate', 'end', 'confirm'] as const).map((field) => <label key={field} className="strategy-manage-field strategy-manage-field-span-full"><span>{{ invalidate: '失效条件（可空）', end: '结束条件（可空）', confirm: '确认条件（可空，默认成立）' }[field]}</span><textarea rows={2} value={chipStrategyDraft.event?.[field] ?? ''} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, [field]: event.target.value || null } } : current)} /></label>)}
-                <div className="strategy-manage-field strategy-manage-field-span-full"><span>起点冻结值（名称以 A_ 开头）</span>
-                  {chipStrategyDraft.eventCaptures.map((capture, index) => <div key={index}>
-                    <input aria-label="冻结变量名" value={capture.name} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: current.eventCaptures.map((item, i) => i === index ? { ...item, name: event.target.value } : item) } : current)} />
-                    <input aria-label="冻结表达式" value={capture.expression} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: current.eventCaptures.map((item, i) => i === index ? { ...item, expression: event.target.value } : item) } : current)} />
-                    <button type="button" onClick={() => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: current.eventCaptures.filter((_, i) => i !== index) } : current)}>删除</button>
-                  </div>)}
-                  <button type="button" onClick={() => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: [...current.eventCaptures, { name: `A_VALUE${current.eventCaptures.length + 1}`, expression: 'C' }] } : current)}>添加冻结值</button>
-                </div>
-                <div className="strategy-manage-field strategy-manage-field-span-full"><span>依次完成的步骤（每日最多一步，最后一步后下次报价开始确认）</span>
-                  {(chipStrategyDraft.event.steps ?? []).map((step, index) => <div key={index}>
-                    <input aria-label="步骤名称" value={step.name} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: current.event.steps?.map((item, i) => i === index ? { ...item, name: event.target.value } : item) } } : current)} />
-                    <input aria-label="步骤条件" value={step.when} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: current.event.steps?.map((item, i) => i === index ? { ...item, when: event.target.value } : item) } } : current)} />
-                    <button type="button" onClick={() => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: current.event.steps?.filter((_, i) => i !== index) } } : current)}>删除</button>
-                  </div>)}
-                  <button type="button" onClick={() => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: [...(current.event.steps ?? []), { name: `步骤${(current.event.steps?.length ?? 0) + 1}`, when: 'C > O' }] } } : current)}>添加步骤</button>
-                </div>
-              </> : null}
+              ) : null}
               <label className="strategy-manage-field strategy-manage-field-span-full">
                 <span>表达式</span>
                 <textarea

@@ -351,25 +351,21 @@ mod tests {
     fn sell_bucket_rate_series_are_enabled_only_when_strategy_uses_rate_fields() {
         let no_rate = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "plain sell"
     holder = "main"
     direction = "sell"
     when = "C > O"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
 
     [[strategy]]
     name = "rate buy"
     holder = "main"
     direction = "buy"
     when = "rateh > 1"
-    effect = { kind = "evidence", value = 1.0 }
+    bias = 1.0
     "#,
         )
         .expect("config should parse")
@@ -379,18 +375,14 @@ initial_main_pct=50.0
 
         let with_rate = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "rate sell"
     holder = "main"
     direction = "sell"
     when = "HHV(rateo, 2) > 1"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
     "#,
         )
         .expect("config should parse")
@@ -401,18 +393,14 @@ initial_main_pct=50.0
 
         let shadowed_rate = ChipChangeConfig::from_toml_str(
             r#"
-    version = 4
-    [independent_buy]
-positive_strength=0.1
-negative_strength=0.1
-initial_main_pct=50.0
+    version = 5
 
 [[strategy]]
     name = "local rate name"
     holder = "main"
     direction = "sell"
     when = "RATEH := C; RATEH > O"
-    effect = { kind = "sell_weight", value = 1.0 }
+    bias = 1.0
     "#,
         )
         .expect("config should parse")

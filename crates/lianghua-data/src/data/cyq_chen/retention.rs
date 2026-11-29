@@ -66,7 +66,7 @@ impl ChenChipRetention {
                 version: chip_config.version,
 
                 sell_fallback: chip_config.sell_fallback,
-                independent_buy: chip_config.independent_buy,
+
                 strategy: chip_config
                     .strategies
                     .iter()
@@ -75,8 +75,7 @@ impl ChenChipRetention {
                         holder: strategy.holder,
                         direction: strategy.direction,
                         when: strategy.when.clone(),
-                        effect: strategy.effect,
-                        event: strategy.event.clone(),
+                        bias: strategy.value,
                         market_response: strategy.market_response,
                     })
                     .collect(),
@@ -157,10 +156,10 @@ mod tests {
             ]),
         };
         let chip = ChipChangeConfig {
-            version: 4,
+            version: 5,
 
             sell_fallback: None,
-            independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
+
             strategy: vec![],
         }
         .compile()

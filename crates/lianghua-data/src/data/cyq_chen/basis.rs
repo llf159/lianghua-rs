@@ -283,10 +283,10 @@ mod tests {
             bucket_pct: 0.3,
         };
         let uniform = ChipChangeConfig {
-            version: 4,
+            version: 5,
 
             sell_fallback: None,
-            independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
+
             strategy: vec![],
         };
         let basis = compute_chen_chip_basis(&rows, "20240103", config).unwrap();

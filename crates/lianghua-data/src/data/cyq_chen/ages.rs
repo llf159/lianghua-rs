@@ -417,29 +417,37 @@ mod tests {
         };
         row.cols.get_mut("TOR").unwrap()[25] = Some(0.0);
         let text = r#"
-version=4
-[independent_buy]
-positive_strength=0.08
-negative_strength=0.65
-initial_main_pct=50
+version=5
+[[strategy]]
+name="main buy"
+holder="main"
+direction="buy"
+when="C>0"
+bias = 1
+[[strategy]]
+name="retail buy"
+holder="retail"
+direction="buy"
+when="C>0"
+bias = 1
 [[strategy]]
 name="main sell"
 holder="main"
 direction="sell"
 when="C>0"
-effect = { kind = "sell_weight", value = 1 }
+bias = 1
 [[strategy]]
 name="retail sell"
 holder="retail"
 direction="sell"
 when="C>0"
-effect = { kind = "sell_weight", value = 1 }
+bias = 1
 [[strategy]]
 name="age sell"
 holder="main"
 direction="sell"
 when="BUCKET_MAIN_AGE_KNOWN_GE20>0 AND MAIN_AGE_INITIAL<50"
-effect = { kind = "sell_weight", value = 2 }
+bias = 2
 "#;
         let cfg = ChipChangeConfig::from_toml_str(text)
             .unwrap()
@@ -456,7 +464,7 @@ effect = { kind = "sell_weight", value = 2 }
             &row, "20260101", &cfg, settings, &mut state,
         )
         .unwrap();
-        let baseline = ChipChangeConfig::from_toml_str(&text.replace("value = 2", "value = 0"))
+        let baseline = ChipChangeConfig::from_toml_str(&text.replace("bias = 2", "bias = 0"))
             .unwrap()
             .compile()
             .unwrap();
@@ -536,7 +544,7 @@ effect = { kind = "sell_weight", value = 2 }
     fn holder_age_expression_scope_and_dynamic_cache() {
         for expression in ["REF(MAIN_AGE_NEW5,1)>0", "X:=MAIN_AGE_NEW5;MA(X,3)>0"] {
             let text = format!(
-                "version=4\n[independent_buy]\npositive_strength=0.1\nnegative_strength=0.1\ninitial_main_pct=50.0\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='{expression}'\neffect={{kind='evidence',value=1}}"
+                "version=5\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='{expression}'\nbias = 1"
             );
             assert!(
                 ChipChangeConfig::from_toml_str(&text)
@@ -546,7 +554,7 @@ effect = { kind = "sell_weight", value = 2 }
                     .contains("时序")
             );
         }
-        let cfg=ChipChangeConfig::from_toml_str("version=4\n[independent_buy]\npositive_strength=0.1\nnegative_strength=0.1\ninitial_main_pct=50.0\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='MAIN_AGE_NEW5>0 AND REF(C,1)>0'\neffect={kind='evidence',value=1}").unwrap().compile().unwrap();
+        let cfg=ChipChangeConfig::from_toml_str("version=5\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='MAIN_AGE_NEW5>0 AND REF(C,1)>0'\nbias=1").unwrap().compile().unwrap();
         assert_eq!(cfg.age_keys, vec!["MAIN_AGE_NEW5"]);
         let keys = collect_chen_chip_runtime_keys(&cfg);
         assert!(!keys.contains("MAIN_AGE_NEW5"));
