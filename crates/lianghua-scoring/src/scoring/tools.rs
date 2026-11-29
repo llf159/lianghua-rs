@@ -1,3 +1,4 @@
+use crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION;
 use std::collections::{HashMap, HashSet};
 
 use duckdb::{AccessMode, Config, Connection, params, params_from_iter};
@@ -6,10 +7,7 @@ pub use crate::data::extras::{
     calc_zhang_pct, inject_constant_num_fields, inject_latest_num_fields,
     inject_stock_extra_fields, load_st_list, load_total_share_map,
 };
-use crate::data::{
-    RowData, RuleKind, ScopeWay, ScoreRule, cyq_chen_db_path, load_trade_date_list,
-    similarity_db_path,
-};
+use crate::data::{RowData, ScoreRule, cyq_chen_db_path, load_trade_date_list, similarity_db_path};
 use crate::expr::eval::{Runtime, Value};
 use crate::expr::{
     parser::Stmts,
@@ -40,8 +38,8 @@ pub const CYQ_CHEN_RUNTIME_FIELDS: [(&str, &str); 33] = [
     ("CYQ_MAIN_SOLD", "main_sold"),
     ("CYQ_RETAIL_BOUGHT", "retail_bought"),
     ("CYQ_RETAIL_SOLD", "retail_sold"),
-    ("CYQ_RECLASSIFIED_TO_MAIN", "reclassified_to_main"),
-    ("CYQ_RECLASSIFIED_TO_RETAIL", "reclassified_to_retail"),
+    ("CYQ_RULE_SOLD", "rule_sold"),
+    ("CYQ_FALLBACK_SOLD", "fallback_sold"),
     ("CYQ_MPR", "main_profit_ratio"),
     ("CYQ_MTR", "main_trapped_ratio"),
     ("CYQ_MAC", "main_avg_cost"),
@@ -219,27 +217,10 @@ pub fn warmup_rows_estimate(
     let mut all_expr_max_need = 0;
 
     for rule in rules {
-        let extra_need = match rule.scope_way {
-            ScopeWay::Last => 0,
-            ScopeWay::Any | ScopeWay::Consec(_) | ScopeWay::Each | ScopeWay::Recent => {
-                rule.scope_windows.saturating_sub(1)
-            }
-        };
-        let expressions = match rule.kind {
-            RuleKind::Single => vec![rule.when.as_str()],
-            RuleKind::Combination => rule
-                .conditions
-                .iter()
-                .map(|condition| condition.when.as_str())
-                .collect(),
-        };
-        for expression in expressions {
-            let stmts = parse_expression_program(expression)
-                .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
-            validate_expression_functions(&stmts)?;
-            let expression_need = estimate_expression_warmup(&stmts)?;
-            all_expr_max_need = all_expr_max_need.max(extra_need + expression_need);
-        }
+        let stmts = parse_expression_program(&rule.score)
+            .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
+        validate_expression_functions(&stmts)?;
+        all_expr_max_need = all_expr_max_need.max(estimate_expression_warmup(&stmts)?);
     }
 
     Ok(all_expr_max_need)
@@ -410,22 +391,21 @@ impl CyqChenFieldInjector {
                 return Self::unavailable(fields, format!("{error}；新筹码字段已按空值注入。"));
             }
         };
-        let feature_current = !fields
-            .iter()
-            .any(|(key, _)| matches!(*key, "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20"))
-            || conn
-                .query_row(
-                    "SELECT value FROM cyq_chen_meta WHERE key = 'feature_version'",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()
-                .as_deref()
-                == Some(
-                    crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
-                        .to_string()
-                        .as_str(),
-                );
+        let feature_current = conn
+            .query_row(
+                "SELECT value FROM cyq_chen_meta WHERE key = 'feature_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+            == Some(CYQ_CHEN_FEATURE_VERSION.to_string().as_str());
+        if !feature_current || !existing_columns.contains("feature_version") {
+            return Self::unavailable(
+                fields,
+                "筹码历史不是当前V4结算结果，已按空值注入；请重建筹码历史。",
+            );
+        }
         let available_fields = fields
             .iter()
             .copied()
@@ -518,7 +498,7 @@ impl CyqChenFieldInjector {
         SELECT {select_columns}
         FROM {CYQ_CHEN_SNAPSHOT_TABLE} AS snap
         WHERE snap.ts_code = ?
-          AND snap.adj_type = ?
+          AND snap.adj_type = ? AND snap.feature_version = {CYQ_CHEN_FEATURE_VERSION}
           AND snap.trade_date >= ?
           AND snap.trade_date <= ?
         "#
@@ -616,7 +596,7 @@ impl CyqChenFieldInjector {
             .join(", ");
         let sql = format!(
             "SELECT snap.ts_code, {select_columns} FROM {CYQ_CHEN_SNAPSHOT_TABLE} AS snap \
-             WHERE snap.ts_code IN ({placeholders}) AND snap.adj_type = ? \
+             WHERE snap.ts_code IN ({placeholders}) AND snap.adj_type = ? AND snap.feature_version = {CYQ_CHEN_FEATURE_VERSION} \
                AND snap.trade_date >= ? AND snap.trade_date <= ?"
         );
         let mut query_params = stock_rows
@@ -1051,8 +1031,8 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("create temp source directory");
         let conn = duckdb::Connection::open(source_dir.join("cyq_chen.db")).expect("open chip db");
         conn.execute_batch(
-            "CREATE TABLE cyq_chen_snapshot (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, total_profit_ratio DOUBLE);\
-             INSERT INTO cyq_chen_snapshot VALUES ('000001.SZ', '20240103', 'qfq', 0.7), ('000002.SZ', '20240102', 'qfq', 0.4);",
+            "CREATE TABLE cyq_chen_meta(key VARCHAR,value VARCHAR); INSERT INTO cyq_chen_meta VALUES('feature_version','3'); CREATE TABLE cyq_chen_snapshot (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, total_profit_ratio DOUBLE, feature_version INTEGER DEFAULT 3);\
+             INSERT INTO cyq_chen_snapshot(ts_code,trade_date,adj_type,total_profit_ratio) VALUES ('000001.SZ', '20240103', 'qfq', 0.7), ('000002.SZ', '20240102', 'qfq', 0.4);",
         )
         .expect("seed chip snapshots");
         drop(conn);
@@ -1088,9 +1068,9 @@ mod tests {
             std::env::temp_dir().join(format!("lianghua-chip-features-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let conn = duckdb::Connection::open(directory.join("cyq_chen.db")).unwrap();
-        conn.execute_batch("CREATE TABLE cyq_chen_meta(key VARCHAR, value VARCHAR); INSERT INTO cyq_chen_meta VALUES('feature_version', '2');
+        conn.execute_batch("CREATE TABLE cyq_chen_meta(key VARCHAR, value VARCHAR); INSERT INTO cyq_chen_meta VALUES('feature_version', '3');
             CREATE TABLE cyq_chen_snapshot(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, trap_coef DOUBLE, real_loss20 DOUBLE, feature_version INTEGER);
-            INSERT INTO cyq_chen_snapshot VALUES('000001.SZ','20240102','qfq',2.5,NULL,2), ('000001.SZ','20240103','qfq',0.8,0.4,1), ('000002.SZ','20240103','qfq',0.5,0.01,2);").unwrap();
+            INSERT INTO cyq_chen_snapshot VALUES('000001.SZ','20240102','qfq',2.5,NULL,3), ('000001.SZ','20240103','qfq',0.8,0.4,1), ('000002.SZ','20240103','qfq',0.5,0.01,3);").unwrap();
         drop(conn);
         let keys = HashSet::from(["CYQ_TRAP_COEF".to_string(), "CYQ_REAL_LOSS20".to_string()]);
         let row = || RowData {
@@ -1148,7 +1128,7 @@ mod tests {
                 .all(|values| values.iter().all(Option::is_none))
         );
         let conn = duckdb::Connection::open(directory.join("cyq_chen.db")).unwrap();
-        conn.execute_batch("ALTER TABLE cyq_chen_snapshot ADD COLUMN age_summary_version INTEGER;
+        conn.execute_batch("UPDATE cyq_chen_meta SET value='3' WHERE key='feature_version'; ALTER TABLE cyq_chen_snapshot ADD COLUMN age_summary_version INTEGER;
             ALTER TABLE cyq_chen_snapshot ADD COLUMN age_new5 DOUBLE;
             ALTER TABLE cyq_chen_snapshot ADD COLUMN age_known_ge20 DOUBLE;
             ALTER TABLE cyq_chen_snapshot ADD COLUMN age_initial DOUBLE;

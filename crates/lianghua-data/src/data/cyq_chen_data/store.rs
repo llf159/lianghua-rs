@@ -125,8 +125,8 @@ pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
             ("main_sold", "DOUBLE"),
             ("retail_bought", "DOUBLE"),
             ("retail_sold", "DOUBLE"),
-            ("reclassified_to_main", "DOUBLE"),
-            ("reclassified_to_retail", "DOUBLE"),
+            ("rule_sold", "DOUBLE"),
+            ("fallback_sold", "DOUBLE"),
         ] {
             let exists = conn
                 .query_row(
@@ -390,7 +390,12 @@ pub(super) fn current_chip_change_strategy_hash(source_dir: &str) -> Result<Stri
                     .iter()
                     .any(|rule| rule.get("market_response").is_some())
             });
-    let text = if market_response {
+    let has_events = header
+        .get("strategy")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|rules| rules.iter().any(|rule| rule.get("event").is_some()));
+    let indicator_path = std::path::Path::new(source_dir).join("ind.toml");
+    let text = if market_response || (has_events && indicator_path.exists()) {
         format!(
             "{text}\n{}",
             read_to_string(std::path::Path::new(source_dir).join("ind.toml"))
@@ -399,12 +404,10 @@ pub(super) fn current_chip_change_strategy_hash(source_dir: &str) -> Result<Stri
     } else {
         text
     };
-    let algorithm = match header.get("version").and_then(toml::Value::as_integer) {
-        Some(2) => "inventory-memory-v1:",
-        Some(3) if market_response => "market-independent-buyer-v2:",
-        Some(3) => "independent-buyer-v1:",
-        _ => "",
-    };
+    if header.get("version").and_then(toml::Value::as_integer) != Some(4) {
+        return Err("筹码生成仅支持V4，请替换旧策略后重建历史".into());
+    }
+    let algorithm = "v4-ledger-t1:";
     Ok((|text: &str| -> String {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for byte in text.as_bytes() {
@@ -419,16 +422,7 @@ pub(super) fn current_chip_change_strategy_hash(source_dir: &str) -> Result<Stri
 }
 
 pub(super) fn chip_strategy_hash_matches(stored: Option<&str>, current: &str) -> bool {
-    let Some(stored) = stored else {
-        return false;
-    };
-    stored == current || chip_strategy_hash_payload(stored) == chip_strategy_hash_payload(current)
-}
-
-fn chip_strategy_hash_payload(hash: &str) -> Option<(&str, &str)> {
-    let (head, length) = hash.rsplit_once(':')?;
-    let (_, digest) = head.rsplit_once(':')?;
-    Some((digest, length))
+    stored == Some(current)
 }
 
 pub(super) fn query_cyq_chen_meta_value(
@@ -716,23 +710,6 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn inventory_negative_scale_changes_strategy_identity() {
-        let source_dir = unique_temp_source_dir();
-        fs::create_dir_all(&source_dir).unwrap();
-        let path = chip_change_rule_path(source_dir.to_str().unwrap());
-        fs::write(&path, "version = 2\nstrategy = []\n").unwrap();
-        let old = super::current_chip_change_strategy_hash(source_dir.to_str().unwrap()).unwrap();
-        fs::write(
-            &path,
-            "version = 2\nnegative_evidence_scale = 1.0\nstrategy = []\n",
-        )
-        .unwrap();
-        let new = super::current_chip_change_strategy_hash(source_dir.to_str().unwrap()).unwrap();
-        assert!(!super::chip_strategy_hash_matches(Some(&old), &new));
-        fs::remove_dir_all(source_dir).unwrap();
-    }
-
-    #[test]
     fn cyq_readback_verification_rejects_corrupt_persisted_block() {
         use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -823,7 +800,11 @@ mod tests {
         let stale = source_dir.join(".cyq_chen.db.rebuild-123-456.tmp");
         fs::write(&stale, "keep").unwrap();
         let source_path = source_dir.to_str().unwrap();
-        fs::write(chip_change_rule_path(source_path), "version = 1\n").unwrap();
+        fs::write(
+            chip_change_rule_path(source_path),
+            include_str!("../../../../../docs/chip-independent-buy.toml"),
+        )
+        .unwrap();
         let db_path = cyq_chen_db_path(source_path);
         let conn = Connection::open(&db_path).unwrap();
         let status = query_cyq_chen_strategy_maintenance_status(source_path).unwrap();

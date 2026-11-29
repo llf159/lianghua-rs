@@ -1464,50 +1464,6 @@ mod tests {
     }
 
     #[test]
-    fn posterior_database_resume_matches_rebuild_after_pause() {
-        let incremental_dir = unique_temp_source_dir();
-        let full_dir = unique_temp_source_dir();
-        for dir in [&incremental_dir, &full_dir] {
-            prepare_source_db(dir);
-            let path = chip_change_rule_path(dir.to_str().unwrap());
-            let mut text = fs::read_to_string(&path).unwrap();
-            text.push_str(
-                r#"
-    [[strategy]]
-    name = "delayed retail confirmation"
-    holder = "retail"
-    direction = "buy"
-    when = "C > REF(C, 2)"
-    bias = 0.65
-    confirm_after = 2
-    "#,
-            );
-            fs::write(path, text).unwrap();
-        }
-        let incremental = incremental_dir.to_str().unwrap();
-        let full = full_dir.to_str().unwrap();
-        let config = ChenChipConfig {
-            warmup_days: 1,
-            bucket_pct: 5.0,
-        };
-        rebuild_cyq_chen_all(incremental, config, Some("20260401"), Some("20260403")).unwrap();
-        insert_paused_stock_resume_row(&incremental_dir);
-        insert_paused_stock_resume_row(&full_dir);
-        maintain_cyq_chen_incremental_if_db_exists(incremental, false, None).unwrap();
-        rebuild_cyq_chen_all(full, config, None, None).unwrap();
-        assert_eq!(
-            snapshot_rows_for_compare(incremental),
-            snapshot_rows_for_compare(full)
-        );
-        assert_eq!(
-            bin_rows_for_compare(incremental),
-            bin_rows_for_compare(full)
-        );
-        fs::remove_dir_all(incremental_dir).unwrap();
-        fs::remove_dir_all(full_dir).unwrap();
-    }
-
-    #[test]
     fn rebuild_starts_after_last_missing_turnover_with_full_warmup() {
         let source_dir = unique_temp_source_dir();
         prepare_source_db(&source_dir);
@@ -1742,12 +1698,17 @@ mod tests {
         prepare_source_db(&incremental_dir);
         let incremental_path = incremental_dir.to_str().expect("utf8 path");
         let ratio_strategy = r#"
+[independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
+
 [[strategy]]
 name = "历史主力比例减仓"
 holder = "main"
 direction = "sell"
 when = "REF(MAIN_CHIP_RATIO, 1) > 0"
-bias = 0.5
+effect = { kind = "sell_weight", value = 0.5 }
 "#;
         let incremental_strategy_path = chip_change_rule_path(incremental_path);
         let mut incremental_strategy = fs::read_to_string(&incremental_strategy_path).unwrap();
@@ -1922,9 +1883,10 @@ bias = 0.5
             .unwrap();
         let mut state = crate::data::cyq_chen::ChenChipFeatureState::default();
         let chip = crate::data::cyq_chen::ChipChangeConfig {
-            version: 1,
-            negative_evidence_scale: None,
-            independent_buy: None,
+            version: 4,
+
+            sell_fallback: None,
+            independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
             strategy: Vec::new(),
         }
         .compile()
@@ -2055,9 +2017,10 @@ bias = 0.5
                 &row,
                 "20260403",
                 &crate::data::cyq_chen::ChipChangeConfig {
-                    version: 1,
-                    negative_evidence_scale: None,
-                    independent_buy: None,
+                    version: 4,
+
+                    sell_fallback: None,
+                    independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
                     strategy: Vec::new(),
                 }
                 .compile()
@@ -2399,14 +2362,18 @@ bias = 0.5
         fs::write(
             chip_change_rule_path(source_path),
             r#"
-    version = 1
+    version = 4
+    [independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
 
-    [[strategy]]
+[[strategy]]
     name = "改动后的主力买入"
     holder = "main"
     direction = "buy"
     when = "C >= O AND TOTAL_MV_YI > 0"
-    bias = 2.0
+    effect = { kind = "evidence", value = 2.0 }
     "#,
         )
         .expect("rewrite strategy");
@@ -2463,14 +2430,18 @@ bias = 0.5
         fs::write(
             chip_change_rule_path(source_path),
             r#"
-    version = 1
+    version = 4
+    [independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
 
-    [[strategy]]
+[[strategy]]
     name = "未确认的主力买入改动"
     holder = "main"
     direction = "buy"
     when = "C >= O AND TOTAL_MV_YI > 0"
-    bias = 2.0
+    effect = { kind = "evidence", value = 2.0 }
     "#,
         )
         .expect("rewrite strategy");
@@ -2527,7 +2498,7 @@ bias = 0.5
         fs::remove_dir_all(source_dir).expect("cleanup temp dir");
     }
     #[test]
-    fn inventory_switch_blocks_old_checkpoint_then_rebuilds_from_history() {
+    fn strategy_change_blocks_old_checkpoint_then_rebuilds_from_history() {
         let source_dir = unique_temp_source_dir();
         prepare_source_db(&source_dir);
         let source_path = source_dir.to_str().unwrap();
@@ -2541,7 +2512,7 @@ bias = 0.5
             chip_change_rule_path(source_path),
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../docs/chip-inventory-memory.toml"
+                "/../../docs/chip-independent-buy.toml"
             )),
         )
         .unwrap();
@@ -2575,7 +2546,7 @@ bias = 0.5
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(hash.starts_with("inventory-memory-v1:"));
+        assert!(hash.starts_with("v4-ledger-t1:"));
         drop(conn);
         fs::remove_dir_all(source_dir).unwrap();
     }

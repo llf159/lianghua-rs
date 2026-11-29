@@ -25,7 +25,6 @@ import {
   setStrategyManageSceneEnabled,
   updateStrategyManageScene,
   updateStrategyManageRule,
-  type StrategyManageDistPoint,
   type StrategyManagePageData,
   type StrategyManageRuleDraft,
   type StrategyManageRuleItem,
@@ -34,23 +33,13 @@ import {
 } from '../../apis/strategyManage'
 import { autoBackupManagedActiveStrategyOnEntry } from '../../apis/strategyAssets'
 import StrategyAssetModal from './StrategyAssetModal'
-import StrategyDistPointsEditor from './StrategyDistPointsEditor'
-import StrategyCombinationEditor from './StrategyCombinationEditor'
-import { validateDistPointRows, type DistPointRow } from '../../shared/strategyDistPoints'
 import StrategyExpressionPreview from './StrategyExpressionPreview'
-import StrategyRuleTrackingEditor from './StrategyRuleTrackingEditor'
-import { prepareTrackingDefinitions } from '../../shared/strategyTrackingDraft'
+import StrategyTrackingPanel from './StrategyTrackingPanel'
+import { saveStrategyTrack, removeStrategyTrack, type TrackDefinition } from '../../apis/strategyTracking'
 import './css/StrategyManagePage.css'
 
-const SCOPE_OPTIONS = ['LAST', 'ANY', 'EACH', 'RECENT', 'CONSEC'] as const
 const STAGE_OPTIONS = ['base', 'trigger', 'confirm', 'risk', 'fail'] as const
-const RULE_KIND_OPTIONS = [
-  { value: 'single', label: '单语句策略' },
-  { value: 'combination', label: '组合策略' },
-] as const
 const SCENE_DIRECTION_OPTIONS = ['long', 'short'] as const
-const CHIP_HOLDER_OPTIONS = ['main', 'retail'] as const
-const CHIP_DIRECTION_OPTIONS = ['buy', 'sell'] as const
 const CHIP_STRATEGY_GROUPS = [
   { key: 'main-buy', holder: 'main', direction: 'buy', title: '主力买入' },
   { key: 'main-sell', holder: 'main', direction: 'sell', title: '主力卖出' },
@@ -74,10 +63,12 @@ type SceneEditorMode = 'create' | 'edit'
 type DeleteSceneTarget = Pick<StrategyManageSceneItem, 'name' | 'rule_count'>
 type ChipStrategyDeleteTarget = { index: number; name: string }
 type MarketResponseDraft = { indicator: ChipMarketResponse['indicator']; mean: string; std: string; coefficient: string }
-type ChipStrategyEditorDraft = Omit<CyqChenStrategyDraft, 'bias' | 'confirm_after' | 'market_response'> & {
+type ChipStrategyEditorDraft = Omit<CyqChenStrategyDraft, 'effect' | 'market_response'> & {
   market_response: MarketResponseDraft | null
   bias: string
-  confirmAfterText: string
+  response_target: 'evidence' | 'positive_strength' | 'negative_evidence_ceiling'
+  eventTtlText: string
+  eventCaptures: { name: string; expression: string }[]
 }
 type RefactorSceneDraft = StrategyManageSceneDraft & { id: string }
 type RefactorRuleDraft = StrategyManageRuleDraft
@@ -112,75 +103,14 @@ function formatNumber(value: number, digits = 2) {
   return Number.isInteger(value) ? String(value) : value.toFixed(digits)
 }
 
-type DistScoreSummary = {
-  segmentCount: number
-  intervalMin: number
-  intervalMax: number
-  pointsMin: number
-  pointsMax: number
-}
-
-function buildDistScoreSummary(items?: StrategyManageDistPoint[] | null): DistScoreSummary | null {
-  if (!items || items.length === 0) {
-    return null
-  }
-
-  let intervalMin = items[0].min
-  let intervalMax = items[0].max
-  let pointsMin = items[0].points
-  let pointsMax = items[0].points
-
-  for (const item of items) {
-    if (item.min < intervalMin) {
-      intervalMin = item.min
-    }
-    if (item.max > intervalMax) {
-      intervalMax = item.max
-    }
-    if (item.points < pointsMin) {
-      pointsMin = item.points
-    }
-    if (item.points > pointsMax) {
-      pointsMax = item.points
-    }
-  }
-
-  return {
-    segmentCount: items.length,
-    intervalMin,
-    intervalMax,
-    pointsMin,
-    pointsMax,
-  }
-}
-
-function hasDistPoints(items?: StrategyManageDistPoint[] | null) {
-  return Boolean(items && items.length > 0)
-}
-
-function scopeWaySupportsDistPoints(scopeWay: string) {
-  const normalized = scopeWay.trim().toUpperCase()
-  return normalized === 'EACH' || normalized === 'RECENT'
-}
-
 function buildEmptyDraft(sceneName = ''): StrategyManageRuleDraft {
   return {
     name: '',
     enabled: true,
     scene_name: sceneName,
-    kind: 'single',
     stage: 'base',
-    scope_way: 'LAST',
-    scope_windows: 1,
-    when: '',
-    points: 0,
-    dist_points: null,
-    conditions: [],
-    points_by_hits: null,
-    max_points: null,
-    max_bonus_points: null,
+    score: '',
     explain: '',
-    tracking: [],
   }
 }
 
@@ -213,19 +143,9 @@ function buildDraftFromRule(rule: StrategyManageRuleItem): StrategyManageRuleDra
     name: rule.name,
     enabled: rule.enabled,
     scene_name: rule.scene_name,
-    kind: rule.kind ?? 'single',
     stage: rule.stage,
-    scope_way: rule.scope_way,
-    scope_windows: rule.scope_windows,
-    when: rule.when,
-    points: rule.points,
-    dist_points: rule.dist_points ?? null,
-    conditions: (rule.conditions ?? []).map((condition) => ({ ...condition })),
-    points_by_hits: rule.points_by_hits ? [...rule.points_by_hits] : null,
-    max_points: rule.max_points ?? null,
-    max_bonus_points: rule.max_bonus_points ?? null,
+    score: rule.score,
     explain: rule.explain,
-    tracking: structuredClone(rule.tracking ?? []),
   }
 }
 
@@ -279,141 +199,16 @@ function parseRequiredNumber(value: string, label: string) {
   return parsed
 }
 
-function parseRequiredInteger(value: string, label: string, min?: number) {
-  const parsed = parseRequiredNumber(value, label)
-  if (!Number.isInteger(parsed)) {
-    throw new Error(`${label} 必须是整数`)
-  }
-  if (typeof min === 'number' && parsed < min) {
-    throw new Error(`${label} 必须 >= ${min}`)
-  }
-  return parsed
-}
-
-function parseOptionalPositiveNumber(value: string, label: string) {
-  const trimmed = value.trim()
-  if (!trimmed) {
-    return null
-  }
-  const parsed = Number(trimmed)
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`${label} 必须是大于 0 的合法数字，留空表示不限`)
-  }
-  return parsed
-}
-
-function buildPreparedDraft(
-  draft: StrategyManageRuleDraft,
-  scoreMode: 'fixed' | 'dist',
-  fixedPointsText: string,
-  distPointRows: DistPointRow[],
-  maxPointsText: string,
-  maxBonusPointsText: string,
-  combinationBonusPointTexts: string[],
-  combinationHitPointTexts: string[],
-  trackingCaptureTexts: Record<string, string>,
-) {
-  const nextDraft: StrategyManageRuleDraft = {
+function buildPreparedDraft(draft: StrategyManageRuleDraft) {
+  if (!draft.score.trim()) throw new Error('评分公式不能为空')
+  return {
     ...draft,
     name: draft.name.trim(),
     scene_name: draft.scene_name.trim(),
     stage: draft.stage.trim(),
-    scope_way: draft.scope_way.trim().toUpperCase(),
-    when: draft.when.trim(),
+    score: draft.score.trim(),
     explain: draft.explain.trim(),
-    conditions: draft.conditions.map((condition) => ({
-      name: condition.name.trim(),
-      when: condition.when.trim(),
-      bonus_points: condition.bonus_points,
-    })),
   }
-
-  if (nextDraft.scope_way.startsWith('CONSEC>=')) {
-    nextDraft.scope_way = `CONSEC>=${parseRequiredInteger(nextDraft.scope_way.slice(8), '连续命中日数', 1)}`
-  }
-
-  nextDraft.tracking = prepareTrackingDefinitions(nextDraft.tracking ?? [], trackingCaptureTexts)
-
-  if (nextDraft.kind === 'combination') {
-    if (nextDraft.conditions.length === 0) {
-      throw new Error('组合策略至少需要一条条件')
-    }
-    if (nextDraft.scope_way.toUpperCase() === 'RECENT') {
-      throw new Error('组合策略不支持 RECENT scope_way')
-    }
-    if (combinationBonusPointTexts.length !== nextDraft.conditions.length) {
-      throw new Error('条件额外加分数量与条件数量不一致')
-    }
-    nextDraft.conditions = nextDraft.conditions.map((condition, index) => ({
-      ...condition,
-      bonus_points: parseRequiredNumber(
-        combinationBonusPointTexts[index] ?? '',
-        `条件 ${index + 1} 的额外加分`,
-      ),
-    }))
-    nextDraft.conditions.forEach((condition, index) => {
-      if (!condition.name || !condition.when) {
-        throw new Error(`条件 ${index + 1} 的名称和表达式不能为空`)
-      }
-      if (!Number.isFinite(condition.bonus_points)) {
-        throw new Error(`条件 ${index + 1} 的额外加分必须是合法数字`)
-      }
-    })
-    if (combinationHitPointTexts.length !== nextDraft.conditions.length) {
-      throw new Error('命中数得分档位必须与条件数量一致')
-    }
-    const pointsByHits = [
-      0,
-      ...combinationHitPointTexts.map((points, index) =>
-        parseRequiredNumber(points, `命中 ${index + 1} 条的分数`),
-      ),
-    ]
-    nextDraft.points_by_hits = pointsByHits
-    if (pointsByHits.length !== nextDraft.conditions.length + 1) {
-      throw new Error('命中数得分档位必须与条件数量一致')
-    }
-    if (pointsByHits[0] !== 0) {
-      throw new Error('命中 0 条的分数必须为 0')
-    }
-    if (pointsByHits.some((points) => !Number.isFinite(points))) {
-      throw new Error('命中数得分包含非法数字')
-    }
-    nextDraft.when = ''
-    nextDraft.points = 0
-    nextDraft.dist_points = null
-    nextDraft.max_points = parseOptionalPositiveNumber(maxPointsText, '最终总分的正负限制值')
-    nextDraft.max_bonus_points = parseOptionalPositiveNumber(
-      maxBonusPointsText,
-      '额外分的正负限制值',
-    )
-  } else {
-    if (scoreMode === 'dist') {
-      if (!scopeWaySupportsDistPoints(nextDraft.scope_way)) {
-        throw new Error('当前 scope_way 不支持区间字典，仅 EACH/RECENT 支持')
-      }
-      const { points, errors } = validateDistPointRows(distPointRows)
-      if (Object.keys(errors).length > 0) {
-        throw new Error(Object.values(errors).join('；'))
-      }
-      nextDraft.dist_points = points
-    } else {
-      const parsed = Number(fixedPointsText.trim())
-      if (!Number.isFinite(parsed)) {
-        throw new Error('固定分值必须是合法数字')
-      }
-      nextDraft.points = parsed
-      nextDraft.dist_points = null
-    }
-    nextDraft.conditions = []
-    nextDraft.points_by_hits = null
-    nextDraft.max_points =
-      nextDraft.scope_way.toUpperCase() === 'EACH'
-        ? parseOptionalPositiveNumber(maxPointsText, '窗口累计得分的正负限制值')
-        : null
-    nextDraft.max_bonus_points = null
-  }
-
-  return nextDraft
 }
 
 function sceneStageSummary(rules: StrategyManageRuleItem[]) {
@@ -427,29 +222,11 @@ function sceneStageSummary(rules: StrategyManageRuleItem[]) {
 }
 
 function buildRuleSearchText(rule: StrategyManageRuleItem) {
-  const conditions = (rule.conditions ?? [])
-    .map((condition) => `${condition.name} ${condition.when} ${condition.bonus_points}`)
-    .join(' ')
-  return `${rule.name} ${rule.scene_name} ${rule.kind ?? 'single'} ${rule.stage} ${rule.scope_way} ${rule.explain} ${rule.when} ${conditions}`.toLowerCase()
+  return `${rule.name} ${rule.scene_name} ${rule.stage} ${rule.explain} ${rule.score}`.toLowerCase()
 }
 
 function RuleExpressionPreview({ rule }: { rule: StrategyManageRuleItem }) {
-  if ((rule.kind ?? 'single') === 'single') {
-    return <StrategyExpressionPreview expression={rule.when} />
-  }
-  return (
-    <div className="strategy-expression-conditions">
-      {(rule.conditions ?? []).map((condition, index) => (
-        <section className="strategy-expression-condition" key={index}>
-          <div className="strategy-expression-condition-heading">
-            <strong>条件 {index + 1} · {condition.name}</strong>
-            <span>额外分 {condition.bonus_points >= 0 ? '+' : ''}{formatNumber(condition.bonus_points)}</span>
-          </div>
-          <StrategyExpressionPreview expression={condition.when} />
-        </section>
-      ))}
-    </div>
-  )
+  return <StrategyExpressionPreview expression={rule.score} />
 }
 
 function buildSceneSearchText(scene: StrategyManageSceneItem) {
@@ -462,10 +239,12 @@ function buildChipStrategyEditorDraft(strategy: CyqChenStrategyDraft): ChipStrat
     holder: strategy.holder,
     direction: strategy.direction,
     when: strategy.when,
-    bias: String(strategy.bias),
+    bias: String(strategy.effect.value),
+    event: strategy.event,
+    eventTtlText: String(strategy.event?.ttl ?? 20),
+    eventCaptures: Object.entries(strategy.event?.capture ?? {}).map(([name, expression]) => ({ name, expression })),
     market_response: strategy.market_response ? marketResponseDraft(strategy.market_response) : null,
-    response_target: strategy.response_target,
-    confirmAfterText: strategy.confirm_after == null ? '' : String(strategy.confirm_after),
+    response_target: strategy.effect.kind === 'strength_adjustment' ? 'positive_strength' : strategy.effect.kind === 'negative_ceiling' ? 'negative_evidence_ceiling' : 'evidence',
   }
 }
 
@@ -476,13 +255,15 @@ function buildEmptyChipStrategyDraft(): ChipStrategyEditorDraft {
     direction: 'buy',
     when: '',
     bias: '',
-    confirmAfterText: '',
+    eventTtlText: '20',
+    eventCaptures: [],
+    response_target: 'evidence',
     market_response: null,
   }
 }
 
 function buildChipStrategySearchText(strategy: CyqChenStrategyDraft) {
-  return `${strategy.name} ${strategy.holder} ${strategy.direction} ${strategy.bias} ${strategy.when}`.toLowerCase()
+  return `${strategy.name} ${strategy.holder} ${strategy.direction} ${strategy.effect.value} ${strategy.when} ${JSON.stringify(strategy.event ?? {})}`.toLowerCase()
 }
 
 function formatChipHolder(holder: CyqChenStrategyDraft['holder']) {
@@ -522,14 +303,16 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   const [editingOriginalName, setEditingOriginalName] = useState('')
   const [editingSceneOriginalName, setEditingSceneOriginalName] = useState('')
   const [draft, setDraft] = useState<StrategyManageRuleDraft | null>(null)
-  const [trackingCaptureTexts, setTrackingCaptureTexts] = useState<Record<string, string>>({})
+  const [tracks, setTracks] = useState<TrackDefinition[]>([])
   const [sceneDraft, setSceneDraft] = useState<StrategyManageSceneDraft | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<StrategyManageRuleItem | null>(null)
   const [deleteSceneTarget, setDeleteSceneTarget] = useState<DeleteSceneTarget | null>(null)
   const [chipGlobalResponseDraft, setChipGlobalResponseDraft] = useState<{ response: MarketResponseDraft | null } | null>(null)
-  const [chipVersion, setChipVersion] = useState(1)
+  const [chipRequiresReplacement, setChipRequiresReplacement] = useState(false)
+  const [chipSellFallback, setChipSellFallback] = useState<'retail_first' | 'proportional' | null>(null)
+  const [chipVersion, setChipVersion] = useState(4)
   const [chipIndependentBuy, setChipIndependentBuy] = useState<IndependentBuyConfig | null>(null)
-  const [chipNegativeEvidenceScale, setChipNegativeEvidenceScale] = useState<number | null>(null)
+
   const [chipStrategies, setChipStrategies] = useState<CyqChenStrategyDraft[]>([])
   const [chipStrategyFilePath, setChipStrategyFilePath] = useState('')
   const [chipStrategyFileExists, setChipStrategyFileExists] = useState(false)
@@ -542,14 +325,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   const [chipStrategySaving, setChipStrategySaving] = useState(false)
   const [chipStrategyError, setChipStrategyError] = useState('')
   const [chipStrategyNotice, setChipStrategyNotice] = useState('')
-  const [scoreMode, setScoreMode] = useState<'fixed' | 'dist'>('fixed')
-  const [scopeWindowsText, setScopeWindowsText] = useState('1')
-  const [fixedPointsText, setFixedPointsText] = useState('0')
-  const [distPointRows, setDistPointRows] = useState<DistPointRow[]>([])
-  const [maxPointsText, setMaxPointsText] = useState('')
-  const [maxBonusPointsText, setMaxBonusPointsText] = useState('')
-  const [combinationBonusPointTexts, setCombinationBonusPointTexts] = useState<string[]>([])
-  const [combinationHitPointTexts, setCombinationHitPointTexts] = useState<string[]>([])
   const [observeThresholdText, setObserveThresholdText] = useState('1')
   const [triggerThresholdText, setTriggerThresholdText] = useState('2')
   const [confirmThresholdText, setConfirmThresholdText] = useState('3')
@@ -619,7 +394,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   const groupedChipStrategies = useMemo(
     () =>
       CHIP_STRATEGY_GROUPS.filter(
-        (group) => chipVersion === 1 || group.key !== 'retail-buy',
+        (group) => group.key !== 'retail-buy',
       ).map((group) => ({
         ...group,
         items: filteredChipStrategies.filter(
@@ -710,48 +485,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
         issues.push(`Rule ${rule.name || '(未命名)'} 关联的 Scene 不存在: ${rule.scene_name}`)
       }
 
-      if (rule.kind === 'combination') {
-        if (rule.conditions.length === 0) {
-          issues.push(`组合 Rule ${rule.name || '(未命名)'} 至少需要一条条件`)
-        }
-        if (rule.scope_way.trim().toUpperCase() === 'RECENT') {
-          issues.push(`组合 Rule ${rule.name || '(未命名)'} 不支持 RECENT scope_way`)
-        }
-        rule.conditions.forEach((condition, index) => {
-          if (!condition.name.trim() || !condition.when.trim()) {
-            issues.push(`组合 Rule ${rule.name || '(未命名)'} 的条件 ${index + 1} 不完整`)
-          }
-          if (!Number.isFinite(condition.bonus_points)) {
-            issues.push(`组合 Rule ${rule.name || '(未命名)'} 的条件 ${index + 1} 额外加分非法`)
-          }
-        })
-        if ((rule.points_by_hits?.length ?? 0) !== rule.conditions.length + 1) {
-          issues.push(`组合 Rule ${rule.name || '(未命名)'} 的命中分档位数量不正确`)
-        }
-        if (rule.points_by_hits?.[0] !== 0) {
-          issues.push(`组合 Rule ${rule.name || '(未命名)'} 命中 0 条的分数必须为 0`)
-        }
-      } else if (!rule.when.trim()) {
-        issues.push(`Rule ${rule.name || '(未命名)'} 的表达式不能为空`)
-      }
+      if (!rule.score.trim()) issues.push(`Rule ${rule.name || '(未命名)'} 的评分公式不能为空`)
 
-      if (
-        rule.kind === 'single' &&
-        rule.max_points != null &&
-        rule.scope_way.trim().toUpperCase() !== 'EACH'
-      ) {
-        issues.push(`普通 Rule ${rule.name || '(未命名)'} 仅 EACH 支持窗口累计得分限制`)
-      }
-      if (
-        rule.max_points != null &&
-        (!Number.isFinite(rule.max_points) || rule.max_points <= 0)
-      ) {
-        issues.push(`Rule ${rule.name || '(未命名)'} 的分数正负限制值必须为正数`)
-      }
-
-      if (!Number.isInteger(rule.scope_windows) || rule.scope_windows < 1) {
-        issues.push(`Rule ${rule.name || '(未命名)'} 的 scope_windows 必须是 >= 1 的整数`)
-      }
     }
 
     if (bulkCandidateRuleCount > 0) {
@@ -778,17 +513,10 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     })
     return grouped
   }, [refactorRules, refactorSceneNames])
-  const draftScopeSupportsDistPoints = draft
-    ? scopeWaySupportsDistPoints(draft.scope_way)
-    : false
-  const draftScopeOptions = draft?.kind === 'combination'
-    ? SCOPE_OPTIONS.filter((item) => item !== 'RECENT')
-    : SCOPE_OPTIONS
-  const draftUsesConsec = draft?.scope_way.trim().toUpperCase().startsWith('CONSEC>=') ?? false
-
   function applyChipStrategyPage(page: CyqChenStrategyPageData) {
     setChipVersion(page.version)
-    setChipNegativeEvidenceScale(page.negativeEvidenceScale ?? null)
+    setChipSellFallback(page.sellFallback ?? null)
+    setChipRequiresReplacement(page.requiresReplacement)
     setChipIndependentBuy(page.independentBuy ?? null)
     setChipStrategies(page.strategies ?? [])
     setChipStrategyFilePath(page.filePath)
@@ -802,6 +530,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
         setSourcePath(backtest.sourcePath)
         setScenes(data.scenes)
         setRules(data.rules)
+        setTracks(data.tracks)
         setSelectedSceneName('')
         return
       }
@@ -810,6 +539,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
       setSourcePath(resolvedSourcePath)
       setScenes(data.scenes ?? [])
       setRules(data.rules ?? [])
+    setTracks(data.tracks ?? [])
       setSelectedSceneName((current) =>
         data.scenes.some((item) => item.name === current) ? current : '',
       )
@@ -859,6 +589,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   function applyPageData(data: StrategyManagePageData, preferSceneName?: string) {
     setScenes(data.scenes ?? [])
     setRules(data.rules ?? [])
+    setTracks(data.tracks ?? [])
     setSelectedSceneName((current) => {
       const nextName = backtest ? current : preferSceneName || current || ''
       return data.scenes.some((item) => item.name === nextName)
@@ -906,123 +637,10 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setEditorMode('create')
     setEditingOriginalName('')
     setDraft(nextDraft)
-    setTrackingCaptureTexts({})
-    setScoreMode('fixed')
-    setScopeWindowsText(String(nextDraft.scope_windows))
-    setFixedPointsText('0')
-    setDistPointRows([])
-    setMaxPointsText('')
-    setMaxBonusPointsText('')
-    setCombinationBonusPointTexts([])
-    setCombinationHitPointTexts([])
     setEditorError('')
     setCheckNotice('')
     setError('')
     setNotice('')
-  }
-
-  function updateDraftScopeWay(scopeWay: string) {
-    if (!draft) {
-      return
-    }
-    setDraft({ ...draft, scope_way: scopeWay })
-    if (!scopeWaySupportsDistPoints(scopeWay)) {
-      setScoreMode('fixed')
-    }
-  }
-
-  function updateDraftKind(kind: StrategyManageRuleDraft['kind']) {
-    if (!draft) {
-      return
-    }
-    if (kind === 'combination') {
-      const conditions =
-        draft.conditions.length > 0 ? draft.conditions : [{ name: '', when: '', bonus_points: 0 }]
-      const currentPoints = draft.points_by_hits ?? []
-      const pointsByHits = Array.from({ length: conditions.length + 1 }, (_, index) => {
-        if (index === 0) {
-          return 0
-        }
-        return currentPoints[index] ?? index
-      })
-      setDraft({
-        ...draft,
-        kind,
-        scope_way: draft.scope_way.trim().toUpperCase() === 'RECENT' ? 'LAST' : draft.scope_way,
-        conditions,
-        points_by_hits: pointsByHits,
-      })
-      setCombinationBonusPointTexts(conditions.map((condition) => String(condition.bonus_points)))
-      setCombinationHitPointTexts(pointsByHits.slice(1).map(String))
-      setScoreMode('fixed')
-      return
-    }
-    setDraft({ ...draft, kind })
-  }
-
-  function addCombinationCondition() {
-    if (!draft) {
-      return
-    }
-    const conditions = [...draft.conditions, { name: '', when: '', bonus_points: 0 }]
-    const currentPoints = draft.points_by_hits ?? [0]
-    const lastPoints = currentPoints[currentPoints.length - 1] ?? 0
-    setDraft({
-      ...draft,
-      conditions,
-      points_by_hits: [...currentPoints.slice(0, conditions.length), lastPoints + 1],
-    })
-    setCombinationBonusPointTexts((current) => [...current, '0'])
-    setCombinationHitPointTexts((current) => [...current, String(conditions.length)])
-  }
-
-  function updateCombinationCondition(
-    index: number,
-    field: 'name' | 'when' | 'bonus_points',
-    value: string,
-  ) {
-    if (!draft) {
-      return
-    }
-    if (field === 'bonus_points') {
-      setCombinationBonusPointTexts((current) =>
-        current.map((points, conditionIndex) => (conditionIndex === index ? value : points)),
-      )
-      return
-    }
-    setDraft({
-      ...draft,
-      conditions: draft.conditions.map((condition, conditionIndex) =>
-        conditionIndex === index
-          ? { ...condition, [field]: value }
-          : condition,
-      ),
-    })
-  }
-
-  function removeCombinationCondition(index: number) {
-    if (!draft || draft.conditions.length <= 1) {
-      return
-    }
-    const conditions = draft.conditions.filter((_, conditionIndex) => conditionIndex !== index)
-    setDraft({
-      ...draft,
-      conditions,
-      points_by_hits: (draft.points_by_hits ?? [0]).slice(0, conditions.length + 1),
-    })
-    setCombinationBonusPointTexts((current) =>
-      current.filter((_, conditionIndex) => conditionIndex !== index),
-    )
-    setCombinationHitPointTexts((current) => current.slice(0, conditions.length))
-  }
-
-  function updateCombinationHitPoints(index: number, value: string) {
-    if (!draft || index === 0) {
-      return
-    }
-    setCombinationHitPointTexts((current) =>
-      current.map((points, pointIndex) => (pointIndex === index - 1 ? value : points)),
-    )
   }
 
   function openCreateSceneEditor() {
@@ -1167,31 +785,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setEditorMode('edit')
     setEditingOriginalName(rule.name)
     setDraft(nextDraft)
-    setTrackingCaptureTexts({})
-    setScopeWindowsText(String(nextDraft.scope_windows))
-    if (hasDistPoints(rule.dist_points)) {
-      setScoreMode('dist')
-      setDistPointRows(
-        (rule.dist_points ?? []).map((point) => ({
-          min: String(point.min),
-          max: String(point.max),
-          points: String(point.points),
-        })),
-      )
-      setFixedPointsText(String(rule.points))
-    } else {
-      setScoreMode('fixed')
-      setFixedPointsText(String(rule.points))
-      setDistPointRows([])
-    }
-    setMaxPointsText(rule.max_points == null ? '' : String(rule.max_points))
-    setMaxBonusPointsText(
-      rule.max_bonus_points == null ? '' : String(rule.max_bonus_points),
-    )
-    setCombinationBonusPointTexts(
-      nextDraft.conditions.map((condition) => String(condition.bonus_points)),
-    )
-    setCombinationHitPointTexts((nextDraft.points_by_hits ?? []).slice(1).map(String))
     setEditorError('')
     setCheckNotice('')
     setError('')
@@ -1223,22 +816,19 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
       throw new Error('没有可保存的筹码策略草稿')
     }
     const biasText = chipStrategyDraft.bias.trim()
-    const confirmAfterText = chipStrategyDraft.confirmAfterText.trim()
     const direction = chipStrategyDraft.direction
     const holder =
-      chipVersion >= 2 && direction === 'buy' ? 'main' : chipStrategyDraft.holder
+      chipVersion === 4 && direction === 'buy' ? 'main' : chipStrategyDraft.holder
     const prepared: CyqChenStrategyDraft = {
-      market_response: parseMarketResponse(chipStrategyDraft.market_response),
-      response_target: chipStrategyDraft.response_target,
+      market_response: chipVersion === 4 && direction === 'buy' ? parseMarketResponse(chipStrategyDraft.market_response) : null,
       name: chipStrategyDraft.name.trim(),
       holder,
       direction,
       when: chipStrategyDraft.when.trim(),
-      bias: biasText === '' ? Number.NaN : Number(biasText),
-      confirm_after:
-        chipVersion >= 2 || confirmAfterText === ''
-          ? undefined
-          : Number(confirmAfterText),
+      effect: {
+        kind: direction === 'sell' ? 'sell_weight' : chipStrategyDraft.response_target === 'positive_strength' ? 'strength_adjustment' : chipStrategyDraft.response_target === 'negative_evidence_ceiling' ? 'negative_ceiling' : 'evidence',
+        value: biasText === '' ? Number.NaN : Number(biasText),
+      },
     }
     if (!prepared.name) {
       throw new Error('策略名称不能为空')
@@ -1246,13 +836,16 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     if (!prepared.when) {
       throw new Error('表达式不能为空')
     }
-    if (!Number.isFinite(prepared.bias)) {
-      throw new Error('bias 必须是合法数字')
+    if (!Number.isFinite(prepared.effect.value)) {
+      throw new Error('作用值必须是合法数字')
     }
-    const delay = prepared.confirm_after ?? 0
-    if (!Number.isSafeInteger(delay) || delay < 0) throw new Error('确认延迟必须是非负整数')
-    if (delay > 0 && (prepared.direction !== 'buy' || prepared.bias < 0 || prepared.bias > 1)) {
-      throw new Error('后验规则使用买入方向，归属修正比例必须在 0～1 之间')
+    if (chipStrategyDraft.event) {
+      const ttlText = chipStrategyDraft.eventTtlText.trim()
+      const ttl = Number(ttlText)
+      if (!ttlText || !Number.isSafeInteger(ttl) || ttl <= 0) throw new Error('事件期限必须为正整数')
+      const captures = chipStrategyDraft.eventCaptures
+      if (new Set(captures.map((item) => item.name)).size !== captures.length) throw new Error('冻结变量名称不能重复')
+      prepared.event = { ...chipStrategyDraft.event, ttl, capture: Object.fromEntries(captures.map((item) => [item.name.trim(), item.expression.trim()])) }
     }
     return prepared
   }
@@ -1269,7 +862,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   async function onCheckChipStrategyDraft() {
     try {
       const preparedDraft = buildPreparedChipStrategyDraft()
-      const message = await checkCyqChenStrategyFileDraft(buildNextChipStrategies(preparedDraft), chipVersion, chipNegativeEvidenceScale, chipIndependentBuy)
+      const message = await checkCyqChenStrategyFileDraft(buildNextChipStrategies(preparedDraft), chipVersion, chipIndependentBuy, chipSellFallback)
       setChipStrategyNotice(message)
       setChipStrategyError('')
     } catch (checkError) {
@@ -1286,7 +879,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setChipStrategySaving(true)
     setChipStrategyError('')
     try {
-      const page = await saveCyqChenStrategyFile(sourcePath, nextStrategies, chipVersion, chipNegativeEvidenceScale, chipIndependentBuy)
+      const page = await saveCyqChenStrategyFile(sourcePath, nextStrategies, chipVersion, chipIndependentBuy, chipSellFallback)
       applyChipStrategyPage(page)
       setChipStrategyDraft(null)
       setChipStrategyEditingIndex(null)
@@ -1303,7 +896,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     try {
       const preparedDraft = buildPreparedChipStrategyDraft()
       const nextStrategies = buildNextChipStrategies(preparedDraft)
-      await checkCyqChenStrategyFileDraft(nextStrategies, chipVersion, chipNegativeEvidenceScale, chipIndependentBuy)
+      await checkCyqChenStrategyFileDraft(nextStrategies, chipVersion, chipIndependentBuy, chipSellFallback)
       await saveChipStrategies(
         nextStrategies,
         chipStrategyEditorMode === 'create' ? '筹码策略已新增。' : '筹码策略已更新。',
@@ -1336,20 +929,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setEditorError('')
     setCheckNotice('')
     try {
-      const preparedDraft = buildPreparedDraft(
-        {
-          ...draft,
-          scope_windows: draft.scope_way.toUpperCase() === 'LAST' ? 1 : parseRequiredInteger(scopeWindowsText, '窗口', 1),
-        },
-        scoreMode,
-        fixedPointsText,
-        distPointRows,
-        maxPointsText,
-        maxBonusPointsText,
-        combinationBonusPointTexts,
-        combinationHitPointTexts,
-        trackingCaptureTexts,
-      )
+      const preparedDraft = buildPreparedDraft(draft)
       const data = backtest
         ? await updateBacktest({action: 'rule', original_name: editorMode === 'edit' ? editingOriginalName : undefined, draft: preparedDraft})
         : editorMode === 'create'
@@ -1379,20 +959,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setEditorError('')
     setCheckNotice('')
     try {
-      const preparedDraft = buildPreparedDraft(
-        {
-          ...draft,
-          scope_windows: draft.scope_way.toUpperCase() === 'LAST' ? 1 : parseRequiredInteger(scopeWindowsText, '窗口', 1),
-        },
-        scoreMode,
-        fixedPointsText,
-        distPointRows,
-        maxPointsText,
-        maxBonusPointsText,
-        combinationBonusPointTexts,
-        combinationHitPointTexts,
-        trackingCaptureTexts,
-      )
+      const preparedDraft = buildPreparedDraft(draft)
       const message = backtest
         ? (await updateBacktest({action: 'rule', original_name: editorMode === 'edit' ? editingOriginalName : undefined, draft: preparedDraft}, false), 'rule 草稿检查通过')
         : await checkStrategyManageRuleDraft(sourcePath, preparedDraft, editorMode === 'edit' ? editingOriginalName : undefined)
@@ -1489,14 +1056,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
           name: rule.name.trim(),
           scene_name: rule.scene_name.trim(),
           stage: rule.stage.trim(),
-          scope_way: rule.scope_way.trim(),
-          when: rule.when.trim(),
+          score: rule.score.trim(),
           explain: rule.explain.trim(),
-          conditions: rule.conditions.map((condition) => ({
-            name: condition.name.trim(),
-            when: condition.when.trim(),
-            bonus_points: condition.bonus_points,
-          })),
         })),
       })
       const refreshedData = await getStrategyManagePage(sourcePath)
@@ -1671,18 +1232,14 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
             <h2 className="strategy-manage-title">{isChipView ? '筹码变动策略' : '打分策略管理'}</h2>
             <p className="strategy-manage-note">
               {isChipView
-                ? (chipVersion === 3
-                  ? '独立买入：以交易前库存为中性承接比例，主力方向证据调节买入，保留双方卖出行为。'
-                  : chipVersion === 2
-                  ? '库存记忆：主力买入系数表示正负有向证据，散户成交余量自动形成。'
-                  : '管理筹码变动策略，供筹码计算和筹码测试使用。')
+                ? 'V4：交易前库存决定规则输入，T+1结算，统一维护成本、来源和年龄账本。'
                 : '管理当前生效的打分策略，导入和备份可在策略资产中心处理。'}
             </p>
           </div>
           <span className="strategy-manage-tip">
             {isChipView
               ? (chipStrategyFileExists ? chipStrategyFilePath : 'chip_change_rule.toml 未落盘')
-              : `当前共 ${rules.length} 条 rule`}
+              : `普通 ${rules.length} 条 · 跟踪 ${tracks.length} 条`}
           </span>
         </div> : null}
 
@@ -1722,7 +1279,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                 </button> : null}
               </>
             )}
-            {isChipView && chipVersion === 3 && chipIndependentBuy ? <button className="strategy-manage-toolbar-btn strategy-manage-toolbar-btn-secondary" type="button" onClick={() => {
+            {isChipView && chipVersion === 4 && chipIndependentBuy ? <button className="strategy-manage-toolbar-btn strategy-manage-toolbar-btn-secondary" type="button" onClick={() => {
               setChipStrategyError(''); setChipStrategyNotice('')
               setChipGlobalResponseDraft({ response: chipIndependentBuy.positive_market_response ? marketResponseDraft(chipIndependentBuy.positive_market_response) : null })
             }}>全局市场响应</button> : null}
@@ -1734,28 +1291,25 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
           {isChipView ? (
             <>
               <div className="strategy-manage-summary-item">
-                <span>{chipVersion === 3 ? '独立买入策略' : chipVersion === 2 ? '库存记忆策略' : '筹码策略'}</span>
+                <span>V4筹码生成底座</span>
                 <strong>{chipStrategies.length}</strong>
               </div>
-              {chipVersion === 2 ? <div className="strategy-manage-summary-item">
-                <span>负向证据倍率</span>
-                <strong>{chipNegativeEvidenceScale ?? 3}</strong>
-              </div> : null}
+
               <div className="strategy-manage-summary-item">
-                <span>{chipVersion >= 2 ? '主力方向证据' : '主力策略'}</span>
+                <span>{chipVersion === 4 ? '主力方向证据' : '主力策略'}</span>
                 <strong>
                   {chipStrategies.filter((item) =>
-                    chipVersion >= 2
+                    chipVersion === 4
                       ? item.direction === 'buy'
                       : item.holder === 'main',
                   ).length}
                 </strong>
               </div>
               <div className="strategy-manage-summary-item">
-                <span>{chipVersion >= 2 ? '卖出规则' : '散户策略'}</span>
+                <span>{chipVersion === 4 ? '卖出规则' : '散户策略'}</span>
                 <strong>
                   {chipStrategies.filter((item) =>
-                    chipVersion >= 2
+                    chipVersion === 4
                       ? item.direction === 'sell'
                       : item.holder === 'retail',
                   ).length}
@@ -1772,16 +1326,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                 <span>Rule 数量</span>
                 <strong>{rules.length}</strong>
               </div>
-              <div className="strategy-manage-summary-item">
-                <span>组合 Rule</span>
-                <strong>{rules.filter((rule) => (rule.kind ?? 'single') === 'combination').length}</strong>
-              </div>
-              <div className="strategy-manage-summary-item">
-                <span>组合条件</span>
-                <strong>
-                  {rules.reduce((total, rule) => total + (rule.conditions?.length ?? 0), 0)}
-                </strong>
-              </div>
+
             </>
           )}
         </div> : null}
@@ -1810,6 +1355,16 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
         {isChipView && chipStrategyNotice ? <div className="strategy-manage-message strategy-manage-message-notice">{chipStrategyNotice}</div> : null}
         {isChipView && chipStrategyError ? <div className="strategy-manage-message strategy-manage-message-error">{chipStrategyError}</div> : null}
       </section>
+
+      {view === 'rules' ? <StrategyTrackingPanel tracks={tracks} scenes={scenes.map((scene) => scene.name)} disabled={busyAction !== 'idle'}
+        onSave={async (draft) => {
+          if (backtest) applyPageData(await updateBacktest({ action: 'track', draft }))
+          else { await saveStrategyTrack(sourcePath, draft); applyPageData(await getStrategyManagePage(sourcePath)) }
+        }}
+        onRemove={async (id) => {
+          if (backtest) applyPageData(await updateBacktest({ action: 'remove_track', id }))
+          else { await removeStrategyTrack(sourcePath, id); applyPageData(await getStrategyManagePage(sourcePath)) }
+        }} /> : null}
 
       {view === 'rules' ? (
         <>
@@ -1916,8 +1471,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
             {splitStrategyCardColumns(recentRules).map((column, columnIndex) => (
               <div className="strategy-manage-rule-card-column" key={`recent-${columnIndex}`}>
                 {column.map((rule) => {
-                  const distScoreSummary = buildDistScoreSummary(rule.dist_points)
-                  const isCombination = (rule.kind ?? 'single') === 'combination'
+
 
                   return (
                 <article className={`strategy-manage-rule-card strategy-manage-rule-card-compact strategy-manage-rule-card-recent${rule.enabled && scenes.find((scene) => scene.name === rule.scene_name)?.enabled ? '' : ' is-excluded'}`} key={rule.name}>
@@ -1925,7 +1479,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                     <div>
                       <div className="strategy-manage-rule-card-name">{rule.name}</div>
                       <div className="strategy-manage-rule-card-source">
-                        {rule.scene_name} · #{rule.index + 1} · {isCombination ? '组合策略' : '单语句'}{rule.tracking?.some((item) => item.enabled) ? ' · 后续跟踪' : ''}
+                        {rule.scene_name} · #{rule.index + 1} · 数值公式
                       </div>
                     </div>
                     <div className="strategy-manage-rule-card-actions">
@@ -1942,40 +1496,10 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                   </div>
                   <p className="strategy-manage-note strategy-manage-rule-explanation">{rule.explain}</p>
                   <div className="strategy-manage-rule-metrics strategy-manage-rule-metrics-recent">
-                    {isCombination ? (
-                      <div className="strategy-manage-summary-item strategy-manage-summary-item-dist-score">
-                        <span>命中数得分</span>
-                        <strong>{(rule.points_by_hits ?? []).map((points) => formatNumber(points)).join(' / ')}</strong>
-                        <small>
-                          {rule.conditions?.length ?? 0} 条条件
-                        </small>
-                      </div>
-                    ) : distScoreSummary ? (
-                      <div className="strategy-manage-summary-item strategy-manage-summary-item-dist-score">
-                        <span>得分</span>
-                        <strong>{formatNumber(distScoreSummary.pointsMin)} ~ {formatNumber(distScoreSummary.pointsMax)}</strong>
-                        <small>
-                          字典分 · {distScoreSummary.segmentCount} 段 ·
-                          区间 {formatNumber(distScoreSummary.intervalMin)} ~ {formatNumber(distScoreSummary.intervalMax)}
-                        </small>
-                      </div>
-                    ) : (
-                      <div className="strategy-manage-summary-item">
-                        <span>得分</span>
-                        <strong>{formatNumber(rule.points)}</strong>
-                      </div>
-                    )}
+                    <div className="strategy-manage-summary-item"><span>得分</span><strong>公式每日计算</strong></div>
                     <div className="strategy-manage-summary-item">
                       <span>Stage</span>
                       <strong>{rule.stage}</strong>
-                    </div>
-                    <div className="strategy-manage-summary-item">
-                      <span>Scope</span>
-                      <strong>{rule.scope_way}</strong>
-                    </div>
-                    <div className="strategy-manage-summary-item">
-                      <span>Windows</span>
-                      <strong>{rule.scope_windows}</strong>
                     </div>
                   </div>
                   <RuleExpressionPreview rule={rule} />
@@ -2003,8 +1527,32 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
           </span>
         </div>
 
+        <label className="strategy-manage-field">
+          <span>卖出不足时补足成交</span>
+          <select value={chipSellFallback ?? 'proportional'} disabled={chipStrategySaving} onChange={(event) => {
+            const policy = event.target.value as 'retail_first' | 'proportional'
+            void (async () => {
+              setChipStrategySaving(true)
+              try {
+                const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, chipIndependentBuy, policy)
+                applyChipStrategyPage(page)
+                setChipStrategyNotice('已保存卖出兜底方式；需重建筹码历史后生效。')
+              } catch (error) { setChipStrategyError(String(error)) }
+              finally { setChipStrategySaving(false) }
+            })()
+          }}>
+            <option value="retail_first">优先散户／套牢库存，再补足其余</option>
+            <option value="proportional">按剩余主散库存等比例补足</option>
+          </select>
+          <small>总成交量仍由换手决定，零权重不代表锁仓；单股测试展示兜底卖出量。</small>
+        </label>
+
+        {chipRequiresReplacement ? <div className="strategy-manage-note">
+          <p>当前配置属于已停用协议，不能计算。以下是新的V4中性底座草稿，不包含旧规则。</p>
+          <button type="button" disabled={chipStrategySaving} onClick={() => void saveChipStrategies(chipStrategies, '已启用V4中性底座；请重建筹码历史。')}>启用V4中性底座</button>
+        </div> : null}
         {filteredChipStrategies.length === 0 ? (
-          <div className="strategy-manage-empty">没有匹配当前搜索条件的筹码策略。</div>
+          <div className="strategy-manage-empty">{chipStrategies.length === 0 ? '当前为中性底座，尚未添加行为规则。' : '没有匹配当前搜索条件的筹码策略。'}</div>
         ) : (
           <div className="strategy-manage-chip-browser">
             <div className="strategy-manage-chip-tabs" role="tablist" aria-label="筹码策略分类">
@@ -2018,7 +1566,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                   onClick={() => setSelectedChipStrategyGroupKey(group.key)}
                 >
                   <span>
-                    {chipVersion >= 2 && group.key === 'main-buy'
+                    {chipVersion === 4 && group.key === 'main-buy'
                       ? '主力方向证据'
                       : group.title}
                   </span>
@@ -2039,7 +1587,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                       <div>
                         <div className="strategy-manage-rule-card-name">{strategy.name}</div>
                         <div className="strategy-manage-rule-card-source">
-                          #{index + 1} · {chipVersion >= 2 && strategy.direction === 'buy'
+                          #{index + 1} · {chipVersion === 4 && strategy.direction === 'buy'
                             ? '主力方向证据'
                             : `${formatChipHolder(strategy.holder)} · ${formatChipDirection(strategy.direction)}`}
                         </div>
@@ -2058,11 +1606,11 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                         </button>
                       </div>
                     </div>
-                    <div className={`strategy-manage-rule-metrics strategy-manage-rule-metrics-recent${chipVersion >= 2 && strategy.direction === 'buy' ? ' is-direction' : ''}`}>
-                      {chipVersion >= 2 && strategy.direction === 'buy' ? (
+                    <div className={`strategy-manage-rule-metrics strategy-manage-rule-metrics-recent${chipVersion === 4 && strategy.direction === 'buy' ? ' is-direction' : ''}`}>
+                      {chipVersion === 4 && strategy.direction === 'buy' ? (
                         <div className="strategy-manage-summary-item">
-                          <span>主力/散户方向</span>
-                          <strong>{`${strategy.bias > 0 ? '+' : ''}${formatNumber(Number(strategy.bias))}`}</strong>
+                          <span>{strategy.effect.kind === 'strength_adjustment' ? '正向力度调整' : strategy.effect.kind === 'negative_ceiling' ? '失守负证据上限' : '主力方向证据'}</span>
+                          <strong>{`${(strategy.effect.value) > 0 ? '+' : ''}${formatNumber(Number(strategy.effect.value))}`}</strong>
                         </div>
                       ) : (
                         <>
@@ -2076,15 +1624,14 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                           </div>
                           <div className="strategy-manage-summary-item">
                             <span>
-                              {strategy.confirm_after
-                                ? `后验修正（${strategy.confirm_after} 根后）`
-                                : 'Bias'}
+                              {strategy.direction === 'sell' ? '卖出相对权重' : '方向证据'}
                             </span>
-                            <strong>{formatNumber(Number(strategy.bias))}</strong>
+                            <strong>{formatNumber(Number(strategy.effect.value))}</strong>
                           </div>
                         </>
                       )}
                     </div>
+                        {strategy.event ? <p className="strategy-manage-note">事件记忆 · {strategy.event.ttl} 次报价 · {strategy.event.gate === 'confirmed' ? '确认后启用' : '观察期间启用'} · 冻结 {Object.keys(strategy.event.capture ?? {}).length} 项 · {strategy.event.steps?.length ?? 0} 步</p> : null}
                         <StrategyExpressionPreview expression={strategy.when} />
                       </article>
                     ))}
@@ -2138,8 +1685,8 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                 const model = { ...chipIndependentBuy, positive_market_response: parseMarketResponse(chipGlobalResponseDraft.response) }
                 if (!sourcePath.trim()) throw new Error('当前数据目录为空，请先到数据管理页确认目录')
                 setChipStrategySaving(true); setChipStrategyError('')
-                await checkCyqChenStrategyFileDraft(chipStrategies, chipVersion, chipNegativeEvidenceScale, model)
-                const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, chipNegativeEvidenceScale, model)
+                await checkCyqChenStrategyFileDraft(chipStrategies, chipVersion, model, chipSellFallback)
+                const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, model, chipSellFallback)
                 applyChipStrategyPage(page); setChipGlobalResponseDraft(null); setChipStrategyNotice('全局市场响应已保存。')
               } catch (error) { setChipStrategyError(`保存市场响应失败: ${String(error)}`) }
               finally { setChipStrategySaving(false) }
@@ -2159,7 +1706,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                   : `编辑筹码策略 · ${chipStrategyDraft.name}`}
               </strong>
               <span>
-                {chipVersion >= 2 && chipStrategyDraft.direction === 'buy'
+                {chipVersion === 4 && chipStrategyDraft.direction === 'buy'
                   ? '主力方向证据'
                   : `${formatChipHolder(chipStrategyDraft.holder)} · ${formatChipDirection(chipStrategyDraft.direction)}`}
               </span>
@@ -2178,7 +1725,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                   }
                 />
               </label>
-              {chipVersion >= 2 ? (
                 <label className="strategy-manage-field">
                   <span>规则类型</span>
                   <select
@@ -2198,58 +1744,13 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                     <option value="retail-sell">散户卖出</option>
                   </select>
                 </label>
-              ) : (
-                <>
-                  <label className="strategy-manage-field">
-                    <span>持有人</span>
-                    <select
-                      value={chipStrategyDraft.holder}
-                      onChange={(event) =>
-                        setChipStrategyDraft((current) =>
-                          current ? { ...current, holder: event.target.value as CyqChenStrategyDraft['holder'] } : current,
-                        )
-                      }
-                    >
-                      {CHIP_HOLDER_OPTIONS.map((item) => (
-                        <option key={item} value={item}>
-                          {item === 'main' ? '主力' : '散户'}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="strategy-manage-field">
-                    <span>方向</span>
-                    <select
-                      value={chipStrategyDraft.direction}
-                      onChange={(event) =>
-                        setChipStrategyDraft((current) =>
-                          current ? { ...current, direction: event.target.value as CyqChenStrategyDraft['direction'] } : current,
-                        )
-                      }
-                    >
-                      {CHIP_DIRECTION_OPTIONS.map((item) => (
-                        <option key={item} value={item}>
-                          {item === 'buy' ? '买入' : '卖出'}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </>
-              )}
-              {chipVersion === 1 ? (
-                <label className="strategy-manage-field">
-                  <span>确认延迟（0 为当天规则）</span>
-                  <input type="number" min={0} step={1} value={chipStrategyDraft.confirmAfterText} placeholder="0"
-                    onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, confirmAfterText: event.target.value } : current)} />
-                </label>
-              ) : null}
+
+
               <label className="strategy-manage-field">
                 <span>
-                  {chipVersion >= 2 && chipStrategyDraft.direction === 'buy'
-                    ? '主力/散户方向'
-                    : Number(chipStrategyDraft.confirmAfterText) > 0
-                      ? '归属修正比例（0～1，仅买入方向）'
-                      : 'Bias'}
+                  {chipVersion === 4 && chipStrategyDraft.direction === 'buy'
+                    ? chipStrategyDraft.response_target === 'positive_strength' ? '正向力度调整值' : chipStrategyDraft.response_target === 'negative_evidence_ceiling' ? '失守负证据上限' : '主力方向证据'
+                    : chipStrategyDraft.direction === 'sell' ? '卖出相对权重（不是卖出比例）' : '买方分配权重'}
                 </span>
                 <input
                   type="text"
@@ -2261,30 +1762,46 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                     )
                   }
                 />
-                {chipVersion >= 2 &&
+                {chipVersion === 4 &&
                   chipStrategyDraft.direction === 'buy' &&
                   Number.isFinite(Number(chipStrategyDraft.bias)) &&
                   chipStrategyDraft.bias.trim() !== '' ? (
                     <small className="strategy-manage-field-help">
                       {Number(chipStrategyDraft.bias) === 0
                         ? '中性：本条不调整主力承接份额。'
-                        : chipVersion === 3
-                          ? '正向证据提高主力承接份额，负向证据降低；同日证据相加后按策略力度换算。'
-                          : `${Number(chipStrategyDraft.bias) > 0 ? '偏主力' : '偏散户'}；单独命中时移动强度为 ${formatNumber(
-                            Math.min(
-                              Math.abs(Number(chipStrategyDraft.bias)) *
-                                4 *
-                                (Number(chipStrategyDraft.bias) < 0 ? (chipNegativeEvidenceScale ?? 3) : 1),
-                              1,
-                            ) * 100,
-                            1,
-                          )}%，同日还会与其他命中项相加。`}
+                        : chipStrategyDraft.response_target === 'positive_strength' ? '调整正向承接力度的logit；不叠加到方向证据。' : chipStrategyDraft.response_target === 'negative_evidence_ceiling' ? '必须为负数；命中后限制最终方向证据，正证据不能覆盖。' : '正向证据提高主力承接份额，负向证据降低；同日证据相加后按策略力度换算。'}
                     </small>
                   ) : null}
               </label>
-              {chipVersion === 3 && chipStrategyDraft.direction === 'buy' ? <>
-                <label className="strategy-manage-field strategy-manage-field-span-full"><span>响应目标</span><select value={chipStrategyDraft.response_target ?? 'evidence'} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, response_target: event.target.value as CyqChenStrategyDraft['response_target'] } : current)}><option value="evidence">方向证据</option><option value="positive_strength">正向买入力度</option><option value="negative_evidence_ceiling">失守负证据上限</option></select></label>
+              {chipVersion === 4 && chipStrategyDraft.direction === 'buy' ? <>
+                <label className="strategy-manage-field strategy-manage-field-span-full"><span>响应目标</span><select value={chipStrategyDraft.response_target ?? 'evidence'} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, response_target: event.target.value as ChipStrategyEditorDraft['response_target'] } : current)}><option value="evidence">方向证据</option><option value="positive_strength">正向买入力度</option><option value="negative_evidence_ceiling">失守负证据上限</option></select></label>
                 <MarketResponseFields value={chipStrategyDraft.market_response} onChange={(value) => setChipStrategyDraft((current) => current ? { ...current, market_response: value } : current)} />
+              </> : null}
+              <label className="strategy-manage-field strategy-manage-field-span-full">
+                <span><input type="checkbox" checked={!!chipStrategyDraft.event} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, event: event.target.checked ? { start: 'C > 0', ttl: 20, gate: 'observing' } : null } : current)} /> 启用事件记忆</span>
+                <small>每条规则保留一个事件；重复起点不续期，报价日计时。事件条件使用行情／市场指标，实时库存条件写在下方规则表达式中。</small>
+              </label>
+              {chipStrategyDraft.event ? <>
+                <label className="strategy-manage-field strategy-manage-field-span-full"><span>事件起点</span><textarea rows={2} value={chipStrategyDraft.event.start} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, start: event.target.value } } : current)} /></label>
+                <label className="strategy-manage-field"><span>期限（后续有效报价次数）</span><input type="text" inputMode="numeric" value={chipStrategyDraft.eventTtlText} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, eventTtlText: event.target.value } : current)} /></label>
+                <label className="strategy-manage-field"><span>何时允许规则生效</span><select value={chipStrategyDraft.event.gate ?? 'observing'} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, gate: event.target.value as 'observing' | 'confirmed' } } : current)}><option value="observing">事件观察期间（含起点）</option><option value="confirmed">完成步骤并确认后</option></select></label>
+                {(['invalidate', 'end', 'confirm'] as const).map((field) => <label key={field} className="strategy-manage-field strategy-manage-field-span-full"><span>{{ invalidate: '失效条件（可空）', end: '结束条件（可空）', confirm: '确认条件（可空，默认成立）' }[field]}</span><textarea rows={2} value={chipStrategyDraft.event?.[field] ?? ''} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, [field]: event.target.value || null } } : current)} /></label>)}
+                <div className="strategy-manage-field strategy-manage-field-span-full"><span>起点冻结值（名称以 A_ 开头）</span>
+                  {chipStrategyDraft.eventCaptures.map((capture, index) => <div key={index}>
+                    <input aria-label="冻结变量名" value={capture.name} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: current.eventCaptures.map((item, i) => i === index ? { ...item, name: event.target.value } : item) } : current)} />
+                    <input aria-label="冻结表达式" value={capture.expression} onChange={(event) => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: current.eventCaptures.map((item, i) => i === index ? { ...item, expression: event.target.value } : item) } : current)} />
+                    <button type="button" onClick={() => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: current.eventCaptures.filter((_, i) => i !== index) } : current)}>删除</button>
+                  </div>)}
+                  <button type="button" onClick={() => setChipStrategyDraft((current) => current ? { ...current, eventCaptures: [...current.eventCaptures, { name: `A_VALUE${current.eventCaptures.length + 1}`, expression: 'C' }] } : current)}>添加冻结值</button>
+                </div>
+                <div className="strategy-manage-field strategy-manage-field-span-full"><span>依次完成的步骤（每日最多一步，最后一步后下次报价开始确认）</span>
+                  {(chipStrategyDraft.event.steps ?? []).map((step, index) => <div key={index}>
+                    <input aria-label="步骤名称" value={step.name} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: current.event.steps?.map((item, i) => i === index ? { ...item, name: event.target.value } : item) } } : current)} />
+                    <input aria-label="步骤条件" value={step.when} onChange={(event) => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: current.event.steps?.map((item, i) => i === index ? { ...item, when: event.target.value } : item) } } : current)} />
+                    <button type="button" onClick={() => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: current.event.steps?.filter((_, i) => i !== index) } } : current)}>删除</button>
+                  </div>)}
+                  <button type="button" onClick={() => setChipStrategyDraft((current) => current?.event ? { ...current, event: { ...current.event, steps: [...(current.event.steps ?? []), { name: `步骤${(current.event.steps?.length ?? 0) + 1}`, when: 'C > O' }] } } : current)}>添加步骤</button>
+                </div>
               </> : null}
               <label className="strategy-manage-field strategy-manage-field-span-full">
                 <span>表达式</span>
@@ -2440,8 +1957,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                   {splitStrategyCardColumns(selectedSceneFilteredRules).map((column, columnIndex) => (
                     <div className="strategy-manage-rule-card-column" key={`scene-${columnIndex}`}>
                       {column.map((rule) => {
-                        const distScoreSummary = buildDistScoreSummary(rule.dist_points)
-                        const isCombination = (rule.kind ?? 'single') === 'combination'
+
 
                         return (
                       <article className={`strategy-manage-rule-card strategy-manage-rule-card-compact${rule.enabled && selectedScene.enabled ? '' : ' is-excluded'}`} key={rule.name}>
@@ -2450,7 +1966,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                             <div className="strategy-manage-rule-card-name">
                               {rule.name}
                               <span className="strategy-manage-rule-kind-badge">
-                                {isCombination ? '组合' : '单语句'}{rule.tracking?.some((item) => item.enabled) ? ' · 后续跟踪' : ''}
+                                数值公式
                               </span>
                             </div>
                           </div>
@@ -2468,40 +1984,10 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                           </div>
                         </div>
                         <div className="strategy-manage-rule-metrics">
-                          {isCombination ? (
-                            <div className="strategy-manage-summary-item strategy-manage-summary-item-dist-score">
-                              <span>命中数得分</span>
-                              <strong>{(rule.points_by_hits ?? []).map((points) => formatNumber(points)).join(' / ')}</strong>
-                              <small>
-                                {rule.conditions?.length ?? 0} 条条件
-                              </small>
-                            </div>
-                          ) : distScoreSummary ? (
-                            <div className="strategy-manage-summary-item strategy-manage-summary-item-dist-score">
-                              <span>得分</span>
-                              <strong>{formatNumber(distScoreSummary.pointsMin)} ~ {formatNumber(distScoreSummary.pointsMax)}</strong>
-                              <small>
-                                字典分 · {distScoreSummary.segmentCount} 段 ·
-                                区间 {formatNumber(distScoreSummary.intervalMin)} ~ {formatNumber(distScoreSummary.intervalMax)}
-                              </small>
-                            </div>
-                          ) : (
-                            <div className="strategy-manage-summary-item">
-                              <span>得分</span>
-                              <strong>{formatNumber(rule.points)}</strong>
-                            </div>
-                          )}
+                          <div className="strategy-manage-summary-item"><span>得分</span><strong>公式每日计算</strong></div>
                           <div className="strategy-manage-summary-item">
                             <span>Stage</span>
                             <strong>{rule.stage}</strong>
-                          </div>
-                          <div className="strategy-manage-summary-item">
-                            <span>Scope</span>
-                            <strong>{rule.scope_way}</strong>
-                          </div>
-                          <div className="strategy-manage-summary-item">
-                            <span>Windows</span>
-                            <strong>{rule.scope_windows}</strong>
                           </div>
                         </div>
                         <RuleExpressionPreview rule={rule} />
@@ -2552,21 +2038,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                       />
                     </label>
                     <label className="strategy-manage-field">
-                      <span>策略类型</span>
-                      <select
-                        value={draft.kind}
-                        onChange={(event) =>
-                          updateDraftKind(event.target.value as StrategyManageRuleDraft['kind'])
-                        }
-                      >
-                        {RULE_KIND_OPTIONS.map((option) => (
-                          <option key={option.value} value={option.value}>
-                            {option.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="strategy-manage-field">
                       <span>所属场景</span>
                       <select
                         value={draft.scene_name}
@@ -2614,172 +2085,21 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                 </section>
                 <section className="strategy-rule-editor-section">
                   <div className="strategy-rule-editor-section-head">
-                    <h4>触发与计分</h4>
+                    <h4>每日评分公式</h4>
                   </div>
                   <div className="strategy-manage-editor-grid strategy-rule-editor-scoring">
-                    <label className="strategy-manage-field">
-                      <span>命中方式</span>
-                      <select
-                        value={draftUsesConsec ? 'CONSEC' : draft.scope_way.trim().toUpperCase()}
-                        onChange={(event) => updateDraftScopeWay(
-                          event.target.value === 'CONSEC' ? 'CONSEC>=2' : event.target.value,
-                        )}
-                      >
-                        {draftScopeOptions.map((item) => (
-                          <option key={item} value={item}>
-                            {
-                              {
-                                LAST: '当天满足',
-                                ANY: '窗口内曾满足',
-                                EACH: '逐次累计',
-                                RECENT: '最近一次',
-                                CONSEC: '连续命中',
-                              }[item]
-                            }{' '}
-                            · {item}
-                          </option>
-                        ))}
-                      </select>
+                    <label className="strategy-manage-field strategy-manage-field-span-full">
+                      <span>每日评分公式</span>
+                      <textarea rows={10} spellCheck={false} autoCapitalize="off" autoCorrect="off"
+                        placeholder="例如 IF(C > MA(C, 20), 3, 0)"
+                        value={draft.score} onChange={(event) => setDraft({ ...draft, score: event.target.value })} />
                     </label>
-                    <label className="strategy-manage-field">
-                      <span>回看窗口（个股报价日）</span>
-                      <input
-                        type="number"
-                        min={1}
-                        step={1}
-                        disabled={draft.scope_way.toUpperCase() === 'LAST'}
-                        value={draft.scope_way.toUpperCase() === 'LAST' ? '1' : scopeWindowsText}
-                        onChange={(event) => setScopeWindowsText(event.target.value)}
-                      />
-                    </label>
-                    {draftUsesConsec && (
-                      <label className="strategy-manage-field">
-                        <span>连续命中日数（个股报价日）</span>
-                        <input
-                          type="number"
-                          min={1}
-                          step={1}
-                          value={draft.scope_way.trim().slice(8)}
-                          onChange={(event) => setDraft({ ...draft, scope_way: `CONSEC>=${event.target.value}` })}
-                        />
-                      </label>
-                    )}
-                    {draft.kind === 'single' ? (
-                      <>
-                        <label className="strategy-manage-field strategy-manage-field-span-full">
-                          <span>表达式</span>
-                          <textarea
-                            rows={7}
-                            spellCheck={false}
-                            autoCapitalize="off"
-                            autoCorrect="off"
-                            placeholder="例如 C > MA(C,20) AND V > REF(V,1)"
-                            value={draft.when}
-                            onChange={(event) => setDraft({ ...draft, when: event.target.value })}
-                          />
-                        </label>
-                        <div className="strategy-manage-field strategy-manage-field-span-full">
-                          <span>得分方式</span>
-                          <div className="strategy-manage-score-mode">
-                            <button
-                              type="button"
-                              className={
-                                scoreMode === 'fixed'
-                                  ? 'strategy-manage-score-mode-btn is-active'
-                                  : 'strategy-manage-score-mode-btn'
-                              }
-                              onClick={() => setScoreMode('fixed')}
-                            >
-                              固定分
-                            </button>
-                            <button
-                              type="button"
-                              className={
-                                scoreMode === 'dist'
-                                  ? 'strategy-manage-score-mode-btn is-active'
-                                  : 'strategy-manage-score-mode-btn'
-                              }
-                              onClick={() => {
-                                setScoreMode('dist')
-                                if (distPointRows.length === 0) {
-                                  setDistPointRows([{ min: '0', max: '0', points: fixedPointsText }])
-                                }
-                              }}
-                              disabled={!draftScopeSupportsDistPoints}
-                            >
-                              区间字典
-                            </button>
-                          </div>
-                        </div>
-                        {scoreMode === 'fixed' ? (
-                          <label className="strategy-manage-field">
-                            <span>固定分值</span>
-                            <input
-                              type="number"
-                              step="any"
-                              value={fixedPointsText}
-                              onChange={(event) => setFixedPointsText(event.target.value)}
-                            />
-                          </label>
-                        ) : (
-                          <StrategyDistPointsEditor
-                            rows={distPointRows}
-                            onChange={setDistPointRows}
-                            scopeWay={draft.scope_way}
-                            windowText={scopeWindowsText}
-                            showHelp={!backtest}
-                          />
-                        )}
-                        {draft.scope_way.toUpperCase() === 'EACH' ? (
-                          <label className="strategy-manage-field strategy-manage-field-span-full">
-                            <span>窗口累计得分的正负限制值</span>
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              value={maxPointsText}
-                              onChange={(event) => setMaxPointsText(event.target.value)}
-                              placeholder="例如 5：得分限制在 -5～5"
-                            />
-                          </label>
-                        ) : null}
-                      </>
-                    ) : (
-                      <StrategyCombinationEditor
-                        conditions={draft.conditions}
-                        combinationBonusPointTexts={combinationBonusPointTexts}
-                        combinationHitPointTexts={combinationHitPointTexts}
-                        maxPointsText={maxPointsText}
-                        maxBonusPointsText={maxBonusPointsText}
-                        addCombinationCondition={addCombinationCondition}
-                        removeCombinationCondition={removeCombinationCondition}
-                        updateCombinationCondition={updateCombinationCondition}
-                        updateCombinationHitPoints={updateCombinationHitPoints}
-                        setMaxPointsText={setMaxPointsText}
-                        setMaxBonusPointsText={setMaxBonusPointsText}
-                      />
-                    )}
-                    <details className="strategy-rule-editor-help strategy-manage-field-span-full">
-                      <summary>配置说明</summary>
-                      <ul>
-                        <li>回看窗口和连续日数均按个股报价日计算；LAST 只判断当天。</li>
-                        <li>CONSEC：窗口内有连续 N 个报价日满足即可命中，不要求连续段截止当天。</li>
-                        {draft.kind === 'combination' && (
-                          <li>每个条件最多计一次命中；基础分不为 0 时，再累加命中条件的额外分。</li>
-                        )}
-                        <li>正负限制值填 5 表示限制在 -5～5，留空不限。</li>
-                      </ul>
-                    </details>
+                    <div className="strategy-manage-tip strategy-manage-field-span-full">
+                      最后一条语句输出当天分数。条件用 IF 转为分数，窗口用 COUNT、SUM、MA 等函数，限幅直接写在公式内。0 表示无贡献，缺失表示当天无法计算。
+                    </div>
                   </div>
                 </section>
-                <StrategyRuleTrackingEditor
-                  ruleName={draft.name}
-                  showHelp={!backtest}
-                  tracking={draft.tracking ?? []}
-                  onChange={(tracking, captureTexts) => { setDraft({ ...draft, tracking }); if (captureTexts) setTrackingCaptureTexts(captureTexts) }}
-                  captureTexts={trackingCaptureTexts}
-                  onCaptureTextsChange={setTrackingCaptureTexts}
-                />
+
               </fieldset>
             </div>
             <footer className="strategy-rule-editor-footer">
@@ -2997,7 +2317,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                     >
                       <div>
                         <div className="strategy-manage-rule-card-name">{rule.name}</div>
-                        <div className="strategy-manage-tip">{rule.scene_name} · {rule.stage} · {rule.scope_way}</div>
+                        <div className="strategy-manage-tip">{rule.scene_name} · {rule.stage} · 数值公式</div>
                       </div>
                     </button>
                   ))}
@@ -3100,7 +2420,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                               onClick={() => removeRuleFromScene(index)}
                             >
                               <div className="strategy-manage-rule-card-name">{rule.name || '未命名 Rule'}</div>
-                              <div className="strategy-manage-tip">{rule.stage} · {rule.scope_way}</div>
+                              <div className="strategy-manage-tip">{rule.stage} · 数值公式</div>
                             </button>
                           ))}
                         </div>

@@ -40,14 +40,12 @@ import {
 import {
   compactRuleExpressionValidationData,
   inferUnknownConfigs,
-  resolveValidationScopeWay,
   VALIDATION_DEFAULT_SAMPLE_LIMIT,
   VALIDATION_MAX_SAMPLE_LIMIT,
   type ExpressionValidationContext,
 } from "../../shared/expressionValidation";
 import { createResearchRuleDraft } from "../../shared/researchRuleDraft";
 import { prepareTrackingDefinitions } from "../../shared/strategyTrackingDraft";
-import { validateDistPointRows } from "../../shared/strategyDistPoints";
 import { useConceptExclusions } from "../../shared/conceptExclusions";
 import { readStoredSourcePath } from "../../shared/storage";
 import {
@@ -213,7 +211,7 @@ export default function ExpressionBacktestPage() {
             setStrategyOptions(managePage.rules ?? []);
             const original = managePage.rules?.find((rule) => rule.name === initialRule.current);
             if (original) {
-              setForm((current) => ({...current, importRuleName: original.name, ruleDraft: createResearchRuleDraft(original), nativeRule: original.kind === "combination" || original.dist_points?.length || original.max_points != null || original.tracking.length ? structuredClone(original) : null, expression: original.when ?? "", direction: (original.points || original.points_by_hits?.find((point) => point !== 0) || original.dist_points?.find((item) => item.points !== 0)?.points || 1) < 0 ? "negative" : "positive", scopeWay: resolveValidationScopeWay(original.scope_way).scopeWay, scopeWindowsText: String(Math.max(1, original.scope_windows ?? 1)), consecThresholdText: String(resolveValidationScopeWay(original.scope_way).consecThreshold)}));
+              setForm((current) => ({...current, importRuleName: original.name, ruleDraft: createResearchRuleDraft(original), nativeRule: structuredClone(original), expression: original.score, scopeWay: "LAST", scopeWindowsText: "1"}));
             }
           }
         } catch (strategyError) {
@@ -308,20 +306,15 @@ export default function ExpressionBacktestPage() {
       return;
     }
 
-    const parsedScopeWay = resolveValidationScopeWay(matched.scope_way);
     updateForm({
       importRuleName: ruleName,
       ruleDraft: createResearchRuleDraft(matched),
-      nativeRule: matched.kind === "combination" || matched.dist_points?.length || matched.max_points != null || matched.tracking.length ? structuredClone(matched) : null,
-      enableUnknown: matched.kind === "combination" || matched.dist_points?.length || matched.max_points != null || matched.tracking.length ? false : form.enableUnknown,
-      expression: matched.when ?? "",
-      direction: (matched.points || matched.points_by_hits?.find((point) => point !== 0) || matched.dist_points?.find((item) => item.points !== 0)?.points || 1) < 0 ? "negative" : "positive",
-      scopeWay: parsedScopeWay.scopeWay,
-      consecThresholdText: String(parsedScopeWay.consecThreshold),
-      scopeWindowsText: String(Math.max(1, matched.scope_windows ?? 1)),
-      unknownConfigs: form.enableUnknown && matched.kind !== "combination" && !matched.dist_points?.length && matched.max_points == null && !matched.tracking.length
-        ? inferUnknownConfigs(matched.when ?? "", indicatorNames)
-        : [],
+      nativeRule: structuredClone(matched),
+      enableUnknown: form.enableUnknown,
+      expression: matched.score,
+      scopeWay: "LAST",
+      scopeWindowsText: "1",
+      unknownConfigs: form.enableUnknown ? inferUnknownConfigs(matched.score, indicatorNames) : [],
     });
   }
 
@@ -360,71 +353,12 @@ export default function ExpressionBacktestPage() {
       setError("总市值最小值不能大于最大值。");
       return;
     }
-    if (ruleDraft.kind === "combination") {
-      if (!ruleDraft.conditions.length || ruleDraft.conditions.some((condition) => !condition.name.trim() || !condition.when.trim())) {
-        setError("请填写每个组合条件的名称和表达式。");
-        return;
-      }
-      if (new Set(ruleDraft.conditions.map((condition) => condition.name.trim())).size !== ruleDraft.conditions.length) {
-        setError("组合条件名称不能重复。");
-        return;
-      }
-      if (ruleDraft.hitPointTexts.length !== ruleDraft.conditions.length || ruleDraft.bonusPointTexts.length !== ruleDraft.conditions.length || [...ruleDraft.hitPointTexts, ...ruleDraft.bonusPointTexts].some((text) => !text.trim() || !Number.isFinite(Number(text)))) {
-        setError("请填写每种命中数量的分值和每个条件的附加分，支持负数和小数。");
-        return;
-      }
-    }
-    if (!form.expression.trim() && ruleDraft.kind === "single") {
-      setError("表达式不能为空。");
-      return;
-    }
-
-    const scopeWindows = Number(form.scopeWindowsText);
-    if (!Number.isFinite(scopeWindows) || !Number.isInteger(scopeWindows) || scopeWindows < 1) {
-      setError("scope_windows 必须是 >= 1 的整数。");
-      return;
-    }
-    let normalizedScopeWay: string = form.scopeWay;
-    if (form.scopeWay === "CONSEC") {
-      const consecThreshold = Number(form.consecThresholdText);
-      if (
-        !Number.isFinite(consecThreshold) ||
-        !Number.isInteger(consecThreshold) ||
-        consecThreshold < 1
-      ) {
-        setError("CONSEC 阈值必须是 >= 1 的整数。");
-        return;
-      }
-      if (scopeWindows < consecThreshold) {
-        setError("scope_windows 不能小于 CONSEC 阈值。");
-        return;
-      }
-      normalizedScopeWay = `CONSEC>=${consecThreshold}`;
-    }
-
-    const fixedPoints = Number(ruleDraft.fixedPointsText);
-    if (ruleDraft.kind === "single" && ruleDraft.scoreMode === "fixed" && (!ruleDraft.fixedPointsText.trim() || !Number.isFinite(fixedPoints))) {
-      setError("固定分值必须是有效数字，支持负数和小数。");
-      return;
-    }
-    const distPoints = ruleDraft.kind === "single" && ruleDraft.scoreMode === "dist" ? validateDistPointRows(ruleDraft.distPointRows) : null;
-    if (distPoints && (normalizedScopeWay !== "EACH" && normalizedScopeWay !== "RECENT")) {
-      setError("区间字典仅支持 EACH 或 RECENT 触发方式。");
-      return;
-    }
-    if (distPoints && Object.keys(distPoints.errors).length) {
-      setError(Object.values(distPoints.errors)[0]);
-      return;
-    }
-    const maxPoints = ruleDraft.kind === "combination" || normalizedScopeWay === "EACH" ? parseOptionalNumberInput(ruleDraft.maxPointsText) : undefined;
-    const maxBonusPoints = ruleDraft.kind === "combination" ? parseOptionalNumberInput(ruleDraft.maxBonusPointsText) : undefined;
-    if (((ruleDraft.kind === "combination" || normalizedScopeWay === "EACH") && ruleDraft.maxPointsText.trim() && maxPoints === undefined) || (maxPoints != null && maxPoints < 0) || (ruleDraft.kind === "combination" && ruleDraft.maxBonusPointsText.trim() && maxBonusPoints === undefined) || (maxBonusPoints != null && maxBonusPoints < 0)) {
-      setError("分数限制值必须为非负数；留空表示不限。");
-      return;
-    }
+    if (!form.expression.trim()) { setError("评分公式不能为空。"); return; }
+    const normalizedScopeWay = "LAST";
+    const scopeWindows = 1;
 
     let tracking: ReturnType<typeof prepareTrackingDefinitions>;
-    try { tracking = prepareTrackingDefinitions(ruleDraft.tracking ?? form.nativeRule?.tracking ?? [], ruleDraft.captureTexts ?? {}); }
+    try { tracking = prepareTrackingDefinitions(ruleDraft.tracking ?? [], ruleDraft.captureTexts ?? {}); }
     catch (failure) { setError(String(failure)); return; }
 
     const unknownConfigs = form.enableUnknown
@@ -483,7 +417,7 @@ export default function ExpressionBacktestPage() {
     }
 
     const resolvedRuleName = form.importRuleName.trim();
-    const manualStrategyName = ruleDraft.name.trim() || resolvedRuleName || (ruleDraft.kind === "combination" ? "未命名组合策略" : "未命名策略");
+    const manualStrategyName = ruleDraft.name.trim() || resolvedRuleName || "未命名策略";
     const normalizedManualPoints = form.direction === "negative" ? -1 : 1;
 
     setError("");
@@ -508,14 +442,8 @@ export default function ExpressionBacktestPage() {
           nativeRule: {
             name: manualStrategyName, enabled: true,
             scene: form.nativeRule?.scene_name || selectedRule?.scene_name || "研究策略",
-            kind: ruleDraft.kind, stage: form.nativeRule?.stage || selectedRule?.stage || "base",
-            scope_way: normalizedScopeWay, scope_windows: scopeWindows,
-            when: ruleDraft.kind === "combination" ? "" : form.expression.trim(),
-            points: ruleDraft.kind === "combination" || distPoints ? 0 : fixedPoints,
-            dist_points: distPoints?.points ?? null,
-            condition: ruleDraft.kind === "combination" ? ruleDraft.conditions.map((condition, index) => ({name: condition.name.trim(), when: condition.when.trim(), bonus_points: Number(ruleDraft.bonusPointTexts[index])})) : [],
-            points_by_hits: ruleDraft.kind === "combination" ? [0, ...ruleDraft.hitPointTexts.map(Number)] : null,
-            max_points: maxPoints ?? null, max_bonus_points: maxBonusPoints ?? null,
+            stage: form.nativeRule?.stage || selectedRule?.stage || "base",
+            score: form.expression.trim(),
             explain: form.nativeRule?.explain || selectedRule?.explain || `${manualStrategyName}回测`,
           },
           sceneName: selectedRule?.scene_name,
@@ -626,7 +554,7 @@ export default function ExpressionBacktestPage() {
       if (!config?.form || !config.query) {
         throw new Error("存档缺少表达式回测配置或结果");
       }
-      const restoredForm = {...config.form, ruleDraft: config.form.ruleDraft ?? {...createResearchRuleDraft(config.form.nativeRule ?? undefined), ...(!config.form.nativeRule ? {name: config.form.importRuleName, fixedPointsText: config.form.direction === "negative" ? "-1" : "1"} : {})}};
+      const restoredForm = {...config.form, ruleDraft: config.form.ruleDraft ?? {...createResearchRuleDraft(config.form.nativeRule ?? undefined), ...(!config.form.nativeRule ? {name: config.form.importRuleName} : {})}};
       setForm(restoredForm);
       setGrouping(config.query.researchGrouping ?? {market_cap_boundaries: [], market_metric: "", market_boundaries: []});
       setStatistics(config.query.researchStatistics ?? {block_length: 10, resamples: 500, seed: 0});
@@ -718,7 +646,7 @@ export default function ExpressionBacktestPage() {
       }} /> : null}
 
       <div ref={feedbackRef} className="research-feedback-target">
-      {result && runForm ? <p className="research-meta">{runForm.ruleDraft?.name || runForm.importRuleName || (runForm.ruleDraft?.kind === "combination" ? "组合策略" : "表达式")} · {runForm.startDateInput} ~ {runForm.endDateInput}{JSON.stringify(form) !== JSON.stringify(runForm) ? " · 参数已修改，结果尚未重算" : ""}</p> : null}
+      {result && runForm ? <p className="research-meta">{runForm.ruleDraft?.name || runForm.importRuleName || "数值公式"} · {runForm.startDateInput} ~ {runForm.endDateInput}{JSON.stringify(form) !== JSON.stringify(runForm) ? " · 参数已修改，结果尚未重算" : ""}</p> : null}
       {result ? <div className="expression-backtest-actions">
         {selectedCombo && new Set(comboRows.map((item) => item.component ?? "base")).size > 1 ? <label>信号组成 <select value={selectedCombo.component ?? "base"} onChange={(event) => {
           const next = comboRows.find((item) => (item.component ?? "base") === event.target.value && JSON.stringify(item.unknown_values) === JSON.stringify(selectedCombo.unknown_values));

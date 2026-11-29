@@ -270,8 +270,7 @@ pub fn compute_chen_chip_basis(
 mod tests {
     use super::*;
     use crate::data::cyq_chen::{
-        ChipChangeConfig, ChipChangeStrategy, ChipDirection, ChipHolder,
-        compute_chen_chip_snapshots_with_compiled_config,
+        ChipChangeConfig, compute_chen_chip_snapshots_with_compiled_config,
         test_support::{assert_close, sample_row_data},
     };
 
@@ -284,26 +283,11 @@ mod tests {
             bucket_pct: 0.3,
         };
         let uniform = ChipChangeConfig {
-            version: 1,
-            negative_evidence_scale: None,
-            independent_buy: None,
-            strategy: [ChipDirection::Buy, ChipDirection::Sell]
-                .into_iter()
-                .flat_map(|direction| {
-                    [ChipHolder::Main, ChipHolder::Retail]
-                        .into_iter()
-                        .map(move |holder| ChipChangeStrategy {
-                            name: format!("等概率换手 {holder:?} {direction:?}"),
-                            holder,
-                            direction,
-                            when: "C > 0".into(),
-                            bias: 1.0,
-                            market_response: None,
-                            response_target: None,
-                            confirm_after: 0,
-                        })
-                })
-                .collect(),
+            version: 4,
+
+            sell_fallback: None,
+            independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
+            strategy: vec![],
         };
         let basis = compute_chen_chip_basis(&rows, "20240103", config).unwrap();
         let native = compute_chen_chip_snapshots_with_compiled_config(

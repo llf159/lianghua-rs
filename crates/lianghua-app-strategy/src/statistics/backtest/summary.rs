@@ -875,9 +875,9 @@ pub(in crate::statistics) fn build_one_rule_backtest_summary_and_detail(
                 5,
                 stock_meta_map,
                 Some(similarity_cache),
-                rule_meta.is_each,
-                rule_meta.points,
                 false,
+                1.0,
+                true,
             );
             for sample in &triggered_samples {
                 if sample.rule_score.abs() <= RULE_BACKTEST_EPS {

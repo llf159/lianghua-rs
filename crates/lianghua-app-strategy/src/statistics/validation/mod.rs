@@ -4,7 +4,6 @@ pub(super) mod similarity;
 pub(super) mod walk_forward;
 
 use crate::data::DataReader;
-use crate::data::RuleKind;
 use crate::data::RuleStage;
 use crate::data::RuleTag;
 use crate::data::ScopeWay;
@@ -34,7 +33,7 @@ use crate::statistics::validation::scores::{
     build_rule_backtest_payload, build_validation_cached_rule,
     build_validation_return_distribution, build_validation_score_layer_details,
     build_validation_triggered_scores_for_combos, collect_rule_validation_runtime_keys,
-    collect_validation_assigned_names, estimate_rule_warmup, format_validation_number,
+    collect_validation_assigned_names, format_validation_number,
 };
 use crate::statistics::validation::similarity::{
     ValidationExistingRuleScoreIndex, ValidationUniverseIndex,
@@ -46,7 +45,7 @@ use crate::statistics::validation::walk_forward::{
     ValidationFoldPlan, build_validation_fold_plan, build_validation_incremental,
     build_validation_walk_forward, sort_validation_points, validation_axis_direction_sign,
 };
-use lianghua_core::tracking::{TrackDefinition, TrackProgram};
+use lianghua_core::tracking::independent::{TrackDefinition, TrackProgram};
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -448,11 +447,7 @@ pub fn run_rule_expression_validation(
             .or_else(|| {
                 import_rule
                     .as_ref()
-                    .filter(|rule| {
-                        rule.kind == RuleKind::Combination
-                            && top_formula.is_none()
-                            && manual_formula.is_none()
-                    })
+                    .filter(|_| top_formula.is_none() && manual_formula.is_none())
                     .cloned()
             });
 
@@ -519,46 +514,31 @@ pub fn run_rule_expression_validation(
 
         let formula = native_rule
             .as_ref()
-            .map(|rule| {
-                if rule.kind == RuleKind::Combination {
-                    rule.conditions
-                        .iter()
-                        .map(|condition| format!("{}:\n{}", condition.name, condition.when))
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                } else {
-                    rule.when.clone()
-                }
-            })
+            .map(|rule| rule.score.clone())
             .or(top_formula)
             .or(manual_formula)
             .or_else(|| {
                 import_rule
                     .as_ref()
-                    .map(|rule| rule.when.trim().to_string())
+                    .map(|rule| rule.score.trim().to_string())
             })
             .ok_or_else(|| "表达式不能为空".to_string())?;
 
-        let resolved_scope_way = if let Some(raw) = top_scope_way {
-            parse_scope_way_input(&raw)?
-        } else if let Some(value) = manual_scope_way {
-            value
-        } else if let Some(rule) = native_rule.as_ref().or(import_rule.as_ref()) {
-            rule.scope_way
-        } else {
-            ScopeWay::Any
-        };
-
-        let resolved_scope_windows = scope_windows
-            .or(manual_scope_windows)
-            .or_else(|| {
-                native_rule
-                    .as_ref()
-                    .or(import_rule.as_ref())
-                    .map(|rule| rule.scope_windows)
-            })
-            .unwrap_or(1)
-            .max(1);
+        if top_scope_way
+            .as_deref()
+            .is_some_and(|value| !value.eq_ignore_ascii_case("LAST"))
+            || manual_scope_way.is_some_and(|value| !matches!(value, ScopeWay::Last))
+            || scope_windows
+                .or(manual_scope_windows)
+                .is_some_and(|value| value != 1)
+            || manual_dist_points.is_some()
+        {
+            return Err(
+                "数值策略请直接在公式内表达窗口和分数，不再使用 scope 或 dist_points".into(),
+            );
+        }
+        let resolved_scope_way = ScopeWay::Last;
+        let resolved_scope_windows = 1;
 
         if let ScopeWay::Consec(threshold) = resolved_scope_way {
             if resolved_scope_windows < threshold {
@@ -634,14 +614,6 @@ pub fn run_rule_expression_validation(
     let unknown_configs = unknown_configs.unwrap_or_default();
     if tracking.iter().any(|track| track.enabled) && !unknown_configs.is_empty() {
         return Err("启用跟踪时请直接修改条件后重跑，不能同时进行 UNKNOWN 参数扫描".into());
-    }
-    if seed_rule
-        .native_rule
-        .as_ref()
-        .is_some_and(|rule| rule.kind == RuleKind::Combination)
-        && !unknown_configs.is_empty()
-    {
-        return Err("组合策略请直接修改条件参数后重跑；UNKNOWN 参数扫描用于单条表达式".into());
     }
     let variants = (|formula: &str,
                      unknown_configs: &[RuleValidationUnknownConfig]|
@@ -824,8 +796,7 @@ pub fn run_rule_expression_validation(
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         let mut runtime_keys = HashSet::new();
-        for mut definition in tracking.into_iter().filter(|track| track.enabled) {
-            definition.source = Some("self".into());
+        for definition in tracking.into_iter().filter(|track| track.enabled) {
             if !ids.insert(definition.id.clone())
                 || !names.insert(definition.name.trim().to_string())
             {
@@ -882,12 +853,8 @@ pub fn run_rule_expression_validation(
                 let cached_rule = if let Some(rule) = &seed_rule.native_rule {
                     let mut rule = rule.clone();
                     rule.name = variant.combo_key.clone();
-                    rule.scope_way = seed_rule.scope_way;
-                    rule.scope_windows = seed_rule.scope_windows;
                     rule.tag = seed_rule.tag;
-                    if rule.kind == RuleKind::Single {
-                        rule.when = variant.formula.clone();
-                    }
+                    rule.score = variant.formula.clone();
                     crate::scoring::rule_cache::cache_rules(vec![rule])?.remove(0)
                 } else {
                     build_validation_cached_rule(
@@ -917,11 +884,9 @@ pub fn run_rule_expression_validation(
                 })
             })(seed_rule, variant)?;
             for program in combo.cached_rule.expression_programs() {
-                max_warmup_need = max_warmup_need.max(estimate_rule_warmup(
-                    program,
-                    combo.cached_rule.scope_way,
-                    combo.cached_rule.scope_windows,
-                )?);
+                max_warmup_need = max_warmup_need.max(
+                    crate::expr::validation::estimate_expression_warmup(program)?,
+                );
             }
             if let Some(plan) = &combo.tracking {
                 let base_warmup = max_warmup_need;
@@ -939,8 +904,12 @@ pub fn run_rule_expression_validation(
                         .max()
                         .unwrap_or(0);
                     max_warmup_need = max_warmup_need.max(
-                        definition
-                            .max_age()
+                        plan.calendar
+                            .len()
+                            .saturating_sub(
+                                plan.calendar
+                                    .partition_point(|date| date < &definition.initialize_from),
+                            )
                             .saturating_add(base_warmup.max(expression_need)),
                     );
                 }
@@ -1661,7 +1630,7 @@ mod tests {
         write(
             PathBuf::from(source_dir_str).join("score_rule.toml"),
             r#"
-    version = 1
+    version = 2
 
     [[scene]]
     name = "趋势启动"
@@ -1675,10 +1644,9 @@ mod tests {
     name = "有效策略"
     scene = "趋势启动"
     stage = "base"
-    scope_windows = 1
-    scope_way = "LAST"
-    when = "C > O"
-    points = 1.0
+
+
+    score = "IF(C > O, 1.0, 0)"
     explain = "test"
     "#,
         )
@@ -1737,7 +1705,7 @@ mod tests {
         write(
             root.join("score_rule.toml"),
             r#"
-version=1
+version=2
 [[scene]]
 name="研究"
 direction="long"
@@ -1749,10 +1717,9 @@ fail_threshold=1.0
 name="原规则"
 scene="研究"
 stage="base"
-scope_way="LAST"
-scope_windows=1
-when="C > O"
-points=0.0
+
+
+score = "IF(C > O, 0.0, 0)"
 explain="零基础分，使用自定义跟踪起点"
 "#,
         )
@@ -1768,7 +1735,7 @@ explain="零基础分，使用自定义跟踪起点"
                 grouping: Default::default(),
                 statistics: Default::default(),
             };
-            let manual = serde_json::from_value(serde_json::json!({"nativeRule":{"name":"原规则","scene":"研究","kind":"single","stage":"base","scope_way":"LAST","scope_windows":1,"when":"C > O","points":0,"explain":"观察"}, "tracking":[{"id":"follow-1","name":"观察确认","enabled":enabled,"source":"self","start":"C > O","ttl":3,"max_age":4,"capture":{"A_CLOSE":"C"},"invalidate":"C < A_CLOSE * 0.8","steps":[{"name":"观察完成","when":"AGE >= 1 AND C > A_CLOSE","points":2.5}],"signal":"AGE >= 2 AND C > A_CLOSE","points":-1.25,"score_until":"SCORE_AGE >= 3"}]})).unwrap();
+            let manual = serde_json::from_value(serde_json::json!({"nativeRule":{"name":"原规则","scene":"研究","stage":"base","score":"0","explain":"观察"}, "tracking":[{"id":"follow-1","name":"观察确认","enabled":enabled,"scene":"研究","stage":"confirm","explain":"过程测试","initialize_from":"20240102","start":"C > O","ttl":3,"max_age":4,"capture":{"A_CLOSE":"C"},"invalidate":"C < A_CLOSE * 0.8","steps":[{"name":"观察完成","when":"AGE >= 1 AND C > A_CLOSE"}],"signal":"AGE >= 2 AND C > A_CLOSE","score":"IF(COMPLETED_STEPS>=1,IF(SIGNAL_AGE>=0,1.25,2.5),0)","end":"SCORE_AGE >= 3"}]})).unwrap();
             let data = super::run_rule_expression_validation(
                 source.into(),
                 "原规则".into(),
@@ -1858,7 +1825,7 @@ explain="零基础分，使用自定义跟踪起点"
     }
 
     #[test]
-    fn rule_expression_validation_imports_native_combination_and_distance_scores() {
+    fn rule_expression_validation_imports_numeric_scores_without_reweighting() {
         let source_dir = temp_source_dir();
         let source = source_dir.to_str().unwrap();
         prepare_validation_source_files(source);
@@ -1870,7 +1837,7 @@ explain="零基础分，使用自定义跟踪起点"
         write(
             source_dir.join("score_rule.toml"),
             r#"
-version = 1
+version = 2
 [[scene]]
 name = "组合场景"
 direction = "long"
@@ -1881,20 +1848,9 @@ fail_threshold = 1.0
 [[rule]]
 name = "组合策略"
 scene = "组合场景"
-kind = "combination"
 stage = "base"
-scope_way = "LAST"
-scope_windows = 1
-points_by_hits = [0.0, 1.0, 3.0]
-max_points = 4.0
-explain = "组合导入"
-[[rule.condition]]
-name = "收红"
-when = "C > O"
-[[rule.condition]]
-name = "放量"
-when = "V > REF(V,1)"
-bonus_points = 2.0
+score = "IF(C > O, IF(V > REF(V,1), 4, 1), 0)"
+explain = "数值导入"
 "#,
         )
         .unwrap();
@@ -1903,25 +1859,10 @@ bonus_points = 2.0
         drop(conn);
         for (index, (manual, expected)) in [
             (None, 4.0),
-            (Some(serde_json::json!({"nativeRule": {
-                "name":"组合策略", "scene":"组合场景", "kind":"combination", "stage":"base",
-                "scope_way":"LAST", "scope_windows":1, "points_by_hits":[0,1,3], "max_points":4,
-                "condition":[{"name":"收红","when":"C > O"},{"name":"放量","when":"V > 1150","bonus_points":2}], "explain":"编辑后的组合"
-            }})), 1.0),
-            (Some(serde_json::json!({"nativeRule": {
-                "name":"区间策略", "scene":"组合场景", "kind":"single", "stage":"base", "scope_way":"EACH", "scope_windows":2,
-                "when":"C > O", "points":2, "max_points":8,
-                "dist_points":[{"min":0,"max":0,"points":7},{"min":1,"max":1,"points":3}], "explain":"区间及封顶"
-            }})), 8.0),
-            (Some(serde_json::json!({"nativeRule": {
-                "name":"自写普通策略", "scene":"研究策略", "kind":"single", "stage":"base", "scope_way":"LAST", "scope_windows":1,
-                "when":"C > O", "points":-2.75, "explain":"可编辑固定分"
-            }})), -2.75),
-            (Some(serde_json::json!({"nativeRule": {
-                "name":"自写三条件组合", "scene":"研究策略", "kind":"combination", "stage":"base", "scope_way":"LAST", "scope_windows":1,
-                "points_by_hits":[0,-1.25,-4.5,-8.75], "max_points":10, "max_bonus_points":0.5,
-                "condition":[{"name":"收红","when":"C > O"},{"name":"放量","when":"V > REF(V,1)","bonus_points":-1.25},{"name":"成交","when":"AMOUNT > 0"}], "explain":"新建及编辑计分"
-            }})), -9.25),
+            (Some(serde_json::json!({"nativeRule": {"name":"修改公式", "scene":"组合场景", "stage":"base", "score":"IF(C > O, IF(V > 1150, 4, 1), 0)", "explain":"修改公式"}})), 1.0),
+            (Some(serde_json::json!({"nativeRule": {"name":"窗口公式", "scene":"组合场景", "stage":"base", "score":"MIN(IF(C > O, 7, 0) + IF(REF(C > O,1),3,0),8)", "explain":"窗口公式"}})), 8.0),
+            (Some(serde_json::json!({"nativeRule": {"name":"负分公式", "scene":"研究策略", "stage":"base", "score":"IF(C > O,-2.75,0)", "explain":"负分公式"}})), -2.75),
+            (Some(serde_json::json!({"nativeRule": {"name":"多证据公式", "scene":"研究策略", "stage":"base", "score":"IF(C > O AND V > REF(V,1) AND AMOUNT > 0,-9.25,0)", "explain":"多证据公式"}})), -9.25),
         ].into_iter().enumerate() {
             let output = crate::research_evidence::ValidationResearchOutput {
                 baseline_diagnostics: false, path: source_dir.join(format!("native-{index}.db")), grouping: Default::default(), statistics: Default::default(),
@@ -1957,7 +1898,7 @@ bonus_points = 2.0
         write(
             PathBuf::from(source_dir_str).join("score_rule.toml"),
             r#"
-    version = 1
+    version = 2
 
     [[scene]]
     name = "趋势启动"
@@ -1971,10 +1912,9 @@ bonus_points = 2.0
     name = "有效策略"
     scene = "趋势启动"
     stage = "base"
-    scope_windows = 1
-    scope_way = "LAST"
-    when = "C > O"
-    points = 1.0
+
+
+    score = "IF(C > O, 1.0, 0)"
     explain = "test"
     "#,
         )
@@ -2005,7 +1945,7 @@ bonus_points = 2.0
             let data = super::run_rule_expression_validation(
                 source_dir_str.to_string(),
                 String::new(),
-                Some("C > REF(C, N)".to_string()),
+                Some("IF(C > REF(C, N), 1, 0)".to_string()),
                 Some("LAST".to_string()),
                 Some(1),
                 Some("qfq".to_string()),

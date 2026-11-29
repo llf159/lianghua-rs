@@ -117,51 +117,6 @@ pub(in crate::statistics) fn query_daily_rows(
     rule_order: &[String],
     meta_map: &HashMap<String, RuleMeta>,
 ) -> Result<Vec<StrategyDailyRow>, String> {
-    let each_medians = (|conn: &Connection,
-                         meta_map: &HashMap<String, RuleMeta>|
-     -> Result<HashMap<(String, String), f64>, String> {
-        let mut out = HashMap::new();
-
-        for (rule_name, meta) in meta_map {
-            if !meta.is_each || meta.points == 0.0 {
-                continue;
-            }
-
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                SELECT
-                    trade_date,
-                    QUANTILE_CONT(ABS(rule_score / ?), 0.5) AS median_trigger_count
-                FROM rule_details
-                WHERE rule_name = ?
-                  AND rule_score IS NOT NULL
-                  AND ABS(rule_score) > 1e-12
-                GROUP BY 1
-                ORDER BY 1 ASC
-                "#,
-                )
-                .map_err(|e| format!("预编译 EACH 中位触发次数 SQL 失败: {e}"))?;
-            let mut rows = stmt
-                .query(params![meta.points, rule_name])
-                .map_err(|e| format!("执行 EACH 中位触发次数 SQL 失败: {e}"))?;
-
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("读取 EACH 中位触发次数失败: {e}"))?
-            {
-                let trade_date: String = row.get(0).map_err(|e| format!("读取交易日失败: {e}"))?;
-                let median: Option<f64> = row
-                    .get(1)
-                    .map_err(|e| format!("读取中位触发次数失败: {e}"))?;
-                if let Some(value) = median {
-                    out.insert((trade_date, rule_name.clone()), value);
-                }
-            }
-        }
-
-        Ok(out)
-    })(conn, meta_map)?;
     let mut sample_stmt = conn
         .prepare(
             r#"
@@ -280,9 +235,7 @@ pub(in crate::statistics) fn query_daily_rows(
             };
 
             out.push(StrategyDailyRow {
-                median_trigger_count: each_medians
-                    .get(&(trade_date.clone(), rule_name.clone()))
-                    .copied(),
+                median_trigger_count: None,
                 trade_date: trade_date.clone(),
                 rule_name: rule_name.clone(),
                 trigger_mode: meta.map(|v| v.trigger_mode.clone()),
@@ -752,12 +705,14 @@ pub fn get_scene_statistics_page(
                 }
                 let config = crate::data::ScoreConfig::load(source_path)?;
                 for track in config.track.iter().filter(|track| track.enabled) {
-                    if let Some(source) = config.rule.iter().find(|rule| {
-                        rule.id.as_ref() == track.source.as_ref() && track.source.is_some()
-                    }) && let Some(names) = out.get_mut(&source.scene_name)
-                        && names.contains(&source.name)
+                    if config
+                        .scene
+                        .iter()
+                        .any(|scene| scene.name == track.scene && scene.enabled)
                     {
-                        names.insert(track.score_name());
+                        out.entry(track.scene.clone())
+                            .or_default()
+                            .insert(track.score_name());
                     }
                 }
 

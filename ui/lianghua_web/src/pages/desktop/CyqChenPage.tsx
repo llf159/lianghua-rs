@@ -36,36 +36,6 @@ import {
 import './css/DetailsPage.css'
 import './css/CyqChenPage.css'
 
-const DEFAULT_STRATEGIES: CyqChenStrategyDraft[] = [
-  {
-    name: '主力低位承接',
-    holder: 'main',
-    direction: 'buy',
-    when: 'RATEL < -8 AND C > O',
-    bias: 1.5,
-  },
-  {
-    name: '散户追高买入',
-    holder: 'retail',
-    direction: 'buy',
-    when: 'RATEC > 5 AND C >= H * 0.98',
-    bias: 1.2,
-  },
-  {
-    name: '散户获利卖出',
-    holder: 'retail',
-    direction: 'sell',
-    when: 'RATEH > 12',
-    bias: 1.0,
-  },
-  {
-    name: '主力高位派发',
-    holder: 'main',
-    direction: 'sell',
-    when: 'RATEC > 20 AND C < O',
-    bias: -0.6,
-  },
-]
 
 type SavedRun = {
   id: string
@@ -187,9 +157,7 @@ function readInitialChartLayoutWidth() {
   return typeof window === 'undefined' ? CHART_VIEWBOX_WIDTH : window.innerWidth
 }
 
-function cloneDefaultStrategies() {
-  return DEFAULT_STRATEGIES.map((strategy) => ({ ...strategy }))
-}
+
 
 function readCyqChenDraft(): CyqChenTestDraft {
   const fallback: CyqChenTestDraft = {
@@ -2453,10 +2421,12 @@ export default function CyqChenPage() {
   const [endDateInput, setEndDateInput] = useState(persistedDraft.endDateInput)
   const [warmupDaysInput, setWarmupDaysInput] = useState(persistedDraft.warmupDaysInput)
   const [bucketPctInput, setBucketPctInput] = useState(persistedDraft.bucketPctInput)
-  const [strategyVersion, setStrategyVersion] = useState(1)
+  const [requiresReplacement, setRequiresReplacement] = useState(false)
+  const [strategyVersion, setStrategyVersion] = useState(4)
   const [independentBuy, setIndependentBuy] = useState<IndependentBuyConfig | null>(null)
-  const [negativeEvidenceScale, setNegativeEvidenceScale] = useState<number | null>(null)
-  const [strategies, setStrategies] = useState<CyqChenStrategyDraft[]>(() => cloneDefaultStrategies())
+  const [sellFallback, setSellFallback] = useState<'retail_first' | 'proportional' | null>(null)
+
+  const [strategies, setStrategies] = useState<CyqChenStrategyDraft[]>([])
   const [sourcePath, setSourcePath] = useState('')
   const [stockLookupRows, setStockLookupRows] = useState<StockLookupRow[]>([])
   const [stockLookupFocused, setStockLookupFocused] = useState(false)
@@ -2538,13 +2508,12 @@ export default function CyqChenPage() {
       ...strategy,
       name: strategy.name.trim(),
       when: strategy.when.trim(),
-      bias: Number(strategy.bias),
+      effect: { ...strategy.effect, value: Number(strategy.effect.value) },
     }))
     if (
-      normalizedStrategies.length === 0 ||
-      normalizedStrategies.some((strategy) => !strategy.name || !strategy.when || !Number.isFinite(strategy.bias))
+      normalizedStrategies.some((strategy) => !strategy.name || !strategy.when || !Number.isFinite(strategy.effect.value))
     ) {
-      throw new Error('策略名称、表达式和 bias 都必须有效。')
+      throw new Error('策略名称、条件和作用值都必须有效。')
     }
     return normalizedStrategies
   }
@@ -2562,10 +2531,12 @@ export default function CyqChenPage() {
         }
         setSourcePath(nextSourcePath)
         setStrategyVersion(page.version)
-        setNegativeEvidenceScale(page.negativeEvidenceScale ?? null)
+        setSellFallback(page.sellFallback ?? null)
+        setRequiresReplacement(page.requiresReplacement)
+        if (page.requiresReplacement) throw new Error('旧筹码配置已停用，请先到筹码策略页启用V4底座，再打开本页。')
         setIndependentBuy(page.independentBuy ?? null)
         setStrategies(page.strategies.map((strategy) => ({ ...strategy })))
-        setNotice(page.exists ? `已读取 ${page.version === 3 ? '独立买入' : page.version === 2 ? '库存记忆' : '旧版'}筹码策略。` : '策略文件不存在，已载入默认测试配置。')
+        setNotice(page.exists ? '已读取V4筹码策略。' : '策略文件不存在，已载入默认测试配置。')
       } catch (loadError) {
         if (!canceled) {
           setError(`读取筹码策略失败: ${String(loadError)}`)
@@ -2630,6 +2601,7 @@ export default function CyqChenPage() {
   }
 
   async function runTest() {
+    if (requiresReplacement) { setError('旧协议不能计算，请先在筹码策略页启用V4底座。'); return }
     if (resolvedTestTsCode === '') {
       setError(
         tsCodeInput.trim() !== ''
@@ -2669,7 +2641,7 @@ export default function CyqChenPage() {
       setSourcePath(nextSourcePath)
       const nextResult = await runCyqChenSingleStockTest({
         version: strategyVersion,
-        negativeEvidenceScale,
+        sellFallback,
         independentBuy,
         retention: retentionEnabled ? {
           anchorDate: normalizeDateInput(retentionAnchor),
@@ -2693,7 +2665,7 @@ export default function CyqChenPage() {
       setSavedRuns((items) => [
         {
           id: `${Date.now()}`,
-          label: `${nextResult.version === 3 ? '独立买入' : nextResult.version === 2 ? `库存记忆·负向×${nextResult.negativeEvidenceScale ?? 3}` : '旧版'} ${nextResult.resolvedTsCode} ${nextResult.startDate}-${nextResult.endDate}`,
+          label: `V4筹码 ${nextResult.resolvedTsCode} ${nextResult.startDate}-${nextResult.endDate}`,
           data: nextResult,
         },
         ...items,
@@ -2865,7 +2837,7 @@ export default function CyqChenPage() {
             </div>
             <p>
               {result
-                ? `${result.version === 3 ? '独立买入' : result.version === 2 ? '库存记忆' : '旧版筹码'} · ${result.startDate} 至 ${result.endDate} · 输出起点 ${result.outputStartDate ?? '--'}`
+                ? `V4筹码 · ${result.startDate} 至 ${result.endDate} · 输出起点 ${result.outputStartDate ?? '--'}`
                 : '设置单票参数后运行计算'}
             </p>
           </div>
@@ -2910,11 +2882,21 @@ export default function CyqChenPage() {
           </div>
         ) : null}
 
+        {selectedSnapshot?.flow ? <div className="cyq-chen-snapshot-strip">
+          <div><span>主力买入／卖出（份）</span><strong>{formatNumber(selectedSnapshot.flow.mainBought)} / {formatNumber(selectedSnapshot.flow.mainSold)}</strong></div>
+          <div><span>规则卖出／兜底卖出（份）</span><strong>{`${formatNumber(selectedSnapshot.flow.ruleSold)} / ${formatNumber(selectedSnapshot.flow.fallbackSold)}`}</strong></div>
+        </div> : null}
+        {selectedSnapshot?.events?.length ? <details className="cyq-chen-card"><summary>事件记忆 · {selectedSnapshot.events.length} 项</summary>
+          {selectedSnapshot.events.map((event, index) => <div key={index}>
+            <strong>{event.ruleName}</strong><p>{event.active ? event.confirmed ? '已确认' : '观察中' : `已停止：${({ score_ended: '条件结束', invalidated: '条件失效', missing_evidence: '证据缺失', missing_quote: '报价缺失' } as Record<string, string>)[event.stoppedReason ?? ''] ?? '结束'}`} · 年龄 {event.age} 次报价 · 已完成 {event.completedSteps} 步</p>
+            <p>{Object.entries(event.captured).map(([name, value]) => `${name}=${formatNumber(value)}`).join('，')}</p>
+          </div>)}
+        </details> : null}
         {selectedSnapshot ? (
           <div className="cyq-chen-comparison" hidden={activeResultView !== 'data'}>
             <h4>模型持仓年龄（报价日） · {selectedSnapshot.tradeDate}</h4>
             {selectedSnapshot.ageSummary ? <>
-              <p>混合库存按桶等比例出库；观察起点 {selectedSnapshot.ageSummary.observationStartDate ?? '旧检查点未记录'}，共 {selectedSnapshot.ageSummary.observedDays} 次报价。零换手报价推进年龄，停牌无报价不推进。</p>
+              <p>混合库存按桶等比例出库；观察起点 {selectedSnapshot.ageSummary.observationStartDate ?? '未记录'}，共 {selectedSnapshot.ageSummary.observedDays} 次报价。零换手报价推进年龄，停牌无报价不推进。</p>
               <div className="cyq-chen-age-bar" aria-label="年龄分布，分母为全部模型库存">
                 {selectedSnapshot.ageSummary.masses.map((mass, index) => (
                   <span key={index} style={{ flex: mass, background: ['#3b82f6', '#14b8a6', '#84cc16', '#eab308', '#f97316', '#94a3b8'][index] }}
@@ -2931,7 +2913,7 @@ export default function CyqChenPage() {
                 <p>NEW5：{selectedSnapshot.ageSummary.new5Pct == null ? '观察不足5次' : `${formatNumber(selectedSnapshot.ageSummary.new5Pct)} 个百分点`}；KNOWN_GE20：{selectedSnapshot.ageSummary.knownGe20Pct == null ? '观察不足21次' : `${formatNumber(selectedSnapshot.ageSummary.knownGe20Pct)} 个百分点`}。</p>
                 <p>初始未知始终单列；120+合并所有更长年龄，不能计算精确平均年龄。这里不表示主力年龄，也不等同于基础成本K/U或主散来源。</p>
               </details>
-            </> : <p>此结果没有兼容的年龄摘要，请重新计算单股临时结果；缺失不代表零。</p>}
+            </> : <p>此结果没有年龄摘要，请重新计算单股临时结果；缺失不代表零。</p>}
           </div>
         ) : null}
 

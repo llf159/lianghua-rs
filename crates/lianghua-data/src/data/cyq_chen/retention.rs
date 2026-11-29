@@ -64,8 +64,8 @@ impl ChenChipRetention {
             request: request.clone(),
             strategy: ChipChangeConfig {
                 version: chip_config.version,
-                negative_evidence_scale: (chip_config.version == 2)
-                    .then_some(chip_config.negative_evidence_scale),
+
+                sell_fallback: chip_config.sell_fallback,
                 independent_buy: chip_config.independent_buy,
                 strategy: chip_config
                     .strategies
@@ -75,10 +75,9 @@ impl ChenChipRetention {
                         holder: strategy.holder,
                         direction: strategy.direction,
                         when: strategy.when.clone(),
-                        bias: strategy.bias,
+                        effect: strategy.effect,
+                        event: strategy.event.clone(),
                         market_response: strategy.market_response,
-                        response_target: strategy.response_target,
-                        confirm_after: strategy.confirm_after,
                     })
                     .collect(),
             },
@@ -117,7 +116,6 @@ pub fn query_chen_chip_retention(
         chip_config,
         config,
         &mut ChenChipFeatureState::default(),
-        false,
         Some(ChenChipRetentionCapture {
             request,
             result: &mut result,
@@ -159,9 +157,10 @@ mod tests {
             ]),
         };
         let chip = ChipChangeConfig {
-            version: 2,
-            negative_evidence_scale: None,
-            independent_buy: None,
+            version: 4,
+
+            sell_fallback: None,
+            independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
             strategy: vec![],
         }
         .compile()

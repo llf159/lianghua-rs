@@ -142,40 +142,6 @@ impl HolderAgeState {
         Ok(())
     }
 
-    pub(super) fn reclassify(
-        &mut self,
-        bucket: usize,
-        day: usize,
-        age: usize,
-        delta: f64,
-    ) -> Result<(), String> {
-        let state = &mut self.buckets[bucket];
-        let mass = if age >= 120 {
-            &mut state.mature
-        } else {
-            &mut state
-                .cohorts
-                .iter_mut()
-                .find(|(born, _)| *born == day.saturating_sub(age))
-                .ok_or("后验身份迁移缺少对应年龄批次")?
-                .1
-        };
-        let scale = if age >= 120 { [1.0; 2] } else { state.scale };
-        if delta > mass[1] * scale[1] + 1e-8 || -delta > mass[0] * scale[0] + 1e-8 {
-            return Err("后验年龄迁移超过对应身份批次库存".into());
-        }
-        for (holder, change) in [delta, -delta].into_iter().enumerate() {
-            let old = mass[holder];
-            mass[holder] = (old + change / scale[holder]).max(0.0);
-            if age < 120 {
-                if let Some(total) = &mut state.cohort_total {
-                    total[holder] += mass[holder] - old;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn validate(&self, bins: &[super::ChenChipBin], day: usize) -> Result<(), String> {
         if self.buckets.len() != bins.len() {
             return Err("持有人年龄检查点成本桶数量不匹配，请重建筹码".into());
@@ -341,14 +307,14 @@ mod tests {
     use crate::data::{RowData, cyq_chen::*};
 
     #[test]
-    fn holder_age_lazy_scaling_matches_dense_ledger_and_legacy_resume() {
+    fn holder_age_lazy_scaling_matches_dense_ledger_and_checkpoint_resume() {
         let mut buckets = (0..4)
             .map(|index| ChipBucket {
                 price_low: 9.0 + index as f64,
                 price_high: 10.0 + index as f64,
                 main_chip: 12.5,
                 retail_chip: 12.5,
-                pending: Vec::new(),
+
                 origin: None,
                 rateo: None,
                 rateh: None,
@@ -395,16 +361,6 @@ mod tests {
                 dense[index][0] = bought;
             }
             state.update(&buckets, day, true).unwrap();
-            if day > 2 {
-                for (index, bucket) in buckets.iter_mut().enumerate() {
-                    let delta = dense[index][2][1] * 0.2;
-                    state.reclassify(index, day, 2, delta).unwrap();
-                    bucket.main_chip += delta;
-                    bucket.retail_chip -= delta;
-                    dense[index][2][0] += delta;
-                    dense[index][2][1] -= delta;
-                }
-            }
             let normalization = 100.0 / buckets.iter().map(ChipBucket::total_chip).sum::<f64>();
             for (index, bucket) in buckets.iter_mut().enumerate() {
                 bucket.main_chip *= normalization;
@@ -444,18 +400,6 @@ mod tests {
             }
             if day == 137 || day == 350 {
                 // Old checkpoints stored physical cohort quantities without a scale.
-                let mut legacy = serde_json::to_value(&state).unwrap();
-                for bucket in legacy["buckets"].as_array_mut().unwrap() {
-                    let scale = bucket.as_object_mut().unwrap().remove("scale").unwrap();
-                    for cohort in bucket["cohorts"].as_array_mut().unwrap() {
-                        for holder in 0..2 {
-                            cohort[1][holder] = (cohort[1][holder].as_f64().unwrap()
-                                * scale[holder].as_f64().unwrap())
-                            .into();
-                        }
-                    }
-                }
-                state = serde_json::from_value(legacy).unwrap();
             } else if day == 400 {
                 state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
             }
@@ -473,7 +417,7 @@ mod tests {
         };
         row.cols.get_mut("TOR").unwrap()[25] = Some(0.0);
         let text = r#"
-version=3
+version=4
 [independent_buy]
 positive_strength=0.08
 negative_strength=0.65
@@ -483,19 +427,19 @@ name="main sell"
 holder="main"
 direction="sell"
 when="C>0"
-bias=1
+effect = { kind = "sell_weight", value = 1 }
 [[strategy]]
 name="retail sell"
 holder="retail"
 direction="sell"
 when="C>0"
-bias=1
+effect = { kind = "sell_weight", value = 1 }
 [[strategy]]
 name="age sell"
 holder="main"
 direction="sell"
 when="BUCKET_MAIN_AGE_KNOWN_GE20>0 AND MAIN_AGE_INITIAL<50"
-bias=2
+effect = { kind = "sell_weight", value = 2 }
 "#;
         let cfg = ChipChangeConfig::from_toml_str(text)
             .unwrap()
@@ -512,7 +456,7 @@ bias=2
             &row, "20260101", &cfg, settings, &mut state,
         )
         .unwrap();
-        let baseline = ChipChangeConfig::from_toml_str(&text.replace("bias=2", "bias=0"))
+        let baseline = ChipChangeConfig::from_toml_str(&text.replace("value = 2", "value = 0"))
             .unwrap()
             .compile()
             .unwrap();
@@ -592,7 +536,7 @@ bias=2
     fn holder_age_expression_scope_and_dynamic_cache() {
         for expression in ["REF(MAIN_AGE_NEW5,1)>0", "X:=MAIN_AGE_NEW5;MA(X,3)>0"] {
             let text = format!(
-                "version=1\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='{expression}'\nbias=1"
+                "version=4\n[independent_buy]\npositive_strength=0.1\nnegative_strength=0.1\ninitial_main_pct=50.0\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='{expression}'\neffect={{kind='evidence',value=1}}"
             );
             assert!(
                 ChipChangeConfig::from_toml_str(&text)
@@ -602,7 +546,7 @@ bias=2
                     .contains("时序")
             );
         }
-        let cfg=ChipChangeConfig::from_toml_str("version=1\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='MAIN_AGE_NEW5>0 AND REF(C,1)>0'\nbias=1").unwrap().compile().unwrap();
+        let cfg=ChipChangeConfig::from_toml_str("version=4\n[independent_buy]\npositive_strength=0.1\nnegative_strength=0.1\ninitial_main_pct=50.0\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='MAIN_AGE_NEW5>0 AND REF(C,1)>0'\neffect={kind='evidence',value=1}").unwrap().compile().unwrap();
         assert_eq!(cfg.age_keys, vec!["MAIN_AGE_NEW5"]);
         let keys = collect_chen_chip_runtime_keys(&cfg);
         assert!(!keys.contains("MAIN_AGE_NEW5"));
@@ -622,77 +566,5 @@ bias=2
             runtime.vars.get("MAIN_AGE_NEW5"),
             Some(Value::Bool(crate::expr::eval::Truth::Unknown))
         ));
-    }
-
-    #[test]
-    fn holder_age_posterior_moves_birth_age_between_holders() {
-        let mut state = HolderAgeState {
-            buckets: vec![HolderAgeBucket {
-                low: 9.,
-                high: 11.,
-                initial: [40., 40.],
-                mature: [0.; 2],
-                cohorts: VecDeque::from([(1, [10., 10.])]),
-                ..Default::default()
-            }],
-        };
-        state.reclassify(0, 3, 2, 4.).unwrap();
-        assert_eq!(state.buckets[0].cohorts[0], (1, [14., 6.]));
-        assert_eq!(state.buckets[0].initial, [40., 40.]);
-        assert!(state.reclassify(0, 3, 2, 7.).is_err());
-        let cfg = ChipChangeConfig::from_toml_str(
-            r#"
-version=1
-[[strategy]]
-name="sell"
-holder="main"
-direction="sell"
-when="C>0"
-bias=1
-[[strategy]]
-name="age observation"
-holder="main"
-direction="buy"
-when="MAIN_AGE_NEW5>=0"
-bias=0
-[[strategy]]
-name="posterior"
-holder="main"
-direction="buy"
-when="C>0"
-bias=0.5
-confirm_after=2
-"#,
-        )
-        .unwrap()
-        .compile()
-        .unwrap();
-        let row = RowData {
-            trade_dates: (1..=6).map(|d| format!("202602{d:02}")).collect(),
-            cols: ["O", "H", "L", "C", "TOR"]
-                .into_iter()
-                .map(|key| (key.into(), vec![Some(10.); 6]))
-                .collect(),
-        };
-        let mut features = ChenChipFeatureState::default();
-        let snapshots = compute_chen_chip_snapshots_with_compiled_config_with_features(
-            &row,
-            "20260201",
-            &cfg,
-            ChenChipConfig {
-                warmup_days: 0,
-                bucket_pct: 1.,
-            },
-            &mut features,
-        )
-        .unwrap();
-        assert!(
-            snapshots
-                .iter()
-                .any(|s| s.flow.as_ref().unwrap().reclassified_to_main > 0.)
-        );
-        features
-            .validate("20260206", &snapshots.last().unwrap().bins)
-            .unwrap();
     }
 }

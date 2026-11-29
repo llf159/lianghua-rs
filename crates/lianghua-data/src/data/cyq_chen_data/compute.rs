@@ -812,7 +812,6 @@ pub(super) fn compute_prepared_cyq_chen_stock_group_batch(
                     chip_config,
                     config,
                     &mut state,
-                    false,
                     None,
                     |snapshot| {
                         if snapshot
@@ -1544,105 +1543,6 @@ mod tests {
     }
 
     #[test]
-    fn streamed_columns_match_collected_snapshots_with_posterior_checkpoint() {
-        let source_dir = unique_temp_source_dir();
-        prepare_source_db(&source_dir);
-        let source = source_dir.to_str().unwrap();
-        let reader = crate::data::DataReader::new(source).unwrap();
-        let mut chip = crate::data::cyq_chen::ChipChangeConfig::load(source).unwrap();
-        let mut confirmation = chip.strategy[0].clone();
-        confirmation.name = "later attribution".into();
-        confirmation.holder = crate::data::cyq_chen::ChipHolder::Retail;
-        confirmation.confirm_after = 2;
-        chip.strategy.push(confirmation);
-        let compiled = chip.compile().unwrap();
-        let config = ChenChipConfig {
-            warmup_days: 2,
-            bucket_pct: 5.0,
-        };
-        let codes = vec!["000001.SZ".to_string(), "000002.SZ".to_string()];
-        let mut reference = compiled.clone();
-        reference.sell_uses_main_ratio_history = true;
-        let collected = super::compute_cyq_chen_stock_group_batch(
-            &reader,
-            None,
-            "20260401",
-            "20260401",
-            "20260408",
-            &reference,
-            config,
-            &std::collections::HashSet::new(),
-            &std::collections::HashMap::new(),
-            &codes,
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(
-            collected
-                .stocks
-                .iter()
-                .flat_map(|s| &s.snapshots)
-                .flat_map(|s| &s.bins)
-                .any(|b| !b.pending.is_empty())
-        );
-        let mut actual = Vec::new();
-        super::compute_prepared_cyq_chen_stock_group_batch(
-            &reader,
-            "20260401",
-            "20260401",
-            "20260408",
-            &compiled,
-            config,
-            &std::collections::HashSet::new(),
-            &std::collections::HashMap::new(),
-            &codes,
-            None,
-            false,
-            &mut |batch| {
-                actual.push(batch);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(actual.len(), codes.len());
-        for ts_code in &codes {
-            let one = vec![ts_code.clone()];
-            let expected = super::prepare_cyq_chen_batch_rows(
-                super::compute_cyq_chen_stock_group_batch(
-                    &reader,
-                    None,
-                    "20260401",
-                    "20260401",
-                    "20260408",
-                    &reference,
-                    config,
-                    &std::collections::HashSet::new(),
-                    &std::collections::HashMap::new(),
-                    &one,
-                    None,
-                    None,
-                )
-                .unwrap(),
-                config,
-            )
-            .unwrap();
-            let actual = actual
-                .iter()
-                .find(|batch| batch.completed_ts_codes == one)
-                .unwrap();
-            assert_eq!(actual.snapshot_batch, expected.snapshot_batch);
-            assert_eq!(actual.bin_batch, expected.bin_batch);
-            assert_eq!(actual.checkpoints, expected.checkpoints);
-            assert_eq!(actual.snapshot_rows, expected.snapshot_rows);
-            assert_eq!(actual.bin_rows, expected.bin_rows);
-            assert_eq!(actual.stock_count, expected.stock_count);
-        }
-        drop(reader);
-        fs::remove_dir_all(source_dir).unwrap();
-    }
-
-    #[test]
     fn parallel_full_writer_persists_distinct_stocks() {
         let source_dir = unique_temp_source_dir();
         prepare_source_db(&source_dir);
@@ -1660,9 +1560,10 @@ mod tests {
                 &row,
                 "20260403",
                 &crate::data::cyq_chen::ChipChangeConfig {
-                    version: 1,
-                    negative_evidence_scale: None,
-                    independent_buy: None,
+                    version: 4,
+
+                    sell_fallback: None,
+                    independent_buy: Some(crate::data::cyq_chen::IndependentBuyConfig::default()),
                     strategy: Vec::new(),
                 }
                 .compile()

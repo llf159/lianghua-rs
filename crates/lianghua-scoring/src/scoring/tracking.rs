@@ -8,18 +8,22 @@ use std::{
 
 use lianghua_core::{
     expr::eval::Runtime,
-    tracking::{TrackDefinition, TrackExpression, TrackProgram, TrackState, value_at},
+    tracking::{
+        TrackExpression, TrackState,
+        independent::{TrackDefinition, TrackProgram},
+        value_at,
+    },
 };
 use lianghua_model::scoring::TrackingScoreState;
 use serde::{Deserialize, Serialize};
 
-use super::{CachedRule, RuleSceneMeta, RuleScoreSeries, tools::cyq_chen_runtime_key_names};
+use super::{RuleSceneMeta, RuleScoreSeries, tools::cyq_chen_runtime_key_names};
 use crate::data::{self, RuntimeKeyCollectOptions, ScoreConfig};
 
 pub fn config_hash(config: &str) -> String {
     let mut hash = DefaultHasher::new();
     // Invalidate checkpoints when scoring/event semantics change.
-    6u32.hash(&mut hash);
+    7u32.hash(&mut hash);
     config.hash(&mut hash);
     hash.finish().to_string()
 }
@@ -63,8 +67,9 @@ pub struct RankingTrackCheckpoint {
 }
 
 pub struct ScoringTrackingPlan {
-    tracks: Vec<(TrackDefinition, TrackProgram, Option<usize>)>,
-    sources: HashSet<usize>,
+    tracks: Vec<(TrackDefinition, TrackProgram)>,
+    scene_meta: Vec<RuleSceneMeta>,
+    checkpoints: HashMap<String, (String, RankingTrackCheckpoint)>,
     pub(crate) calendar: Vec<String>,
     config_hash: String,
     stamp: String,
@@ -73,52 +78,62 @@ pub struct ScoringTrackingPlan {
 }
 
 impl ScoringTrackingPlan {
-    pub fn load(
-        source: &str,
-        strategy_path: Option<&str>,
-        rules: &[CachedRule],
-        end: &str,
-    ) -> Result<Self, String> {
+    pub fn load(source: &str, strategy_path: Option<&str>, end: &str) -> Result<Self, String> {
         let cfg = ScoreConfig::load_with_strategy_path(source, strategy_path)?;
         let config = fs::read_to_string(data::resolve_strategy_path(source, strategy_path))
             .map_err(|e| e.to_string())?;
         let mut tracks = Vec::new();
-        let mut sources = HashSet::new();
+        let mut scene_meta = Vec::new();
         for definition in cfg.track.into_iter().filter(|track| track.enabled) {
-            let source_index = if let Some(id) = &definition.source {
-                let rule = cfg
-                    .rule
-                    .iter()
-                    .find(|rule| rule.id.as_ref() == Some(id))
-                    .ok_or("跟踪原规则不存在")?;
-                let Some(index) = rules.iter().position(|cached| cached.name == rule.name) else {
-                    continue;
-                };
-                sources.insert(index);
-                Some(index)
-            } else {
-                if definition.points != 0.0
-                    || definition.steps.iter().any(|step| step.points != 0.0)
-                {
-                    return Err(format!(
-                        "跟踪 {} 计分需要关联原规则，以确定场景与评分阶段",
-                        definition.name
-                    ));
-                }
-                None
-            };
+            if !cfg
+                .scene
+                .iter()
+                .any(|scene| scene.name == definition.scene && scene.enabled)
+            {
+                continue;
+            }
+            scene_meta.push(RuleSceneMeta {
+                scene_name: definition.scene.clone(),
+                stage: serde_json::from_value(serde_json::Value::String(definition.stage.clone()))
+                    .map_err(|e| e.to_string())?,
+            });
             let program = TrackProgram::compile(&definition)?;
-            tracks.push((definition, program, source_index));
+            tracks.push((definition, program));
         }
         let mut calendar = data::load_trade_date_list(source)?;
         calendar.retain(|date| date.as_str() <= end);
         calendar.sort();
         calendar.dedup();
         let config_hash = config_hash(&config);
+        let mut checkpoints = HashMap::new();
+        if !tracks.is_empty() && data::result_db_path(source).exists() {
+            let conn =
+                data::open_db_readonly(data::result_db_path(source)).map_err(|e| e.to_string())?;
+            let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name='strategy_tracking_state')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+            if exists {
+                let mut query = conn.prepare("SELECT ts_code, trade_date, state_json FROM strategy_tracking_state WHERE config_hash=?").map_err(|e| e.to_string())?;
+                let rows = query
+                    .query_map([&config_hash], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (code, date, json) = row.map_err(|e| e.to_string())?;
+                    let checkpoint = serde_json::from_str(&json)
+                        .map_err(|e| format!("读取跟踪检查点失败：{e}"))?;
+                    checkpoints.insert(code, (date, checkpoint));
+                }
+            }
+        }
         Ok(Self {
             config_path: data::resolve_strategy_path(source, strategy_path),
             tracks,
-            sources,
+            scene_meta,
+            checkpoints,
             calendar,
             config_hash,
             stamp: input_stamp(source)?.to_string(),
@@ -162,7 +177,7 @@ impl ScoringTrackingPlan {
 
     pub fn warmup_need(&self, base: usize) -> Result<usize, String> {
         let mut need = base;
-        for (definition, program, _) in &self.tracks {
+        for (definition, program) in &self.tracks {
             let expression_need = program
                 .expressions()
                 .into_iter()
@@ -176,8 +191,12 @@ impl ScoringTrackingPlan {
                 .max()
                 .unwrap_or(0);
             need = need.max(
-                definition
-                    .max_age()
+                self.calendar
+                    .len()
+                    .saturating_sub(
+                        self.calendar
+                            .partition_point(|date| date < &definition.initialize_from),
+                    )
                     .saturating_add(base.max(expression_need)),
             );
         }
@@ -187,21 +206,17 @@ impl ScoringTrackingPlan {
     pub fn score_rule_names(&self) -> impl Iterator<Item = String> + '_ {
         self.tracks
             .iter()
-            .filter_map(|(definition, _, source)| source.map(|_| definition.score_name()))
+            .map(|(definition, _)| definition.score_name())
     }
 
     pub fn extend_scene_meta(&self, meta: &mut Vec<RuleSceneMeta>) {
-        for (_, _, source) in &self.tracks {
-            if let Some(source) = source {
-                meta.push(meta[*source].clone());
-            }
-        }
+        meta.extend(self.scene_meta.iter().cloned());
     }
 
     pub fn expressions(&self) -> Vec<&crate::expr::parser::Stmts> {
         self.tracks
             .iter()
-            .flat_map(|(_, program, _)| program.expressions())
+            .flat_map(|(_, program)| program.expressions())
             .map(TrackExpression::program)
             .collect()
     }
@@ -215,7 +230,7 @@ impl ScoringTrackingPlan {
         injected.extend(
             self.tracks
                 .iter()
-                .flat_map(|(_, program, _)| program.context.iter().cloned()),
+                .flat_map(|(_, program)| program.context.iter().cloned()),
         );
         data::collect_runtime_keys_from_expr_programs(
             &self.expressions(),
@@ -225,6 +240,25 @@ impl ScoringTrackingPlan {
                 aliases: &[],
             },
         )
+    }
+
+    fn signature(&self, rt: &Runtime, dates: &[String], end: &str) -> u64 {
+        let mut hash = DefaultHasher::new();
+        let sessions = self.calendar.partition_point(|date| date.as_str() <= end);
+        self.calendar[..sessions].hash(&mut hash);
+        let count = dates.partition_point(|date| date.as_str() <= end);
+        dates[..count].hash(&mut hash);
+        let mut keys = rt.vars.keys().collect::<Vec<_>>();
+        keys.sort();
+        for key in keys {
+            key.hash(&mut hash);
+            for day in 0..count {
+                value_at(&rt.vars[key], day)
+                    .map(f64::to_bits)
+                    .hash(&mut hash);
+            }
+        }
+        hash.finish()
     }
 
     pub fn apply(
@@ -243,32 +277,33 @@ impl ScoringTrackingPlan {
         let Some(as_of) = self.calendar.last() else {
             return Ok(Vec::new());
         };
-        // All source scores are frozen before adding any follow-up points (no self-feedback).
-        let sources = self
-            .sources
-            .iter()
-            .map(|&index| (index, details[index].series.clone()))
-            .collect::<HashMap<_, _>>();
+        let resumed = self.checkpoints.get(code).filter(|(date, checkpoint)| {
+            date.as_str() < start
+                && self.calendar.binary_search(date).is_ok()
+                && checkpoint.signature == self.signature(rt, dates, date)
+                && self
+                    .tracks
+                    .iter()
+                    .all(|(definition, _)| checkpoint.states.contains_key(&definition.id))
+        });
         let mut states = BTreeMap::new();
-        for (definition, program, source) in &self.tracks {
-            let (scores, state) = program.rolling_scores(
-                definition,
-                rt,
-                dates,
-                &self.calendar,
-                start,
-                source.map(|index| sources[&index].as_slice()),
-            )?;
-            if source.is_some() {
-                for (value, score) in total.iter_mut().zip(&scores) {
-                    *value += score;
-                }
-                details.push(RuleScoreSeries {
-                    name: definition.score_name(),
-                    triggered: scores.iter().map(|score| *score != 0.0).collect(),
-                    series: scores,
-                });
+        for (definition, program) in &self.tracks {
+            let resume = resumed.map(|(date, checkpoint)| {
+                (
+                    self.calendar.binary_search(date).unwrap(),
+                    checkpoint.states[&definition.id].clone(),
+                )
+            });
+            let (scores, state) =
+                program.replay(definition, rt, dates, &self.calendar, start, resume)?;
+            for (value, score) in total.iter_mut().zip(&scores) {
+                *value += score;
             }
+            details.push(RuleScoreSeries {
+                name: definition.score_name(),
+                triggered: scores.iter().map(|score| *score != 0.0).collect(),
+                series: scores,
+            });
             if save_checkpoint {
                 states.insert(definition.id.clone(), state);
             }
@@ -276,34 +311,10 @@ impl ScoringTrackingPlan {
         if !save_checkpoint {
             return Ok(Vec::new());
         }
-        let signature = {
-            let mut hash = DefaultHasher::new();
-            self.calendar.hash(&mut hash);
-            let count = dates.partition_point(|date| date.as_str() <= as_of.as_str());
-            dates[..count].hash(&mut hash);
-            let mut keys = rt.vars.keys().collect::<Vec<_>>();
-            keys.sort();
-            for key in keys {
-                key.hash(&mut hash);
-                for day in 0..count {
-                    value_at(&rt.vars[key], day)
-                        .map(f64::to_bits)
-                        .hash(&mut hash);
-                }
-            }
-            let mut source_indices = sources.keys().collect::<Vec<_>>();
-            source_indices.sort();
-            for index in source_indices {
-                index.hash(&mut hash);
-                for value in sources[index].iter().take(count) {
-                    value.to_bits().hash(&mut hash);
-                }
-            }
-            hash.finish()
-        };
+        let signature = self.signature(rt, dates, as_of);
         let checkpoint = RankingTrackCheckpoint {
             computed_at: self.computed_at,
-            resumed: false,
+            resumed: resumed.is_some(),
             signature,
             states,
         };

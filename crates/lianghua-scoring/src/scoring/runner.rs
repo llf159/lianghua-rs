@@ -578,7 +578,7 @@ pub fn preview_scoring_runtime_warnings(
     end_date: &str,
 ) -> Result<Vec<String>, String> {
     let rules_cache = cache_rule_build(source_dir, strategy_path)?;
-    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, &rules_cache, end_date)?;
+    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, end_date)?;
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
     let mut used_cyq_chen_keys = collect_scoring_used_cyq_chen_runtime_keys(&rules_cache);
     let programs = rules_cache
@@ -730,7 +730,13 @@ pub fn scoring_compute_resume_key(
 ) -> Result<String, String> {
     // Bump the format tag when scoring semantics change without changing the strategy.
     let mut hash = DefaultHasher::new();
-    ("score-compute-stage-v1", adj_type, start_date, end_date).hash(&mut hash);
+    (
+        "score-compute-stage-v3-independent-tracking",
+        adj_type,
+        start_date,
+        end_date,
+    )
+        .hash(&mut hash);
     std::fs::read_to_string(crate::data::resolve_strategy_path(
         source_dir,
         strategy_path,
@@ -793,7 +799,7 @@ pub fn scoring_all_to_db(
     let st_list = load_st_list(source_dir)?;
     let total_share_map = load_total_share_map(source_dir).unwrap_or_default();
     let rules_cache = cache_rule_build(source_dir, strategy_path)?;
-    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, &rules_cache, end_date)?;
+    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, end_date)?;
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
     let query_start_date = calc_query_start_date(source_dir, warmup_need, start_date)?;
     let need_rows = calc_query_need_rows(source_dir, warmup_need, start_date, end_date)?;
@@ -1112,7 +1118,7 @@ pub fn scoring_all_to_memory_with_mode(
     let st_list = load_st_list(source_dir)?;
     let total_share_map = load_total_share_map(source_dir).unwrap_or_default();
     let rules_cache = cache_rule_build(source_dir, strategy_path)?;
-    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, &rules_cache, end_date)?;
+    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, end_date)?;
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
     let query_start_date = calc_query_start_date(source_dir, warmup_need, start_date)?;
     let need_rows = calc_query_need_rows(source_dir, warmup_need, start_date, end_date)?;
@@ -1279,7 +1285,7 @@ pub fn scoring_single_period(
     let st_list = load_st_list(source_dir)?;
     let total_share_map = load_total_share_map(source_dir).unwrap_or_default();
     let rules_cache = cache_rule_build(source_dir, strategy_path)?;
-    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, &rules_cache, end_date)?;
+    let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, end_date)?;
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
     let query_start_date = calc_query_start_date(source_dir, warmup_need, start_date)?;
     let need_rows = calc_query_need_rows(source_dir, warmup_need, start_date, end_date)?;
@@ -1355,7 +1361,7 @@ pub fn scoring_single_period(
 mod tests {
     use super::*;
     use crate::{
-        data::{RuleTag, ScopeWay, collect_assigned_names_from_expr_program},
+        data::{RuleTag, collect_assigned_names_from_expr_program},
         expr::parser::{Parser, lex_all},
     };
 
@@ -1367,16 +1373,10 @@ mod tests {
 
         CachedRule {
             name: name.to_string(),
-            scope_windows: 1,
-            scope_way: ScopeWay::Last,
-            points: 1.0,
-            dist_points: None,
-            max_points: None,
             tag: RuleTag::Normal,
-            when_src: expression.to_string(),
-            when_ast,
+            score_src: expression.to_string(),
+            score_ast: when_ast,
             assigned_names,
-            combination: None,
         }
     }
 

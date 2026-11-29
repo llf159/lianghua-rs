@@ -7,15 +7,16 @@
 ## 使用说明
 
 - [打分策略与筹码策略：含义与计算](docs/strategy-meaning.md)
+- [普通评分V2：数值表达式配置示例](docs/score-expression-example.toml)
 
 - [实时监控：双源抓取、量比与耗时](docs/realtime-monitor.md)
 
-- [跟踪策略：配置、观察与续算](docs/tracking-strategies.md)
+- [独立跟踪策略：固定事件、步骤冻结与数值评分](docs/tracking-strategies.md)
 - [坚果云 WebDAV 同步：配置、备份与故障排查](docs/cloud-sync.md)
 - [自定义指标：逐股、市场与横截面](docs/indicator-system.md)
 - [市场环境分析：原始行情、覆盖口径与十个维度](docs/market-environment-analysis.md)
 - [筹码单股测试：库存记忆、基础成本与旧库存留存](docs/chip-testing.md)
-- [筹码独立买入：可导入的模型配置](docs/chip-independent-buy.toml)
+- [V4筹码生成：可导入的中性底座](docs/chip-independent-buy.toml)
 - [主力持仓占比分档：可导入的策略配置](docs/chip-main-share.toml)
 - [主力持仓与成本联合分档：可导入的策略配置](docs/chip-share-cost.toml)
 

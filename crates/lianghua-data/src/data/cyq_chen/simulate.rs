@@ -3,8 +3,7 @@ use crate::data::cyq_chen::buckets::{
     apply_weighted_sell, find_bucket_containing_price, holder_chip_entries, nearest_bucket_index,
 };
 use crate::data::cyq_chen::{
-    ChenChipBar, ChipBucket, ChipDirection, ChipHolder, CompiledChipChangeConfig, EPS,
-    PosteriorChipLot, SellEntry,
+    ChenChipBar, ChipBucket, ChipDirection, ChipHolder, CompiledChipChangeConfig, EPS, SellEntry,
 };
 
 use crate::expr::eval::Runtime;
@@ -16,74 +15,6 @@ pub(super) struct SellBiasHistory {
     biases: Vec<(f64, f64)>,
     // Keep static trigger masks after the first dynamic rule to preserve bias addition order.
     tail_triggers: Vec<(usize, Option<Vec<bool>>)>,
-}
-
-pub(super) fn apply_posterior_for_day(
-    buckets: &mut [ChipBucket],
-    bar: &ChenChipBar,
-    runtime: &mut Runtime,
-    config: &CompiledChipChangeConfig,
-    len: usize,
-    day: usize,
-    mut holder_ages: Option<(&mut super::ages::HolderAgeState, usize)>,
-) -> Result<(f64, f64), String> {
-    let horizon = config.posterior_horizon;
-    if horizon == 0 {
-        return Ok((0.0, 0.0));
-    }
-    let mut decisions = Vec::new();
-    for rule in config.strategies.iter().filter(|r| r.confirm_after > 0) {
-        let triggered = match runtime
-            .eval_program_bool_at(&rule.optimized_when_ast, day)
-            .map_err(|e| format!("后验规则 {}: {}", rule.name, e.msg))?
-        {
-            Some(value) => value,
-            None => {
-                let value =
-                    eval_program_scoped(runtime, &rule.optimized_when_ast, &rule.assigned_names)
-                        .map_err(|e| format!("后验规则 {}: {}", rule.name, e.msg))?;
-                Value::as_bool_series(&value, len)
-                    .map_err(|e| e.msg)?
-                    .get(day)
-                    .copied()
-                    .unwrap_or(false)
-            }
-        };
-        if triggered {
-            decisions.push(rule);
-        }
-    }
-    let mut to_main = 0.0;
-    let mut to_retail = 0.0;
-    for (bucket_index, bucket) in buckets.iter_mut().enumerate() {
-        for lot in &mut bucket.pending {
-            if lot.trade_date == bar.trade_date {
-                continue;
-            }
-            lot.age += 1;
-            if let Some(rule) = decisions.iter().find(|r| r.confirm_after == lot.age) {
-                let delta = match rule.holder {
-                    ChipHolder::Main => lot.retail_chip * rule.bias,
-                    ChipHolder::Retail => -lot.main_chip * rule.bias,
-                };
-                if delta != 0.0 {
-                    if let Some((ages, observed_day)) = holder_ages.as_mut() {
-                        ages.reclassify(bucket_index, *observed_day, lot.age, delta)?;
-                    }
-                }
-                to_main += delta.max(0.0);
-                to_retail += (-delta).max(0.0);
-                lot.main_chip += delta;
-                lot.retail_chip -= delta;
-                bucket.main_chip += delta;
-                bucket.retail_chip -= delta;
-            }
-        }
-        bucket
-            .pending
-            .retain(|lot| lot.age < horizon && lot.main_chip + lot.retail_chip > EPS);
-    }
-    Ok((to_main, to_retail))
 }
 
 pub(super) fn write_main_ratio_for_day(
@@ -113,9 +44,9 @@ pub(super) fn apply_sell_for_day(
     turnover_rate: f64,
     point_rates: bool,
     holder_ages: Option<(&super::ages::HolderAgeState, usize)>,
-) -> Result<(), String> {
+) -> Result<(f64, f64), String> {
     if turnover_rate <= EPS {
-        return Ok(());
+        return Ok((0.0, 0.0));
     }
 
     let mut entries = Vec::new();
@@ -125,9 +56,11 @@ pub(super) fn apply_sell_for_day(
 
     let mut point_strategies = Vec::new();
     if point_rates {
-        for strategy in chip_config.strategies.iter().filter(|strategy| {
-            strategy.direction == ChipDirection::Sell && strategy.confirm_after == 0
-        }) {
+        for strategy in chip_config
+            .strategies
+            .iter()
+            .filter(|strategy| strategy.direction == ChipDirection::Sell)
+        {
             if strategy.sell_uses_bucket_state
                 || strategy_triggered_at(bucket_runtime, strategy, bars.len(), day_index)?
             {
@@ -244,8 +177,8 @@ pub(super) fn apply_sell_for_day(
                     || strategy_triggered_at(bucket_runtime, strategy, bars.len(), day_index)?
                 {
                     match strategy.holder {
-                        ChipHolder::Main => main += strategy.bias,
-                        ChipHolder::Retail => retail += strategy.bias,
+                        ChipHolder::Main => main += strategy.value,
+                        ChipHolder::Retail => retail += strategy.value,
                     }
                 }
             }
@@ -256,14 +189,11 @@ pub(super) fn apply_sell_for_day(
                 let mut retail_biases = vec![0.0; bars.len()];
                 let mut tail_triggers = Vec::new();
                 let mut dynamic_tail = false;
-                for (strategy_index, strategy) in
-                    chip_config
-                        .strategies
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, strategy)| {
-                            strategy.direction == ChipDirection::Sell && strategy.confirm_after == 0
-                        })
+                for (strategy_index, strategy) in chip_config
+                    .strategies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, strategy)| strategy.direction == ChipDirection::Sell)
                 {
                     if strategy.sell_uses_dynamic_state {
                         dynamic_tail = true;
@@ -296,8 +226,8 @@ pub(super) fn apply_sell_for_day(
                     for (index, triggered) in triggers.iter().enumerate() {
                         if triggered.is_true() {
                             match strategy.holder {
-                                ChipHolder::Main => main_biases[index] += strategy.bias,
-                                ChipHolder::Retail => retail_biases[index] += strategy.bias,
+                                ChipHolder::Main => main_biases[index] += strategy.value,
+                                ChipHolder::Retail => retail_biases[index] += strategy.value,
                             }
                         }
                     }
@@ -321,8 +251,8 @@ pub(super) fn apply_sell_for_day(
                 };
                 if triggered {
                     match strategy.holder {
-                        ChipHolder::Main => main += strategy.bias,
-                        ChipHolder::Retail => retail += strategy.bias,
+                        ChipHolder::Main => main += strategy.value,
+                        ChipHolder::Retail => retail += strategy.value,
                     }
                 }
             }
@@ -352,15 +282,34 @@ pub(super) fn apply_sell_for_day(
     bucket_runtime.vars.remove("MAIN_CHIP_RATIO");
     bucket_runtime.vars.remove("main_chip_ratio");
 
-    let mut remaining = if entries.is_empty() {
+    let no_rule_entries = entries.is_empty();
+    let mut remaining = if no_rule_entries
+        && chip_config.sell_fallback != Some(super::ChipSellFallback::RetailFirst)
+    {
+        turnover_rate
+    } else if no_rule_entries {
         let retail_entries = holder_chip_entries(buckets, ChipHolder::Retail);
         apply_weighted_sell(buckets, retail_entries, turnover_rate)?
     } else {
         apply_weighted_sell(buckets, entries, turnover_rate)?
     };
 
+    let rule_sold = if no_rule_entries {
+        0.0
+    } else {
+        turnover_rate - remaining
+    };
+    if chip_config.sell_fallback != Some(super::ChipSellFallback::RetailFirst) && remaining > EPS {
+        let mut all = holder_chip_entries(buckets, ChipHolder::Main);
+        all.extend(holder_chip_entries(buckets, ChipHolder::Retail));
+        let leftover = apply_weighted_sell(buckets, all, remaining)?;
+        if leftover > EPS {
+            return Err("剩余库存不足以完成当天换手".into());
+        }
+        return Ok((rule_sold, turnover_rate - rule_sold));
+    }
     if remaining <= EPS {
-        return Ok(());
+        return Ok((rule_sold, turnover_rate - rule_sold));
     }
 
     let bar = bars[day_index]
@@ -386,7 +335,7 @@ pub(super) fn apply_sell_for_day(
     remaining = apply_weighted_sell(buckets, retail_trapped_entries, remaining)?;
 
     if remaining <= EPS {
-        return Ok(());
+        return Ok((rule_sold, turnover_rate - rule_sold));
     }
 
     if has_main_bias && !has_retail_bias {
@@ -407,10 +356,13 @@ pub(super) fn apply_sell_for_day(
             entries.extend(holder_chip_entries(buckets, ChipHolder::Retail));
             entries
         })(buckets);
-        apply_weighted_sell(buckets, all_entries, remaining)?;
+        let leftover = apply_weighted_sell(buckets, all_entries, remaining)?;
+        if leftover > EPS {
+            return Err("剩余库存不足以完成当天换手".into());
+        }
     }
 
-    Ok(())
+    Ok((rule_sold, turnover_rate - rule_sold))
 }
 
 pub(super) fn buy_price_weights(
@@ -496,36 +448,17 @@ pub(super) fn apply_buy_for_day(
     if total_weight <= EPS {
         return Ok(());
     }
-    let (main_chip_total, retail_chip_total) = holder_chip_totals(buckets);
-    (|runtime: &mut Runtime, main_chip_total: f64, retail_chip_total: f64| {
-        let total = main_chip_total + retail_chip_total;
-        let main_ratio = if total > EPS {
-            main_chip_total / total
-        } else {
-            0.5
-        };
-        set_num_with_alias(runtime, "MAIN_CHIP_RATIO", "main_chip_ratio", main_ratio);
-        set_num_with_alias(
-            runtime,
-            "MAIN_CHIP_TOTAL",
-            "main_chip_total",
-            main_chip_total,
-        );
-        set_num_with_alias(
-            runtime,
-            "RETAIL_CHIP_TOTAL",
-            "retail_chip_total",
-            retail_chip_total,
-        );
-    })(buy_runtime, main_chip_total, retail_chip_total);
-    let (main_bias, retail_bias, positive_adjustment) = strategy_biases_at(
+    let (main_bias, _, positive_adjustment) = strategy_biases_at(
         buy_runtime,
         chip_config,
         ChipDirection::Buy,
         runtime_len,
         day_index,
     )?;
-    let (main_share, retail_share) = if let Some(model) = chip_config.independent_buy {
+    let model = chip_config
+        .independent_buy
+        .expect("compiled V4 buyer config");
+    let (main_share, retail_share) = {
         let adjustment = positive_adjustment
             + model.positive_market_response.map_or(0.0, |response| {
                 response.adjustment_at(buy_runtime, runtime_len, day_index)
@@ -545,47 +478,13 @@ pub(super) fn apply_buy_for_day(
             - model.negative_strength * (-4.0 * main_bias).clamp(0.0, 1.0))
         .clamp(0.0, 1.0);
         (main, 1.0 - main)
-    } else if chip_config.version == 2 {
-        // Version 2 buy biases are signed direction evidence, with zero as neutral.
-        let evidence = main_bias;
-        let direction = if evidence > 1e-12 {
-            (0.85 - main_before_sell / 100.0).max(0.0)
-        } else if evidence < -1e-12 {
-            (0.10 - main_before_sell / 100.0).min(0.0)
-        } else {
-            0.0
-        };
-        let strength = (evidence.abs()
-            * 4.0
-            * if evidence < 0.0 {
-                chip_config.negative_evidence_scale
-            } else {
-                1.0
-            })
-        .min(1.0);
-        // Inventory is measured per 100 original chips; holder_chip_totals above
-        // normalizes the remaining inventory after selling and cannot supply S.
-        let main_sold =
-            main_before_sell - buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        let main = (main_sold / turnover_rate + strength * direction).clamp(0.0, 1.0);
-        (main, 1.0 - main)
-    } else {
-        buy_holder_shares(main_bias, retail_bias)
     };
 
     for (bucket_index, weight) in weights {
         let bucket_buy_amount = turnover_rate * weight / total_weight;
 
-        buckets[bucket_index].main_chip += bucket_buy_amount * main_share;
-        buckets[bucket_index].retail_chip += bucket_buy_amount * retail_share;
-        if chip_config.posterior_horizon > 0 {
-            buckets[bucket_index].pending.push(PosteriorChipLot {
-                trade_date: bar.trade_date.clone(),
-                age: 0,
-                main_chip: bucket_buy_amount * main_share,
-                retail_chip: bucket_buy_amount * retail_share,
-            });
-        }
+        buckets[bucket_index].apply_trade(ChipHolder::Main, bucket_buy_amount * main_share)?;
+        buckets[bucket_index].apply_trade(ChipHolder::Retail, bucket_buy_amount * retail_share)?;
     }
 
     Ok(())
@@ -731,6 +630,11 @@ fn strategy_triggered_at(
     len: usize,
     day_index: usize,
 ) -> Result<bool, String> {
+    if strategy.event_key.as_ref().is_some_and(
+        |key| !matches!(runtime.vars.get(key), Some(Value::Num(value)) if *value != 0.0),
+    ) {
+        return Ok(false);
+    }
     match runtime
         .eval_program_bool_at(&strategy.optimized_when_ast, day_index)
         .map_err(|error| format!("策略 {} 表达式计算错误: {}", strategy.name, error.msg))?
@@ -766,12 +670,12 @@ pub(super) fn strategy_biases_at(
     for strategy in chip_config
         .strategies
         .iter()
-        .filter(|strategy| strategy.direction == direction && strategy.confirm_after == 0)
+        .filter(|strategy| strategy.direction == direction)
     {
         let triggered = strategy_triggered_at(bucket_runtime, strategy, len, day_index)?;
 
         if triggered {
-            let bias = strategy.bias
+            let bias = strategy.value
                 + strategy.market_response.map_or(0.0, |response| {
                     response.adjustment_at(bucket_runtime, len, day_index)
                 });
@@ -780,7 +684,7 @@ pub(super) fn strategy_biases_at(
                 continue;
             }
             if strategy.response_target == Some(super::ChipMarketTarget::NegativeEvidenceCeiling) {
-                negative_evidence_ceiling += strategy.bias;
+                negative_evidence_ceiling += strategy.value;
             }
             match strategy.holder {
                 ChipHolder::Main => main_bias += bias,
@@ -793,21 +697,6 @@ pub(super) fn strategy_biases_at(
         main_bias = main_bias.min(negative_evidence_ceiling);
     }
     Ok((main_bias, retail_bias, positive_adjustment))
-}
-
-pub(super) fn buy_holder_shares(main_bias: f64, retail_bias: f64) -> (f64, f64) {
-    let main = main_bias.max(0.0);
-    let retail = retail_bias.max(0.0);
-    if main > EPS && retail > EPS {
-        let total = main + retail;
-        (main / total, retail / total)
-    } else if main > EPS {
-        (1.0, 0.0)
-    } else if retail > EPS {
-        (0.0, 1.0)
-    } else {
-        (0.0, 1.0)
-    }
 }
 
 pub(super) fn holder_chip_totals(buckets: &[ChipBucket]) -> (f64, f64) {
@@ -823,16 +712,9 @@ pub(super) fn holder_chip_totals(buckets: &[ChipBucket]) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
-    use crate::data::RowData;
-    use crate::data::cyq_chen::ChenChipBar;
     use crate::data::cyq_chen::ChenChipConfig;
     use crate::data::cyq_chen::ChipBucket;
     use crate::data::cyq_chen::ChipChangeConfig;
-    use crate::data::cyq_chen::ChipHolder;
-    use crate::data::cyq_chen::compute_chen_chip_snapshots_from_row_data;
-    use crate::data::cyq_chen::simulate::apply_buy_for_day;
-    use crate::data::cyq_chen::simulate::build_new_participant_buy_runtime;
-    use crate::data::cyq_chen::simulate::buy_holder_shares;
     use crate::data::cyq_chen::test_support::*;
     use crate::data::runtime::row_into_rt;
     use std::collections::HashMap;
@@ -841,13 +723,18 @@ mod tests {
     fn sell_releases_history_before_next_day_update() {
         let compiled = ChipChangeConfig::from_toml_str(
             r#"
-version = 1
+version = 4
+[independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
+
 [[strategy]]
 name = "sell"
 holder = "main"
 direction = "sell"
 when = "MAIN_CHIP_RATIO > 0"
-bias = 1.0
+effect = { kind = "sell_weight", value = 1.0 }
 "#,
         )
         .unwrap()
@@ -862,7 +749,7 @@ bias = 1.0
             price_high: 12.0,
             main_chip: 50.0,
             retail_chip: 50.0,
-            pending: Vec::new(),
+
             origin: None,
             rateo: None,
             rateh: None,
@@ -894,356 +781,11 @@ bias = 1.0
     }
 
     #[test]
-    fn posterior_is_causal_conserves_mass_and_resumes() {
-        let mut config = sample_config();
-        config.strategy[0].holder = ChipHolder::Retail;
-        let mut confirm = config.strategy[0].clone();
-        confirm.holder = ChipHolder::Main;
-        confirm.name = "confirm".into();
-        confirm.when = "C > REF(C, 2)".into();
-        confirm.confirm_after = 2;
-        confirm.bias = 0.5;
-        config.strategy.push(confirm);
-        let compiled = config.compile().unwrap();
-        let row = sample_row_data();
-        let compute = ChenChipConfig {
-            warmup_days: 0,
-            bucket_pct: 5.0,
-        };
-        let full = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &row,
-            &row.trade_dates[0],
-            &compiled,
-            compute,
-        )
-        .unwrap();
-        let mut prefix = row.clone();
-        prefix.trade_dates.truncate(3);
-        for values in prefix.cols.values_mut() {
-            values.truncate(3);
-        }
-        let early = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &prefix,
-            &prefix.trade_dates[0],
-            &compiled,
-            compute,
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(&full[..3]).unwrap(),
-            serde_json::to_value(&early).unwrap()
-        );
-        let saved = serde_json::to_string(&early[2].bins).unwrap();
-        let bins: Vec<crate::data::cyq_chen::ChenChipBin> = serde_json::from_str(&saved).unwrap();
-        let resumed = crate::data::cyq_chen::compute_chen_chip_snapshots_from_initial_bins_with_compiled_config(
-            &row,
-            &row.trade_dates[3],
-            &bins,
-            &[],
-            &compiled,
-            compute,
-        )
-        .unwrap();
-        for (expected, actual) in full[3..].iter().zip(&resumed) {
-            assert!((expected.main_total - actual.main_total).abs() < 1e-9);
-            let expected_origin = expected.origin.unwrap();
-            let actual_origin = actual.origin.unwrap();
-            assert_close(expected_origin.initial_main, actual_origin.initial_main);
-            assert_close(expected_origin.initial_retail, actual_origin.initial_retail);
-            assert!((actual.total_chips - 100.0).abs() < 1e-9);
-            for bin in &actual.bins {
-                assert!(
-                    bin.pending.iter().map(|l| l.main_chip).sum::<f64>() <= bin.main_chip + 1e-9
-                );
-                assert!(
-                    bin.pending.iter().map(|l| l.retail_chip).sum::<f64>()
-                        <= bin.retail_chip + 1e-9
-                );
-                assert!(bin.pending.iter().all(|l| l.age < 2));
-            }
-        }
-        let mut legacy_json = serde_json::to_value(&bins).unwrap();
-        for bin in legacy_json.as_array_mut().unwrap() {
-            bin.as_object_mut().unwrap().remove("origin");
-        }
-        let legacy =
-            serde_json::from_value::<Vec<crate::data::cyq_chen::ChenChipBin>>(legacy_json).unwrap();
-        let legacy_resumed = crate::data::cyq_chen::compute_chen_chip_snapshots_from_initial_bins_with_compiled_config(
-            &row, &row.trade_dates[3], &legacy, &[], &compiled, compute,
-        ).unwrap();
-        for (expected, actual) in resumed.iter().zip(&legacy_resumed) {
-            assert_close(expected.main_total, actual.main_total);
-            assert!(actual.origin.is_none());
-        }
-        let mut invalid_bins = bins.clone();
-        invalid_bins[0].origin.as_mut().unwrap().initial_main = invalid_bins[0].main_chip + 1.0;
-        assert!(crate::data::cyq_chen::compute_chen_chip_snapshots_from_initial_bins_with_compiled_config(
-            &row, &row.trade_dates[3], &invalid_bins, &[], &compiled, compute,
-        ).unwrap_err().contains("来源状态非法"));
-        config.strategy[1].when = "LAST(C, 0) > C".into();
-        assert!(config.compile().unwrap_err().contains("有限窗口因果函数"));
-        config.strategy.pop();
-        let prior =
-            compute_chen_chip_snapshots_from_row_data(&row, &row.trade_dates[0], &config, compute)
-                .unwrap();
-        assert!((full[0].main_total - prior[0].main_total).abs() < 1e-9);
-        assert!((full[1].main_total - prior[1].main_total).abs() < 1e-9);
-        assert!(full[2].main_total > prior[2].main_total);
-        for (before, after) in prior[..3].iter().zip(&full[..3]) {
-            for (b, a) in before.bins.iter().zip(&after.bins) {
-                assert!((b.total_chip - a.total_chip).abs() < 1e-9);
-            }
-        }
-    }
-
-    #[test]
-    fn buy_holder_shares_use_positive_net_bias_only() {
-        let (main_share, retail_share) = buy_holder_shares(1.0, 2.0);
-        assert_close(main_share, 1.0 / 3.0);
-        assert_close(retail_share, 2.0 / 3.0);
-
-        let (main_share, retail_share) = buy_holder_shares(0.4, -0.6);
-        assert_close(main_share, 1.0);
-        assert_close(retail_share, 0.0);
-
-        let (main_share, retail_share) = buy_holder_shares(-0.6, 1.2);
-        assert_close(main_share, 0.0);
-        assert_close(retail_share, 1.0);
-
-        let (main_share, retail_share) = buy_holder_shares(-0.6, -0.2);
-        assert_close(main_share, 0.0);
-        assert_close(retail_share, 1.0);
-    }
-
-    #[test]
-    fn buy_strategy_uses_dynamic_global_holder_fields_without_bucket_scan() {
-        let chip_config = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 1
-
-    [[strategy]]
-    name = "main keeps adding"
-    holder = "main"
-    direction = "buy"
-    when = "MAIN_CHIP_TOTAL > RETAIL_CHIP_TOTAL AND MAIN_CHIP_TOTAL + RETAIL_CHIP_TOTAL == 100"
-    bias = 1.0
-
-    [[strategy]]
-    name = "retail adds when stronger"
-    holder = "retail"
-    direction = "buy"
-    when = "RETAIL_CHIP_TOTAL > MAIN_CHIP_TOTAL"
-    bias = 1.0
-    "#,
-        )
-        .expect("config should parse")
-        .compile()
-        .expect("config should compile");
-        let row_data = RowData {
-            trade_dates: vec!["20240102".to_string()],
-            cols: HashMap::from([
-                ("O".to_string(), vec![Some(10.0)]),
-                ("H".to_string(), vec![Some(10.2)]),
-                ("L".to_string(), vec![Some(9.8)]),
-                ("C".to_string(), vec![Some(10.1)]),
-                ("TOR".to_string(), vec![Some(10.0)]),
-            ]),
-        };
-        let bars = vec![Some(ChenChipBar {
-            trade_date: "20240102".to_string(),
-            open: 10.0,
-            high: 10.2,
-            low: 9.8,
-            close: 10.1,
-            turnover_rate: 10.0,
-        })];
-        let base_runtime = row_into_rt(row_data).expect("runtime should build");
-        let mut buy_runtime = build_new_participant_buy_runtime(&base_runtime, &bars, [true; 4])
-            .expect("buy runtime");
-        let mut buckets = vec![
-            ChipBucket {
-                price_low: 9.0,
-                price_high: 10.0,
-                main_chip: 30.0,
-                retail_chip: 20.0,
-                pending: Vec::new(),
-                origin: None,
-                rateo: None,
-                rateh: None,
-                ratel: None,
-                ratec: None,
-            },
-            ChipBucket {
-                price_low: 10.0,
-                price_high: 11.0,
-                main_chip: 30.0,
-                retail_chip: 20.0,
-                pending: Vec::new(),
-                origin: None,
-                rateo: None,
-                rateh: None,
-                ratel: None,
-                ratec: None,
-            },
-        ];
-
-        apply_buy_for_day(
-            &mut buckets,
-            bars[0].as_ref().expect("bar"),
-            &mut buy_runtime,
-            &chip_config,
-            bars.len(),
-            0,
-            10.0,
-            0.0,
-        )
-        .expect("buy should apply");
-
-        let main_total = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        let retail_total = buckets.iter().map(|bucket| bucket.retail_chip).sum::<f64>();
-
-        assert_close(main_total, 70.0);
-        assert_close(retail_total, 40.0);
-    }
-    #[test]
-    fn inventory_migration_preserves_neutral_inventory_and_obeys_trade_limits() {
-        for (evidence, scale, main_sell, retail_sell, expected_first) in [
-            (0.0, None, 1.0, 2.0, 50.0),
-            (0.12, None, 1.0, 1.0, 51.68),
-            (-0.04, None, 1.0, 1.0, 48.08),
-            (-0.04, Some(1.0), 1.0, 1.0, 49.36),
-            (0.12, Some(1.0), 1.0, 1.0, 51.68),
-            (-0.04, Some(0.0), 1.0, 1.0, 50.0),
-            (0.12, None, 1.0, 0.0, 50.0), // All turnover already belongs to main; buying cannot exceed it.
-            (-0.04, Some(1.0), 0.0, 1.0, 50.0), // No main inventory was sold; negative evidence cannot reclassify it.
-        ] {
-            let mut config = ChipChangeConfig::from_toml_str(&format!(
-                r#"
-version = 2
-[[strategy]]
-name = "direction"
-holder = "main"
-direction = "buy"
-when = "C > 0"
-bias = {evidence}
-[[strategy]]
-name = "main cost turnover"
-holder = "main"
-direction = "sell"
-when = "C > 0"
-bias = {main_sell}
-[[strategy]]
-name = "retail cost turnover"
-holder = "retail"
-direction = "sell"
-when = "C > 0"
-bias = {retail_sell}
-"#
-            ))
-            .unwrap();
-            config.negative_evidence_scale = scale;
-            let mut row = sample_row_data();
-            row.cols.get_mut("TOR").unwrap()[2] = Some(0.0);
-            let snapshots = compute_chen_chip_snapshots_from_row_data(
-                &row,
-                &row.trade_dates[0],
-                &config,
-                ChenChipConfig {
-                    warmup_days: 0,
-                    bucket_pct: 5.0,
-                },
-            )
-            .unwrap();
-            assert_close(snapshots[0].main_total, expected_first);
-            assert_close(snapshots[2].main_total, snapshots[1].main_total);
-            let mut previous_main = 50.0;
-            for snapshot in snapshots {
-                let flow = snapshot.flow.as_ref().unwrap();
-                assert_close(snapshot.total_chips, 100.0);
-                assert_close(
-                    snapshot.main_total - previous_main,
-                    flow.main_bought - flow.main_sold,
-                );
-                assert!(flow.main_bought >= 0.0 && flow.main_bought <= 10.0 + 1e-9);
-                assert!(
-                    snapshot
-                        .bins
-                        .iter()
-                        .all(|b| b.main_chip >= 0.0 && b.retail_chip >= 0.0)
-                );
-                if evidence == 0.0 {
-                    assert_close(snapshot.main_total, 50.0);
-                }
-                previous_main = snapshot.main_total;
-            }
-        }
-    }
-
-    #[test]
-    fn inventory_checkpoint_continuation_matches_full_replay() {
-        use crate::data::cyq_chen::{
-            ChenChipFeatureState,
-            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features,
-            compute_chen_chip_snapshots_with_compiled_config_with_features,
-        };
-        let mut config = sample_config();
-        config.version = 2;
-        config.negative_evidence_scale = Some(1.0);
-        config.strategy[0].bias = 0.12;
-        let compiled = config.compile().unwrap();
-        let row = sample_row_data();
-        let compute = ChenChipConfig {
-            warmup_days: 0,
-            bucket_pct: 5.0,
-        };
-        let full =
-            compute_chen_chip_snapshots_from_row_data(&row, &row.trade_dates[0], &config, compute)
-                .unwrap();
-        let prefix = RowData {
-            trade_dates: row.trade_dates[..3].to_vec(),
-            cols: row
-                .cols
-                .iter()
-                .map(|(k, v)| (k.clone(), v[..3].to_vec()))
-                .collect(),
-        };
-        let mut state = ChenChipFeatureState::default();
-        let head = compute_chen_chip_snapshots_with_compiled_config_with_features(
-            &prefix,
-            &prefix.trade_dates[0],
-            &compiled,
-            compute,
-            &mut state,
-        )
-        .unwrap();
-        let last = head.last().unwrap();
-        let mut restored = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        let tail =
-            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
-                &row,
-                &row.trade_dates[3],
-                &last.bins,
-                &[],
-                &compiled,
-                compute,
-                &mut restored,
-            )
-            .unwrap();
-        for (actual, expected) in head.iter().chain(&tail).zip(&full) {
-            assert_close(actual.main_total, expected.main_total);
-            assert_eq!(actual.bins.len(), expected.bins.len());
-            for (a, b) in actual.bins.iter().zip(&expected.bins) {
-                assert_close(a.main_chip, b.main_chip);
-                assert_close(a.retail_chip, b.retail_chip);
-            }
-        }
-    }
-    #[test]
     fn independent_buy_preserves_initialization_and_resume_without_sell_replenishment() {
         for (evidence, expected_buy) in [(0.0, 2.0), (0.25, 4.0), (-0.25, 0.0)] {
             let config = ChipChangeConfig::from_toml_str(&format!(
                 r#"
-version = 3
+version = 4
 [independent_buy]
 positive_strength = 0.2
 negative_strength = 0.7
@@ -1253,19 +795,19 @@ name = "direction"
 holder = "main"
 direction = "buy"
 when = "C > 0"
-bias = {evidence}
+effect = {{ kind = "evidence", value = {evidence} }}
 [[strategy]]
 name = "main sells"
 holder = "main"
 direction = "sell"
 when = "C > 0"
-bias = 1
+effect = {{ kind = "sell_weight", value = 1 }}
 [[strategy]]
 name = "retail sells"
 holder = "retail"
 direction = "sell"
 when = "C > 0"
-bias = 3
+effect = {{ kind = "sell_weight", value = 3 }}
 "#
             ))
             .unwrap()
@@ -1320,7 +862,7 @@ bias = 3
     fn negative_evidence_ceiling_prioritizes_failures_and_preserves_resume() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-version = 3
+version = 4
 [independent_buy]
 positive_strength = 0.2
 negative_strength = 0.7
@@ -1330,41 +872,38 @@ name = "positive evidence"
 holder = "main"
 direction = "buy"
 when = "C > 0"
-bias = 1.0
+effect = { kind = "evidence", value = 1.0 }
 [[strategy]]
 name = "first failure"
 holder = "main"
 direction = "buy"
 when = "C > 10.2 AND C < 11.5"
-bias = -0.06
-response_target = "negative_evidence_ceiling"
+effect = { kind = "negative_ceiling", value = -0.06 }
+
 [[strategy]]
 name = "second failure"
 holder = "main"
 direction = "buy"
 when = "C > 11 AND C < 11.5"
-bias = -0.08
-response_target = "negative_evidence_ceiling"
+effect = { kind = "negative_ceiling", value = -0.08 }
+
 [[strategy]]
 name = "main sell"
 holder = "main"
 direction = "sell"
 when = "C > 0"
-bias = 1.0
+effect = { kind = "sell_weight", value = 1.0 }
 [[strategy]]
 name = "retail sell"
 holder = "retail"
 direction = "sell"
 when = "C > 0"
-bias = 1.0
+effect = { kind = "sell_weight", value = 1.0 }
 "#,
         )
         .unwrap();
         let restored = ChipChangeConfig::from_toml_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert_eq!(
-            restored.strategy[1].response_target,
-            config.strategy[1].response_target
-        );
+        assert_eq!(restored.strategy[1].target(), config.strategy[1].target());
         let compiled = restored.compile().unwrap();
         let row = sample_row_data();
         let compute = ChenChipConfig {
@@ -1406,15 +945,15 @@ bias = 1.0
             );
         }
         let mut invalid = config;
-        invalid.strategy[1].bias = 0.06;
-        assert!(invalid.compile().unwrap_err().contains("有限负bias"));
+        invalid.strategy[1].effect = super::super::ChipRuleEffect::NegativeCeiling(0.06);
+        assert!(invalid.compile().unwrap_err().contains("固定负值"));
     }
 
     #[test]
     fn market_response_modulates_buying_and_preserves_resume_and_missing_fallback() {
         use super::super::{ChipMarketIndicator, ChipMarketResponse, IndependentBuyConfig};
         let mut config = super::super::test_support::sample_config();
-        config.version = 3;
+        config.version = 4;
         config.independent_buy = Some(IndependentBuyConfig {
             positive_strength: 0.2,
             negative_strength: 0.7,
@@ -1426,7 +965,7 @@ bias = 1.0
                 coefficient: 2.0_f64.ln(),
             }),
         });
-        config.strategy[0].bias = 0.05;
+        config.strategy[0].effect = super::super::ChipRuleEffect::Evidence(0.05);
         config.strategy[0].market_response = Some(ChipMarketResponse {
             indicator: ChipMarketIndicator::F5,
             mean: 0.0,
@@ -1470,8 +1009,7 @@ bias = 1.0
         let mut gated = config.clone();
         let mut strength_rule = gated.strategy[0].clone();
         strength_rule.name = "gated positive strength".into();
-        strength_rule.bias = 0.0;
-        strength_rule.response_target = Some(super::super::ChipMarketTarget::PositiveStrength);
+        strength_rule.effect = super::super::ChipRuleEffect::StrengthAdjustment(0.0);
         strength_rule.market_response = Some(ChipMarketResponse {
             indicator: ChipMarketIndicator::Is5,
             mean: 0.0,
@@ -1480,10 +1018,7 @@ bias = 1.0
         });
         gated.strategy.push(strength_rule);
         let restored = ChipChangeConfig::from_toml_str(&toml::to_string(&gated).unwrap()).unwrap();
-        assert_eq!(
-            restored.strategy[1].response_target,
-            gated.strategy[1].response_target
-        );
+        assert_eq!(restored.strategy[1].target(), gated.strategy[1].target());
         let gated = super::super::compute_chen_chip_snapshots_with_compiled_config(
             &row,
             &row.trade_dates[0],
@@ -1516,5 +1051,79 @@ bias = 1.0
             .unwrap()
             .std = 0.0;
         assert!(config.compile().is_err());
+    }
+}
+
+#[cfg(test)]
+mod foundation_tests {
+    use super::*;
+    use crate::data::cyq_chen::{
+        ChipChangeConfig,
+        bars::build_initial_buckets,
+        test_support::{assert_close, sample_row_data},
+    };
+
+    #[test]
+    fn chip_foundation_fallback_preserves_turnover_and_reports_rule_share() {
+        let row = sample_row_data();
+        let bars = super::super::bars::build_validated_bars(&row, 0).unwrap();
+        for (policy, weight, enabled, expected_main, expected_rule) in [
+            ("proportional", 0.0, true, 45.0, 0.0),
+            ("retail_first", 0.0, true, 50.0, 0.0),
+            ("proportional", 1.0, true, 40.0, 10.0),
+            ("proportional", 1.0, false, 45.0, 0.0),
+        ] {
+            let chip = ChipChangeConfig::from_toml_str(&format!(
+                r#"
+version = 4
+sell_fallback = "{policy}"
+[independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
+
+[[strategy]]
+name = "主力卖出"
+holder = "main"
+direction = "sell"
+when = "C > 0"
+effect = {{ kind = "sell_weight", value = {weight} }}
+[strategy.event]
+start = "C > 0"
+ttl = 5
+"#
+            ))
+            .unwrap()
+            .compile()
+            .unwrap();
+            let mut buckets = build_initial_buckets(9.8, 10.2, 1.01).unwrap();
+            let mut runtime = crate::data::runtime::row_to_shared_rt(&row);
+            // Exercise the uncached event gate on the sell path.
+            runtime.vars.insert(
+                chip.strategies[0].event_key.clone().unwrap(),
+                Value::Num(if enabled { 1.0 } else { 0.0 }),
+            );
+            inject_strategy_expression_caches(&mut runtime, &chip, ChipDirection::Sell).unwrap();
+            let flow = apply_sell_for_day(
+                &mut buckets,
+                &bars,
+                &mut runtime,
+                &chip,
+                &[],
+                &mut HashMap::new(),
+                0,
+                10.0,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_close(
+                buckets.iter().map(|bucket| bucket.main_chip).sum(),
+                expected_main,
+            );
+            assert_close(buckets.iter().map(ChipBucket::total_chip).sum(), 90.0);
+            assert_close(flow.0, expected_rule);
+            assert_close(flow.0 + flow.1, 10.0);
+        }
     }
 }

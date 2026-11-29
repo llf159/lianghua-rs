@@ -47,7 +47,7 @@ const SYNTAX_GUIDE_FUNCTIONS: SyntaxGuideFunction[] = [
   { name: 'EXIST', signature: 'EXIST(cond, n)', returns: '布尔序列', description: '判断最近 n 根里条件是否至少成立过一次。', example: 'cond=[假,真,假,假], n=3 -> [假,真,真,真]' },
   { name: 'MA', signature: 'MA(x, n)', returns: '数值序列', description: '简单移动平均。', example: 'x=[1,2,3,4], n=3 -> [空,空,2,3]' },
   { name: 'REF', signature: 'REF(x, n)', returns: '数值序列', description: '取 n 根之前的值。', example: 'x=[10,11,12,13], n=2 -> [空,空,10,11]' },
-  { name: 'LAST', signature: 'LAST(x, n)', returns: '标量(数字或布尔)', description: '取倒数第 n+1 根的值；n=0 表示最新值。', example: 'x=[10,11,12,13], n=0 -> 13；x=[假,真,真], n=1 -> 真' },
+  { name: 'LAST', signature: 'LAST(x, n)', returns: '标量(数字或布尔)', description: '取整段倒数第 n+1 根的值；仅用于允许末值查询的入口，普通评分与跟踪禁止使用，历史逐日取值用REF。', example: 'x=[10,11,12,13], n=0 -> 13；x=[假,真,真], n=1 -> 真' },
   { name: 'HHV', signature: 'HHV(x, n)', returns: '数值序列', description: '最近 n 根最高值。', example: 'x=[1,3,2,5], n=3 -> [空,空,3,5]' },
   { name: 'LLV', signature: 'LLV(x, n)', returns: '数值序列', description: '最近 n 根最低值。', example: 'x=[1,3,2,0], n=3 -> [空,空,1,0]' },
   { name: 'SUM', signature: 'SUM(x, n)', returns: '数值序列', description: '最近 n 根求和。', example: 'x=[1,2,3,4], n=3 -> [空,空,6,9]' },
@@ -147,8 +147,8 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
       { name: 'CYQ_MAIN_SOLD', scope: '通用', description: '模型当日报价流量main_sold，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_MAIN_SOLD > 0' },
       { name: 'CYQ_RETAIL_BOUGHT', scope: '通用', description: '模型当日报价流量retail_bought，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RETAIL_BOUGHT > 0' },
       { name: 'CYQ_RETAIL_SOLD', scope: '通用', description: '模型当日报价流量retail_sold，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RETAIL_SOLD > 0' },
-      { name: 'CYQ_RECLASSIFIED_TO_MAIN', scope: '通用', description: '模型当日报价流量reclassified_to_main，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RECLASSIFIED_TO_MAIN > 0' },
-      { name: 'CYQ_RECLASSIFIED_TO_RETAIL', scope: '通用', description: '模型当日报价流量reclassified_to_retail，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RECLASSIFIED_TO_RETAIL > 0' },
+      { name: 'CYQ_RULE_SOLD', scope: '通用', description: 'V4规则分配的当日卖出量，每100份总库存计量。', example: 'CYQ_RULE_SOLD > 0' },
+      { name: 'CYQ_FALLBACK_SOLD', scope: '通用', description: 'V4兜底补足的当日卖出量，每100份总库存计量。', example: 'CYQ_FALLBACK_SOLD > 0' },
       { name: 'CYQ_AGE_NEW5', scope: '通用', description: '混合年龄中0—4报价日成交筹码占全部库存的百分点（0—100）；至少5次观察，旧历史未补算时为空。', example: 'CYQ_AGE_NEW5 < 30' },
       { name: 'CYQ_AGE_KNOWN_GE20', scope: '通用', description: '已知成交来源20+报价日占全部库存的百分点，不含初始未知；至少21次观察。', example: 'CYQ_AGE_KNOWN_GE20 > 40' },
       { name: 'CYQ_AGE_INITIAL', scope: '通用', description: '混合年龄账本中初始年龄未知库存的百分点（0—100），不是主散初始来源或基础K/U。', example: 'CYQ_AGE_INITIAL < 10' },
@@ -303,7 +303,7 @@ IF(C > O, C - O, 0)`}</pre>
 
         <section className="strategy-syntax-guide-section">
           <h4>3. 返回结果</h4>
-          <p>最后一条语句建议返回布尔序列或数值序列。</p>
+          <p>普通评分V2的 score 必须输出数值：条件用 IF 转为分数，窗口和限幅写在公式内。布尔表达式仍用于选股、筹码条件和跟踪条件。</p>
           <div className="strategy-syntax-guide-result-grid">
             <div>
               <span>布尔序列例子</span>

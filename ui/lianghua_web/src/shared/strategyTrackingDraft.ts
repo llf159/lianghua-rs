@@ -2,35 +2,30 @@ import type { TrackDefinition } from '../apis/strategyTracking'
 
 export function prepareTrackingDefinitions(tracking: TrackDefinition[], captureTexts: Record<string, string>) {
   return tracking.map((track) => {
-    if (!Number.isSafeInteger(track.ttl) || track.ttl <= 0) {
-      throw new Error('跟踪观察期限必须为大于 0 的整数')
+    if (!Number.isSafeInteger(track.ttl) || track.ttl <= 0 || !Number.isSafeInteger(track.max_age) || track.max_age < track.ttl) {
+      throw new Error('观察期限须为正整数，总期限须不小于观察期限')
     }
-    if (!Number.isSafeInteger(track.max_age ?? track.ttl) || (track.max_age ?? track.ttl) < track.ttl) {
-      throw new Error('跟踪总期限必须为不小于观察期限的整数')
-    }
-    if (!Number.isFinite(track.points ?? 0) || track.steps?.some((step) => !Number.isFinite(step.points ?? 0))) {
-      throw new Error('请填写完整、有效的跟踪分值；只观察时填 0')
-    }
-    let capture = { ...track.capture }
-    if (Object.hasOwn(captureTexts, track.id)) {
-      capture = {}
-      for (const line of captureTexts[track.id].split('\n').filter((value) => value.trim())) {
+    if (!track.start.trim() || !track.score.trim() || !track.signal.trim()) throw new Error('起点、确认条件和评分公式不能为空')
+    const captures = [track.capture, ...track.steps.map((step) => step.capture)].map((capture, index) => {
+      const text = captureTexts[index === 0 ? track.id : `${track.id}:${index - 1}`]
+      if (text === undefined) return capture
+      const result: Record<string, string> = {}
+      for (const line of text.split('\n').filter((value) => value.trim())) {
         const match = line.match(/^\s*(A_[A-Z0-9_]+)\s*=\s*(.+)$/)
-        if (!match || Object.hasOwn(capture, match[1])) {
-          throw new Error('冻结值每行填写一个不重复的 A_变量 = 表达式')
-        }
-        capture[match[1]] = match[2]
+        if (!match || Object.hasOwn(result, match[1])) throw new Error('冻结值每行填写一个不重复的 A_变量 = 表达式')
+        result[match[1]] = match[2]
       }
-    }
+      return result
+    })
     return {
       ...track,
-      name: track.name.trim(),
-      capture,
-      start: track.start?.trim() || undefined,
+      name: track.name.trim(), scene: track.scene.trim(), explain: track.explain.trim(),
+      initialize_from: track.initialize_from.replaceAll('-', '').trim(),
+      start: track.start.trim(), score: track.score.trim(), signal: track.signal.trim(),
+      capture: captures[0], steps: track.steps.map((step, index) => ({ ...step, capture: captures[index + 1] })),
       invalidate: track.invalidate?.trim() || undefined,
       eligible: track.eligible?.trim() || undefined,
-      signal: track.signal?.trim() || undefined,
-      score_until: track.score_until?.trim() || undefined,
+      end: track.end?.trim() || undefined,
     }
   })
 }

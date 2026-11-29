@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import { getStrategyManagePage, type StrategyManageRuleItem } from "../../apis/strategyManage";
 import {
@@ -924,8 +925,7 @@ export default function SceneLayerBacktestPage({ mode = "overall" }: { mode?: "o
       return;
     }
 
-    const direction: ValidationDirection =
-      Number.isFinite(matched.points) && matched.points < 0 ? "negative" : "positive";
+    const direction: ValidationDirection = matched.stage === "risk" || matched.stage === "fail" ? "negative" : "positive";
     setRuleError("");
     setRuleDetailLoadingName(ruleName);
     try {
@@ -934,7 +934,7 @@ export default function SceneLayerBacktestPage({ mode = "overall" }: { mode?: "o
       setRuleDetailCombo(compacted === combo.backtest ? combo : { ...combo, backtest: compacted });
       setRuleDetailContext({
         sourcePath,
-        expression: matched.when ?? combo.formula,
+        expression: matched.score ?? combo.formula,
         direction,
         importRuleName: ruleName,
         importRuleExplain: matched.explain?.trim() || `策略详细统计：${ruleName}`,
@@ -1561,6 +1561,7 @@ export default function SceneLayerBacktestPage({ mode = "overall" }: { mode?: "o
 
       </> : null}
       {mode === "single" ? <>
+      <section className="scene-layer-card"><h2>表达式验证</h2><p>编辑数值公式并使用原生评分链路回测。</p><Link to="/backtest/expression-backtest">打开表达式回测</Link></section>
       <section className="scene-layer-card">
         <h2 className="scene-layer-title">策略回测</h2>
         <p className="scene-layer-caption">

@@ -2,7 +2,7 @@ use super::{ChenChipAgeSummary, ChenChipBar, ChenChipSnapshot, ChipBucket, EPS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-pub const CYQ_CHEN_FEATURE_VERSION: u32 = 2;
+pub const CYQ_CHEN_FEATURE_VERSION: u32 = 3;
 pub const CYQ_CHEN_AGE_SUMMARY_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -10,6 +10,8 @@ pub struct ChenChipFeatureState {
     pub version: u32,
     pub trade_date: Option<String>,
     pub observed_days: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) events: Vec<lianghua_core::tracking::TrackState>,
     #[serde(default)]
     pub observation_start_date: Option<String>,
     pub(super) buckets: Vec<FeatureBucket>,
@@ -23,9 +25,6 @@ pub struct ChenChipFeatureState {
 pub(super) struct FeatureBucket {
     pub(super) low: f64,
     pub(super) high: f64,
-    // Read-only migration input for the original dense checkpoints.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    ages: Vec<f64>,
     // Fixed quote-date ordinals; elapsed quote updates are derived, never shifted daily.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     cohorts: VecDeque<(usize, f64)>,
@@ -44,7 +43,6 @@ impl Default for FeatureBucket {
         Self {
             low: 0.0,
             high: 0.0,
-            ages: Vec::new(),
             cohorts: VecDeque::new(),
             mature: 0.0,
             scale: 1.0,
@@ -58,9 +56,6 @@ impl Default for FeatureBucket {
 
 impl FeatureBucket {
     pub(super) fn age_mass(&self, observed_days: usize, range: std::ops::Range<usize>) -> f64 {
-        if !self.ages.is_empty() {
-            return self.ages[range].iter().sum();
-        }
         let mut mass = if range.contains(&120) {
             self.mature
         } else {
@@ -81,7 +76,6 @@ impl FeatureBucket {
                 .cohort_total
                 .unwrap_or_else(|| self.cohorts.iter().map(|lot| lot.1).sum::<f64>())
                 * self.scale
-            + self.ages.iter().sum::<f64>()
     }
 }
 
@@ -93,7 +87,7 @@ impl ChenChipFeatureState {
         }
         for (index, bin) in bins.iter().enumerate() {
             if let Some(origin) = bin.origin {
-                origin.validate(bin.main_chip, bin.retail_chip, &bin.pending)?;
+                origin.validate(bin.main_chip, bin.retail_chip)?;
             }
             if bin.index != index
                 || !bin.price_low.is_finite()
@@ -110,17 +104,6 @@ impl ChenChipFeatureState {
                 || !bin.total_chip.is_finite()
                 || (bin.total_chip - bin.main_chip - bin.retail_chip).abs() > 1e-8
                 || (index > 0 && bins[index - 1].price_high > bin.price_low + EPS)
-                || bin.pending.iter().any(|lot| {
-                    !lot.main_chip.is_finite()
-                        || !lot.retail_chip.is_finite()
-                        || lot.main_chip < 0.0
-                        || lot.retail_chip < 0.0
-                        || lot.trade_date.is_empty()
-                        || lot.trade_date.as_str() > trade_date
-                })
-                || bin.pending.iter().map(|lot| lot.main_chip).sum::<f64>() > bin.main_chip + EPS
-                || bin.pending.iter().map(|lot| lot.retail_chip).sum::<f64>()
-                    > bin.retail_chip + EPS
             {
                 return Err(format!(
                     "筹码检查点分桶或后验库存非法，bin={index}，请重建该股票筹码"
@@ -130,6 +113,7 @@ impl ChenChipFeatureState {
         if self.version != CYQ_CHEN_FEATURE_VERSION
             || self.trade_date.as_deref() != Some(trade_date)
             || self.observed_days == 0
+            || self.observation_start_date.is_none()
             || self.losses.len() != self.observed_days.min(20)
             || self
                 .losses
@@ -146,15 +130,9 @@ impl ChenChipFeatureState {
                     .cohorts
                     .iter()
                     .map(|lot| lot.1 * state.scale)
-                    .sum::<f64>()
-                + state.ages.iter().sum::<f64>();
+                    .sum::<f64>();
             if state.low.to_bits() != bin.price_low.to_bits()
                 || state.high.to_bits() != bin.price_high.to_bits()
-                || (!state.ages.is_empty()
-                    && (state.ages.len() != 121
-                        || !state.cohorts.is_empty()
-                        || state.mature != 0.0
-                        || state.scale != 1.0))
                 || !state.scale.is_finite()
                 || state.scale <= 0.0
                 || !state.mature.is_finite()
@@ -174,7 +152,6 @@ impl ChenChipFeatureState {
                     .any(|(a, b)| a.0 >= b.0)
                 || !state.initial.is_finite()
                 || state.initial < 0.0
-                || state.ages.iter().any(|q| !q.is_finite() || *q < 0.0)
                 || !total.is_finite()
                 || (total - bin.main_chip - bin.retail_chip).abs() > 1e-8
                 || state.loss_run > 120
@@ -221,23 +198,6 @@ impl ChenChipFeatureState {
             }
         }
         for (state, bucket) in self.buckets.iter_mut().zip(buckets) {
-            if !state.ages.is_empty() {
-                if state.ages.len() != 121 {
-                    return Err("筹码特征旧年龄数组长度非法".into());
-                }
-                state.mature = state.ages[120];
-                for (age, &quantity) in state.ages[..120].iter().enumerate().rev() {
-                    if quantity != 0.0 {
-                        let born = self
-                            .observed_days
-                            .checked_sub(age)
-                            .filter(|born| *born > 0)
-                            .ok_or("筹码特征旧年龄超出观察起点")?;
-                        state.cohorts.push_back((born, quantity));
-                    }
-                }
-                state.ages.clear();
-            }
             state
                 .cohort_total
                 .get_or_insert_with(|| state.cohorts.iter().map(|lot| lot.1).sum());
@@ -439,14 +399,14 @@ mod tests {
     };
 
     #[test]
-    fn dated_cohorts_match_dense_ledger_and_legacy_resume() {
+    fn dated_cohorts_match_dense_ledger_and_checkpoint_resume() {
         let mut buckets = (0..12)
             .map(|index| ChipBucket {
                 price_low: 8.0 + index as f64,
                 price_high: 9.0 + index as f64,
                 main_chip: 50.0 / 12.0,
                 retail_chip: 50.0 / 12.0,
-                pending: Vec::new(),
+
                 origin: None,
                 rateo: None,
                 rateh: None,
@@ -527,7 +487,7 @@ mod tests {
                 }
                 assert_close(actual.initial, *initial);
             }
-            let mut snapshot = build_snapshot(&bar, &buckets, true).unwrap();
+            let mut snapshot = build_snapshot(&bar, &buckets).unwrap();
             state.fill_snapshot(&mut snapshot);
             let mut masses = [0.0; 6];
             let mut weighted = 0.0;
@@ -566,24 +526,6 @@ mod tests {
                 assert!(!encoded.contains("\"ages\""));
                 state = serde_json::from_str(&encoded).unwrap();
                 state.validate(&bar.trade_date, &snapshot.bins).unwrap();
-                // Exercise automatic conversion of the dense format without changing its version.
-                if day == 96 {
-                    let mut legacy = serde_json::to_value(&state).unwrap();
-                    for (bucket, (ages, _)) in legacy["buckets"]
-                        .as_array_mut()
-                        .unwrap()
-                        .iter_mut()
-                        .zip(&dense)
-                    {
-                        let fields = bucket.as_object_mut().unwrap();
-                        fields.remove("cohorts");
-                        fields.remove("mature");
-                        fields.remove("scale");
-                        fields.insert("ages".into(), serde_json::to_value(ages).unwrap());
-                    }
-                    state = serde_json::from_value(legacy).unwrap();
-                    state.validate(&bar.trade_date, &snapshot.bins).unwrap();
-                }
             }
         }
     }
@@ -595,7 +537,7 @@ mod tests {
             price_high: 13.0,
             main_chip: 50.0,
             retail_chip: 50.0,
-            pending: Vec::new(),
+
             origin: None,
             rateo: None,
             rateh: None,
@@ -617,7 +559,7 @@ mod tests {
             state
                 .observe(&bar, &buckets, &[100.0], &[100.0], &[100.0])
                 .unwrap();
-            let mut snapshot = build_snapshot(&bar, &buckets, true).unwrap();
+            let mut snapshot = build_snapshot(&bar, &buckets).unwrap();
             state.fill_snapshot(&mut snapshot);
             if day == 1 {
                 let age = snapshot.age_summary.as_ref().unwrap();
@@ -652,7 +594,7 @@ mod tests {
             state
                 .observe(&bar, &buckets, &[100.0], &[100.0], &[100.0])
                 .unwrap();
-            let mut snapshot = build_snapshot(&bar, &buckets, true).unwrap();
+            let mut snapshot = build_snapshot(&bar, &buckets).unwrap();
             state.fill_snapshot(&mut snapshot);
             assert_close(snapshot.trap_coef.unwrap(), expected);
         }
@@ -661,7 +603,7 @@ mod tests {
         state
             .observe(&bar, &buckets, &[100.0], &[50.0], &[100.0])
             .unwrap();
-        let mut snapshot = build_snapshot(&bar, &buckets, true).unwrap();
+        let mut snapshot = build_snapshot(&bar, &buckets).unwrap();
         state.fill_snapshot(&mut snapshot);
         assert_close(
             snapshot.trap_coef.unwrap(),
@@ -692,7 +634,7 @@ mod tests {
                 price_high: 13.0,
                 main_chip: 60.0,
                 retail_chip: 0.0,
-                pending: Vec::new(),
+
                 origin: None,
                 rateo: None,
                 rateh: None,
@@ -704,7 +646,7 @@ mod tests {
                 price_high: 21.0,
                 main_chip: 40.0,
                 retail_chip: 0.0,
-                pending: Vec::new(),
+
                 origin: None,
                 rateo: None,
                 rateh: None,
@@ -729,7 +671,7 @@ mod tests {
         state.buckets[0].cohorts.push_back((91, 60.0));
         state.buckets[0].cohort_total = Some(60.0);
         state.buckets[1].loss_run = 120;
-        let mut snapshot = build_snapshot(&bar, &buckets, true).unwrap();
+        let mut snapshot = build_snapshot(&bar, &buckets).unwrap();
         state.fill_snapshot(&mut snapshot);
         assert_close(snapshot.trap_coef.unwrap(), 0.6 * 0.2 * 0.25 + 0.4 * 1.0);
         let mut scaled = state.clone();
@@ -871,19 +813,6 @@ mod tests {
         }
         assert_eq!(restored.losses, full_state.losses);
         assert_eq!(restored.trade_date, full_state.trade_date);
-        let mut legacy = serde_json::to_value(&restored).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("observation_start_date");
-        let legacy: ChenChipFeatureState = serde_json::from_value(legacy).unwrap();
-        legacy
-            .validate(
-                full.last().unwrap().trade_date.as_deref().unwrap(),
-                &full.last().unwrap().bins,
-            )
-            .unwrap();
-        assert!(legacy.observation_start_date.is_none());
         restored.version = 1;
         assert!(
             restored

@@ -3,7 +3,6 @@ use rayon::prelude::*;
 use crate::data::DataReader;
 use crate::data::RuntimeKeyCollectOptions;
 use crate::data::ScopeWay;
-use crate::data::collect_assigned_names_from_expr_program;
 use crate::data::collect_runtime_keys_from_expr_programs;
 use crate::data::expr_program_uses_runtime_key;
 use crate::data::result_db_path;
@@ -12,9 +11,8 @@ use crate::expr::eval::Runtime;
 use crate::expr::eval::Value;
 use crate::expr::parser::Stmt;
 use crate::expr::parser::Stmts;
+#[cfg(test)]
 use crate::expr::validation::estimate_expression_warmup;
-use crate::expr::validation::parse_expression_program;
-use crate::expr::validation::validate_expression_functions;
 use crate::scoring::CachedRule;
 use crate::scoring::evaluate_cached_rule_scores_with_availability;
 use crate::scoring::tools::CyqChenFieldInjector;
@@ -61,51 +59,29 @@ pub(in crate::statistics) fn format_validation_number(value: f64) -> String {
     }
 }
 
-pub(in crate::statistics) fn estimate_rule_warmup(
-    stmts: &Stmts,
-    scope_way: ScopeWay,
-    scope_windows: usize,
-) -> Result<usize, String> {
-    let expression_need = estimate_expression_warmup(stmts)?;
-
-    let scope_extra = match scope_way {
-        ScopeWay::Last => 0,
-        ScopeWay::Any | ScopeWay::Each | ScopeWay::Recent => scope_windows.saturating_sub(1),
-        ScopeWay::Consec(threshold) => scope_windows
-            .saturating_sub(1)
-            .max(threshold.saturating_sub(1)),
-    };
-
-    Ok(expression_need + scope_extra)
-}
-
 pub(in crate::statistics) fn build_validation_cached_rule(
     rule_name: String,
     scope_way: ScopeWay,
     scope_windows: usize,
-    points: f64,
+    _points: f64,
     dist_points: Option<Vec<crate::data::DistPoint>>,
     tag: crate::data::RuleTag,
     formula: &str,
 ) -> Result<CachedRule, String> {
-    let stmts = parse_expression_program(formula)
-        .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
-    validate_expression_functions(&stmts)?;
-    let assigned_names = collect_assigned_names_from_expr_program(&stmts);
-
-    Ok(CachedRule {
+    if !matches!(scope_way, ScopeWay::Last) || scope_windows != 1 || dist_points.is_some() {
+        return Err("数值策略的窗口和定分必须写在公式内".into());
+    }
+    crate::scoring::rule_cache::cache_rules(vec![crate::data::ScoreRule {
+        id: None,
         name: rule_name,
-        scope_windows,
-        scope_way,
-        points,
-        dist_points,
-        max_points: None,
+        enabled: true,
+        scene_name: "研究".into(),
+        stage: crate::data::RuleStage::Base,
+        score: formula.to_string(),
+        explain: "研究".into(),
         tag,
-        when_src: formula.to_string(),
-        when_ast: stmts,
-        assigned_names,
-        combination: None,
-    })
+    }])
+    .map(|mut rules| rules.remove(0))
 }
 
 pub(in crate::statistics) fn collect_validation_assigned_names(stmts: &Stmts) -> Vec<String> {
@@ -412,13 +388,13 @@ pub(in crate::statistics) fn build_validation_triggered_scores_for_combos(
                             let mut channels = vec![(scores, triggered, available)];
                             if let Some(plan) = &combo.tracking {
                                 for (definition, program) in &plan.tracks {
-                                    let (scores, _) = program.rolling_scores(
+                                    let (scores, _) = program.replay(
                                         definition,
                                         &runtime,
                                         &trade_dates,
                                         &plan.calendar,
                                         start_date,
-                                        Some(&channels[0].0),
+                                        None,
                                     )?;
                                     for (total, score) in total.iter_mut().zip(&scores) {
                                         *total += score;
@@ -462,75 +438,19 @@ pub(in crate::statistics) fn build_validation_triggered_scores_for_combos(
                             combo_hits.push((combo_index, values));
                             continue;
                         }
-                        let Some(date_score_map) =
-                            (|trade_dates: &[String],
-                              keep_from: usize,
-                              scores: &[f64],
-                              triggered_flags: &[bool],
-                              rule_points: f64|
-                             -> Option<HashMap<String, f64>> {
-                                let min_len = usize::min(
-                                    trade_dates.len(),
-                                    usize::min(scores.len(), triggered_flags.len()),
-                                );
-                                if keep_from >= min_len {
-                                    return None;
-                                }
-
-                                let mut date_score_map = HashMap::new();
-                                for index in keep_from..min_len {
-                                    if scores[index].abs() <= VALIDATION_EPS
-                                        && (combo.cached_rule.combination.is_some()
-                                            || combo.cached_rule.dist_points.is_some()
-                                            || combo.cached_rule.max_points.is_some())
-                                    {
-                                        continue;
-                                    }
-                                    let Some(score) =
-                                        (|score: f64,
-                                          triggered: bool,
-                                          rule_points: f64|
-                                         -> Option<f64> {
-                                            if !score.is_finite() {
-                                                return None;
-                                            }
-                                            if score.abs() > VALIDATION_EPS {
-                                                return Some(score);
-                                            }
-                                            if !triggered {
-                                                return None;
-                                            }
-
-                                            if rule_points.is_finite()
-                                                && rule_points.abs() > VALIDATION_EPS
-                                            {
-                                                return Some(rule_points.signum());
-                                            }
-                                            Some(1.0)
-                                        })(
-                                            scores[index], triggered_flags[index], rule_points
-                                        )
-                                    else {
-                                        continue;
-                                    };
-                                    date_score_map.insert(trade_dates[index].clone(), score);
-                                }
-
-                                if date_score_map.is_empty() {
-                                    None
-                                } else {
-                                    Some(date_score_map)
-                                }
-                            })(
-                                &trade_dates,
-                                keep_from,
-                                &scores,
-                                &triggered_flags,
-                                combo.cached_rule.points,
-                            )
-                        else {
+                        let date_score_map = trade_dates
+                            .iter()
+                            .zip(scores.iter())
+                            .zip(triggered_flags.iter())
+                            .skip(keep_from)
+                            .filter_map(|((date, score), triggered)| {
+                                (*triggered && score.is_finite() && *score != 0.0)
+                                    .then(|| (date.clone(), *score))
+                            })
+                            .collect::<HashMap<_, _>>();
+                        if date_score_map.is_empty() {
                             continue;
-                        };
+                        }
                         combo_hits.push((combo_index, date_score_map));
                     }
 
@@ -600,21 +520,17 @@ pub(in crate::statistics) fn build_validation_triggered_scores(
             component_label: "原始信号".into(),
             combo_key: cached_rule.name.clone(),
             combo_label: cached_rule.name.clone(),
-            formula: cached_rule.when_src.clone(),
+            formula: cached_rule.score_src.clone(),
             unknown_values: Vec::new(),
         },
         cached_rule: cached_rule.clone(),
-        assigned_names: collect_validation_assigned_names(&cached_rule.when_ast),
+        assigned_names: collect_validation_assigned_names(&cached_rule.score_ast),
     };
     let required_runtime_keys = collect_rule_validation_runtime_keys(std::slice::from_ref(&combo));
     let reader = DataReader::new_with_runtime_keys(source_path, &required_runtime_keys)?;
     let ts_codes = reader.list_ts_code(stock_adj_type, start_date, end_date)?;
     let st_list = load_st_list(source_path)?;
-    let warmup_need = estimate_rule_warmup(
-        &cached_rule.when_ast,
-        cached_rule.scope_way,
-        cached_rule.scope_windows,
-    )?;
+    let warmup_need = estimate_expression_warmup(&cached_rule.score_ast)?;
     let need_rows = calc_query_need_rows(source_path, warmup_need, start_date, end_date)?;
     let mut triggered_maps = build_validation_triggered_scores_for_combos(
         source_path,
@@ -1133,12 +1049,12 @@ mod tests {
 
         let cached_rule = build_validation_cached_rule(
             "validation_test_rule".to_string(),
-            ScopeWay::Any,
+            ScopeWay::Last,
             1,
             1.0,
             None,
             RuleTag::Normal,
-            "C > 0",
+            " IF(C > 0,1,0)",
         )
         .expect("build cached rule");
 
@@ -1211,12 +1127,12 @@ mod tests {
 
         let cached_rule = build_validation_cached_rule(
             "validation_rank_rule".to_string(),
-            ScopeWay::Any,
+            ScopeWay::Last,
             1,
             1.0,
             None,
             RuleTag::Normal,
-            "RANK <= 2",
+            " IF(RANK <= 2,1,0)",
         )
         .expect("build cached rule");
 
@@ -1247,22 +1163,22 @@ mod tests {
 
         let first_rule = build_validation_cached_rule(
             "validation_combo_001".to_string(),
-            ScopeWay::Any,
+            ScopeWay::Last,
             1,
             1.0,
             None,
             RuleTag::Normal,
-            "C := REF(C, 1); C > 0",
+            "C := REF(C, 1); IF(C > 0,1,0)",
         )
         .expect("build first cached rule");
         let second_rule = build_validation_cached_rule(
             "validation_combo_002".to_string(),
-            ScopeWay::Any,
+            ScopeWay::Last,
             1,
             1.0,
             None,
             RuleTag::Normal,
-            "C := REF(C, 2); C > 0",
+            "C := REF(C, 2); IF(C > 0,1,0)",
         )
         .expect("build second cached rule");
 
@@ -1297,11 +1213,11 @@ mod tests {
                     component_label: "原始信号".into(),
                     combo_key: first_rule.name.clone(),
                     combo_label: first_rule.name.clone(),
-                    formula: first_rule.when_src.clone(),
+                    formula: first_rule.score_src.clone(),
                     unknown_values: Vec::new(),
                 },
                 cached_rule: first_rule.clone(),
-                assigned_names: collect_validation_assigned_names(&first_rule.when_ast),
+                assigned_names: collect_validation_assigned_names(&first_rule.score_ast),
             },
             PreparedValidationCombo {
                 tracking: None,
@@ -1311,11 +1227,11 @@ mod tests {
                     component_label: "原始信号".into(),
                     combo_key: second_rule.name.clone(),
                     combo_label: second_rule.name.clone(),
-                    formula: second_rule.when_src.clone(),
+                    formula: second_rule.score_src.clone(),
                     unknown_values: Vec::new(),
                 },
                 cached_rule: second_rule.clone(),
-                assigned_names: collect_validation_assigned_names(&second_rule.when_ast),
+                assigned_names: collect_validation_assigned_names(&second_rule.score_ast),
             },
         ];
 
@@ -1343,12 +1259,12 @@ mod tests {
     fn rule_validation_runtime_key_collection_skips_injected_fields() {
         let rule = build_validation_cached_rule(
                 "validation_runtime_keys".to_string(),
-                ScopeWay::Any,
+                ScopeWay::Last,
                 1,
                 1.0,
                 None,
                 RuleTag::Normal,
-                "M := MA(C, 5); M > MY_VALIDATION_IND AND RANK <= 100 AND SCORE > 0 AND ZHANG > 0 AND TOTAL_MV_YI <= 300 AND S_RANK <= 100 AND CYQ_TPR > 0.6",
+                "M := MA(C, 5); IF(M > MY_VALIDATION_IND AND RANK <= 100 AND SCORE > 0 AND ZHANG > 0 AND TOTAL_MV_YI <= 300 AND S_RANK <= 100 AND CYQ_TPR > 0.6,1,0)",
             )
             .expect("build cached rule");
         let combo = PreparedValidationCombo {
@@ -1359,11 +1275,11 @@ mod tests {
                 component_label: "原始信号".into(),
                 combo_key: rule.name.clone(),
                 combo_label: rule.name.clone(),
-                formula: rule.when_src.clone(),
+                formula: rule.score_src.clone(),
                 unknown_values: Vec::new(),
             },
             cached_rule: rule.clone(),
-            assigned_names: collect_validation_assigned_names(&rule.when_ast),
+            assigned_names: collect_validation_assigned_names(&rule.score_ast),
         };
 
         let keys = collect_rule_validation_runtime_keys(&[combo]);

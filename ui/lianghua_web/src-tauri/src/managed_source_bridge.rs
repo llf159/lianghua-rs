@@ -2043,7 +2043,7 @@ pub async fn create_managed_empty_strategy_backup(
             let backup_file_path = backup_dir.join(STRATEGY_RULE_FILE_NAME);
             std::fs::write(
                 &backup_file_path,
-                r#"version = 1
+                r#"version = 2
 
 [[scene]]
 name = "empty_scene"
@@ -2057,10 +2057,7 @@ fail_threshold = 1.0
 name = "empty_rule"
 scene = "empty_scene"
 stage = "base"
-scope_windows = 1
-scope_way = "LAST"
-when = "C > 99999999"
-points = 0.0
+score = "0"
 explain = "空白模板占位规则，可直接编辑替换"
 "#,
             )

@@ -59,21 +59,7 @@ pub(super) fn apply_weighted_sell(
             let target = remaining * entry.weight / total_weight;
             let sell_amount = target.min(available);
             if sell_amount > EPS {
-                let bucket = &mut buckets[entry.bucket_index];
-                let survival = (available - sell_amount) / available;
-                if let Some(origin) = &mut bucket.origin {
-                    match entry.holder {
-                        ChipHolder::Main => origin.initial_main *= survival,
-                        ChipHolder::Retail => origin.initial_retail *= survival,
-                    }
-                }
-                for lot in &mut bucket.pending {
-                    match entry.holder {
-                        ChipHolder::Main => lot.main_chip *= survival,
-                        ChipHolder::Retail => lot.retail_chip *= survival,
-                    }
-                }
-                *bucket.chip_mut(entry.holder) -= sell_amount;
+                buckets[entry.bucket_index].apply_trade(entry.holder, -sell_amount)?;
                 removed += sell_amount;
             }
 
@@ -136,7 +122,7 @@ pub(super) fn sanitize_buckets(buckets: &mut [ChipBucket]) -> Result<(), String>
             return Err("筹码分桶出现负筹码".to_string());
         }
         if let Some(origin) = &mut bucket.origin {
-            origin.validate(bucket.main_chip, bucket.retail_chip, &bucket.pending)?;
+            origin.validate(bucket.main_chip, bucket.retail_chip)?;
             if bucket.main_chip == 0.0 {
                 origin.initial_main = 0.0;
             }
@@ -168,10 +154,6 @@ pub(super) fn normalize_buckets(buckets: &mut [ChipBucket]) -> Result<(), String
         if let Some(origin) = &mut bucket.origin {
             origin.initial_main *= scale;
             origin.initial_retail *= scale;
-        }
-        for lot in &mut bucket.pending {
-            lot.main_chip *= scale;
-            lot.retail_chip *= scale;
         }
     }
     sanitize_buckets(buckets)?;
@@ -223,7 +205,6 @@ pub(super) fn build_percent_range(
 pub(super) fn build_snapshot(
     bar: &ChenChipBar,
     buckets: &[ChipBucket],
-    include_pending: bool,
 ) -> Result<ChenChipSnapshot, String> {
     let mut bins = Vec::with_capacity(buckets.len());
     for (index, bucket) in buckets.iter().enumerate() {
@@ -237,11 +218,6 @@ pub(super) fn build_snapshot(
             main_chip: finite_value(bucket.main_chip)?,
             retail_chip: finite_value(bucket.retail_chip)?,
             total_chip: finite_value(total_chip)?,
-            pending: if include_pending {
-                bucket.pending.clone()
-            } else {
-                Vec::new()
-            },
         });
     }
 
@@ -315,6 +291,7 @@ pub(super) fn build_snapshot(
         .ok_or_else(|| "价格分桶为空，无法输出快照".to_string())?;
 
     Ok(ChenChipSnapshot {
+        events: Vec::new(),
         origin: buckets
             .iter()
             .try_fold(super::ChenChipOrigin::default(), |mut total, bucket| {
@@ -362,6 +339,28 @@ pub(super) fn finite_value(value: f64) -> Result<f64, String> {
 }
 
 impl ChipBucket {
+    pub(super) fn apply_trade(&mut self, holder: ChipHolder, delta: f64) -> Result<(), String> {
+        let before = self.chip(holder);
+        if !delta.is_finite() || before + delta < -EPS {
+            return Err("筹码交易超过可卖库存或金额非法".into());
+        }
+        if delta < 0.0 {
+            let survival = if before > EPS {
+                ((before + delta) / before).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if let Some(origin) = &mut self.origin {
+                match holder {
+                    ChipHolder::Main => origin.initial_main *= survival,
+                    ChipHolder::Retail => origin.initial_retail *= survival,
+                }
+            }
+        }
+        *self.chip_mut(holder) = (before + delta).max(0.0);
+        Ok(())
+    }
+
     pub(super) fn price(&self) -> f64 {
         (self.price_low + self.price_high) / 2.0
     }
@@ -401,14 +400,19 @@ mod tests {
     fn sell_shortfall_uses_retail_trapped_chips_before_other_fallbacks() {
         let chip_config = ChipChangeConfig::from_toml_str(
             r#"
-    version = 1
+    version = 4
+    sell_fallback="retail_first"
+    [independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
 
-    [[strategy]]
+[[strategy]]
     name = "main sell"
     holder = "main"
     direction = "sell"
     when = "C > 0"
-    bias = 1.0
+    effect = { kind = "sell_weight", value = 1.0 }
     "#,
         )
         .expect("config should parse")
@@ -446,7 +450,7 @@ mod tests {
                 price_high: 10.0,
                 main_chip: 0.1,
                 retail_chip: 10.0,
-                pending: Vec::new(),
+
                 origin: None,
                 rateo: None,
                 rateh: None,
@@ -458,7 +462,7 @@ mod tests {
                 price_high: 11.0,
                 main_chip: 0.1,
                 retail_chip: 10.0,
-                pending: Vec::new(),
+
                 origin: None,
                 rateo: None,
                 rateh: None,

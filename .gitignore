@@ -21,7 +21,6 @@ __pycache__
 market*
 !/docs/market-environment-analysis.md
 !/docs/chip-testing.md
-!/docs/chip-inventory-memory.toml
 !crates/lianghua-app-strategy/src/statistics/market_activity.rs
 !crates/lianghua-app-strategy/src/statistics/market_activity_model.json
 !crates/lianghua-app-strategy/src/statistics/market_environment.rs
@@ -53,3 +52,7 @@ research_runs_v1/
 !/docs/chip-independent-buy.toml
 !/docs/chip-main-share.toml
 !/docs/chip-share-cost.toml
+
+!/docs/score-expression-example.toml
+
+!docs/tracking-strategy-example.toml

@@ -9,7 +9,11 @@ use std::{
 
 use lianghua_core::{
     expr::eval::Value,
-    tracking::{TrackDefinition, TrackExpression, TrackProgram, TrackState, value_at},
+    tracking::{
+        TrackExpression, TrackState,
+        independent::{TrackDefinition, TrackProgram},
+        value_at,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,14 +26,7 @@ use scoring::tracking::input_stamp;
 
 static TRACKING_RUN: Mutex<()> = Mutex::new(());
 // Bump when expression or event semantics change; cached states must then be replayed.
-const TRACKING_VERSION: u32 = 6;
-
-#[derive(Serialize)]
-pub struct TrackingSource {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-}
+const TRACKING_VERSION: u32 = 7;
 
 #[derive(Serialize)]
 pub struct TrackingRow {
@@ -40,7 +37,6 @@ pub struct TrackingRow {
     pub age: usize,
     pub observing: bool,
     pub captured: BTreeMap<String, f64>,
-    pub source_score: Option<f64>,
     pub completed: Vec<String>,
     pub stopped: Option<String>,
     pub reason: Option<String>,
@@ -53,7 +49,6 @@ pub struct TrackingRow {
 #[derive(Serialize)]
 pub struct TrackingPage {
     pub definitions: Vec<TrackDefinition>,
-    pub sources: Vec<TrackingSource>,
     pub as_of: Option<String>,
     pub stale: bool,
     pub computed_symbols: usize,
@@ -125,6 +120,9 @@ fn load_snapshot(source: &str) -> Result<Option<TrackingSnapshot>, String> {
             let mut ranked: Option<TrackingSnapshot> = None;
             for row in rows {
                 let (code, date, hash, stamp, json) = row.map_err(|e| e.to_string())?;
+                if hash != scoring::tracking::config_hash(&config) {
+                    continue;
+                }
                 let checkpoint: scoring::tracking::RankingTrackCheckpoint =
                     serde_json::from_str(&json)
                         .map_err(|e| format!("排名跟踪状态损坏，请重新计算排名：{e}"))?;
@@ -199,16 +197,10 @@ pub fn get_strategy_tracking_page(source: &str) -> Result<TrackingPage, String> 
                 let Some(definition) = cfg.track.iter().find(|track| {
                     track.id == *id
                         && track.enabled
-                        && track.source.as_ref().is_none_or(|source| {
-                            cfg.rule.iter().any(|rule| {
-                                rule.id.as_ref() == Some(source)
-                                    && rule.enabled
-                                    && cfg
-                                        .scene
-                                        .iter()
-                                        .any(|scene| scene.name == rule.scene_name && scene.enabled)
-                            })
-                        })
+                        && cfg
+                            .scene
+                            .iter()
+                            .any(|scene| scene.name == track.scene && scene.enabled)
                 }) else {
                     continue;
                 };
@@ -223,7 +215,6 @@ pub fn get_strategy_tracking_page(source: &str) -> Result<TrackingPage, String> 
                     age: snapshot.calendar.len() - 1 - event.started,
                     observing: snapshot.calendar.len() - 1 - event.started <= definition.ttl,
                     captured: event.captured.clone(),
-                    source_score: event.source_score,
                     completed: event
                         .completed
                         .iter()
@@ -254,19 +245,6 @@ pub fn get_strategy_tracking_page(source: &str) -> Result<TrackingPage, String> 
     });
     let stamp = input_stamp(source)?;
     Ok(TrackingPage {
-        sources: cfg
-            .rule
-            .iter()
-            .map(|rule| TrackingSource {
-                id: rule.id.clone().unwrap_or_else(|| rule.name.clone()),
-                name: rule.name.clone(),
-                enabled: rule.enabled
-                    && cfg
-                        .scene
-                        .iter()
-                        .any(|scene| scene.name == rule.scene_name && scene.enabled),
-            })
-            .collect(),
         definitions: cfg.track,
         as_of: snapshot.as_ref().map(|s| s.as_of.clone()),
         stale: snapshot
@@ -279,40 +257,9 @@ pub fn get_strategy_tracking_page(source: &str) -> Result<TrackingPage, String> 
     })
 }
 
-pub fn save_strategy_track(
-    source: &str,
-    mut draft: TrackDefinition,
-) -> Result<TrackingPage, String> {
+pub fn save_strategy_track(source: &str, draft: TrackDefinition) -> Result<TrackingPage, String> {
     let _run = TRACKING_RUN.lock().map_err(|e| e.to_string())?;
     let mut file = super::manage::load_rule_file(source)?;
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
-    let mut ids: HashSet<_> = file
-        .rule
-        .iter()
-        .filter_map(|rule| rule.id.clone())
-        .collect();
-    for (index, rule) in file.rule.iter_mut().enumerate() {
-        if rule.id.is_none() {
-            let mut id = format!("rule_{seed:x}_{index}");
-            while ids.contains(&id) {
-                id.push('_');
-            }
-            ids.insert(id.clone());
-            rule.id = Some(id);
-        }
-    }
-    if let Some(source) = &draft.source {
-        let rule = file
-            .rule
-            .iter()
-            .find(|rule| rule.id.as_ref() == Some(source))
-            .or_else(|| file.rule.iter().find(|rule| rule.name == *source))
-            .ok_or("原规则不存在")?;
-        draft.source = rule.id.clone();
-    }
     TrackProgram::compile(&draft)?;
     if let Some(index) = file.track.iter().position(|track| track.id == draft.id) {
         file.track[index] = draft;
@@ -348,16 +295,10 @@ pub fn run_strategy_tracking(
         .iter()
         .filter(|track| {
             track.enabled
-                && track.source.as_ref().is_none_or(|id| {
-                    cfg.rule.iter().any(|rule| {
-                        rule.id.as_ref() == Some(id)
-                            && rule.enabled
-                            && cfg
-                                .scene
-                                .iter()
-                                .any(|scene| scene.name == rule.scene_name && scene.enabled)
-                    })
-                })
+                && cfg
+                    .scene
+                    .iter()
+                    .any(|scene| scene.name == track.scene && scene.enabled)
         })
         .collect();
     if tracks.is_empty() {
@@ -399,26 +340,13 @@ pub fn run_strategy_tracking(
         .iter()
         .map(|track| TrackProgram::compile(track))
         .collect::<Result<Vec<_>, _>>()?;
-    let source_ids: HashSet<_> = tracks
-        .iter()
-        .filter_map(|track| track.source.as_deref())
-        .collect();
-    let source_names: BTreeMap<_, _> = cfg
-        .rule
-        .iter()
-        .filter(|rule| rule.id.as_deref().is_some_and(|id| source_ids.contains(id)))
-        .map(|rule| (rule.name.as_str(), rule.id.as_ref().unwrap().as_str()))
-        .collect();
-    let mut rules = scoring::rule_cache::cache_rule_build(source, None)?;
-    rules.retain(|rule| source_names.contains_key(rule.name.as_str()));
     let expressions: Vec<_> = programs
         .iter()
         .flat_map(TrackProgram::expressions)
         .map(TrackExpression::program)
-        .chain(rules.iter().flat_map(|rule| rule.expression_programs()))
         .collect();
     let chip_keys = scoring::tools::collect_used_cyq_chen_runtime_keys(&expressions);
-    let plan = scoring::tracking::ScoringTrackingPlan::load(source, None, &rules, &as_of)?;
+    let plan = scoring::tracking::ScoringTrackingPlan::load(source, None, &as_of)?;
     let warmup_need = plan.warmup_need(scoring::tools::warmup_rows_estimate(source, None)?)?;
     let query_start = scoring::tools::calc_query_start_date(source, warmup_need, &as_of)?;
 
@@ -479,11 +407,6 @@ pub fn run_strategy_tracking(
                 *value = Value::SharedNumSeries(Arc::new(std::mem::take(series)));
             }
         }
-        let mut scores = BTreeMap::new();
-        for rule in &rules {
-            let (values, _) = scoring::evaluate_cached_rule_scores(rule, &mut rt)?;
-            scores.insert(source_names[rule.name.as_str()].to_string(), values);
-        }
         let signature = {
             let mut hash = DefaultHasher::new();
             calendar.hash(&mut hash);
@@ -499,24 +422,11 @@ pub fn run_strategy_tracking(
                         .hash(&mut hash);
                 }
             }
-            for (id, values) in &scores {
-                id.hash(&mut hash);
-                for value in values.iter().take(count) {
-                    value.to_bits().hash(&mut hash);
-                }
-            }
             hash.finish()
         };
         let mut states = BTreeMap::new();
         for (definition, program) in tracks.iter().zip(&programs) {
-            let (_, state) = program.rolling_scores(
-                definition,
-                &rt,
-                &dates,
-                &calendar,
-                &as_of,
-                definition.source.as_ref().map(|id| scores[id].as_slice()),
-            )?;
+            let (_, state) = program.replay(definition, &rt, &dates, &calendar, &as_of, None)?;
             states.insert(definition.id.clone(), state);
         }
         stocks.insert(code, TrackingCheckpoint { signature, states });
@@ -556,274 +466,164 @@ mod tests {
     use super::*;
 
     #[test]
-    fn real_source_scores_replay_resume_revisions_and_rule_identity() {
-        let source = std::env::temp_dir().join(format!(
-            "lianghua_tracking_{}",
+    fn independent_tracking_scores_scenes_resume_and_replay_revised_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "lianghua_independent_{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir_all(&source).unwrap();
-        let dir = source.to_str().unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let source = root.to_str().unwrap();
+        let definition: TrackDefinition = serde_json::from_value(serde_json::json!({
+            "id":"process", "name":"独立过程", "enabled":true, "scene":"过程示例", "stage":"confirm", "explain":"独立过程", "initialize_from":"20240102",
+            "start":"C > 0", "ttl":10, "max_age":12, "capture":{"A_LOW":"C"},
+            "steps":[{"name":"整理","when":"AGE>=1","capture":{"A_HIGH":"C"}}],
+            "signal":"C>A_HIGH", "score":"IF(SIGNAL_AGE>=0 AND SIGNAL_AGE<3, 3-SIGNAL_AGE, 0)"
+        })).unwrap();
+        let mut file: super::super::manage::StrategyRuleFile =
+            toml::from_str(include_str!("../../../docs/tracking-strategy-example.toml")).unwrap();
+        file.track = vec![definition];
+        super::super::manage::save_rule_file(source, &file).unwrap();
         fs::write(
-            data::score_rule_path(dir),
-            r#"
-version = 1
-[[scene]]
-name = "测试"
-direction = "long"
-observe_threshold = 1
-trigger_threshold = 2
-confirm_threshold = 3
-fail_threshold = 1
-[[rule]]
-name = "组合起点"
-scene = "测试"
-kind = "combination"
-stage = "base"
-scope_windows = 1
-scope_way = "LAST"
-points_by_hits = [0.0, 6.0, 6.0]
-explain = "fixture"
-[[rule.condition]]
-name = "发现"
-when = "C < O"
-[[rule.condition]]
-name = "额外证据"
-when = "C < O AND V >= 100"
-bonus_points = 1.0
-"#,
-        )
-        .unwrap();
-        fs::write(
-            data::stock_list_path(dir),
-            "ts_code,symbol,name\n000001.SZ,000001,测试股\n000002.SZ,000002,参照股\n",
+            data::stock_list_path(source),
+            "ts_code,symbol,name\n000001.SZ,000001,测试股\n",
         )
         .unwrap();
         let dates = [
-            "20240102", "20240103", "20240104", "20240105", "20240108", "20240109", "20240110",
-            "20240111", "20240112", "20240115", "20240116", "20240117", "20240118",
-        ];
-        fs::write(data::trade_calendar_path(dir), dates.join("\n")).unwrap();
-        let conn = duckdb::Connection::open(data::source_db_path(dir)).unwrap();
-        conn.execute_batch("CREATE TABLE stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, close DOUBLE, low DOUBLE, vol DOUBLE, high DOUBLE DEFAULT 20, pre_close DOUBLE DEFAULT 10, change DOUBLE DEFAULT 0, pct_chg DOUBLE DEFAULT 0, amount DOUBLE DEFAULT 10000, j DOUBLE DEFAULT 1)").unwrap();
+            "20240102", "20240103", "20240104", "20240105", "20240108", "20240109",
+        ]
+        .map(str::to_string);
+        fs::write(data::trade_calendar_path(source), dates.join("\n")).unwrap();
+        let conn = duckdb::Connection::open(data::source_db_path(source)).unwrap();
+        conn.execute_batch("CREATE TABLE stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, vol DOUBLE, amount DOUBLE, pre_close DOUBLE, change DOUBLE, pct_chg DOUBLE, j DOUBLE)").unwrap();
         for (i, date) in dates.iter().enumerate() {
             conn.execute(
-                "INSERT INTO stock_data(ts_code,trade_date,adj_type,open,close,low,vol) VALUES ('000002.SZ',?,'qfq',19,20,18,500)",
-                [date],
+                "INSERT INTO stock_data VALUES ('000001.SZ',?,'qfq',10,20,9,?,100,10000,10,0,0,1)",
+                duckdb::params![date, (10 + i) as f64],
             )
             .unwrap();
-            if i != 7 {
-                let (open, close, volume) = match i {
-                    0 => (11.0, 10.0, 100.0),
-                    6 => (11.0, 10.0, 90.0),
-                    1 => (10.0, 11.0, 50.0),
-                    3 => (9.0, 8.0, 100.0),
-                    _ => (11.0, 12.0, 100.0),
-                };
-                conn.execute(
-                    "INSERT INTO stock_data(ts_code,trade_date,adj_type,open,close,low,vol) VALUES ('000001.SZ',?,'qfq',?,?,9,?)",
-                    duckdb::params![date, open, close, volume],
-                )
-                .unwrap();
-            }
         }
         drop(conn);
-        let definition = TrackDefinition {
-            id: "carry".into(),
-            name: "先缩量后反弹".into(),
-            enabled: true,
-            source: Some("组合起点".into()),
-            start: None,
-            ttl: 5,
-            max_age: Some(20),
-            capture: BTreeMap::from([
-                ("A_LOW".into(), "L".into()),
-                ("A_CLOSE".into(), "C".into()),
-                ("A_VOL".into(), "V".into()),
-            ]),
-            invalidate: Some("C < A_LOW".into()),
-            eligible: None,
-            steps: vec![lianghua_core::tracking::TrackStep {
-                name: "缩量".into(),
-                when: "V < A_VOL".into(),
-                points: 2.0,
-            }],
-            signal: Some("C > A_CLOSE".into()),
-            points: 3.0,
-            score_until: None,
-        };
-        let page = save_strategy_track(dir, definition).unwrap();
-        let id = page.definitions[0].source.clone().unwrap();
-        assert_ne!(id, "组合起点");
-        let config = fs::read(data::score_rule_path(dir)).unwrap();
-        let rules = scoring::rule_cache::cache_rule_build(dir, None).unwrap();
-        let plan =
-            scoring::tracking::ScoringTrackingPlan::load(dir, None, &rules, "20240112").unwrap();
-        assert_eq!(plan.warmup_need(7).unwrap(), 27);
-
-        let page = run_strategy_tracking(dir, Some("2024-01-03")).unwrap();
-        assert_eq!(page.rows[0].source_score, Some(7.0));
-        assert_eq!(page.rows[0].completed, vec!["20240103"]);
-        assert!(!page.rows[0].signal_today);
-        assert_eq!(page.rows[0].score, 2.0);
-        let page = run_strategy_tracking(dir, Some("20240104")).unwrap();
-        assert_eq!(page.resumed_symbols, 0);
-        assert!(page.rows[0].signal_today);
-        assert_eq!(page.rows[0].score, 5.0);
-        let page = run_strategy_tracking(dir, Some("20240105")).unwrap();
-        assert_eq!(page.rows[0].reason.as_deref(), Some("invalidated"));
-        let continued = load_snapshot(dir).unwrap().unwrap().stocks;
-        fs::remove_file(source.join("strategy_tracking.json")).unwrap();
-        run_strategy_tracking(dir, Some("20240105")).unwrap();
-        let replayed = load_snapshot(dir).unwrap().unwrap().stocks;
-        for (code, checkpoint) in &continued {
-            assert_eq!(checkpoint.states, replayed[code].states);
-            assert_eq!(checkpoint.signature, replayed[code].signature);
-        }
-        // Revising an old anchor invalidates that stock's checkpoint, even at the same reference date.
-        let conn = duckdb::Connection::open(data::source_db_path(dir)).unwrap();
-        conn.execute(
-            "UPDATE stock_data SET low=7 WHERE ts_code='000001.SZ' AND trade_date='20240102'",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-        assert!(get_strategy_tracking_page(dir).unwrap().stale);
-        let page = run_strategy_tracking(dir, Some("20240105")).unwrap();
-        assert_eq!(page.resumed_symbols, 0);
-        assert_eq!(page.rows[0].captured["A_LOW"], 7.0);
-        assert!(page.rows[0].stopped.is_none());
-        let page = run_strategy_tracking(dir, Some("20240110")).unwrap();
-        assert_eq!(page.rows[0].started, "20240102");
-        assert!(!page.rows[0].observing);
-        assert_eq!(page.rows[0].score, 5.0);
-        let page = run_strategy_tracking(dir, Some("20240111")).unwrap();
-        assert_eq!(page.rows[0].started, "20240102");
-        assert_eq!(page.rows[0].source_score, Some(7.0));
-        assert_eq!(page.rows[0].reason.as_deref(), Some("missing_quote"));
-        assert!(!page.rows[0].signal_today);
-        assert!(
-            run_strategy_tracking(dir, Some("20240112"))
-                .unwrap()
-                .rows
-                .is_empty()
-        );
-        assert!(run_strategy_tracking(dir, None).unwrap().rows.is_empty());
-        assert_eq!(fs::read(data::score_rule_path(dir)).unwrap(), config);
-        assert!(!data::result_db_path(dir).exists());
-        // Ranking shares bounded replay semantics and publishes scores and states atomically.
-        scoring::runner::scoring_all_to_db(dir, None, "qfq", "20240102", "20240103", None).unwrap();
-        scoring::runner::scoring_all_to_db(dir, None, "qfq", "20240104", "20240104", None).unwrap();
-        let ranked = get_strategy_tracking_page(dir).unwrap();
-        assert_eq!(ranked.as_of.as_deref(), Some("20240104"));
-        assert!(!ranked.stale);
-        assert_eq!(ranked.resumed_symbols, 0);
-        assert_eq!(ranked.rows[0].score, 5.0);
-        let result = data::open_db_readonly(data::result_db_path(dir)).unwrap();
-        let score: f64 = result.query_row("SELECT total_score FROM score_summary WHERE ts_code='000001.SZ' AND trade_date='20240104'", [], |row| row.get(0)).unwrap();
-        assert_eq!(score, 55.0);
-        let tracking_score: f64 = result.query_row("SELECT rule_score FROM rule_details WHERE ts_code='000001.SZ' AND trade_date='20240104' AND rule_name='跟踪·先缩量后反弹'", [], |row| row.get(0)).unwrap();
-        assert_eq!(tracking_score, 5.0);
-        let raw_count: i64 = result.query_row("SELECT count(*) FROM rule_details WHERE ts_code='000001.SZ' AND trade_date='20240104' AND rule_name='组合起点'", [], |row| row.get(0)).unwrap();
-        assert_eq!(raw_count, 0);
-        let previous = load_snapshot(dir).unwrap().unwrap().stocks;
-        drop(result);
-        let defaults = crate::statistics::get_rule_layer_backtest_defaults(dir.into()).unwrap();
-        assert!(
-            defaults
-                .rule_options
-                .iter()
-                .any(|name| name == "跟踪·先缩量后反弹")
-        );
-        let (memory, profile) = scoring::runner::scoring_all_to_memory_with_mode(
-            dir,
+        let (whole, details, scenes) = scoring::runner::scoring_single_period(
+            source,
             None,
+            "000001.SZ",
             "qfq",
-            "20240102",
-            "20240104",
-            scoring::runner::ScoringMemoryMode::RuleBacktest,
-            None,
+            &dates[0],
+            &dates[5],
         )
         .unwrap();
-        let tracked = memory
-            .compact_rule_rows
-            .iter()
-            .find(|row| {
-                let summary = &memory.summary_rows[row.summary_index as usize];
-                profile.rule_names[row.rule_id as usize] == "跟踪·先缩量后反弹"
-                    && summary.ts_code == "000001.SZ"
-                    && summary.trade_date == "20240104"
-            })
-            .unwrap();
-        assert_eq!(tracked.rule_score, 5.0);
-        scoring::runner::scoring_all_to_db(dir, None, "qfq", "20240102", "20240104", None).unwrap();
-        let full = load_snapshot(dir).unwrap().unwrap().stocks;
-        for (code, checkpoint) in &previous {
-            assert_eq!(checkpoint.states, full[code].states);
-        }
-        let conn = duckdb::Connection::open(data::source_db_path(dir)).unwrap();
-        conn.execute(
-            "UPDATE stock_data SET low=6 WHERE ts_code='000001.SZ' AND trade_date='20240102'",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-        scoring::runner::scoring_all_to_db(dir, None, "qfq", "20240105", "20240105", None).unwrap();
-        let revised = get_strategy_tracking_page(dir).unwrap();
-        assert_eq!(revised.resumed_symbols, 0);
-        assert_eq!(revised.rows[0].captured["A_LOW"], 6.0);
-
-        let managed = super::super::manage::get_strategy_manage_page(dir).unwrap();
-        let mut draft: super::super::manage::StrategyManageRuleDraft =
-            serde_json::from_value(serde_json::to_value(&managed.rules[0]).unwrap()).unwrap();
-        draft.name = "改名后".into();
-        super::super::manage::update_strategy_manage_rule(dir, "组合起点", draft).unwrap();
-        let cfg = ScoreConfig::load(dir).unwrap();
-        assert_eq!(cfg.rule[0].id.as_ref(), Some(&id));
-        assert_eq!(cfg.track[0].source.as_ref(), Some(&id));
-        // Ordinary rule editing owns its follow-up settings and commits both together.
-        let managed = super::super::manage::get_strategy_manage_page(dir).unwrap();
-        assert_eq!(managed.rules[0].tracking, cfg.track);
-        let mut draft: super::super::manage::StrategyManageRuleDraft =
-            serde_json::from_value(serde_json::to_value(&managed.rules[0]).unwrap()).unwrap();
-        draft.name = "新规则带跟踪".into();
-        let mut attached = cfg.track[0].clone();
-        attached.id = "attached".into();
-        attached.name = "新规则带跟踪".into();
-        attached.source = Some("self".into());
-        draft.tracking = Some(vec![attached]);
-        let page = super::super::manage::create_strategy_manage_rule(dir, draft.clone()).unwrap();
-        let saved = &page.rules[1].tracking[0];
-        assert_ne!(saved.source.as_ref(), Some(&id));
-        assert_eq!(saved.source, ScoreConfig::load(dir).unwrap().rule[1].id);
-        let bytes = fs::read(data::score_rule_path(dir)).unwrap();
-        draft.tracking.as_mut().unwrap()[0].ttl = 0;
-        assert!(
-            super::super::manage::update_strategy_manage_rule(dir, "新规则带跟踪", draft.clone())
-                .is_err()
+        assert_eq!(
+            whole.iter().map(|row| row.total_score).collect::<Vec<_>>(),
+            [50.0, 50.0, 53.0, 52.0, 51.0, 50.0]
         );
-        assert_eq!(fs::read(data::score_rule_path(dir)).unwrap(), bytes);
-        draft.tracking = None;
-        let page =
-            super::super::manage::update_strategy_manage_rule(dir, "新规则带跟踪", draft).unwrap();
-        assert_eq!(page.rules[1].tracking[0].id, "attached");
-        let mut draft: super::super::manage::StrategyManageRuleDraft =
-            serde_json::from_value(serde_json::to_value(&page.rules[1]).unwrap()).unwrap();
-        draft.tracking.as_mut().unwrap()[0].enabled = false;
-        let page =
-            super::super::manage::update_strategy_manage_rule(dir, "新规则带跟踪", draft.clone())
-                .unwrap();
-        assert!(!page.rules[1].tracking[0].enabled);
-        draft.tracking = Some(Vec::new());
-        let page =
-            super::super::manage::update_strategy_manage_rule(dir, "新规则带跟踪", draft).unwrap();
-        assert!(page.rules[1].tracking.is_empty());
-        let page =
-            super::super::manage::remove_strategy_manage_rules(dir, &["改名后".into()]).unwrap();
-        assert_eq!(page.rules.len(), 1);
-        assert!(ScoreConfig::load(dir).unwrap().track.is_empty());
-        fs::remove_dir_all(source).unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|row| row.rule_name == "跟踪·独立过程" && row.rule_score == 3.0)
+        );
+        assert!(scenes.iter().any(|row| row.scene_name == "过程示例"));
+        let (single, _, _) = scoring::runner::scoring_single_period(
+            source,
+            None,
+            "000001.SZ",
+            "qfq",
+            &dates[4],
+            &dates[4],
+        )
+        .unwrap();
+        assert_eq!(single[0].total_score, whole[4].total_score);
+        let plan = scoring::tracking::ScoringTrackingPlan::load(source, None, &dates[3]).unwrap();
+        let rt = crate::expr::eval::Runtime {
+            vars: std::collections::HashMap::from([(
+                "C".into(),
+                Value::NumSeries((10..16).map(|n| Some(n as f64)).collect()),
+            )]),
+        };
+        let saved = plan
+            .apply(
+                &rt,
+                &dates[..4],
+                &dates[0],
+                "000001.SZ",
+                &mut [50.0; 4],
+                &mut Vec::new(),
+                true,
+            )
+            .unwrap()
+            .remove(0);
+        let results = duckdb::Connection::open(data::result_db_path(source)).unwrap();
+        results.execute_batch("CREATE TABLE strategy_tracking_state(ts_code VARCHAR, trade_date VARCHAR, config_hash VARCHAR, input_stamp VARCHAR, state_json VARCHAR)").unwrap();
+        results
+            .execute(
+                "INSERT INTO strategy_tracking_state VALUES (?,?,?,?,?)",
+                duckdb::params![
+                    saved.ts_code,
+                    saved.trade_date,
+                    saved.config_hash,
+                    saved.input_stamp,
+                    saved.state_json
+                ],
+            )
+            .unwrap();
+        drop(results);
+        let plan = scoring::tracking::ScoringTrackingPlan::load(source, None, &dates[5]).unwrap();
+        let mut total = [50.0; 6];
+        let resumed = plan
+            .apply(
+                &rt,
+                &dates,
+                &dates[4],
+                "000001.SZ",
+                &mut total,
+                &mut Vec::new(),
+                true,
+            )
+            .unwrap()
+            .remove(0);
+        let checkpoint: scoring::tracking::RankingTrackCheckpoint =
+            serde_json::from_str(&resumed.state_json).unwrap();
+        assert!(checkpoint.resumed);
+        assert_eq!(total[4..], [51.0, 50.0]);
+        let mut revised = rt.clone();
+        revised.vars.insert(
+            "C".into(),
+            Value::NumSeries(vec![
+                Some(10.0),
+                Some(30.0),
+                Some(12.0),
+                Some(13.0),
+                Some(14.0),
+                Some(15.0),
+            ]),
+        );
+        let mut total = [50.0; 6];
+        let replayed = plan
+            .apply(
+                &revised,
+                &dates,
+                &dates[4],
+                "000001.SZ",
+                &mut total,
+                &mut Vec::new(),
+                true,
+            )
+            .unwrap()
+            .remove(0);
+        let checkpoint: scoring::tracking::RankingTrackCheckpoint =
+            serde_json::from_str(&replayed.state_json).unwrap();
+        assert!(!checkpoint.resumed);
+        assert_eq!(total[4..], [50.0, 50.0]);
+        assert_eq!(
+            checkpoint.states["process"]
+                .event
+                .as_ref()
+                .unwrap()
+                .captured["A_HIGH"],
+            30.0
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

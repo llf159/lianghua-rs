@@ -1,20 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { TrackDefinition } from './strategyTracking'
 
-export type StrategyManageDistPoint = {
-  min: number
-  max: number
-  points: number
-}
-
-export type StrategyManageRuleKind = 'single' | 'combination'
-
-export type StrategyManageRuleCondition = {
-  name: string
-  when: string
-  bonus_points: number
-}
-
 export type StrategyManageSceneItem = {
   index: number
   name: string
@@ -42,43 +28,17 @@ export type StrategyManageRuleItem = {
   name: string
   enabled: boolean
   scene_name: string
-  kind: StrategyManageRuleKind
   stage: string
-  scope_way: string
-  scope_windows: number
-  points: number
+  score: string
   explain: string
-  when: string
-  dist_points?: StrategyManageDistPoint[] | null
-  conditions: StrategyManageRuleCondition[]
-  points_by_hits?: number[] | null
-  max_points?: number | null
-  max_bonus_points?: number | null
-  tracking: TrackDefinition[]
 }
 
-export type StrategyManageRuleDraft = {
-  name: string
-  enabled: boolean
-  scene_name: string
-  kind: StrategyManageRuleKind
-  stage: string
-  scope_way: string
-  scope_windows: number
-  when: string
-  points: number
-  dist_points?: StrategyManageDistPoint[] | null
-  conditions: StrategyManageRuleCondition[]
-  points_by_hits?: number[] | null
-  max_points?: number | null
-  max_bonus_points?: number | null
-  explain: string
-  tracking?: TrackDefinition[]
-}
+export type StrategyManageRuleDraft = Omit<StrategyManageRuleItem, 'index'>
 
 export type StrategyManagePageData = {
   scenes: StrategyManageSceneItem[]
   rules: StrategyManageRuleItem[]
+  tracks: TrackDefinition[]
 }
 
 export type StrategyManageRefactorDraft = {
@@ -193,6 +153,8 @@ export async function saveStrategyManageRefactorFile(
 }
 
 export type StrategyBacktestEdit =
+  | { action: 'track'; draft: TrackDefinition }
+  | { action: 'remove_track'; id: string }
   | { action: 'rule'; original_name?: string; draft: StrategyManageRuleDraft }
   | { action: 'rule_enabled'; name: string; enabled: boolean }
   | { action: 'remove_rules'; names: string[] }

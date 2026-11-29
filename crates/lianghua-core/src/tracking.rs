@@ -1,3 +1,5 @@
+pub mod independent;
+
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -304,7 +306,10 @@ fn prepare_expression(
             })
             .map_err(|e| e.msg)?;
         let key = format!("__TRACK_{}", values.len());
-        let value = value.into_shared();
+        let value = match value {
+            Value::BoolSeries(_) => value,
+            other => other.into_shared(),
+        };
         values.insert(key.clone(), value);
         return Ok(Expr::Ident(key));
     }
@@ -374,6 +379,23 @@ impl PreparedTrackExpression {
         index: usize,
         context: &BTreeMap<String, f64>,
     ) -> Result<Option<f64>, String> {
+        self.evaluate_inner(index, context, false)
+    }
+
+    pub fn evaluate_numeric(
+        &self,
+        index: usize,
+        context: &BTreeMap<String, f64>,
+    ) -> Result<Option<f64>, String> {
+        self.evaluate_inner(index, context, true)
+    }
+
+    fn evaluate_inner(
+        &self,
+        index: usize,
+        context: &BTreeMap<String, f64>,
+        numeric: bool,
+    ) -> Result<Option<f64>, String> {
         let start = index.saturating_sub(self.warmup);
         if self.scalar {
             let rt = self.runtime.borrow();
@@ -384,17 +406,26 @@ impl PreparedTrackExpression {
                 .for_each(|value| *value = DayValue::Unset);
             for (name, value) in context {
                 if let Some(slot) = locals.get_mut(name) {
-                    *slot = DayValue::Num(Some(*value));
+                    *slot = DayValue::Num(value.is_finite().then_some(*value));
                 } else {
-                    locals.insert(name.clone(), DayValue::Num(Some(*value)));
+                    locals.insert(
+                        name.clone(),
+                        DayValue::Num(value.is_finite().then_some(*value)),
+                    );
                 }
             }
             let mut result = None;
             for statement in &self.statements {
-                result = rt
+                let value = rt
                     .eval_program_scalar_at(statement, index, &mut locals)
-                    .map_err(|e| e.msg)?
-                    .and_then(day_value_as_num);
+                    .map_err(|e| e.msg)?;
+                if numeric
+                    && std::ptr::eq(statement, self.statements.last().unwrap())
+                    && matches!(value, Some(DayValue::Bool(_)))
+                {
+                    return Err("score 必须返回数值，请用 IF 将条件转换为分数".into());
+                }
+                result = value.and_then(day_value_as_num);
             }
             return Ok(result.filter(|value| value.is_finite()));
         }
@@ -437,6 +468,12 @@ impl PreparedTrackExpression {
         let mut result = None;
         for statement in &self.statements {
             let value = rt.eval_program(statement).map_err(|e| e.msg)?;
+            if numeric
+                && std::ptr::eq(statement, self.statements.last().unwrap())
+                && matches!(value, Value::Bool(_) | Value::BoolSeries(_))
+            {
+                return Err("score 必须返回数值，请用 IF 将条件转换为分数".into());
+            }
             result = value_at(&value, Value::len_of(&value).saturating_sub(1));
         }
         Ok(result)

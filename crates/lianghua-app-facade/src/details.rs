@@ -1769,23 +1769,16 @@ pub fn get_stock_detail_strategy_snapshot(
                     rule_name: rule.name.clone(),
                     scene_name: rule.scene_name.clone(),
                     explain: rule.explain.clone(),
-                    when: rule.when.clone(),
+                    when: rule.score.clone(),
                 })
                 .collect::<Vec<_>>();
             for track in config.track.iter().filter(|track| track.enabled) {
-                if let Some(source) = config.rule.iter().find(|rule| {
-                    track.source.is_some() && rule.id.as_ref() == track.source.as_ref()
-                }) {
-                    metadata.push(RuleMeta {
-                        rule_name: track.score_name(),
-                        scene_name: source.scene_name.clone(),
-                        explain: format!(
-                            "{}的独立后续跟踪分；已得分保留至策略失效或计分结束。",
-                            source.name
-                        ),
-                        when: track.signal.clone().unwrap_or_else(|| "1".into()),
-                    });
-                }
+                metadata.push(RuleMeta {
+                    rule_name: track.score_name(),
+                    scene_name: track.scene.clone(),
+                    explain: track.explain.clone(),
+                    when: track.score.clone(),
+                });
             }
             Ok(metadata)
         })(source_path)?;

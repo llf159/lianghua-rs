@@ -37,10 +37,7 @@ use duckdb::{
 };
 use serde::{Deserialize, Deserializer, de};
 
-use crate::expr::{
-    parser::{Expr, Stmt, Stmts},
-    validation::{parse_expression_program, validate_expression_functions},
-};
+use crate::expr::parser::{Expr, Stmt, Stmts};
 
 // 查询入口显式只读，避免独立打开同文件的实例在关闭时 checkpoint 覆盖写入实例。
 pub fn open_db_readonly(path: impl AsRef<Path>) -> Result<Connection, duckdb::Error> {
@@ -1422,7 +1419,7 @@ pub struct ScoreConfig {
     pub scene: Vec<ScoreScene>,
     pub rule: Vec<ScoreRule>,
     #[serde(default)]
-    pub track: Vec<lianghua_core::tracking::TrackDefinition>,
+    pub track: Vec<lianghua_core::tracking::independent::TrackDefinition>,
 }
 
 fn default_enabled() -> bool {
@@ -1500,30 +1497,8 @@ pub enum RuleStage {
     Fail,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RuleKind {
-    #[default]
-    Single,
-    Combination,
-}
-
 #[derive(Debug, Clone, Deserialize)]
-pub struct ScoreRuleCondition {
-    pub name: String,
-    pub when: String,
-    #[serde(default)]
-    pub bonus_points: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScoreRuleBonus {
-    pub name: String,
-    pub when: String,
-    pub points: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScoreRule {
     #[serde(default)]
     pub id: Option<String>,
@@ -1532,23 +1507,8 @@ pub struct ScoreRule {
     pub enabled: bool,
     #[serde(rename = "scene")]
     pub scene_name: String,
-    #[serde(default)]
-    pub kind: RuleKind,
     pub stage: RuleStage,
-    pub scope_windows: usize,
-    pub scope_way: ScopeWay,
-    #[serde(default)]
-    pub when: String,
-    #[serde(default)]
-    pub points: f64,
-    pub dist_points: Option<Vec<DistPoint>>,
-    #[serde(default, rename = "condition")]
-    pub conditions: Vec<ScoreRuleCondition>,
-    #[serde(default, rename = "bonus")]
-    pub unbound_bonuses: Vec<ScoreRuleBonus>,
-    pub points_by_hits: Option<Vec<f64>>,
-    pub max_points: Option<f64>,
-    pub max_bonus_points: Option<f64>,
+    pub score: String,
     pub explain: String,
     #[serde(default, skip_deserializing)]
     pub tag: RuleTag,
@@ -1577,6 +1537,9 @@ impl ScoreConfig {
     }
 
     pub fn validate(cfg: &ScoreConfig) -> Result<(), String> {
+        if cfg.version != 2 {
+            return Err("普通评分仅支持 version=2 的数值表达式协议，旧规则需重写为 score".into());
+        }
         let mut rule_ids = HashSet::new();
         for rule in &cfg.rule {
             if let Some(id) = &rule.id
@@ -1592,14 +1555,12 @@ impl ScoreConfig {
             .map(|rule| rule.name.clone())
             .collect::<HashSet<_>>();
         for track in &cfg.track {
-            lianghua_core::tracking::TrackProgram::compile(track)
+            lianghua_core::tracking::independent::TrackProgram::compile(track)
                 .map_err(|error| format!("跟踪 {}：{error}", track.name))?;
-            if track.source.is_none()
-                && (track.points != 0.0 || track.steps.iter().any(|step| step.points != 0.0))
-            {
+            if !cfg.scene.iter().any(|scene| scene.name == track.scene) {
                 return Err(format!(
-                    "跟踪 {} 计分需要关联原规则，以确定场景与评分阶段",
-                    track.name
+                    "跟踪 {} 引用的场景不存在：{}",
+                    track.name, track.scene
                 ));
             }
             if !track_ids.insert(&track.id) {
@@ -1610,34 +1571,6 @@ impl ScoreConfig {
                     "跟踪计分名称与其他策略重复：{}",
                     track.score_name()
                 ));
-            }
-            if let Some(source) = &track.source
-                && !rule_ids.contains(source.as_str())
-            {
-                return Err(format!(
-                    "跟踪 {} 引用的原规则ID不存在：{source}",
-                    track.name
-                ));
-            }
-            if let Some(rule) = cfg.rule.iter().find(|rule| {
-                track
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| rule.id.as_ref() == Some(source))
-            }) {
-                for expression in std::iter::once(rule.when.as_str())
-                    .filter(|_| rule.kind == RuleKind::Single)
-                    .chain(
-                        rule.conditions
-                            .iter()
-                            .map(|condition| condition.when.as_str()),
-                    )
-                {
-                    lianghua_core::tracking::TrackExpression::compile(expression, &HashSet::new())
-                        .map_err(|error| {
-                            format!("跟踪 {} 的来源规则 {}：{error}", track.name, rule.name)
-                        })?;
-                }
             }
         }
         let mut scene_name_set = HashSet::new();
@@ -1694,197 +1627,14 @@ impl ScoreConfig {
             if r.explain.trim().is_empty() {
                 return Err(format!("第{n}条规则 explain 字段为空"));
             }
-            if r.scope_windows == 0 {
-                return Err(format!("第{:?}个表达式scope_windows字段错误", n));
-            };
-
-            match r.kind {
-                RuleKind::Single => {
-                    (|rule: &ScoreRule, rule_index: usize| -> Result<(), String> {
-                        if rule.when.trim().is_empty() {
-                            return Err(format!("第{rule_index}个表达式when字段为空"));
-                        }
-                        let _ = parse_and_validate_score_rule_expression(
-                            rule.when.trim(),
-                            rule_index,
-                            rule.name.trim(),
-                        )?;
-                        if !rule.points.is_finite() {
-                            return Err(format!("第{rule_index}条规则 points 非法"));
-                        }
-                        if !rule.conditions.is_empty()
-                            || !rule.unbound_bonuses.is_empty()
-                            || rule.points_by_hits.is_some()
-                            || rule.max_bonus_points.is_some()
-                        {
-                            return Err(format!(
-                                "第{rule_index}条普通规则不能配置 condition、bonus、points_by_hits 或额外加分上限"
-                            ));
-                        }
-                        if rule.max_points.is_some() && !matches!(rule.scope_way, ScopeWay::Each) {
-                            return Err(format!(
-                                "第{rule_index}条普通规则仅 scope_way=EACH 时支持 max_points"
-                            ));
-                        }
-                        validate_positive_score_cap(rule.max_points, rule_index, "max_points")?;
-
-                        if let Some(dist) = &rule.dist_points {
-                            if !dist.is_empty()
-                                && !(|scope_way: ScopeWay| -> bool {
-                                    matches!(scope_way, ScopeWay::Each | ScopeWay::Recent)
-                                })(rule.scope_way)
-                            {
-                                return Err(format!(
-                                    "第{rule_index}条规则 scope_way 不支持 dist_points，仅 EACH/RECENT 支持区间字典分"
-                                ));
-                            }
-                            for (index, item) in dist.iter().enumerate() {
-                                if item.min > item.max {
-                                    return Err(format!(
-                                        "第{rule_index}条规则 dist_points 第{}段 min > max",
-                                        index + 1
-                                    ));
-                                }
-                                if !item.points.is_finite() {
-                                    return Err(format!(
-                                        "第{rule_index}条规则 dist_points 第{}段 points 非法",
-                                        index + 1
-                                    ));
-                                }
-                            }
-                            let mut sorted: Vec<&DistPoint> = dist.iter().collect();
-                            sorted.sort_by_key(|item| item.min);
-                            for pair in sorted.windows(2) {
-                                let previous = pair[0];
-                                let current = pair[1];
-                                if previous.max >= current.min {
-                                    return Err(format!(
-                                        "区间重叠: [{}-{}] 和 [{}-{}]",
-                                        previous.min, previous.max, current.min, current.max
-                                    ));
-                                }
-                            }
-                        }
-                        Ok(())
-                    })(r, n)?
-                }
-                RuleKind::Combination => (|rule: &ScoreRule,
-                                           rule_index: usize|
-                 -> Result<(), String> {
-                    if !rule.when.trim().is_empty()
-                        || rule.points != 0.0
-                        || rule.dist_points.is_some()
-                    {
-                        return Err(format!(
-                            "第{rule_index}条组合规则不能配置 when、points 或 dist_points"
-                        ));
-                    }
-                    if rule.conditions.is_empty() {
-                        return Err(format!("第{rule_index}条组合规则至少需要一个 condition"));
-                    }
-                    if matches!(rule.scope_way, ScopeWay::Recent) {
-                        return Err(format!("第{rule_index}条组合规则不支持 RECENT scope_way"));
-                    }
-                    if !rule.unbound_bonuses.is_empty() {
-                        return Err(format!(
-                            "第{rule_index}条组合规则存在旧版独立 bonus，请改为 condition.bonus_points"
-                        ));
-                    }
-
-                    let Some(points_by_hits) = rule.points_by_hits.as_deref() else {
-                        return Err(format!("第{rule_index}条组合规则 points_by_hits 字段为空"));
-                    };
-                    let expected_len = rule.conditions.len() + 1;
-                    if points_by_hits.len() != expected_len {
-                        return Err(format!(
-                            "第{rule_index}条组合规则 points_by_hits 长度应为 {expected_len}（condition 数量 + 1），实际为 {}",
-                            points_by_hits.len()
-                        ));
-                    }
-                    if points_by_hits.first().copied() != Some(0.0) {
-                        return Err(format!(
-                            "第{rule_index}条组合规则 points_by_hits[0] 必须为 0"
-                        ));
-                    }
-                    if points_by_hits.iter().any(|points| !points.is_finite()) {
-                        return Err(format!(
-                            "第{rule_index}条组合规则 points_by_hits 包含非法分数"
-                        ));
-                    }
-
-                    let mut expression_names = HashSet::new();
-                    for (index, condition) in rule.conditions.iter().enumerate() {
-                        let name = condition.name.trim();
-                        if name.is_empty() {
-                            return Err(format!(
-                                "第{rule_index}条组合规则第{}个 condition 的 name 为空",
-                                index + 1
-                            ));
-                        }
-                        if !expression_names.insert(name.to_string()) {
-                            return Err(format!(
-                                "第{rule_index}条组合规则条件/加分项名称重复: {name}"
-                            ));
-                        }
-                        if condition.when.trim().is_empty() {
-                            return Err(format!(
-                                "第{rule_index}条组合规则 condition({name}) 的 when 为空"
-                            ));
-                        }
-                        let expression_name = format!("{} / 条件 {name}", rule.name.trim());
-                        let _ = parse_and_validate_score_rule_expression(
-                            condition.when.trim(),
-                            rule_index,
-                            &expression_name,
-                        )?;
-                        if !condition.bonus_points.is_finite() {
-                            return Err(format!(
-                                "第{rule_index}条组合规则 condition({name}) 的 bonus_points 非法"
-                            ));
-                        }
-                    }
-
-                    validate_positive_score_cap(rule.max_points, rule_index, "max_points")?;
-                    validate_positive_score_cap(
-                        rule.max_bonus_points,
-                        rule_index,
-                        "max_bonus_points",
-                    )?;
-                    Ok(())
-                })(r, n)?,
+            if r.score.trim().is_empty() {
+                return Err(format!("第{n}条规则 score 不能为空"));
             }
+            lianghua_core::tracking::TrackExpression::compile(&r.score, &HashSet::new())
+                .map_err(|error| format!("第{n}条规则({})：{error}", r.name))?;
         }
         Ok(())
     }
-}
-
-fn validate_positive_score_cap(
-    cap: Option<f64>,
-    rule_index: usize,
-    field: &str,
-) -> Result<(), String> {
-    if let Some(cap) = cap
-        && (!cap.is_finite() || cap <= 0.0)
-    {
-        return Err(format!("第{rule_index}条规则 {field} 必须为有限正数"));
-    }
-    Ok(())
-}
-
-fn parse_and_validate_score_rule_expression(
-    expression: &str,
-    rule_index: usize,
-    rule_name: &str,
-) -> Result<Stmts, String> {
-    let stmts = parse_expression_program(expression).map_err(|error| {
-        format!(
-            "第{rule_index}条规则({rule_name})表达式解析错误在{}:{}",
-            error.idx, error.msg
-        )
-    })?;
-    validate_expression_functions(&stmts)
-        .map_err(|error| format!("第{rule_index}条规则({rule_name}){error}"))?;
-    Ok(stmts)
 }
 
 impl ScoreScene {
@@ -1927,66 +1677,6 @@ impl ScoreRule {
             .into_iter()
             .filter(|rule| rule.enabled && enabled_scenes.contains(&rule.scene_name))
             .collect())
-    }
-
-    pub fn representative_points(&self) -> f64 {
-        if self.kind == RuleKind::Single {
-            let points = self
-                .dist_points
-                .as_ref()
-                .filter(|items| !items.is_empty())
-                .and_then(|items| {
-                    items.iter().max_by(|left, right| {
-                        left.points
-                            .abs()
-                            .partial_cmp(&right.points.abs())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                })
-                .map(|item| item.points)
-                .unwrap_or(self.points);
-            return match self.max_points {
-                Some(cap) => points.clamp(-cap, cap),
-                None => points,
-            };
-        }
-
-        let bonus_min = self
-            .conditions
-            .iter()
-            .map(|condition| condition.bonus_points.min(0.0))
-            .sum::<f64>();
-        let bonus_max = self
-            .conditions
-            .iter()
-            .map(|condition| condition.bonus_points.max(0.0))
-            .sum::<f64>();
-        let clamp_bonus = |value: f64| match self.max_bonus_points {
-            Some(cap) => value.clamp(-cap, cap),
-            None => value,
-        };
-        let clamp_total = |value: f64| match self.max_points {
-            Some(cap) => value.clamp(-cap, cap),
-            None => value,
-        };
-        self.points_by_hits
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .filter(|base| **base != 0.0)
-            .flat_map(|base| {
-                [
-                    clamp_total(*base),
-                    clamp_total(*base + clamp_bonus(bonus_min)),
-                    clamp_total(*base + clamp_bonus(bonus_max)),
-                ]
-            })
-            .max_by(|left, right| {
-                left.abs()
-                    .partial_cmp(&right.abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap_or(0.0)
     }
 }
 
@@ -2108,7 +1798,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        DataReader, RuleTag, RuntimeKeyCollectOptions, ScopeWay, ScoreConfig,
+        DataReader, RuntimeKeyCollectOptions, ScoreConfig,
         collect_assigned_names_from_expr_program, collect_runtime_keys_from_expr_programs,
     };
     use crate::expr::validation::parse_expression_program;
@@ -2183,216 +1873,17 @@ mod tests {
     }
 
     #[test]
-    fn score_rule_tag_field_is_ignored_when_parsing_strategy_file() {
-        let cfg = parse_score_config(
-            r#"
-version = 1
-
-[[scene]]
-name = "趋势启动"
-direction = "long"
-observe_threshold = 1.0
-trigger_threshold = 2.0
-confirm_threshold = 3.0
-fail_threshold = 1.0
-
-[[rule]]
-name = "启动测试"
-scene = "趋势启动"
-stage = "base"
-scope_windows = 1
-scope_way = "LAST"
-when = "C > O"
-points = 2.0
-tag = "rare"
-explain = "test"
-"#,
+    fn score_config_numeric_protocol_rejects_legacy_fields() {
+        let text = include_str!("../../../../docs/score-expression-example.toml");
+        let cfg = parse_score_config(text);
+        ScoreConfig::validate(&cfg).unwrap();
+        assert!(toml::from_str::<ScoreConfig>(&text.replace("score =", "when =")).is_err());
+        assert!(
+            ScoreConfig::validate(&parse_score_config(
+                &text.replace("version = 2", "version = 1")
+            ))
+            .is_err()
         );
-
-        assert_eq!(cfg.rule.len(), 1);
-        assert_eq!(cfg.rule[0].tag, RuleTag::Normal);
-    }
-
-    #[test]
-    fn score_config_validate_rejects_bad_rule_expression() {
-        let cfg = parse_score_config(
-            r#"
-version = 1
-
-[[scene]]
-name = "趋势启动"
-direction = "long"
-observe_threshold = 1.0
-trigger_threshold = 2.0
-confirm_threshold = 3.0
-fail_threshold = 1.0
-
-[[rule]]
-name = "坏表达式"
-scene = "趋势启动"
-stage = "base"
-scope_windows = 1
-scope_way = "LAST"
-when = "MA(C,"
-points = 2.0
-explain = "test"
-"#,
-        );
-
-        let error = ScoreConfig::validate(&cfg).expect_err("bad expression should fail");
-        assert!(error.contains("第1条规则(坏表达式)表达式解析错误"));
-    }
-
-    #[test]
-    fn score_config_validate_rejects_unknown_rule_function() {
-        let cfg = parse_score_config(
-            r#"
-version = 1
-
-[[scene]]
-name = "趋势启动"
-direction = "long"
-observe_threshold = 1.0
-trigger_threshold = 2.0
-confirm_threshold = 3.0
-fail_threshold = 1.0
-
-[[rule]]
-name = "未知函数"
-scene = "趋势启动"
-stage = "base"
-scope_windows = 1
-scope_way = "LAST"
-when = "NOT_A_FUNCTION(C) > 0"
-points = 2.0
-explain = "test"
-"#,
-        );
-
-        let error = ScoreConfig::validate(&cfg).expect_err("unknown function should fail");
-        assert!(error.contains("第1条规则(未知函数)表达式引用未知函数"));
-    }
-
-    #[test]
-    fn score_config_allows_max_points_only_for_single_each_rule() {
-        let mut cfg = parse_score_config(
-            r#"
-version = 1
-
-[[scene]]
-name = "趋势启动"
-direction = "long"
-observe_threshold = 1.0
-trigger_threshold = 2.0
-confirm_threshold = 3.0
-fail_threshold = 1.0
-
-[[rule]]
-name = "窗口累计"
-scene = "趋势启动"
-stage = "base"
-scope_windows = 3
-scope_way = "EACH"
-when = "C > O"
-points = 2.0
-max_points = 3.0
-explain = "test"
-"#,
-        );
-
-        ScoreConfig::validate(&cfg).expect("single EACH max_points should validate");
-        assert_eq!(cfg.rule[0].representative_points(), 2.0);
-
-        cfg.rule[0].scope_way = ScopeWay::Last;
-        let error = ScoreConfig::validate(&cfg).expect_err("single LAST max_points must fail");
-        assert!(error.contains("仅 scope_way=EACH"));
-
-        cfg.rule[0].scope_way = ScopeWay::Each;
-        cfg.rule[0].max_points = Some(0.0);
-        let error = ScoreConfig::validate(&cfg).expect_err("zero max_points must fail");
-        assert!(error.contains("max_points 必须为有限正数"));
-    }
-
-    #[test]
-    fn score_config_accepts_combination_rule() {
-        let mut cfg = parse_score_config(
-            r#"
-version = 1
-
-[[scene]]
-name = "趋势启动"
-direction = "long"
-observe_threshold = 1.0
-trigger_threshold = 2.0
-confirm_threshold = 3.0
-fail_threshold = 1.0
-
-[[rule]]
-name = "量价组合"
-scene = "趋势启动"
-kind = "combination"
-stage = "trigger"
-scope_windows = 3
-scope_way = "ANY"
-points_by_hits = [0.0, 1.0, 3.0]
-max_points = 5.0
-max_bonus_points = 2.0
-explain = "组合命中计分"
-
-[[rule.condition]]
-name = "收红"
-when = "C > O"
-
-[[rule.condition]]
-name = "放量"
-when = "V > REF(V, 1)"
-bonus_points = 1.0
-"#,
-        );
-
-        ScoreConfig::validate(&cfg).expect("combination rule should validate");
-        assert_eq!(cfg.rule[0].conditions.len(), 2);
-        assert_eq!(cfg.rule[0].conditions[0].bonus_points, 0.0);
-        assert_eq!(cfg.rule[0].conditions[1].bonus_points, 1.0);
-        assert_eq!(cfg.rule[0].representative_points(), 4.0);
-
-        cfg.rule[0].scope_way = ScopeWay::Recent;
-        let error = ScoreConfig::validate(&cfg).expect_err("combination RECENT must be rejected");
-        assert!(error.contains("不支持 RECENT"));
-    }
-
-    #[test]
-    fn score_config_rejects_invalid_combination_points_table() {
-        let cfg = parse_score_config(
-            r#"
-version = 1
-
-[[scene]]
-name = "趋势启动"
-direction = "long"
-observe_threshold = 1.0
-trigger_threshold = 2.0
-confirm_threshold = 3.0
-fail_threshold = 1.0
-
-[[rule]]
-name = "量价组合"
-scene = "趋势启动"
-kind = "combination"
-stage = "trigger"
-scope_windows = 1
-scope_way = "LAST"
-points_by_hits = [1.0, 3.0]
-explain = "组合命中计分"
-
-[[rule.condition]]
-name = "收红"
-when = "C > O"
-"#,
-        );
-
-        let error = ScoreConfig::validate(&cfg).expect_err("zero-hit points must be zero");
-        assert!(error.contains("points_by_hits[0] 必须为 0"));
     }
 
     #[test]

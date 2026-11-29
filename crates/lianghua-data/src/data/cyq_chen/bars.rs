@@ -156,7 +156,7 @@ pub(super) fn build_initial_buckets(
             price_high: boundaries[index + 1],
             main_chip: main_each,
             retail_chip: retail_each,
-            pending: Vec::new(),
+
             origin: Some(super::ChenChipOrigin {
                 initial_main: main_each,
                 initial_retail: retail_each,
@@ -286,7 +286,7 @@ pub(super) fn expand_buckets_for_bar(
                 price_high: ph,
                 main_chip: 0.0,
                 retail_chip: 0.0,
-                pending: Vec::new(),
+
                 origin: Some(Default::default()),
                 rateo,
                 rateh,
@@ -320,7 +320,7 @@ pub(super) fn expand_buckets_for_bar(
                 price_high: new_high,
                 main_chip: 0.0,
                 retail_chip: 0.0,
-                pending: Vec::new(),
+
                 origin: Some(Default::default()),
                 rateo,
                 rateh,
@@ -351,21 +351,25 @@ mod tests {
     fn sell_bucket_rate_series_are_enabled_only_when_strategy_uses_rate_fields() {
         let no_rate = ChipChangeConfig::from_toml_str(
             r#"
-    version = 1
+    version = 4
+    [independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
 
-    [[strategy]]
+[[strategy]]
     name = "plain sell"
     holder = "main"
     direction = "sell"
     when = "C > O"
-    bias = 1.0
+    effect = { kind = "sell_weight", value = 1.0 }
 
     [[strategy]]
     name = "rate buy"
     holder = "main"
     direction = "buy"
     when = "rateh > 1"
-    bias = 1.0
+    effect = { kind = "evidence", value = 1.0 }
     "#,
         )
         .expect("config should parse")
@@ -375,14 +379,18 @@ mod tests {
 
         let with_rate = ChipChangeConfig::from_toml_str(
             r#"
-    version = 1
+    version = 4
+    [independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
 
-    [[strategy]]
+[[strategy]]
     name = "rate sell"
     holder = "main"
     direction = "sell"
     when = "HHV(rateo, 2) > 1"
-    bias = 1.0
+    effect = { kind = "sell_weight", value = 1.0 }
     "#,
         )
         .expect("config should parse")
@@ -393,14 +401,18 @@ mod tests {
 
         let shadowed_rate = ChipChangeConfig::from_toml_str(
             r#"
-    version = 1
+    version = 4
+    [independent_buy]
+positive_strength=0.1
+negative_strength=0.1
+initial_main_pct=50.0
 
-    [[strategy]]
+[[strategy]]
     name = "local rate name"
     holder = "main"
     direction = "sell"
     when = "RATEH := C; RATEH > O"
-    bias = 1.0
+    effect = { kind = "sell_weight", value = 1.0 }
     "#,
         )
         .expect("config should parse")
@@ -453,7 +465,7 @@ mod tests {
             price_high: 11.0,
             main_chip: 50.0,
             retail_chip: 50.0,
-            pending: Vec::new(),
+
             origin: None,
             rateo: None,
             rateh: None,

@@ -870,13 +870,8 @@ export type RuleExpressionValidationQuery = {
   importRuleName: string
   manualStrategy?: {
     tracking?: TrackDefinition[]
-    nativeRule?: {
-      name: string; enabled: boolean; scene: string; kind: "single" | "combination"; stage: string;
-      scope_way: string; scope_windows: number; when: string; points: number; explain: string;
-      dist_points?: Array<{min: number; max: number; points: number}> | null;
-      condition: Array<{name: string; when: string; bonus_points: number}>;
-      points_by_hits?: number[] | null; max_points?: number | null; max_bonus_points?: number | null;
-    }
+    nativeRule?: { name: string; enabled: boolean; scene: string; stage: string; score: string; explain: string }
+
     name?: string
     sceneName?: string
     stage?: string

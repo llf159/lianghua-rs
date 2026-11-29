@@ -4,7 +4,10 @@ pub use basis::{ChenChipBasis, compute_chen_chip_basis};
 mod bars;
 mod buckets;
 mod config;
+mod events;
 mod features;
+mod ledger;
+pub use events::{ChenChipEventSnapshot, ChipEventConfig, ChipEventGate, ChipEventStep};
 mod retention;
 use retention::ChenChipRetentionCapture;
 pub use retention::{ChenChipRetention, ChenChipRetentionRequest, query_chen_chip_retention};
@@ -13,11 +16,10 @@ use crate::data::cyq_chen::bars::{
     bucket_step, build_initial_buckets, build_validated_bars, ensure_bucket_rate_series,
     expand_buckets_for_bar, validate_row_shape,
 };
-use crate::data::cyq_chen::buckets::{build_snapshot, normalize_buckets, sanitize_buckets};
+use crate::data::cyq_chen::buckets::{build_snapshot, normalize_buckets};
 use crate::data::cyq_chen::config::validate_compute_config;
 use crate::data::cyq_chen::simulate::{
-    apply_buy_for_day, apply_posterior_for_day, apply_sell_for_day,
-    build_new_participant_buy_runtime, inject_strategy_expression_caches, write_main_ratio_for_day,
+    build_new_participant_buy_runtime, inject_strategy_expression_caches,
 };
 #[cfg(test)]
 mod test_support;
@@ -40,14 +42,14 @@ use std::{borrow::Cow, sync::Arc};
 pub(super) const EPS: f64 = 1e-10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChipChangeConfig {
-    /// 1: fixed buyer weights; 2: inventory memory; 3: independent buyer participation.
+    /// V4 is the only supported generation protocol.
     pub version: u32,
-    /// Version 2 net-negative evidence multiplier; omission preserves the legacy value 3.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub negative_evidence_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent_buy: Option<IndependentBuyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sell_fallback: Option<ChipSellFallback>,
     pub strategy: Vec<ChipChangeStrategy>,
 }
 
@@ -59,6 +61,17 @@ pub struct IndependentBuyConfig {
     pub initial_main_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub positive_market_response: Option<ChipMarketResponse>,
+}
+
+impl Default for IndependentBuyConfig {
+    fn default() -> Self {
+        Self {
+            positive_strength: 0.10,
+            negative_strength: 0.10,
+            initial_main_pct: 50.0,
+            positive_market_response: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -123,19 +136,67 @@ pub enum ChipMarketTarget {
     NegativeEvidenceCeiling,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChipSellFallback {
+    RetailFirst,
+    Proportional,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ChipRuleEffect {
+    Evidence(f64),
+    SellWeight(f64),
+    StrengthAdjustment(f64),
+    NegativeCeiling(f64),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChipChangeStrategy {
     pub name: String,
     pub holder: ChipHolder,
     pub direction: ChipDirection,
     pub when: String,
-    pub bias: f64,
+    pub effect: ChipRuleEffect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<ChipEventConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_response: Option<ChipMarketResponse>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_target: Option<ChipMarketTarget>,
-    #[serde(default)]
-    pub confirm_after: usize,
+}
+
+impl ChipChangeStrategy {
+    pub fn effect_value(&self) -> Result<f64, String> {
+        let value = match self.effect {
+            ChipRuleEffect::SellWeight(value) if self.direction == ChipDirection::Sell => value,
+            ChipRuleEffect::Evidence(value)
+            | ChipRuleEffect::StrengthAdjustment(value)
+            | ChipRuleEffect::NegativeCeiling(value)
+                if self.direction == ChipDirection::Buy && self.holder == ChipHolder::Main =>
+            {
+                value
+            }
+            _ => return Err(format!("规则{}的作用类型与买卖方向或身份不匹配", self.name)),
+        };
+        if !value.is_finite() {
+            return Err("规则作用值必须为有限数值".into());
+        }
+        Ok(value)
+    }
+
+    pub(super) fn target(&self) -> ChipMarketTarget {
+        match self.effect {
+            ChipRuleEffect::StrengthAdjustment(_) => ChipMarketTarget::PositiveStrength,
+            ChipRuleEffect::NegativeCeiling(_) => ChipMarketTarget::NegativeEvidenceCeiling,
+            _ => ChipMarketTarget::Evidence,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,12 +216,17 @@ pub enum ChipDirection {
 #[derive(Debug, Clone)]
 pub struct CompiledChipChangeConfig {
     pub version: u32,
-    pub negative_evidence_scale: f64,
     pub independent_buy: Option<IndependentBuyConfig>,
     pub strategies: Vec<CompiledChipChangeStrategy>,
+    pub sell_fallback: Option<ChipSellFallback>,
+    events: Vec<
+        Option<(
+            lianghua_core::tracking::TrackDefinition,
+            lianghua_core::tracking::TrackProgram,
+        )>,
+    >,
     sell_rate_fields: [bool; 4],
     buy_rate_fields: [bool; 4],
-    posterior_horizon: usize,
     age_keys: Vec<String>,
     sell_uses_point_rates: bool,
     pub(in crate::data) sell_uses_main_ratio_history: bool,
@@ -173,10 +239,12 @@ pub struct CompiledChipChangeStrategy {
     pub holder: ChipHolder,
     pub direction: ChipDirection,
     pub when: String,
-    pub bias: f64,
+    pub value: f64,
+    effect: ChipRuleEffect,
+    event_key: Option<String>,
+    event: Option<ChipEventConfig>,
     pub market_response: Option<ChipMarketResponse>,
     pub response_target: Option<ChipMarketTarget>,
-    pub confirm_after: usize,
     pub when_ast: Stmts,
     optimized_when_ast: Stmts,
     cached_exprs: Vec<CompiledChipCachedExpr>,
@@ -221,8 +289,6 @@ pub struct ChenChipBin {
     pub main_chip: f64,
     pub retail_chip: f64,
     pub total_chip: f64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending: Vec<PosteriorChipLot>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -241,6 +307,8 @@ pub struct ChenChipSnapshot {
     pub origin: Option<ChenChipOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow: Option<ChenChipFlow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<ChenChipEventSnapshot>,
     pub age_summary: Option<ChenChipAgeSummary>,
     /// Closing holder ages: new 0–4, known 20+, initial unknown; own-holder percentages.
     pub holder_age_pcts: Option<[[Option<f64>; 3]; 2]>,
@@ -289,12 +357,12 @@ pub struct ChenChipAgeSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChenChipFlow {
+    pub rule_sold: f64,
+    pub fallback_sold: f64,
     pub main_sold: f64,
     pub retail_sold: f64,
     pub main_bought: f64,
     pub retail_bought: f64,
-    pub reclassified_to_main: f64,
-    pub reclassified_to_retail: f64,
 }
 
 /// Surviving pre-simulation inventory, in shares out of 100, independent of holder labels.
@@ -307,19 +375,13 @@ pub struct ChenChipOrigin {
 }
 
 impl ChenChipOrigin {
-    pub(super) fn validate(
-        &self,
-        main: f64,
-        retail: f64,
-        pending: &[PosteriorChipLot],
-    ) -> Result<(), String> {
+    pub(super) fn validate(&self, main: f64, retail: f64) -> Result<(), String> {
         if !self.initial_main.is_finite()
             || !self.initial_retail.is_finite()
             || self.initial_main < 0.0
             || self.initial_retail < 0.0
-            || self.initial_main + pending.iter().map(|lot| lot.main_chip).sum::<f64>() > main + EPS
-            || self.initial_retail + pending.iter().map(|lot| lot.retail_chip).sum::<f64>()
-                > retail + EPS
+            || self.initial_main > main + EPS
+            || self.initial_retail > retail + EPS
         {
             return Err("筹码来源状态非法：初始来源与待确认成交不能超过对应持有人余额".into());
         }
@@ -386,14 +448,6 @@ pub(super) struct ChenChipBar {
     turnover_rate: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PosteriorChipLot {
-    pub trade_date: String,
-    pub age: usize,
-    pub main_chip: f64,
-    pub retail_chip: f64,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct ChipBucket {
     origin: Option<ChenChipOrigin>,
@@ -401,7 +455,6 @@ pub(super) struct ChipBucket {
     price_high: f64,
     main_chip: f64,
     retail_chip: f64,
-    pending: Vec<PosteriorChipLot>,
     rateo: Option<Arc<Vec<Option<f64>>>>,
     rateh: Option<Arc<Vec<Option<f64>>>>,
     ratel: Option<Arc<Vec<Option<f64>>>>,
@@ -454,7 +507,6 @@ pub fn compute_chen_chip_snapshots_with_compiled_config_with_features(
         chip_config,
         config,
         feature_state,
-        true,
         None,
         |snapshot| {
             snapshots.push(snapshot);
@@ -482,7 +534,6 @@ pub fn compute_chen_chip_snapshots_with_retention(
         chip_config,
         config,
         &mut ChenChipFeatureState::default(),
-        true,
         request
             .zip(retention.as_mut())
             .map(|(request, result)| ChenChipRetentionCapture {
@@ -506,14 +557,13 @@ pub(super) fn replay_chen_chip_snapshots(
     chip_config: &CompiledChipChangeConfig,
     config: ChenChipConfig,
     feature_state: &mut ChenChipFeatureState,
-    retain_history_state: bool,
     mut retention: Option<ChenChipRetentionCapture<'_>>,
     mut emit: impl FnMut(ChenChipSnapshot) -> Result<(), String>,
 ) -> Result<(), String> {
     validate_compute_config(config)?;
-    if !matches!(chip_config.version, 1 | 2 | 3) {
+    if chip_config.version != 4 {
         return Err(format!(
-            "筹码变化策略文件 version 只支持 1、2 或 3，当前为 {}",
+            "筹码生成仅支持新协议V4，旧策略不可使用；当前版本为 {}",
             chip_config.version
         ));
     }
@@ -589,9 +639,8 @@ pub(super) fn replay_chen_chip_snapshots(
     inject_strategy_expression_caches(&mut base_runtime, chip_config, ChipDirection::Sell)?;
     inject_strategy_expression_caches(&mut buy_runtime, chip_config, ChipDirection::Buy)?;
 
-    let mut before = Vec::new();
-    let mut after_sell = Vec::new();
-    let mut after_buy = Vec::new();
+    let prepared_events = events::prepare_events(chip_config, &base_runtime, feature_state)?;
+    let mut ledger = ledger::ChipInventoryLedger::default();
     let mut frozen_bounds = std::collections::HashSet::new();
     let mut sell_bias_cache = std::collections::HashMap::new();
     for day_index in process_start_index..len {
@@ -613,89 +662,26 @@ pub(super) fn replay_chen_chip_snapshots(
             &bars,
             rate_fields,
         )?;
-        feature_state.align(&buckets)?;
-        if !chip_config.age_keys.is_empty() {
-            if feature_state.holder_ages.is_none() && feature_state.observed_days > 0 {
-                return Err("检查点缺少主散年龄账本，请从历史起点重建筹码".into());
-            }
-            let ages = feature_state
-                .holder_ages
-                .get_or_insert_with(Default::default);
-            ages.align(&buckets, feature_state.observed_days + 1)?;
-            ages.inject(
-                &mut base_runtime,
-                feature_state.observed_days + 1,
-                None,
-                &chip_config.age_keys,
-            );
-            ages.inject(
-                &mut buy_runtime,
-                feature_state.observed_days + 1,
-                None,
-                &chip_config.age_keys,
-            );
-        }
-        before.clear();
-        before.extend(buckets.iter().map(ChipBucket::total_chip));
-        write_main_ratio_for_day(&buckets, &mut main_ratio_history, day_index);
-
-        let main_before = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        apply_sell_for_day(
+        let event_snapshots = events::advance_events(
+            chip_config,
+            &prepared_events,
+            feature_state,
+            &mut base_runtime,
+            &mut buy_runtime,
+            day_index,
+        )?;
+        let flow = ledger.settle_day(
             &mut buckets,
             &bars,
             &mut base_runtime,
+            &mut buy_runtime,
             chip_config,
-            &main_ratio_history,
+            &mut main_ratio_history,
             &mut sell_bias_cache,
             day_index,
-            bar.turnover_rate,
             point_rates,
-            feature_state
-                .holder_ages
-                .as_ref()
-                .map(|ages| (ages, feature_state.observed_days + 1)),
+            feature_state,
         )?;
-        sanitize_buckets(&mut buckets)?;
-        if let Some(ages) = feature_state.holder_ages.as_mut() {
-            ages.update(&buckets, feature_state.observed_days + 1, false)?;
-        }
-        after_sell.clear();
-        after_sell.extend(buckets.iter().map(ChipBucket::total_chip));
-
-        let main_after_sell = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        apply_buy_for_day(
-            &mut buckets,
-            bar,
-            &mut buy_runtime,
-            chip_config,
-            len,
-            day_index,
-            bar.turnover_rate,
-            main_before,
-        )?;
-        if let Some(ages) = feature_state.holder_ages.as_mut() {
-            ages.update(&buckets, feature_state.observed_days + 1, true)?;
-        }
-        after_buy.clear();
-        after_buy.extend(buckets.iter().map(ChipBucket::total_chip));
-        let main_after_buy = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        let (reclassified_to_main, reclassified_to_retail) = apply_posterior_for_day(
-            &mut buckets,
-            bar,
-            &mut buy_runtime,
-            chip_config,
-            len,
-            day_index,
-            feature_state
-                .holder_ages
-                .as_mut()
-                .map(|ages| (ages, feature_state.observed_days + 1)),
-        )?;
-        normalize_buckets(&mut buckets)?;
-        if let Some(ages) = feature_state.holder_ages.as_mut() {
-            ages.normalize(&buckets);
-        }
-        feature_state.observe(bar, &buckets, &before, &after_sell, &after_buy)?;
         if let Some(capture) = retention.as_mut() {
             let request = capture.request;
             let result = &mut capture.result;
@@ -788,16 +774,9 @@ pub(super) fn replay_chen_chip_snapshots(
         if day_index >= output_start_index
             && retention.as_ref().is_none_or(|capture| !capture.query_only)
         {
-            let mut snapshot =
-                build_snapshot(bar, &buckets, retain_history_state || day_index + 1 == len)?;
-            snapshot.flow = Some(ChenChipFlow {
-                main_sold: (main_before - main_after_sell).max(0.0),
-                retail_sold: (bar.turnover_rate - main_before + main_after_sell).max(0.0),
-                main_bought: (main_after_buy - main_after_sell).max(0.0),
-                retail_bought: (bar.turnover_rate - main_after_buy + main_after_sell).max(0.0),
-                reclassified_to_main,
-                reclassified_to_retail,
-            });
+            let mut snapshot = build_snapshot(bar, &buckets)?;
+            snapshot.events = event_snapshots;
+            snapshot.flow = Some(flow);
             feature_state.fill_snapshot(&mut snapshot);
             emit(snapshot)?;
         }
@@ -835,9 +814,9 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
     feature_state: &mut ChenChipFeatureState,
 ) -> Result<Vec<ChenChipSnapshot>, String> {
     validate_compute_config(config)?;
-    if !matches!(chip_config.version, 1 | 2 | 3) {
+    if chip_config.version != 4 {
         return Err(format!(
-            "筹码变化策略文件 version 只支持 1、2 或 3，当前为 {}",
+            "筹码生成仅支持新协议V4，旧策略不可使用；当前版本为 {}",
             chip_config.version
         ));
     }
@@ -867,7 +846,7 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
         let mut buckets = Vec::with_capacity(bins.len());
         for bin in bins {
             if let Some(origin) = bin.origin {
-                origin.validate(bin.main_chip, bin.retail_chip, &bin.pending)?;
+                origin.validate(bin.main_chip, bin.retail_chip)?;
             }
             if !bin.price_low.is_finite()
                 || !bin.price_high.is_finite()
@@ -878,24 +857,12 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
             {
                 return Err("初始筹码分桶非法，无法续算".to_string());
             }
-            if bin.pending.iter().any(|lot| {
-                !lot.main_chip.is_finite()
-                    || !lot.retail_chip.is_finite()
-                    || lot.main_chip < 0.0
-                    || lot.retail_chip < 0.0
-            }) || bin.pending.iter().map(|lot| lot.main_chip).sum::<f64>() > bin.main_chip + EPS
-                || bin.pending.iter().map(|lot| lot.retail_chip).sum::<f64>()
-                    > bin.retail_chip + EPS
-            {
-                return Err("后验续算状态非法：待确认筹码不能超过对应持有人余额".into());
-            }
             buckets.push(ChipBucket {
                 origin: bin.origin,
                 price_low: bin.price_low,
                 price_high: bin.price_high,
                 main_chip: bin.main_chip,
                 retail_chip: bin.retail_chip,
-                pending: bin.pending.clone(),
                 rateo: None,
                 rateh: None,
                 ratel: None,
@@ -949,9 +916,8 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
     inject_strategy_expression_caches(&mut buy_runtime, chip_config, ChipDirection::Buy)?;
     let mut snapshots = Vec::with_capacity(len.saturating_sub(output_start_index));
 
-    let mut before = Vec::new();
-    let mut after_sell = Vec::new();
-    let mut after_buy = Vec::new();
+    let prepared_events = events::prepare_events(chip_config, &base_runtime, feature_state)?;
+    let mut ledger = ledger::ChipInventoryLedger::default();
     let mut sell_bias_cache = std::collections::HashMap::new();
     for day_index in output_start_index..len {
         lianghua_model::task::checkpoint()?;
@@ -972,99 +938,30 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
             &bars,
             rate_fields,
         )?;
-        feature_state.align(&buckets)?;
-        if !chip_config.age_keys.is_empty() {
-            if feature_state.holder_ages.is_none() && feature_state.observed_days > 0 {
-                return Err("检查点缺少主散年龄账本，请从历史起点重建筹码".into());
-            }
-            let ages = feature_state
-                .holder_ages
-                .get_or_insert_with(Default::default);
-            ages.align(&buckets, feature_state.observed_days + 1)?;
-            ages.inject(
-                &mut base_runtime,
-                feature_state.observed_days + 1,
-                None,
-                &chip_config.age_keys,
-            );
-            ages.inject(
-                &mut buy_runtime,
-                feature_state.observed_days + 1,
-                None,
-                &chip_config.age_keys,
-            );
-        }
-        before.clear();
-        before.extend(buckets.iter().map(ChipBucket::total_chip));
-        write_main_ratio_for_day(&buckets, &mut main_ratio_history, day_index);
-
-        let main_before = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        apply_sell_for_day(
+        let event_snapshots = events::advance_events(
+            chip_config,
+            &prepared_events,
+            feature_state,
+            &mut base_runtime,
+            &mut buy_runtime,
+            day_index,
+        )?;
+        let flow = ledger.settle_day(
             &mut buckets,
             &bars,
             &mut base_runtime,
+            &mut buy_runtime,
             chip_config,
-            &main_ratio_history,
+            &mut main_ratio_history,
             &mut sell_bias_cache,
             day_index,
-            bar.turnover_rate,
             point_rates,
-            feature_state
-                .holder_ages
-                .as_ref()
-                .map(|ages| (ages, feature_state.observed_days + 1)),
+            feature_state,
         )?;
-        sanitize_buckets(&mut buckets)?;
-        if let Some(ages) = feature_state.holder_ages.as_mut() {
-            ages.update(&buckets, feature_state.observed_days + 1, false)?;
-        }
-        after_sell.clear();
-        after_sell.extend(buckets.iter().map(ChipBucket::total_chip));
 
-        let main_after_sell = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        apply_buy_for_day(
-            &mut buckets,
-            bar,
-            &mut buy_runtime,
-            chip_config,
-            len,
-            day_index,
-            bar.turnover_rate,
-            main_before,
-        )?;
-        if let Some(ages) = feature_state.holder_ages.as_mut() {
-            ages.update(&buckets, feature_state.observed_days + 1, true)?;
-        }
-        after_buy.clear();
-        after_buy.extend(buckets.iter().map(ChipBucket::total_chip));
-        let main_after_buy = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        let (reclassified_to_main, reclassified_to_retail) = apply_posterior_for_day(
-            &mut buckets,
-            bar,
-            &mut buy_runtime,
-            chip_config,
-            len,
-            day_index,
-            feature_state
-                .holder_ages
-                .as_mut()
-                .map(|ages| (ages, feature_state.observed_days + 1)),
-        )?;
-        normalize_buckets(&mut buckets)?;
-        if let Some(ages) = feature_state.holder_ages.as_mut() {
-            ages.normalize(&buckets);
-        }
-        feature_state.observe(bar, &buckets, &before, &after_sell, &after_buy)?;
-
-        let mut snapshot = build_snapshot(bar, &buckets, true)?;
-        snapshot.flow = Some(ChenChipFlow {
-            main_sold: (main_before - main_after_sell).max(0.0),
-            retail_sold: (bar.turnover_rate - main_before + main_after_sell).max(0.0),
-            main_bought: (main_after_buy - main_after_sell).max(0.0),
-            retail_bought: (bar.turnover_rate - main_after_buy + main_after_sell).max(0.0),
-            reclassified_to_main,
-            reclassified_to_retail,
-        });
+        let mut snapshot = build_snapshot(bar, &buckets)?;
+        snapshot.events = event_snapshots;
+        snapshot.flow = Some(flow);
         feature_state.fill_snapshot(&mut snapshot);
         snapshots.push(snapshot);
     }
@@ -1097,7 +994,6 @@ mod tests {
                 bucket_pct: 5.0,
             },
             &mut super::ChenChipFeatureState::default(),
-            false,
             None,
             |_| {
                 emitted += 1;

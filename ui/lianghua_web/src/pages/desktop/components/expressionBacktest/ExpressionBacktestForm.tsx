@@ -7,7 +7,6 @@ import type {
 import { INDEX_OPTIONS } from "../../../../shared/backtestCommonParams";
 import {
   VALIDATION_MAX_SAMPLE_LIMIT,
-  VALIDATION_SCOPE_WAY_OPTIONS,
   buildEmptyUnknownConfig,
   hasValidUnknownConfig,
   inferUnknownConfigs,
@@ -15,9 +14,6 @@ import {
   type ValidationScopeWayOption,
   type ValidationUnknownConfigDraft,
 } from "../../../../shared/expressionValidation";
-import StrategyCombinationEditor from "../../StrategyCombinationEditor";
-import StrategyRuleTrackingEditor from "../../StrategyRuleTrackingEditor";
-import StrategyDistPointsEditor from "../../StrategyDistPointsEditor";
 import {
   createResearchRuleDraft,
   type ResearchRuleDraft,
@@ -171,11 +167,7 @@ export function ExpressionBacktestForm({
             {strategyOptions.map((item) => (
               <option key={item.name} value={item.name}>
                 {item.name}
-                {item.kind === "combination"
-                  ? "（组合）"
-                  : item.dist_points?.length
-                    ? "（区间计分）"
-                    : ""}
+
               </option>
             ))}
           </select>
@@ -249,289 +241,19 @@ export function ExpressionBacktestForm({
             />
           </label>
           <label className="expression-backtest-field">
-            <span>策略类型</span>
-            <select
-              value={ruleDraft.kind}
-              onChange={(event) => {
-                if (event.target.value === "combination") {
-                  onChange({
-                    ruleDraft: {
-                      ...ruleDraft,
-                      kind: "combination",
-                      conditions: ruleDraft.conditions.length
-                        ? ruleDraft.conditions
-                        : [
-                            {
-                              name: "条件1",
-                              when: values.expression,
-                              bonus_points: 0,
-                            },
-                            { name: "条件2", when: "", bonus_points: 0 },
-                          ],
-                      bonusPointTexts: ruleDraft.conditions.length
-                        ? ruleDraft.bonusPointTexts
-                        : ["0", "0"],
-                      hitPointTexts: ruleDraft.conditions.length
-                        ? ruleDraft.hitPointTexts
-                        : ["", ""],
-                    },
-                    scopeWay:
-                      values.scopeWay === "RECENT" ? "LAST" : values.scopeWay,
-                    enableUnknown: false,
-                    unknownConfigs: [],
-                  });
-                } else {
-                  onChange({
-                    ruleDraft: { ...ruleDraft, kind: "single" },
-                    expression:
-                      values.expression || ruleDraft.conditions[0]?.when || "",
-                  });
-                }
-              }}
-            >
-              <option value="single">普通策略</option>
-              <option value="combination">组合策略</option>
+            <span>评价方向（只影响收益评价）</span>
+            <select value={values.direction} onChange={(event) => onChange({ direction: event.target.value as ValidationDirection })}>
+              <option value="positive">正向</option><option value="negative">负向</option>
             </select>
-          </label>
-
-          <label className="expression-backtest-field">
-            <span>方向</span>
-            <select
-              value={values.direction}
-              onChange={(event) =>
-                onChange({
-                  direction: event.target.value as ValidationDirection,
-                })
-              }
-            >
-              <option value="positive">正向</option>
-              <option value="negative">负向</option>
-            </select>
-          </label>
-          <label className="expression-backtest-field">
-            <span>触发方式</span>
-            <select
-              value={values.scopeWay}
-              onChange={(event) =>
-                onChange({
-                  scopeWay: event.target.value as ValidationScopeWayOption,
-                  ruleDraft: {
-                    ...ruleDraft,
-                    scoreMode:
-                      ruleDraft.scoreMode === "dist" &&
-                      event.target.value !== "EACH" &&
-                      event.target.value !== "RECENT"
-                        ? "fixed"
-                        : ruleDraft.scoreMode,
-                  },
-                })
-              }
-            >
-              {VALIDATION_SCOPE_WAY_OPTIONS.map((option) => (
-                <option
-                  key={option.value}
-                  value={option.value}
-                  disabled={
-                    ruleDraft.kind === "combination" &&
-                    option.value === "RECENT"
-                  }
-                >
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          {values.scopeWay === "CONSEC" ? (
-            <label className="expression-backtest-field">
-              <span>连续触发阈值</span>
-              <input
-                type="number"
-                min={1}
-                step={1}
-                value={values.consecThresholdText}
-                onChange={(event) =>
-                  onChange({ consecThresholdText: event.target.value })
-                }
-              />
-            </label>
-          ) : null}
-          <label className="expression-backtest-field">
-            <span>观察窗口</span>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              value={values.scopeWindowsText}
-              onChange={(event) =>
-                onChange({ scopeWindowsText: event.target.value })
-              }
-            />
           </label>
         </div>
-        {ruleDraft.kind === "combination" ? (
-          <StrategyCombinationEditor
-            conditions={ruleDraft.conditions}
-            combinationBonusPointTexts={ruleDraft.bonusPointTexts}
-            combinationHitPointTexts={ruleDraft.hitPointTexts}
-            maxPointsText={ruleDraft.maxPointsText}
-            maxBonusPointsText={ruleDraft.maxBonusPointsText}
-            addCombinationCondition={() => {
-              let next = ruleDraft.conditions.length + 1;
-              while (
-                ruleDraft.conditions.some(
-                  (condition) => condition.name === `条件${next}`,
-                )
-              )
-                next += 1;
-              updateRuleDraft({
-                conditions: [
-                  ...ruleDraft.conditions,
-                  { name: `条件${next}`, when: "", bonus_points: 0 },
-                ],
-                bonusPointTexts: [...ruleDraft.bonusPointTexts, "0"],
-                hitPointTexts: [...ruleDraft.hitPointTexts, ""],
-              });
-            }}
-            removeCombinationCondition={(index) =>
-              updateRuleDraft({
-                conditions: ruleDraft.conditions.filter(
-                  (_, itemIndex) => itemIndex !== index,
-                ),
-                bonusPointTexts: ruleDraft.bonusPointTexts.filter(
-                  (_, itemIndex) => itemIndex !== index,
-                ),
-                hitPointTexts: ruleDraft.hitPointTexts.slice(
-                  0,
-                  ruleDraft.conditions.length - 1,
-                ),
-              })
-            }
-            updateCombinationCondition={(index, field, value) => {
-              if (field === "bonus_points")
-                updateRuleDraft({
-                  bonusPointTexts: ruleDraft.bonusPointTexts.map(
-                    (text, itemIndex) => (itemIndex === index ? value : text),
-                  ),
-                });
-              else
-                updateRuleDraft({
-                  conditions: ruleDraft.conditions.map(
-                    (condition, itemIndex) =>
-                      itemIndex === index
-                        ? { ...condition, [field]: value }
-                        : condition,
-                  ),
-                });
-            }}
-            updateCombinationHitPoints={(hitCount, value) =>
-              updateRuleDraft({
-                hitPointTexts: ruleDraft.hitPointTexts.map((text, index) =>
-                  index === hitCount - 1 ? value : text,
-                ),
-              })
-            }
-            setMaxPointsText={(value) =>
-              updateRuleDraft({ maxPointsText: value })
-            }
-            setMaxBonusPointsText={(value) =>
-              updateRuleDraft({ maxBonusPointsText: value })
-            }
-          />
-        ) : (
-          <>
-            <label className="expression-backtest-field expression-backtest-field-full">
-              <span>表达式</span>
-              <textarea
-                rows={4}
-                value={values.expression}
-                onChange={(event) =>
-                  onChange({ expression: event.target.value })
-                }
-                placeholder="例如: C > REF(C, N) and V > MA(V, M)"
-              />
-            </label>
-            <div className="expression-backtest-form-row">
-              <label className="expression-backtest-field">
-                <span>得分方式</span>
-                <select
-                  value={ruleDraft.scoreMode}
-                  onChange={(event) =>
-                    updateRuleDraft({
-                      scoreMode: event.target.value as "fixed" | "dist",
-                      distPointRows: ruleDraft.distPointRows.length
-                        ? ruleDraft.distPointRows
-                        : [
-                            {
-                              min: "0",
-                              max: "0",
-                              points: ruleDraft.fixedPointsText,
-                            },
-                          ],
-                    })
-                  }
-                >
-                  <option value="fixed">固定分</option>
-                  <option
-                    value="dist"
-                    disabled={
-                      values.scopeWay !== "EACH" && values.scopeWay !== "RECENT"
-                    }
-                  >
-                    区间字典（EACH / RECENT）
-                  </option>
-                </select>
-              </label>
-              {ruleDraft.scoreMode === "fixed" ? (
-                <label className="expression-backtest-field">
-                  <span>固定分值</span>
-                  <input
-                    type="number"
-                    step="any"
-                    value={ruleDraft.fixedPointsText}
-                    onChange={(event) =>
-                      updateRuleDraft({ fixedPointsText: event.target.value })
-                    }
-                  />
-                </label>
-              ) : null}
-              {values.scopeWay === "EACH" ? (
-                <label className="expression-backtest-field">
-                  <span>窗口累计得分的正负限制值</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="any"
-                    placeholder="留空不限"
-                    value={ruleDraft.maxPointsText}
-                    onChange={(event) =>
-                      updateRuleDraft({ maxPointsText: event.target.value })
-                    }
-                  />
-                </label>
-              ) : null}
-            </div>
-            {ruleDraft.scoreMode === "dist" ? (
-              <StrategyDistPointsEditor
-                rows={ruleDraft.distPointRows}
-                onChange={(rows) => updateRuleDraft({ distPointRows: rows })}
-                scopeWay={values.scopeWay}
-                windowText={values.scopeWindowsText}
-                showHelp={false}
-              />
-            ) : null}
-          </>
-        )}
-        <p className="research-meta">
-          回测使用上方填写的分值；方向仅用于收益符号换算。修改只作用于本次回测配置。
-        </p>
-        <StrategyRuleTrackingEditor
-          ruleName={ruleDraft.name || values.importRuleName}
-          showHelp={false}
-          tracking={ruleDraft.tracking ?? values.nativeRule?.tracking ?? []}
-          onChange={(tracking, captureTexts) => onChange({ruleDraft: {...ruleDraft, tracking, ...(captureTexts ? {captureTexts} : {})}, ...(tracking.some((track) => track.enabled) ? {enableUnknown: false, unknownConfigs: []} : {})})}
-          captureTexts={ruleDraft.captureTexts ?? {}}
-          onCaptureTextsChange={(captureTexts) => updateRuleDraft({captureTexts})}
-        />
+        <label className="expression-backtest-field expression-backtest-field-full">
+          <span>每日评分公式</span>
+          <textarea rows={8} value={values.expression} onChange={(event) => onChange({ expression: event.target.value })}
+            placeholder="例如 IF(C > MA(C, 20), 3, 0)" />
+        </label>
+        <p className="research-meta">公式输出实际分数，窗口、权重和限幅均写在公式内。修改只作用于本次回测。</p>
+
       </details>
       {!editorOpen && values.expression.trim() ? (
         <p className="expression-backtest-expression-preview">
@@ -713,7 +435,7 @@ export function ExpressionBacktestForm({
           <input
             type="checkbox"
             checked={values.enableUnknown}
-            disabled={ruleDraft.kind === "combination" || ruleDraft.tracking?.some((track) => track.enabled)}
+            disabled={ruleDraft.tracking?.some((track) => track.enabled)}
             onChange={(event) => {
               const checked = event.target.checked;
               onChange({
@@ -926,7 +648,7 @@ export function ExpressionBacktestForm({
           className="expression-backtest-primary-btn"
           disabled={loading || disabled}
           onClick={() => {
-            if (!values.expression.trim() && ruleDraft.kind !== "combination")
+            if (!values.expression.trim())
               setEditorOpen(true);
             onRun();
           }}

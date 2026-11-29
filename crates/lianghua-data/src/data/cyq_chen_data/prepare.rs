@@ -62,8 +62,8 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_main_sold: Float64Builder,
     snapshot_retail_bought: Float64Builder,
     snapshot_retail_sold: Float64Builder,
-    snapshot_reclassified_to_main: Float64Builder,
-    snapshot_reclassified_to_retail: Float64Builder,
+    snapshot_rule_sold: Float64Builder,
+    snapshot_fallback_sold: Float64Builder,
 
     bin_ts_code: StringBuilder,
     bin_trade_date: StringBuilder,
@@ -143,8 +143,8 @@ impl CyqChenBatchBuilder {
             snapshot_main_sold: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_retail_bought: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_retail_sold: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_reclassified_to_main: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_reclassified_to_retail: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_rule_sold: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_fallback_sold: Float64Builder::with_capacity(snapshot_capacity),
 
             bin_ts_code: StringBuilder::with_capacity(bin_capacity, bin_capacity.saturating_mul(9)),
             bin_trade_date: StringBuilder::with_capacity(
@@ -281,14 +281,10 @@ impl CyqChenBatchBuilder {
             .append_option(snapshot.flow.as_ref().map(|flow| flow.retail_bought));
         self.snapshot_retail_sold
             .append_option(snapshot.flow.as_ref().map(|flow| flow.retail_sold));
-        self.snapshot_reclassified_to_main
-            .append_option(snapshot.flow.as_ref().map(|flow| flow.reclassified_to_main));
-        self.snapshot_reclassified_to_retail.append_option(
-            snapshot
-                .flow
-                .as_ref()
-                .map(|flow| flow.reclassified_to_retail),
-        );
+        self.snapshot_rule_sold
+            .append_option(snapshot.flow.as_ref().map(|flow| flow.rule_sold));
+        self.snapshot_fallback_sold
+            .append_option(snapshot.flow.as_ref().map(|flow| flow.fallback_sold));
         for bin in snapshot.bins {
             self.bin_ts_code.append_value(&ts_code);
             self.bin_trade_date.append_value(&trade_date);
@@ -378,8 +374,8 @@ impl CyqChenBatchBuilder {
                 Field::new("main_sold", DataType::Float64, true),
                 Field::new("retail_bought", DataType::Float64, true),
                 Field::new("retail_sold", DataType::Float64, true),
-                Field::new("reclassified_to_main", DataType::Float64, true),
-                Field::new("reclassified_to_retail", DataType::Float64, true),
+                Field::new("rule_sold", DataType::Float64, true),
+                Field::new("fallback_sold", DataType::Float64, true),
             ]);
             Some(
                 RecordBatch::try_new(
@@ -434,8 +430,8 @@ impl CyqChenBatchBuilder {
                         Arc::new(self.snapshot_main_sold.finish()) as ArrayRef,
                         Arc::new(self.snapshot_retail_bought.finish()) as ArrayRef,
                         Arc::new(self.snapshot_retail_sold.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_reclassified_to_main.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_reclassified_to_retail.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_rule_sold.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_fallback_sold.finish()) as ArrayRef,
                     ],
                 )
                 .map_err(|e| format!("创建cyq_chen_snapshot批次失败:{e}"))?,
