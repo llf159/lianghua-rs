@@ -2510,10 +2510,7 @@ initial_main_pct=50.0
         let old_rows = snapshot_rows_for_compare(source_path);
         fs::write(
             chip_change_rule_path(source_path),
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../docs/chip-independent-buy.toml"
-            )),
+            "version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n",
         )
         .unwrap();
         assert!(

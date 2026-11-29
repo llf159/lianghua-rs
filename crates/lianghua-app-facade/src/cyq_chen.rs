@@ -26,7 +26,7 @@ use lianghua_app_shared::normalize_ts_code;
 
 const DEFAULT_ADJ_TYPE: &str = "qfq";
 const CHIP_CHANGE_BACKUP_DIR_NAME: &str = "chip_change_rule_backups";
-const EMPTY_CHIP_CHANGE_TEMPLATE: &str = include_str!("../../../docs/chip-independent-buy.toml");
+const EMPTY_CHIP_CHANGE_TEMPLATE: &str = "version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

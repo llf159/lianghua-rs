@@ -1874,7 +1874,7 @@ mod tests {
 
     #[test]
     fn score_config_numeric_protocol_rejects_legacy_fields() {
-        let text = include_str!("../../../../docs/score-expression-example.toml");
+        let text = "version = 2\n[[scene]]\nname = '测试'\ndirection = 'long'\nobserve_threshold = 1\ntrigger_threshold = 2\nconfirm_threshold = 3\nfail_threshold = 1\n[[rule]]\nname = '测试'\nscene = '测试'\nstage = 'base'\nscore = '1'\nexplain = '测试'";
         let cfg = parse_score_config(text);
         ScoreConfig::validate(&cfg).unwrap();
         assert!(toml::from_str::<ScoreConfig>(&text.replace("score =", "when =")).is_err());

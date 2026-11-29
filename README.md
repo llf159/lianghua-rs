@@ -7,7 +7,6 @@
 ## 使用说明
 
 - [打分策略与筹码策略：含义与计算](docs/strategy-meaning.md)
-- [普通评分V2：数值表达式配置示例](docs/score-expression-example.toml)
 
 - [实时监控：双源抓取、量比与耗时](docs/realtime-monitor.md)
 
@@ -16,9 +15,6 @@
 - [自定义指标：逐股、市场与横截面](docs/indicator-system.md)
 - [市场环境分析：原始行情、覆盖口径与十个维度](docs/market-environment-analysis.md)
 - [筹码单股测试：库存记忆、基础成本与旧库存留存](docs/chip-testing.md)
-- [V4筹码生成：可导入的中性底座](docs/chip-independent-buy.toml)
-- [主力持仓占比分档：旧版评分参考，待重写](docs/chip-main-share.toml)
-- [主力持仓与成本联合分档：旧版评分参考，待重写](docs/chip-share-cost.toml)
 
 - [研究回测：实验存档、条件对照、排名增量与交易模拟](docs/research-backtest.md)
 

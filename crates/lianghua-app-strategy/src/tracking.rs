@@ -483,7 +483,7 @@ mod tests {
             "signal":"C>A_HIGH", "score":"IF(SIGNAL_AGE>=0 AND SIGNAL_AGE<3, 3-SIGNAL_AGE, 0)"
         })).unwrap();
         let mut file: super::super::manage::StrategyRuleFile =
-            toml::from_str(include_str!("../../../docs/tracking-strategy-example.toml")).unwrap();
+            toml::from_str("version = 2\n[[scene]]\nname = '过程示例'\ndirection = 'long'\nobserve_threshold = 1\ntrigger_threshold = 2\nconfirm_threshold = 3\nfail_threshold = 1\n[[track]]\nid = 'volume_process_example'\nname = '测试'\nenabled = true\nscene = '过程示例'\nstage = 'confirm'\nexplain = '测试'\ninitialize_from = '20210101'\nstart = '1'\nttl = 20\nmax_age = 30\ncapture = { A_LOW = 'L' }\nsignal = '1'\nscore = '1'").unwrap();
         file.track = vec![definition];
         super::super::manage::save_rule_file(source, &file).unwrap();
         fs::write(

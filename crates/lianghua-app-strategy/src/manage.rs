@@ -935,7 +935,7 @@ mod tests {
     #[test]
     fn independent_tracking_management_preserves_ownership_without_ordinary_rules() {
         let text =
-            include_str!("../../../docs/tracking-strategy-example.toml").replace("rule = []", "");
+            "version = 2\n[[scene]]\nname = '过程示例'\ndirection = 'long'\nobserve_threshold = 1\ntrigger_threshold = 2\nconfirm_threshold = 3\nfail_threshold = 1\n[[track]]\nid = 'volume_process_example'\nname = '测试'\nenabled = true\nscene = '过程示例'\nstage = 'confirm'\nexplain = '测试'\ninitialize_from = '20210101'\nstart = '1'\nttl = 20\nmax_age = 30\ncapture = { A_LOW = 'L' }\nsignal = '1'\nscore = '1'".replace("rule = []", "");
         let text = format!(
             "{text}\n[[rule]]\nname='可删除的普通规则'\nscene='过程示例'\nstage='base'\nscore='1.25'\nexplain='普通规则'\n"
         );

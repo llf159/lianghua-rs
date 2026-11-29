@@ -229,7 +229,7 @@ effect={kind="evidence",value=0.25}
 
     #[test]
     fn v4_rejects_old_protocols_and_bias_fields() {
-        let baseline = include_str!("../../../../../docs/chip-independent-buy.toml");
+        let baseline = "version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n";
         for old in [1, 2, 3] {
             assert!(
                 ChipChangeConfig::from_toml_str(

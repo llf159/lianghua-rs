@@ -875,9 +875,7 @@ initial_main_pct=50.0
 
     #[test]
     fn point_rates_preserve_snapshots_and_production_selects_by_replay_span() {
-        let production = ChipChangeConfig::from_toml_str(include_str!(
-            "../../../../../docs/chip-independent-buy.toml"
-        ))
+        let production = ChipChangeConfig::from_toml_str("version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n")
         .unwrap()
         .compile()
         .unwrap();

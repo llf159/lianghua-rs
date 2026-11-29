@@ -802,7 +802,7 @@ mod tests {
         let source_path = source_dir.to_str().unwrap();
         fs::write(
             chip_change_rule_path(source_path),
-            include_str!("../../../../../docs/chip-independent-buy.toml"),
+            "version = 4\nsell_fallback = \"proportional\"\nstrategy = []\n[independent_buy]\npositive_strength = 0.1\nnegative_strength = 0.1\ninitial_main_pct = 50.0\n",
         )
         .unwrap();
         let db_path = cyq_chen_db_path(source_path);
