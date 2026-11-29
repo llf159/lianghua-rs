@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
-use duckdb::{Connection, params, params_from_iter};
+use duckdb::{AccessMode, Config, Connection, params, params_from_iter};
 
 pub use crate::data::extras::{
     calc_zhang_pct, inject_constant_num_fields, inject_latest_num_fields,
     inject_stock_extra_fields, load_st_list, load_total_share_map,
 };
 use crate::data::{
-    RowData, RuleKind, ScopeWay, ScoreRule, cyq_chen_db_path, load_trade_date_list, result_db_path,
+    RowData, RuleKind, ScopeWay, ScoreRule, cyq_chen_db_path, load_trade_date_list,
+    similarity_db_path,
 };
 use crate::expr::eval::{Runtime, Value};
 use crate::expr::{
@@ -17,13 +18,30 @@ use crate::expr::{
     },
 };
 
-pub const CYQ_CHEN_RUNTIME_FIELDS: [(&str, &str); 16] = [
+pub const CYQ_CHEN_RUNTIME_FIELDS: [(&str, &str); 33] = [
     ("CYQ_MIN", "min_price"),
     ("CYQ_MAX", "max_price"),
     ("CYQ_MT", "main_total"),
     ("CYQ_RT", "retail_total"),
     ("CYQ_TPR", "total_profit_ratio"),
     ("CYQ_TTR", "total_trapped_ratio"),
+    ("CYQ_TRAP_COEF", "trap_coef"),
+    ("CYQ_REAL_LOSS20", "real_loss20"),
+    ("CYQ_AGE_NEW5", "age_new5"),
+    ("CYQ_AGE_KNOWN_GE20", "age_known_ge20"),
+    ("CYQ_AGE_INITIAL", "age_initial"),
+    ("CYQ_MAIN_AGE_NEW5", "main_age_new5"),
+    ("CYQ_MAIN_AGE_KNOWN_GE20", "main_age_known_ge20"),
+    ("CYQ_MAIN_AGE_INITIAL", "main_age_initial"),
+    ("CYQ_RETAIL_AGE_NEW5", "retail_age_new5"),
+    ("CYQ_RETAIL_AGE_KNOWN_GE20", "retail_age_known_ge20"),
+    ("CYQ_RETAIL_AGE_INITIAL", "retail_age_initial"),
+    ("CYQ_MAIN_BOUGHT", "main_bought"),
+    ("CYQ_MAIN_SOLD", "main_sold"),
+    ("CYQ_RETAIL_BOUGHT", "retail_bought"),
+    ("CYQ_RETAIL_SOLD", "retail_sold"),
+    ("CYQ_RECLASSIFIED_TO_MAIN", "reclassified_to_main"),
+    ("CYQ_RECLASSIFIED_TO_RETAIL", "reclassified_to_retail"),
     ("CYQ_MPR", "main_profit_ratio"),
     ("CYQ_MTR", "main_trapped_ratio"),
     ("CYQ_MAC", "main_avg_cost"),
@@ -44,16 +62,33 @@ pub struct SimilarityRankFieldInjector {
 }
 
 impl SimilarityRankFieldInjector {
+    pub fn try_clone(&self) -> Result<Self, String> {
+        Ok(Self {
+            conn: self
+                .conn
+                .as_ref()
+                .map(Connection::try_clone)
+                .transpose()
+                .map_err(|e| format!("克隆相似度读取连接失败:{e}"))?,
+        })
+    }
+
     pub fn new(source_dir: &str, enabled: bool) -> Self {
         if !enabled {
             return Self { conn: None };
         }
-        let db_path = result_db_path(source_dir);
+        let db_path = similarity_db_path(source_dir);
         let conn = db_path
             .exists()
-            .then(|| Connection::open(db_path).ok())
+            .then(|| {
+                Config::default()
+                    .access_mode(AccessMode::ReadOnly)
+                    .ok()
+                    .and_then(|config| Connection::open_with_flags(db_path, config).ok())
+            })
             .flatten();
         let conn = conn.filter(|conn| {
+                if !crate::data::similarity_algorithm_is_current(conn, "").unwrap_or(false) { return false; }
             conn.query_row(
                 "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema='main' AND table_name='strategy_trigger_similarity_summary'",
                 [],
@@ -180,7 +215,6 @@ pub fn warmup_rows_estimate(
     source_dir: &str,
     strategy_path: Option<&str>,
 ) -> Result<usize, String> {
-    // 从拿rule原数据开始计算warmup
     let rules = ScoreRule::load_rules_with_strategy_path(source_dir, strategy_path)?;
     let mut all_expr_max_need = 0;
 
@@ -258,12 +292,7 @@ pub fn calc_query_need_rows(
 pub fn rt_max_len(rt: &Runtime) -> usize {
     let mut max_len = 1;
     for v in rt.vars.values() {
-        let len = match v {
-            Value::Num(_) | Value::Bool(_) => 1,
-            Value::NumSeries(ns) => ns.len(),
-            Value::SharedNumSeries(ns) => ns.len(),
-            Value::BoolSeries(bs) => bs.len(),
-        };
+        let len = Value::len_of(v);
         if len > max_len {
             max_len = len;
         }
@@ -318,6 +347,21 @@ pub struct CyqChenFieldInjector {
 }
 
 impl CyqChenFieldInjector {
+    pub fn try_clone(&self) -> Result<Self, String> {
+        Ok(Self {
+            conn: self
+                .conn
+                .as_ref()
+                .map(Connection::try_clone)
+                .transpose()
+                .map_err(|e| format!("克隆筹码读取连接失败:{e}"))?,
+            fields: self.fields.clone(),
+            available_fields: self.available_fields.clone(),
+            select_columns: self.select_columns.clone(),
+            unavailable_warning: self.unavailable_warning.clone(),
+        })
+    }
+
     pub fn new(source_dir: &str, used_keys: &HashSet<String>) -> Self {
         let fields = used_cyq_chen_fields(used_keys);
         if fields.is_empty() {
@@ -334,7 +378,10 @@ impl CyqChenFieldInjector {
         if !cyq_db.exists() {
             return Self::unavailable(fields, "cyq_chen.db 不存在，新筹码字段已按空值注入。");
         }
-        let conn = match Connection::open(&cyq_db) {
+        let conn = match Config::default()
+            .access_mode(AccessMode::ReadOnly)
+            .and_then(|config| Connection::open_with_flags(&cyq_db, config))
+        {
             Ok(conn) => conn,
             Err(error) => {
                 return Self::unavailable(
@@ -363,15 +410,39 @@ impl CyqChenFieldInjector {
                 return Self::unavailable(fields, format!("{error}；新筹码字段已按空值注入。"));
             }
         };
+        let feature_current = !fields
+            .iter()
+            .any(|(key, _)| matches!(*key, "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20"))
+            || conn
+                .query_row(
+                    "SELECT value FROM cyq_chen_meta WHERE key = 'feature_version'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .as_deref()
+                == Some(
+                    crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
+                        .to_string()
+                        .as_str(),
+                );
         let available_fields = fields
             .iter()
             .copied()
-            .filter(|(_, db_col)| existing_columns.contains(&db_col.to_ascii_lowercase()))
+            .filter(|(runtime_key, db_col)| {
+                existing_columns.contains(&db_col.to_ascii_lowercase())
+                    && (!matches!(*runtime_key, "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20")
+                        || (feature_current && existing_columns.contains("feature_version")))
+                    && (!(runtime_key.starts_with("CYQ_AGE_")
+                        || runtime_key.starts_with("CYQ_MAIN_AGE_")
+                        || runtime_key.starts_with("CYQ_RETAIL_AGE_"))
+                        || existing_columns.contains("age_summary_version"))
+            })
             .collect::<Vec<_>>();
         if available_fields.is_empty() {
             return Self::unavailable(
                 fields,
-                "cyq_chen_snapshot 缺少请求的新筹码字段，已按空值注入。",
+                "cyq_chen_snapshot 缺少请求字段或特征版本过期，已按空值注入；请运行新筹码计算。",
             );
         }
 
@@ -381,6 +452,14 @@ impl CyqChenFieldInjector {
                 for (runtime_key, db_col) in available_fields {
                     select_cols.push((|runtime_key : & str, db_col : & str| -> String {
     match runtime_key {
+        "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20" => format!(
+            "CASE WHEN snap.feature_version = {} THEN TRY_CAST(snap.\"{db_col}\" AS DOUBLE) ELSE NULL END AS \"{db_col}\"",
+            crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
+        ),
+        "CYQ_AGE_NEW5" | "CYQ_AGE_KNOWN_GE20" | "CYQ_AGE_INITIAL" | "CYQ_MAIN_AGE_NEW5" | "CYQ_MAIN_AGE_KNOWN_GE20" | "CYQ_MAIN_AGE_INITIAL" | "CYQ_RETAIL_AGE_NEW5" | "CYQ_RETAIL_AGE_KNOWN_GE20" | "CYQ_RETAIL_AGE_INITIAL" => format!(
+            "CASE WHEN snap.age_summary_version = {} THEN TRY_CAST(snap.\"{db_col}\" AS DOUBLE) ELSE NULL END AS \"{db_col}\"",
+            crate::data::cyq_chen::CYQ_CHEN_AGE_SUMMARY_VERSION
+        ),
         "CYQ_MPR" => format!(
             "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), {}) AS \"{db_col}\"",
             cyq_chen_main_profit_ratio_expr()
@@ -674,7 +753,10 @@ pub fn preview_optional_cyq_chen_injection_warnings(
     }
 
     let mut warnings = Vec::new();
-    let conn = match Connection::open(&cyq_db) {
+    let conn = match Config::default()
+        .access_mode(AccessMode::ReadOnly)
+        .and_then(|config| Connection::open_with_flags(&cyq_db, config))
+    {
         Ok(conn) => conn,
         Err(error) => {
             return vec![format!(
@@ -719,6 +801,31 @@ pub fn preview_optional_cyq_chen_injection_warnings(
         )),
     }
 
+    if fields
+        .iter()
+        .any(|(key, _)| matches!(*key, "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20"))
+    {
+        let version = conn
+            .query_row(
+                "SELECT value FROM cyq_chen_meta WHERE key = 'feature_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok();
+        if version.as_deref()
+            != Some(
+                crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
+                    .to_string()
+                    .as_str(),
+            )
+        {
+            warnings.push(
+                "筹码时长特征尚未完成当前版本的历史重建，缺失或过期值保持为空；请运行新筹码计算。"
+                    .to_string(),
+            );
+        }
+    }
+
     let load_start_date = load_trade_date_list(source_dir)
         .ok()
         .and_then(|trade_dates| {
@@ -760,7 +867,7 @@ pub fn preview_optional_cyq_chen_injection_warnings(
         Ok((Some(min_date), Some(max_date), actual_dates)) => {
             if min_date.as_str() > load_start_date.as_str() {
                 warnings.push(format!(
-                    "新筹码库最早可用日期为 {min_date}，晚于表达式预热加载起点 {load_start_date}；更早预热段的新筹码字段会为空。"
+                    "新筹码库最早可用日期为 {min_date}，晚于评分历史加载起点 {load_start_date}；更早预热段的新筹码字段会为空。"
                 ));
             }
             if max_date.as_str() < end_date {
@@ -806,7 +913,7 @@ mod tests {
     use crate::data::RowData;
 
     #[test]
-    fn stock_extra_fields_compute_total_mv_yi_from_total_share_and_close() {
+    fn stock_extra_fields_does_not_estimate_market_cap_without_price_anchor() {
         let mut row_data = RowData {
             trade_dates: vec!["20240102".to_string(), "20240103".to_string()],
             cols: HashMap::from([("C".to_string(), vec![Some(10.0), Some(12.0)])]),
@@ -817,17 +924,18 @@ mod tests {
 
         assert_eq!(
             row_data.cols.get("TOTAL_MV_YI").map(Vec::as_slice),
-            Some([Some(20.0), Some(24.0)].as_slice())
+            Some([None, None].as_slice())
         );
     }
 
     #[test]
-    fn stock_extra_fields_prefers_row_total_share_when_present() {
+    fn stock_extra_fields_preserves_estimated_market_cap_when_share_count_differs() {
         let mut row_data = RowData {
             trade_dates: vec!["20240102".to_string(), "20240103".to_string()],
             cols: HashMap::from([
                 ("C".to_string(), vec![Some(10.0), Some(12.0)]),
                 ("TOTAL_SHARE".to_string(), vec![Some(30_000.0), None]),
+                ("TOTAL_MV_YI".to_string(), vec![Some(100.0), Some(120.0)]),
             ]),
         };
 
@@ -836,8 +944,27 @@ mod tests {
 
         assert_eq!(
             row_data.cols.get("TOTAL_MV_YI").map(Vec::as_slice),
-            Some([Some(30.0), Some(24.0)].as_slice())
+            Some([Some(100.0), Some(120.0)].as_slice())
         );
+    }
+
+    #[test]
+    fn stock_extra_fields_distinguishes_board_ids_and_keeps_unknown_empty() {
+        for (ts_code, expected) in [
+            ("600000.SH", Some(1.0)),
+            ("300001.SZ", Some(2.0)),
+            ("688001.SH", Some(3.0)),
+            ("830001.BJ", Some(4.0)),
+            ("000001.HK", None),
+        ] {
+            let mut row_data = RowData {
+                trade_dates: vec!["20240102".to_string()],
+                cols: HashMap::from([("C".to_string(), vec![Some(10.0)])]),
+            };
+            inject_stock_extra_fields(&mut row_data, ts_code, false, None)
+                .expect("inject stock extra fields");
+            assert_eq!(row_data.cols["BOARD_ID"], [expected]);
+        }
     }
 
     #[test]
@@ -847,13 +974,44 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&source_dir).expect("create temp source directory");
-        let conn =
-            duckdb::Connection::open(source_dir.join("scoring_result.db")).expect("open result db");
+        let source_path = source_dir.to_str().expect("utf8 path");
+        let mut missing_row = RowData {
+            trade_dates: vec!["20240102".to_string(), "20240103".to_string()],
+            cols: HashMap::from([("C".to_string(), vec![Some(10.0), Some(11.0)])]),
+        };
+        SimilarityRankFieldInjector::new(source_path, true)
+            .inject(&mut missing_row, "000001.SZ")
+            .expect("missing similarity db does not block injection");
+        assert_eq!(missing_row.cols["S_RANK"], vec![None, None]);
+        assert!(!source_dir.join("strategy_similarity.db").exists());
+
+        let conn = duckdb::Connection::open(source_dir.join("strategy_similarity.db"))
+            .expect("open similarity db");
+        drop(conn);
+        let mut missing_batch = vec![("000001.SZ".to_string(), missing_row)];
+        SimilarityRankFieldInjector::new(source_path, true)
+            .inject_batch(&mut missing_batch)
+            .expect("missing similarity table does not block injection");
+        assert_eq!(missing_batch[0].1.cols["S_RANK"], vec![None, None]);
+        let mut runtime = crate::data::runtime::row_into_rt(missing_batch.pop().unwrap().1)
+            .expect("runtime accepts missing similarity ranks");
+        runtime
+            .eval_program(&super::parse_expression_program("S_RANK <= 100 OR C > 0").unwrap())
+            .expect("expression accepts missing similarity ranks");
+
+        let conn = duckdb::Connection::open(source_dir.join("strategy_similarity.db"))
+            .expect("reopen similarity db");
         conn.execute_batch(
             "CREATE TABLE strategy_trigger_similarity_summary (trade_date VARCHAR, ts_code VARCHAR, rank BIGINT);\
              INSERT INTO strategy_trigger_similarity_summary VALUES ('20240103', '000001.SZ', 7);",
         )
         .expect("seed similarity summary");
+        conn.execute_batch("CREATE TABLE strategy_trigger_similarity_active_config(id INTEGER, algorithm_version VARCHAR)").unwrap();
+        conn.execute(
+            "INSERT INTO strategy_trigger_similarity_active_config VALUES (1, ?)",
+            [crate::data::SIMILARITY_ALGORITHM_VERSION],
+        )
+        .unwrap();
         drop(conn);
 
         let mut row_data = RowData {
@@ -870,6 +1028,17 @@ mod tests {
             row_data.cols.get("S_RANK").map(Vec::as_slice),
             Some([None, Some(7.0)].as_slice())
         );
+        let conn = duckdb::Connection::open(source_dir.join("strategy_similarity.db")).unwrap();
+        conn.execute(
+            "UPDATE strategy_trigger_similarity_active_config SET algorithm_version='old'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        SimilarityRankFieldInjector::new(source_path, true)
+            .inject(&mut row_data, "000001.SZ")
+            .unwrap();
+        assert_eq!(row_data.cols["S_RANK"], vec![None, None]);
         std::fs::remove_dir_all(source_dir).expect("remove temp source directory");
     }
 
@@ -911,6 +1080,139 @@ mod tests {
             Some([Some(0.4), None].as_slice())
         );
         std::fs::remove_dir_all(source_dir).expect("remove temp source directory");
+    }
+
+    #[test]
+    fn chip_features_inject_nulls_versions_and_batch_alignment() {
+        let directory =
+            std::env::temp_dir().join(format!("lianghua-chip-features-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let conn = duckdb::Connection::open(directory.join("cyq_chen.db")).unwrap();
+        conn.execute_batch("CREATE TABLE cyq_chen_meta(key VARCHAR, value VARCHAR); INSERT INTO cyq_chen_meta VALUES('feature_version', '2');
+            CREATE TABLE cyq_chen_snapshot(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, trap_coef DOUBLE, real_loss20 DOUBLE, feature_version INTEGER);
+            INSERT INTO cyq_chen_snapshot VALUES('000001.SZ','20240102','qfq',2.5,NULL,2), ('000001.SZ','20240103','qfq',0.8,0.4,1), ('000002.SZ','20240103','qfq',0.5,0.01,2);").unwrap();
+        drop(conn);
+        let keys = HashSet::from(["CYQ_TRAP_COEF".to_string(), "CYQ_REAL_LOSS20".to_string()]);
+        let row = || RowData {
+            trade_dates: vec![
+                "20240102".to_string(),
+                "20240103".to_string(),
+                "20240104".to_string(),
+            ],
+            cols: HashMap::new(),
+        };
+        let injector = CyqChenFieldInjector::new(directory.to_str().unwrap(), &keys);
+        let mut single = row();
+        assert!(injector.inject(&mut single, "000001.SZ").is_empty());
+        let mut batch = vec![
+            ("000001.SZ".to_string(), row()),
+            ("000002.SZ".to_string(), row()),
+        ];
+        assert!(injector.inject_batch(&mut batch).is_empty());
+        assert_eq!(single.cols, batch[0].1.cols);
+        assert_eq!(single.cols["CYQ_TRAP_COEF"], vec![Some(2.5), None, None]);
+        assert_eq!(single.cols["CYQ_REAL_LOSS20"], vec![None, None, None]);
+        assert_eq!(
+            batch[1].1.cols["CYQ_REAL_LOSS20"],
+            vec![None, Some(0.01), None]
+        );
+        let program = crate::expr::validation::parse_expression_program(
+            "CYQ_TRAP_COEF > 0.2 AND CYQ_REAL_LOSS20 < 0.02",
+        )
+        .unwrap();
+        assert_eq!(super::collect_used_cyq_chen_runtime_keys(&[&program]), keys);
+        drop(injector);
+        let conn = duckdb::Connection::open(directory.join("cyq_chen.db")).unwrap();
+        conn.execute("UPDATE cyq_chen_meta SET value = '1'", [])
+            .unwrap();
+        drop(conn);
+        let mut stale = row();
+        assert!(
+            !CyqChenFieldInjector::new(directory.to_str().unwrap(), &keys)
+                .inject(&mut stale, "000001.SZ")
+                .is_empty()
+        );
+        assert_eq!(stale.cols["CYQ_TRAP_COEF"], vec![None, None, None]);
+        let age_keys = HashSet::from([
+            "CYQ_AGE_NEW5".into(),
+            "CYQ_AGE_KNOWN_GE20".into(),
+            "CYQ_AGE_INITIAL".into(),
+        ]);
+        let mut missing = row();
+        CyqChenFieldInjector::new(directory.to_str().unwrap(), &age_keys)
+            .inject(&mut missing, "000001.SZ");
+        assert!(
+            missing
+                .cols
+                .values()
+                .all(|values| values.iter().all(Option::is_none))
+        );
+        let conn = duckdb::Connection::open(directory.join("cyq_chen.db")).unwrap();
+        conn.execute_batch("ALTER TABLE cyq_chen_snapshot ADD COLUMN age_summary_version INTEGER;
+            ALTER TABLE cyq_chen_snapshot ADD COLUMN age_new5 DOUBLE;
+            ALTER TABLE cyq_chen_snapshot ADD COLUMN age_known_ge20 DOUBLE;
+            ALTER TABLE cyq_chen_snapshot ADD COLUMN age_initial DOUBLE;
+            UPDATE cyq_chen_snapshot SET age_summary_version=1, age_new5=0, age_known_ge20=NULL, age_initial=100 WHERE trade_date='20240102';
+            UPDATE cyq_chen_snapshot SET age_summary_version=99, age_new5=5, age_known_ge20=90, age_initial=5 WHERE trade_date='20240103';").unwrap();
+        drop(conn);
+        let injector = CyqChenFieldInjector::new(directory.to_str().unwrap(), &age_keys);
+        let mut single = row();
+        let mut batch = vec![("000001.SZ".into(), row())];
+        assert!(injector.inject(&mut single, "000001.SZ").is_empty());
+        assert!(injector.inject_batch(&mut batch).is_empty());
+        assert_eq!(single.cols, batch[0].1.cols);
+        assert_eq!(single.cols["CYQ_AGE_NEW5"], vec![Some(0.0), None, None]);
+        assert_eq!(
+            single.cols["CYQ_AGE_INITIAL"],
+            vec![Some(100.0), None, None]
+        );
+        assert_eq!(single.cols["CYQ_AGE_KNOWN_GE20"], vec![None, None, None]);
+        let conn = duckdb::Connection::open(directory.join("cyq_chen.db")).unwrap();
+        conn.execute_batch("ALTER TABLE cyq_chen_snapshot ADD COLUMN main_age_new5 DOUBLE;
+            ALTER TABLE cyq_chen_snapshot ADD COLUMN retail_age_new5 DOUBLE;
+            ALTER TABLE cyq_chen_snapshot ADD COLUMN main_bought DOUBLE;
+            ALTER TABLE cyq_chen_snapshot ADD COLUMN main_sold DOUBLE;
+            UPDATE cyq_chen_snapshot SET main_age_new5=25, retail_age_new5=10, main_bought=2, main_sold=1 WHERE trade_date='20240102';
+            UPDATE cyq_chen_snapshot SET main_age_new5=50 WHERE trade_date='20240103';").unwrap();
+        drop(conn);
+        let process_keys = HashSet::from([
+            "CYQ_MAIN_AGE_NEW5".into(),
+            "CYQ_RETAIL_AGE_NEW5".into(),
+            "CYQ_MAIN_BOUGHT".into(),
+            "CYQ_MAIN_SOLD".into(),
+        ]);
+        let process = CyqChenFieldInjector::new(directory.to_str().unwrap(), &process_keys);
+        let mut process_single = row();
+        let mut process_batch = vec![("000001.SZ".into(), row())];
+        assert!(process.inject(&mut process_single, "000001.SZ").is_empty());
+        assert!(process.inject_batch(&mut process_batch).is_empty());
+        assert_eq!(process_single.cols, process_batch[0].1.cols);
+        assert_eq!(
+            process_single.cols["CYQ_MAIN_AGE_NEW5"],
+            vec![Some(25.0), None, None]
+        );
+        assert_eq!(
+            process_single.cols["CYQ_RETAIL_AGE_NEW5"],
+            vec![Some(10.0), None, None]
+        );
+        assert_eq!(
+            process_single.cols["CYQ_MAIN_BOUGHT"],
+            vec![Some(2.0), None, None]
+        );
+        assert_eq!(
+            process_single.cols["CYQ_MAIN_SOLD"],
+            vec![Some(1.0), None, None]
+        );
+        let program = crate::expr::validation::parse_expression_program(
+            "CYQ_AGE_NEW5 < 30 AND CYQ_AGE_KNOWN_GE20 > 40 AND CYQ_AGE_INITIAL < 10",
+        )
+        .unwrap();
+        assert_eq!(
+            super::collect_used_cyq_chen_runtime_keys(&[&program]),
+            age_keys
+        );
+        drop(injector);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

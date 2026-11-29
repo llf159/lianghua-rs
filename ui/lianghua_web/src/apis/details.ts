@@ -278,10 +278,13 @@ export type TencentIntradaySummary = {
 }
 
 export type TencentIntradayData = {
+  source?: 'tencent' | 'eastmoney'
   ts_code: string
   trade_date: string
   summary?: TencentIntradaySummary | null
   points: TencentIntradayPoint[]
+  volume_ratio_points?: { time: string; trading_minutes: number; volume_ratio: number }[]
+  volume_ratio_error?: string | null
 }
 
 export type StockDetailIntradaySnapshotData = {
@@ -332,6 +335,8 @@ export type StockDetailCyqData = {
   model?: 'legacy' | 'chen' | string
   factor?: number | null
   snapshots: DetailCyqSnapshot[]
+  has_earlier_snapshots: boolean
+  has_later_snapshots: boolean
 }
 
 export async function getStockDetailPage(query: StockDetailQuery) {
@@ -393,7 +398,7 @@ export async function getStockDetailRealtime(query: {
   return invoke<StockDetailRealtimeData>('get_stock_detail_realtime', query)
 }
 
-export async function getStockDetailIntraday(query: { tsCode: string }) {
+export async function getStockDetailIntraday(query: { sourcePath: string; tsCode: string }) {
   return invoke<TencentIntradayData>('get_stock_detail_intraday', query)
 }
 
@@ -412,6 +417,17 @@ export async function getStockDetailCyq(query: {
   sourcePath: string
   tsCode: string
   chipModel?: 'legacy' | 'chen'
+  tradeDate?: string
 }) {
   return invoke<StockDetailCyqData>('get_stock_detail_cyq', query)
+}
+
+export type DetailCompanyDataset = {
+  key: string
+  rows: Record<string, string | number | null>[]
+  error: string | null
+}
+
+export async function getStockDetailCompany(query: { sourcePath: string; tsCode: string }) {
+  return invoke<DetailCompanyDataset[]>('get_stock_detail_company', query)
 }

@@ -243,6 +243,7 @@
 }
 
 .details-intraday-chart-wrap {
+  position: relative;
   min-width: 0;
   overflow: hidden;
   border-top: 1px solid #e6eaf0;
@@ -503,6 +504,35 @@
   opacity: 1;
 }
 
+.details-intraday-legend i.is-volume-ratio {
+  background: #8854c5;
+}
+
+.details-intraday-ratio-line {
+  fill: none;
+  stroke: #8854c5;
+  stroke-width: 1.6px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.details-intraday-ratio-dot {
+  fill: #8854c5;
+}
+
+.details-intraday-ratio-baseline {
+  stroke: #b6a3cf;
+  stroke-width: 1px;
+  stroke-dasharray: 4 4;
+}
+
+.details-intraday-ratio-notice {
+  margin-top: 10px;
+  color: #627083;
+  font-size: 12px;
+}
+
 .details-intraday-volume.is-up {
   fill: #d9485f;
 }
@@ -742,22 +772,6 @@
 .details-nav-mode-btn.is-active {
   background: #1f2a37;
   color: #fff;
-}
-
-.details-nav-role-chip {
-  max-width: 220px;
-  padding: 6px 10px;
-  border: 1px solid #d1d9e2;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.96);
-  color: #334155;
-  font-size: 12px;
-  line-height: 1.3;
-  text-align: center;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
 }
 
 .details-error {
@@ -1043,12 +1057,50 @@
   min-height: 420px;
 }
 
+.details-chart-shell.is-side-by-side {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  min-height: 0;
+}
+
+.details-chart-shell.is-side-by-side > .details-chart-panel:first-child {
+  grid-area: 1 / 1;
+}
+
+.details-chart-shell.is-side-by-side.has-volume > .details-chart-panel:nth-child(2) {
+  grid-area: 2 / 1;
+}
+
+.details-chart-side-panels {
+  grid-area: 1 / 2;
+  display: grid;
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.details-chart-shell.has-volume > .details-chart-side-panels {
+  grid-row-end: span 2;
+}
+
+.details-chart-side-panels > .details-chart-panel {
+  min-height: 0;
+}
+
 .details-chart-toolbar {
   margin-top: 12px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   align-items: center;
+}
+
+.details-chart-toolbar.is-side-by-side {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.details-chart-toolbar.is-side-by-side .details-chart-watch-action {
+  grid-column: 1 / -1;
 }
 
 .details-chart-slider-field {
@@ -1225,10 +1277,8 @@
 }
 
 .details-chart-watch-action {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
-  z-index: 5;
+  grid-column: 1 / -1;
+  min-width: 0;
   display: grid;
   justify-items: end;
   gap: 6px;
@@ -1236,7 +1286,9 @@
 
 .details-chart-watch-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
 }
 
@@ -1316,6 +1368,7 @@
 }
 
 .details-chart-svg {
+  position: relative;
   display: block;
   width: 100%;
   height: 100%;
@@ -1328,6 +1381,15 @@
   bottom: 6px;
   left: 4px;
   pointer-events: none;
+}
+
+.details-chart-cyq-status {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #94a3b8;
+  font-size: 14px;
+  text-align: center;
 }
 
 .details-chart-cyq-divider {
@@ -1581,6 +1643,28 @@
   bottom: 2px;
   transform: translateX(-50%);
   padding: 0 2px;
+}
+
+.details-chart-x-label-focus {
+  z-index: 4;
+  bottom: 0;
+  padding: 2px 4px;
+  border-radius: 3px;
+  color: #fff;
+  background: #334155;
+}
+
+.details-intraday-time-label {
+  bottom: 6px;
+  background: #fbfcfe;
+}
+
+.details-intraday-time-label:first-child {
+  transform: none;
+}
+
+.details-intraday-time-label:last-child {
+  transform: translateX(-100%);
 }
 
 .details-chart-tooltip {
@@ -1963,6 +2047,17 @@
   text-overflow: ellipsis;
 }
 
+.details-chart-period-notice {
+  position: absolute;
+  top: calc(100% + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  color: rgba(62, 76, 94, 0.48);
+  font-size: 16px;
+  font-weight: 600;
+}
+
 .details-strategy-grid {
   margin-top: 12px;
   display: grid;
@@ -2154,9 +2249,6 @@
   height: 100%;
 }
 
-/* App.css intentionally expands generic table wrappers with !important.
-   These two cards are height-constrained on desktop, so their tables must
-   remain the vertical scroll owners instead of growing the page. */
 body .details-prev-rank-table-wrap {
   max-height: 100% !important;
   overflow: auto !important;
@@ -2775,8 +2867,6 @@ body .details-prev-rank-table-wrap {
   }
 }
 
-/* Keep wide strategy/detail tables within their card while preserving the
-   rank-card's full-height layout used elsewhere on Details pages. */
 body .details-subcard .details-table-wrap {
   max-height: 420px !important;
   overflow: auto !important;

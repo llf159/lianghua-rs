@@ -1,5 +1,6 @@
+use lianghua_model::resource::MemoryCache;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
@@ -10,15 +11,16 @@ use duckdb::params_from_iter;
 
 use crate::{
     data::{
-        DataReader, IndsData, RowData, STOCK_DATA_RUNTIME_FIELDS, ind_toml_path,
+        DataReader, IndicatorScope, IndsData, RowData, STOCK_DATA_RUNTIME_FIELDS, ind_toml_path,
         runtime::row_into_rt,
     },
     download::ProBarRow,
     expr::eval::Value,
     expr::{
-        parser::Stmts,
+        parser::{Expr, Stmt, Stmts},
         validation::{
-            estimate_expression_warmup, parse_expression_program, validate_expression_functions,
+            estimate_expression_warmup, expression_input_identifiers, parse_expression_program,
+            validate_expression_functions,
         },
     },
 };
@@ -28,6 +30,8 @@ pub struct IndsCache {
     pub name: String,
     pub expr: Stmts,
     pub perc: usize,
+    pub input_identifiers: HashSet<String>,
+    pub assigned_identifiers: HashSet<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -42,7 +46,7 @@ struct IndicatorCacheEntry {
     caches: Vec<IndsCache>,
 }
 
-static INDICATOR_CACHE: OnceLock<Mutex<HashMap<String, IndicatorCacheEntry>>> = OnceLock::new();
+static INDICATOR_CACHE: OnceLock<Mutex<MemoryCache<String, IndicatorCacheEntry>>> = OnceLock::new();
 
 fn round_series(mut series: Vec<Option<f64>>, scale: usize) -> Vec<Option<f64>> {
     for value in &mut series {
@@ -69,15 +73,30 @@ fn collect_calculated_indicators(
 }
 
 fn compile_indicator_defs(inds: Vec<crate::data::IndData>) -> Result<Vec<IndsCache>, String> {
+    crate::data::panel::validate_definitions(&inds)?;
     let mut out = Vec::with_capacity(128);
-    for ind in inds {
+    for ind in inds
+        .into_iter()
+        .filter(|ind| ind.scope == IndicatorScope::Stock)
+    {
         let stmt = parse_expression_program(&ind.expr)
             .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
         validate_expression_functions(&stmt)?;
+        let input_identifiers = expression_input_identifiers(&stmt);
+        let assigned_identifiers = stmt
+            .item
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Assign { name, .. } => Some(name.clone()),
+                Stmt::Expr(_) => None,
+            })
+            .collect();
         out.push(IndsCache {
             name: ind.name,
             expr: stmt,
             perc: ind.prec,
+            input_identifiers,
+            assigned_identifiers,
         });
     }
     Ok(out)
@@ -103,11 +122,11 @@ fn load_optional_inds(source_dir: &str) -> Result<Option<Vec<crate::data::IndDat
 }
 
 pub fn cache_ind_build(source_dir: &str) -> Result<Vec<IndsCache>, String> {
-    // 包含读取ind文件,编译缓存
-    let Some(inds) = load_optional_inds(source_dir)? else {
+    let path = ind_toml_path(source_dir);
+    if !path.exists() {
         return Ok(Vec::new());
-    };
-    compile_indicator_defs(inds)
+    }
+    cache_ind_build_from_path(&path)
 }
 
 pub fn cache_ind_build_from_path(indicator_path: &Path) -> Result<Vec<IndsCache>, String> {
@@ -122,12 +141,12 @@ pub fn cache_ind_build_from_path(indicator_path: &Path) -> Result<Vec<IndsCache>
         })
     })(indicator_path)?;
     let cache_key = indicator_path.to_string_lossy().to_string();
-    let cache_store = (|| -> &'static Mutex<HashMap<String, IndicatorCacheEntry>> {
-        INDICATOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    let cache_store = (|| -> &'static Mutex<MemoryCache<String, IndicatorCacheEntry>> {
+        INDICATOR_CACHE.get_or_init(|| Mutex::new(MemoryCache::default()))
     })();
 
     {
-        let cache_map = cache_store
+        let mut cache_map = cache_store
             .lock()
             .map_err(|_| "指标缓存锁已中毒".to_string())?;
         if let Some(entry) = cache_map.get(&cache_key) {
@@ -159,6 +178,7 @@ pub fn cache_ind_build_from_path(indicator_path: &Path) -> Result<Vec<IndsCache>
             stamp,
             caches: caches.clone(),
         },
+        (text.len().saturating_mul(16)) as u64,
     );
 
     Ok(caches)
@@ -178,6 +198,39 @@ pub fn warmup_ind_estimate(source_dir: &str) -> Result<usize, String> {
     }
 
     Ok(all_ind_max_need)
+}
+
+/// Stateful formulas must replay their original prefix to preserve initial values.
+pub fn incremental_ind_history_need(inds_cache: &[IndsCache], warmup_need: usize) -> usize {
+    let mut pending = inds_cache
+        .iter()
+        .flat_map(|ind| &ind.expr.item)
+        .map(|stmt| match stmt {
+            Stmt::Assign { value, .. } => value,
+            Stmt::Expr(expr) => expr,
+        })
+        .collect::<Vec<_>>();
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::Call { name, args } => {
+                if matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "EMA" | "SMA" | "BARSLAST" | "LAST"
+                ) {
+                    // Both history readers use a SQL row limit; keep it within BIGINT.
+                    return i64::MAX as usize;
+                }
+                pending.extend(args);
+            }
+            Expr::Unary { rhs, .. } => pending.push(rhs),
+            Expr::Binary { lhs, rhs, .. } => {
+                pending.push(lhs);
+                pending.push(rhs);
+            }
+            Expr::Number(_) | Expr::Ident(_) => {}
+        }
+    }
+    warmup_need
 }
 
 pub fn load_many_tail_rows_with_warmup_need(
@@ -347,6 +400,9 @@ fn pro_bar_rows_to_row_data(rows: &[ProBarRow]) -> Result<RowData, String> {
 }
 
 pub fn calc_increment_inds_from_history(
+    dr: &DataReader,
+    ts_code: &str,
+    reports: &HashMap<String, Vec<(String, String, Option<f64>)>>,
     inds_cache: &[IndsCache],
     history: Option<RowData>,
     new_rows: &[ProBarRow],
@@ -355,29 +411,31 @@ pub fn calc_increment_inds_from_history(
         return Err("增量指标计算失败: new_rows为空".to_string());
     }
 
-    let combined = (|history: Option<RowData>, rows: &[ProBarRow]| -> Result<RowData, String> {
-        let current = pro_bar_rows_to_row_data(rows)?;
+    let mut combined =
+        (|history: Option<RowData>, rows: &[ProBarRow]| -> Result<RowData, String> {
+            let current = pro_bar_rows_to_row_data(rows)?;
 
-        let Some(mut history) = history else {
-            return Ok(current);
-        };
+            let Some(mut history) = history else {
+                return Ok(current);
+            };
 
-        for field in STOCK_DATA_RUNTIME_FIELDS {
-            let key = field.runtime_key;
-            let src = current
-                .cols
-                .get(key)
-                .ok_or_else(|| format!("缺少指标输入列:{key}"))?;
-            let dst = history
-                .cols
-                .get_mut(key)
-                .ok_or_else(|| format!("历史数据缺少指标输入列:{key}"))?;
-            dst.extend_from_slice(src);
-        }
-        history.trade_dates.extend(current.trade_dates);
-        history.validate()?;
-        Ok(history)
-    })(history, new_rows)?;
+            for field in STOCK_DATA_RUNTIME_FIELDS {
+                let key = field.runtime_key;
+                let src = current
+                    .cols
+                    .get(key)
+                    .ok_or_else(|| format!("缺少指标输入列:{key}"))?;
+                let dst = history
+                    .cols
+                    .get_mut(key)
+                    .ok_or_else(|| format!("历史数据缺少指标输入列:{key}"))?;
+                dst.extend_from_slice(src);
+            }
+            history.trade_dates.extend(current.trade_dates);
+            history.validate()?;
+            Ok(history)
+        })(history, new_rows)?;
+    dr.apply_tor_r(&mut combined, reports.get(ts_code));
     let indicators = calc_inds_with_cache(inds_cache, combined)?;
     let keep_len = new_rows.len();
     let mut out = HashMap::with_capacity(indicators.len());
@@ -431,9 +489,7 @@ pub fn calc_inds_with_cache_lossy(
     row_data: &RowData,
 ) -> HashMap<String, Vec<Option<f64>>> {
     let series_len = row_data.trade_dates.len();
-    let Ok(mut rt) = row_into_rt(row_data.clone()) else {
-        return HashMap::new();
-    };
+    let mut rt = lianghua_data::data::runtime::row_to_shared_rt(row_data);
     let mut calculated = HashMap::with_capacity(inds_cache.len());
 
     for ind in inds_cache {
@@ -466,6 +522,7 @@ pub fn calc_increment_one_stock_inds(
     history_end_date: Option<&str>,
     new_rows: &[ProBarRow],
 ) -> Result<HashMap<String, Vec<Option<f64>>>, String> {
+    let warmup_need = incremental_ind_history_need(inds_cache, warmup_need);
     let history = match history_end_date {
         Some(end_date) => (|dr: &DataReader,
                             ts_code: &str,
@@ -504,7 +561,8 @@ pub fn calc_increment_one_stock_inds(
         })(dr, ts_code, adj_type, end_date, warmup_need)?,
         None => None,
     };
-    calc_increment_inds_from_history(inds_cache, history, new_rows)
+    let reports = dr.load_tor_r_reports(&[ts_code.to_string()]);
+    calc_increment_inds_from_history(dr, ts_code, &reports, inds_cache, history, new_rows)
 }
 
 pub fn calc_inds_for_rows_with_cache(
@@ -530,7 +588,18 @@ pub fn calc_one_stock_inds(
     if inds_cache.is_empty() {
         return Ok(HashMap::new());
     }
-    calc_inds_with_cache(&inds_cache, pro_bar_rows_to_row_data(rows)?)
+    let mut data = pro_bar_rows_to_row_data(rows)?;
+    if inds_cache
+        .iter()
+        .any(|ind| ind.input_identifiers.contains("TOR_R"))
+    {
+        if let Ok(reader) = DataReader::new_with_optional_tor_r(source_dir, None, true) {
+            reader.inject_tor_r(&rows[0].ts_code, &mut data);
+        } else {
+            data.cols.insert("TOR_R".into(), vec![None; rows.len()]);
+        }
+    }
+    calc_inds_with_cache(&inds_cache, data)
 }
 
 #[cfg(test)]
@@ -540,6 +609,134 @@ mod tests {
     use super::{calc_inds_for_rows_with_cache, calc_inds_with_cache, compile_indicator_defs};
     use crate::data::{IndsData, RowData};
     use crate::download::{MoneyflowRow, ProBarRow};
+
+    #[test]
+    fn incremental_history_preserves_stateful_formulas() {
+        for expression in [
+            "EMA(C, 520)",
+            "F := EMA(C,240); S := EMA(C,520); F-S",
+            "-SMA(C, 61, 1)",
+            "IF(C>0, BARSLAST(C>20), 0)",
+            "LAST(C, 20)",
+            "MA(ema(C, 520), 5)",
+        ] {
+            let cache = compile_indicator_defs(vec![crate::data::IndData {
+                name: "TEST".into(),
+                expr: expression.into(),
+                prec: 4,
+                scope: crate::data::IndicatorScope::Stock,
+            }])
+            .unwrap();
+            assert_eq!(
+                super::incremental_ind_history_need(&cache, 169),
+                i64::MAX as usize,
+                "{expression}"
+            );
+        }
+        let cache = compile_indicator_defs(vec![crate::data::IndData {
+            name: "TEST".into(),
+            expr: "MA(C, 20) + REF(C, 5)".into(),
+            prec: 4,
+            scope: crate::data::IndicatorScope::Stock,
+        }])
+        .unwrap();
+        assert_eq!(super::incremental_ind_history_need(&cache, 19), 19);
+        assert_eq!(super::incremental_ind_history_need(&[], 0), 0);
+    }
+
+    #[test]
+    fn incremental_monthly_dif_matches_full_history_across_downloads() {
+        let cache = compile_indicator_defs(
+            IndsData::parse_from_text(
+                r#"version = 1
+                [[ind]]
+                name = "DIF_M"
+                expr = "F := EMA(C,240); S := EMA(C,520); F-S+2/13*(C-F)-2/27*(C-S)"
+                prec = 4
+                [[ind]]
+                name = "DEA_M"
+                expr = "F := EMA(C,240); S := EMA(C,520); X := F-S+2/13*(C-F)-2/27*(C-S); A := EMA(X,180); A+0.1*(X-A)"
+                prec = 4
+                [[ind]]
+                name = "SMOOTH"
+                expr = "SMA(C,61,1)"
+                prec = 4
+                "#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rows = (0..600)
+            .map(|i| {
+                let close = 10.0 + i as f64 * 0.01 + (i % 71) as f64 * 0.1;
+                ProBarRow {
+                    ts_code: "001216.SZ".into(),
+                    trade_date: (chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap()
+                        + chrono::Duration::days(i))
+                    .format("%Y%m%d")
+                    .to_string(),
+                    open: close,
+                    high: close,
+                    low: close,
+                    close,
+                    pre_close: close,
+                    change: 0.0,
+                    pct_chg: 0.0,
+                    vol: 1000.0,
+                    amount: 10000.0,
+                    turnover_rate: None,
+                    volume_ratio: None,
+                    moneyflow: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let expected = calc_inds_for_rows_with_cache(&cache, &rows).unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE, change DOUBLE, pct_chg DOUBLE, vol DOUBLE, amount DOUBLE, tor DOUBLE)").unwrap();
+        let reader =
+            crate::data::DataReader::new_with_optional_tor_r("", Some(conn), false).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            if i >= 597 {
+                let end_dates =
+                    HashMap::from([(row.ts_code.clone(), rows[i - 1].trade_date.clone())]);
+                let mut history = super::load_many_tail_rows_with_warmup_need(
+                    &reader,
+                    "qfq",
+                    &end_dates,
+                    super::incremental_ind_history_need(&cache, 169),
+                )
+                .unwrap();
+                assert_eq!(history[&row.ts_code].trade_dates.len(), i);
+                let batch = super::calc_increment_inds_from_history(
+                    &reader,
+                    &row.ts_code,
+                    &HashMap::new(),
+                    &cache,
+                    history.remove(&row.ts_code),
+                    std::slice::from_ref(row),
+                )
+                .unwrap();
+                let single = super::calc_increment_one_stock_inds(
+                    &reader,
+                    &cache,
+                    169,
+                    &row.ts_code,
+                    "qfq",
+                    Some(&rows[i - 1].trade_date),
+                    std::slice::from_ref(row),
+                )
+                .unwrap();
+                for (name, series) in &expected {
+                    assert_eq!(batch[name], vec![series[i]], "{name} at {i}");
+                    assert_eq!(single[name], vec![series[i]], "{name} at {i}");
+                }
+            }
+            reader.conn.execute(
+                "INSERT INTO stock_data (ts_code, trade_date, adj_type, close) VALUES (?, ?, 'qfq', ?)",
+                duckdb::params![row.ts_code, row.trade_date, row.close],
+            ).unwrap();
+        }
+    }
 
     #[test]
     fn calculated_indicator_remains_available_to_later_indicators() {
@@ -570,7 +767,9 @@ mod tests {
             cols: HashMap::from([("C".to_string(), vec![Some(1.23), Some(2.34)])]),
         };
 
+        let borrowed = super::calc_inds_with_cache_lossy(&cache, &row_data);
         let result = calc_inds_with_cache(&cache, row_data).expect("calculate indicators");
+        assert_eq!(result, borrowed);
 
         assert_eq!(result.get("A"), Some(&vec![Some(1.24), Some(2.35)]));
         assert_eq!(result.get("B"), Some(&vec![Some(2.48), Some(4.7)]));
@@ -623,5 +822,41 @@ mod tests {
         let result = calc_inds_for_rows_with_cache(&cache, &rows).expect("calculate indicators");
 
         assert_eq!(result.get("FLOW_SUM"), Some(&vec![Some(18.0)]));
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE, change DOUBLE, pct_chg DOUBLE, vol DOUBLE, amount DOUBLE, tor DOUBLE)").unwrap();
+        let reader =
+            crate::data::DataReader::new_with_optional_tor_r("", Some(conn), true).unwrap();
+        let reports = [(
+            "000001.SZ".into(),
+            vec![("20231231".into(), "20240101".into(), Some(40.0))],
+        )]
+        .into_iter()
+        .collect();
+        let defs = IndsData::parse_from_text(
+            "version = 1\n[[ind]]\nname = \"ADJ\"\nexpr = \"TOR_R\"\nprec = 2",
+        )
+        .unwrap();
+        let cache = compile_indicator_defs(defs).unwrap();
+        let result = super::calc_increment_inds_from_history(
+            &reader,
+            "000001.SZ",
+            &reports,
+            &cache,
+            None,
+            &rows,
+        )
+        .unwrap();
+        assert_eq!(result["ADJ"], vec![Some(2.0)]);
+        let result = super::calc_increment_inds_from_history(
+            &reader,
+            "000001.SZ",
+            &HashMap::new(),
+            &cache,
+            None,
+            &rows,
+        )
+        .unwrap();
+        assert_eq!(result["ADJ"], vec![None]);
     }
 }

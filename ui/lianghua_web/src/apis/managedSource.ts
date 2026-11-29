@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { appDataDir, join } from '@tauri-apps/api/path'
+import { join } from '@tauri-apps/api/path'
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { BaseDirectory, exists, mkdir, readDir, readTextFile, remove, writeTextFile } from '@tauri-apps/plugin-fs'
+import { exists, mkdir, readDir, readTextFile, remove, writeTextFile } from '@tauri-apps/plugin-fs'
 import {
   readStoredSourceImportTimestamp,
   writeStoredSourceImportTimestamp,
@@ -10,6 +10,18 @@ import {
 } from '../shared/storage'
 
 export const DEFAULT_MANAGED_SOURCE_DIR = 'source'
+
+export type VolumeRatioCacheStatus = {
+  path: string
+  exists: boolean
+  size_bytes: number
+  stock_count: number
+  trade_dates: string[]
+}
+
+export async function manageVolumeRatioCache(clear = false) {
+  return invoke<VolumeRatioCacheStatus>('manage_volume_ratio_cache', { clear })
+}
 
 export const MANAGED_SOURCE_FILES = [
   {
@@ -31,6 +43,26 @@ export const MANAGED_SOURCE_FILES = [
     targetRelativePathSuffix: 'dragon_tiger.db',
     extensions: ['db'],
     scanPathHints: ['dragon', 'tiger'],
+  },
+  {
+    id: 'company-fundamentals-db',
+    label: '基本面库',
+    description: '公司财务、分红等基本面数据及下载记录。',
+    fileName: 'company_fundamentals.db',
+    expectedSourcePath: 'source/company_fundamentals.db',
+    targetRelativePathSuffix: 'company_fundamentals.db',
+    extensions: ['db'],
+    scanPathHints: ['fundamentals'],
+  },
+  {
+    id: 'shareholder-counts-db',
+    label: '股东人数库',
+    description: '股东人数数据及下载记录。',
+    fileName: 'shareholder_counts.db',
+    expectedSourcePath: 'source/shareholder_counts.db',
+    targetRelativePathSuffix: 'shareholder_counts.db',
+    extensions: ['db'],
+    scanPathHints: ['shareholder'],
   },
   {
     id: 'stock-list',
@@ -63,6 +95,16 @@ export const MANAGED_SOURCE_FILES = [
     scanPathHints: [] as string[],
   },
   {
+    id: 'similarity-db',
+    label: '走势相似度库',
+    description: '走势相似榜、每日汇总及计算参数。',
+    fileName: 'strategy_similarity.db',
+    expectedSourcePath: 'source/strategy_similarity.db',
+    targetRelativePathSuffix: 'strategy_similarity.db',
+    extensions: ['db'],
+    scanPathHints: ['similarity'],
+  },
+  {
     id: 'concept-performance-db',
     label: '概念表现库',
     description: '概念行情表现聚合结果库。',
@@ -91,6 +133,16 @@ export const MANAGED_SOURCE_FILES = [
     targetRelativePathSuffix: 'cyq_chen.db',
     extensions: ['db'],
     scanPathHints: ['cyq', 'chen', 'chip'],
+  },
+  {
+    id: 'manipulation-behavior-db',
+    label: '操盘行为与持仓库',
+    description: '处罚文书整理的行为事件与持仓检查。',
+    fileName: 'real_trading_behavior.db',
+    expectedSourcePath: 'source/real_trading_behavior.db',
+    targetRelativePathSuffix: 'real_trading_behavior.db',
+    extensions: ['db'],
+    scanPathHints: ['behavior', 'manipulation'],
   },
   {
     id: 'chip-change-rule',
@@ -243,6 +295,7 @@ export type ManagedSourceDbPreviewResult = {
 export type ManagedSourceDatasetId =
   | 'stock-data-base'
   | 'stock-data-indicators'
+  | 'ind_m'
   | 'dragon-tiger-top-list'
   | 'dragon-tiger-top-inst'
   | 'score-summary'
@@ -256,6 +309,8 @@ export type ManagedSourceDatasetId =
   | 'cyq-bins'
   | 'cyq-chen-snapshot'
   | 'cyq-chen-bins'
+  | 'manipulation-events'
+  | 'manipulation-holdings'
   | 'stock-list-csv'
   | 'trade-calendar-csv'
   | 'stock-concepts-csv'
@@ -290,8 +345,39 @@ export function isDirectoryImportSupported() {
   return !isMobileClient()
 }
 
+export function isAndroidClient() {
+  return typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent)
+}
+
+export async function requestAndroidWarehouseAccess() {
+  return invoke<boolean>('request_android_warehouse_access')
+}
+
+export async function pickAndroidWarehouseDirectory() {
+  return invoke<string | null>('pick_android_warehouse_directory')
+}
+
 export async function allowImportPath(path: string, directory: boolean, recursive: boolean) {
   await invoke('allow_import_path', { path, directory, recursive })
+}
+
+export async function getWarehouseRoot() {
+  return invoke<string>('get_warehouse_root')
+}
+
+export async function setWarehouseRoot(path: string) {
+  return invoke<string>('set_warehouse_root', { path })
+}
+
+export type WarehouseMoveResult = {
+  sourceRoot: string
+  targetRoot: string
+  fileCount: number
+  totalBytes: number
+}
+
+export async function moveWarehouseSource(targetRoot: string) {
+  return invoke<WarehouseMoveResult>('move_warehouse_source', { targetRoot })
 }
 
 function createImportId() {
@@ -436,7 +522,7 @@ function scoreSourceCandidate(sourcePath: string, targetFile: (typeof MANAGED_SO
 }
 
 async function resolveAbsoluteTargetPath(relativePath: string) {
-  const basePath = await appDataDir()
+  const basePath = await getWarehouseRoot()
   return join(basePath, ...relativePath.split('/'))
 }
 
@@ -450,7 +536,7 @@ async function ensureTargetParentDir(relativePath: string) {
   if (segments.length === 0) {
     return
   }
-  await mkdir(segments.join('/'), { baseDir: BaseDirectory.AppData, recursive: true })
+  await mkdir(await resolveAbsoluteTargetPath(segments.join('/')), { recursive: true })
 }
 
 function getTargetRelativePath(targetFile: (typeof MANAGED_SOURCE_FILES)[number], sourceDir: string) {
@@ -562,7 +648,7 @@ export async function inspectManagedSourceStatus(_sourceDirInput?: string): Prom
       const targetRelativePath = getTargetRelativePath(item, sourceDir)
       return {
         ...item,
-        isImported: await exists(targetRelativePath, { baseDir: BaseDirectory.AppData }),
+        isImported: await exists(await resolveAbsoluteTargetPath(targetRelativePath)),
         targetPath: await resolveAbsoluteTargetPath(targetRelativePath),
       }
     }),
@@ -719,8 +805,9 @@ export async function importManagedSourceZip(_sourceDirInput?: string) {
 export async function clearManagedSourceData(_sourceDirInput?: string) {
   const sourceDir = DEFAULT_MANAGED_SOURCE_DIR
   await ensureManagedSourcePath(sourceDir)
-  if (await exists(sourceDir, { baseDir: BaseDirectory.AppData })) {
-    await remove(sourceDir, { baseDir: BaseDirectory.AppData, recursive: true })
+  const sourcePath = await resolveAbsoluteTargetPath(sourceDir)
+  if (await exists(sourcePath)) {
+    await remove(sourcePath, { recursive: true })
   }
   writeStoredSourceImportTimestamp('')
   return inspectManagedSourceStatus(sourceDir)
@@ -737,23 +824,27 @@ export async function removeManagedSourceFile(
 
   const sourceDir = DEFAULT_MANAGED_SOURCE_DIR
   await ensureManagedSourcePath(sourceDir)
-  const targetRelativePath = getTargetRelativePath(targetFile, sourceDir)
-  if (await exists(targetRelativePath, { baseDir: BaseDirectory.AppData })) {
-    await remove(targetRelativePath, { baseDir: BaseDirectory.AppData })
+  if (fileId === 'result-db') {
+    await invoke('delete_managed_result_db', { sourceDir })
+    return inspectManagedSourceStatus(sourceDir)
   }
-  if (
-    fileId === 'result-db' &&
-    (await exists(buildRelativePath(sourceDir, 'strategy_snapshots/rank_compute'), {
-      baseDir: BaseDirectory.AppData,
-    }))
-  ) {
-    await remove(buildRelativePath(sourceDir, 'strategy_snapshots/rank_compute'), {
-      baseDir: BaseDirectory.AppData,
-      recursive: true,
-    })
+  if (fileId === 'cyq-chen-db') {
+    await removeManagedCyqChenStorage(true)
+    return inspectManagedSourceStatus(sourceDir)
+  }
+
+  const targetRelativePath = getTargetRelativePath(targetFile, sourceDir)
+  if (await exists(await resolveAbsoluteTargetPath(targetRelativePath))) {
+    await remove(await resolveAbsoluteTargetPath(targetRelativePath))
   }
 
   return inspectManagedSourceStatus(sourceDir)
+}
+
+export async function removeManagedCyqChenStorage(removeOfficial: boolean) {
+  const sourceDir = DEFAULT_MANAGED_SOURCE_DIR
+  await ensureManagedSourcePath(sourceDir)
+  return invoke('delete_managed_cyq_chen_storage', { sourceDir, removeOfficial })
 }
 
 export async function exportManagedSourceDirectory(_sourceDirInput?: string) {
@@ -804,7 +895,7 @@ export async function exportManagedSourceFile(
   await ensureManagedSourcePath(sourceDir)
 
   const targetRelativePath = getTargetRelativePath(targetFile, sourceDir)
-  if (!(await exists(targetRelativePath, { baseDir: BaseDirectory.AppData }))) {
+  if (!(await exists(await resolveAbsoluteTargetPath(targetRelativePath)))) {
     throw new Error(`${targetFile.label} 当前还没导入，无法导出`)
   }
 

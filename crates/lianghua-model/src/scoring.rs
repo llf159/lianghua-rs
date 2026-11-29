@@ -41,8 +41,6 @@ pub struct ScoreDetails {
     pub rule_score: f64,
 }
 
-/// 规则回测专用的紧凑触发行。通过总榜行下标复用股票与日期，并通过规则
-/// 下标复用规则名，避免为每次触发各分配三段字符串。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompactRuleScore {
     pub summary_index: u32,
@@ -73,6 +71,15 @@ pub struct SceneBacktestRow {
     pub stage: Option<SceneResolvedStage>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TrackingScoreState {
+    pub ts_code: String,
+    pub trade_date: String,
+    pub config_hash: String,
+    pub input_stamp: String,
+    pub state_json: String,
+}
+
 #[derive(Debug, Default)]
 pub struct ScoreBatch {
     pub summary_rows: Vec<ScoreSummary>,
@@ -80,9 +87,49 @@ pub struct ScoreBatch {
     pub compact_rule_rows: Vec<CompactRuleScore>,
     pub scene_rows: Vec<SceneDetails>,
     pub scene_backtest_rows: Vec<SceneBacktestRow>,
+    pub tracking_states: Vec<TrackingScoreState>,
 }
 
 impl ScoreBatch {
+    pub fn memory_bytes(&self) -> usize {
+        self.summary_rows.capacity() * std::mem::size_of::<ScoreSummary>()
+            + self.detail_rows.capacity() * std::mem::size_of::<ScoreDetails>()
+            + self.compact_rule_rows.capacity() * std::mem::size_of::<CompactRuleScore>()
+            + self.scene_rows.capacity() * std::mem::size_of::<SceneDetails>()
+            + self.tracking_states.capacity() * std::mem::size_of::<TrackingScoreState>()
+            + self
+                .summary_rows
+                .iter()
+                .map(|r| r.ts_code.capacity() + r.trade_date.capacity())
+                .sum::<usize>()
+            + self
+                .detail_rows
+                .iter()
+                .map(|r| r.ts_code.capacity() + r.trade_date.capacity() + r.rule_name.capacity())
+                .sum::<usize>()
+            + self
+                .scene_rows
+                .iter()
+                .map(|r| {
+                    r.ts_code.capacity()
+                        + r.trade_date.capacity()
+                        + r.scene_name.capacity()
+                        + r.direction.capacity()
+                        + r.stage.as_ref().map_or(0, String::capacity)
+                })
+                .sum::<usize>()
+            + self
+                .tracking_states
+                .iter()
+                .map(|r| {
+                    r.ts_code.capacity()
+                        + r.trade_date.capacity()
+                        + r.config_hash.capacity()
+                        + r.input_stamp.capacity()
+                        + r.state_json.capacity()
+                })
+                .sum::<usize>()
+    }
     pub fn extend(&mut self, other: ScoreBatch) {
         let summary_offset = self.summary_rows.len() as u32;
         self.summary_rows.extend(other.summary_rows);
@@ -94,12 +141,18 @@ impl ScoreBatch {
             }));
         self.scene_rows.extend(other.scene_rows);
         self.scene_backtest_rows.extend(other.scene_backtest_rows);
+        self.tracking_states.extend(other.tracking_states);
     }
 }
 
 #[derive(Debug)]
 pub enum ScoreWriteMessage {
+    Begin { resume_key: String, resume: bool },
+    Finish,
+    StrategySnapshot(String),
+    TrackingCalendar(String),
     Batch(ScoreBatch),
+    BudgetedBatch(ScoreBatch, Arc<crate::resource::BytePermit>),
     Abort(String),
 }
 
@@ -110,7 +163,9 @@ pub struct ScoreWriteProfile {
     pub attach_source_db_ms: Option<u64>,
     pub delete_range_ms: u64,
     pub receive_and_append_batches_ms: u64,
+    pub scene_rank_ms: u64,
     pub summary_rank_ms: u64,
+    pub checkpoint_ms: u64,
     pub commit_ms: u64,
     pub detach_source_db_ms: Option<u64>,
     pub recreate_indexes_ms: u64,

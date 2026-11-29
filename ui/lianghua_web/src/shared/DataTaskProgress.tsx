@@ -1,22 +1,29 @@
+export type DataTaskProgressSegment = {
+  key: string
+  label: string
+  state: 'done' | 'active' | 'pending'
+  progress?: number | null
+}
+
 type DataTaskProgressProps = {
   phaseLabel: string
   phaseStepPillText: string
   phaseStepStatText: string
   actionLabel: string
   progressPercent: number | null
-  progressSegments?: Array<{
-    key: string
-    label: string
-    state: 'done' | 'active' | 'pending'
-  }> | null
+  progressSegments?: DataTaskProgressSegment[] | null
   elapsedText: string
   estimatedRemainingText?: string
   estimatedTotalText?: string
+  estimateNote?: string
   shownProgressPercent: number
   progressCounterText: string
   currentObjectText?: string
   message: string | null | undefined
   fallbackMessage: string
+  onCancel?: () => void
+  onRollback?: () => void
+  cancelDisabled?: boolean
 }
 
 export default function DataTaskProgress({
@@ -29,11 +36,15 @@ export default function DataTaskProgress({
   elapsedText,
   estimatedRemainingText,
   estimatedTotalText,
+  estimateNote,
   shownProgressPercent,
   progressCounterText,
   currentObjectText,
   message,
   fallbackMessage,
+  onCancel,
+  onRollback,
+  cancelDisabled,
 }: DataTaskProgressProps) {
   return (
     <div className="data-download-progress">
@@ -45,9 +56,11 @@ export default function DataTaskProgress({
           </span>
           <strong>{actionLabel}</strong>
         </div>
-        <div className="data-download-progress-value">
-          <strong>{progressPercent === null ? '--' : `${progressPercent}%`}</strong>
-          <span>{elapsedText}</span>
+        <div className="data-download-progress-head-end">
+          <div className="data-download-progress-value">
+            <strong>{progressPercent === null ? '--' : `${Math.floor(shownProgressPercent * 10) / 10}%`}</strong>
+            <span>{elapsedText}</span>
+          </div>
         </div>
       </div>
       <div
@@ -60,7 +73,7 @@ export default function DataTaskProgress({
       >
         <div
           className={`data-download-progress-bar-fill ${progressPercent === null ? 'is-indeterminate' : ''}`}
-          style={{ width: `${progressPercent === null ? Math.max(shownProgressPercent, 10) : Math.max(0, Math.min(100, shownProgressPercent))}%` }}
+          style={{ width: `${Math.max(0, Math.min(100, shownProgressPercent))}%` }}
         />
         {progressSegments && progressSegments.length > 1 ? (
           <div
@@ -73,7 +86,14 @@ export default function DataTaskProgress({
                 className={`data-download-progress-segment is-${segment.state}`}
                 title={segment.label}
                 aria-label={segment.label}
-              />
+              >
+                {segment.progress !== undefined && segment.progress !== null && segment.progress > 0 ? (
+                  <span
+                    className="data-download-progress-segment-fill"
+                    style={{ width: `${Math.max(0, Math.min(100, segment.progress))}%` }}
+                  />
+                ) : null}
+              </span>
             ))}
           </div>
         ) : null}
@@ -109,7 +129,38 @@ export default function DataTaskProgress({
           </div>
         ) : null}
       </div>
-      <div className="data-download-progress-text">{message ?? fallbackMessage}</div>
+      <div className="data-download-progress-footer">
+        <div className="data-download-progress-text">
+          <div>{message ?? fallbackMessage}</div>
+          {estimateNote ? <div>{estimateNote}</div> : null}
+        </div>
+        {onCancel || onRollback ? (
+          <div className="data-download-progress-actions">
+            {onCancel ? (
+              <button
+                type="button"
+                className="data-download-progress-action-btn"
+                disabled={cancelDisabled}
+                title="停止任务并保留已提交结果"
+                onClick={onCancel}
+              >
+                停止
+              </button>
+            ) : null}
+            {onRollback ? (
+              <button
+                type="button"
+                className="data-download-progress-action-btn is-danger"
+                disabled={cancelDisabled}
+                title="停止任务并撤回本次研究记录"
+                onClick={onRollback}
+              >
+                撤回
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </div>
   )
 }

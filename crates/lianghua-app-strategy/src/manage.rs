@@ -4,20 +4,19 @@ use std::{
     path::PathBuf,
 };
 
+use lianghua_core::tracking::{TrackDefinition, TrackProgram};
 use serde::{Deserialize, Serialize};
 
 use crate::expr::eval::Value;
 use crate::expr::{
     parser::Stmts,
     validation::{
-        estimate_expression_warmup, parse_expression_program, validate_expression_functions,
+        estimate_expression_warmup, expression_input_identifiers, parse_expression_program,
+        validate_expression_functions,
     },
 };
 use crate::{
-    data::{
-        DataReader, RuleKind, RuleStage, SceneDirection, ScoreConfig, runtime::row_into_rt,
-        score_rule_path,
-    },
+    data::{DataReader, RuleKind, RuleStage, SceneDirection, ScoreConfig, score_rule_path},
     scoring::tools::{
         SimilarityRankFieldInjector, collect_used_cyq_chen_runtime_keys,
         inject_optional_cyq_chen_fields, inject_stock_extra_fields, load_st_list,
@@ -53,6 +52,7 @@ pub struct StrategyManageRuleBonus {
 pub struct StrategyManageSceneItem {
     pub index: usize,
     pub name: String,
+    pub enabled: bool,
     pub direction: String,
     pub observe_threshold: f64,
     pub trigger_threshold: f64,
@@ -64,6 +64,8 @@ pub struct StrategyManageSceneItem {
 #[derive(Debug, Clone, Deserialize)]
 pub struct StrategyManageSceneDraft {
     pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub direction: String,
     pub observe_threshold: f64,
     pub trigger_threshold: f64,
@@ -75,6 +77,7 @@ pub struct StrategyManageSceneDraft {
 pub struct StrategyManageRuleItem {
     pub index: usize,
     pub name: String,
+    pub enabled: bool,
     pub scene_name: String,
     pub kind: RuleKind,
     pub stage: String,
@@ -88,11 +91,14 @@ pub struct StrategyManageRuleItem {
     pub points_by_hits: Option<Vec<f64>>,
     pub max_points: Option<f64>,
     pub max_bonus_points: Option<f64>,
+    pub tracking: Vec<TrackDefinition>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StrategyManageRuleDraft {
     pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub scene_name: String,
     #[serde(default)]
     pub kind: RuleKind,
@@ -110,6 +116,8 @@ pub struct StrategyManageRuleDraft {
     pub max_points: Option<f64>,
     pub max_bonus_points: Option<f64>,
     pub explain: String,
+    #[serde(default)]
+    pub tracking: Option<Vec<TrackDefinition>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,15 +133,19 @@ pub struct StrategyManageRefactorDraft {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct StrategyRuleFile {
+pub(super) struct StrategyRuleFile {
     version: u32,
     scene: Vec<StrategyRuleFileScene>,
-    rule: Vec<StrategyRuleFileRule>,
+    pub(super) rule: Vec<StrategyRuleFileRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) track: Vec<lianghua_core::tracking::TrackDefinition>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct StrategyRuleFileScene {
     name: String,
+    #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
+    enabled: bool,
     direction: SceneDirection,
     observe_threshold: f64,
     trigger_threshold: f64,
@@ -150,8 +162,12 @@ struct StrategyRuleFileCondition {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct StrategyRuleFileRule {
-    name: String,
+pub(super) struct StrategyRuleFileRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) id: Option<String>,
+    pub(super) name: String,
+    #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
+    enabled: bool,
     #[serde(rename = "scene")]
     scene_name: String,
     #[serde(default)]
@@ -187,7 +203,15 @@ enum StrategyScopeWay {
     Consec(usize),
 }
 
-fn load_rule_file(source_path: &str) -> Result<StrategyRuleFile, String> {
+fn default_enabled() -> bool {
+    true
+}
+
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
+}
+
+pub(super) fn load_rule_file(source_path: &str) -> Result<StrategyRuleFile, String> {
     let path = score_rule_path(source_path);
     let text = fs::read_to_string(&path)
         .map_err(|e| format!("读取策略规则文件失败: path={}, err={e}", path.display()))?;
@@ -209,11 +233,20 @@ fn parse_rule_file_text(text: &str) -> Result<StrategyRuleFile, toml::de::Error>
     toml::from_str(text)
 }
 
-fn save_rule_file(source_path: &str, file: &StrategyRuleFile) -> Result<(), String> {
+pub(super) fn save_rule_file(source_path: &str, file: &StrategyRuleFile) -> Result<(), String> {
     let path = score_rule_path(source_path);
     let text = toml::to_string_pretty(file).map_err(|e| format!("序列化策略规则文件失败: {e}"))?;
-    fs::write(&path, text)
-        .map_err(|e| format!("写入策略规则文件失败: path={}, err={e}", path.display()))
+    let parsed: ScoreConfig = toml::from_str(&text).map_err(|e| format!("策略配置错误：{e}"))?;
+    ScoreConfig::validate(&parsed)?;
+    let temp_path = path.with_extension("toml.tmp");
+    fs::write(&temp_path, text).map_err(|e| {
+        format!(
+            "写入策略规则临时文件失败: path={}, err={e}",
+            temp_path.display()
+        )
+    })?;
+    fs::rename(&temp_path, &path)
+        .map_err(|e| format!("替换策略规则文件失败: path={}, err={e}", path.display()))
 }
 
 fn parse_scope_way(scope_way: &str) -> Result<StrategyScopeWay, String> {
@@ -529,6 +562,13 @@ fn validate_rule_definition(
             latest_trade_date,
             need_rows,
         )?;
+        if expression_programs
+            .iter()
+            .any(|(_, program)| expression_input_identifiers(program).contains("TOR_R"))
+        {
+            DataReader::new_with_optional_tor_r(source_path, None, true)?
+                .inject_tor_r(sample_ts_code, &mut row_data);
+        }
         inject_stock_extra_fields(
             &mut row_data,
             sample_ts_code,
@@ -548,8 +588,9 @@ fn validate_rule_definition(
             sample_ts_code,
             &used_cyq_chen_keys,
         );
+        let base_runtime = lianghua_data::data::runtime::row_to_shared_rt(&row_data);
         for (label, stmts) in &expression_programs {
-            let mut rt = row_into_rt(row_data.clone())?;
+            let mut rt = base_runtime.clone();
             let value = rt
                 .eval_program(stmts)
                 .map_err(|e| format!("策略 {label} 表达式运行错误:{}", e.msg))?;
@@ -581,7 +622,7 @@ fn load_validation_context(
     ),
     String,
 > {
-    let reader = DataReader::new(source_path)?;
+    let reader = DataReader::new_with_optional_tor_r(source_path, None, false)?;
     let latest_trade_date = reader
         .conn
         .query_row(
@@ -614,7 +655,9 @@ fn load_validation_context(
 
 fn draft_to_rule(draft: StrategyManageRuleDraft) -> Result<StrategyRuleFileRule, String> {
     Ok(StrategyRuleFileRule {
+        id: None,
         name: draft.name.trim().to_string(),
+        enabled: draft.enabled,
         scene_name: draft.scene_name.trim().to_string(),
         kind: draft.kind,
         stage: (|stage : & str| -> Result < RuleStage , String > {
@@ -660,9 +703,60 @@ fn draft_to_rule(draft: StrategyManageRuleDraft) -> Result<StrategyRuleFileRule,
     })
 }
 
+fn apply_rule_tracking(
+    config: &mut StrategyRuleFile,
+    rule_name: &str,
+    tracking: Option<Vec<TrackDefinition>>,
+) -> Result<(), String> {
+    let Some(mut tracking) = tracking else {
+        return Ok(());
+    };
+    let index = config
+        .rule
+        .iter()
+        .position(|rule| rule.name == rule_name)
+        .ok_or_else(|| format!("规则不存在: {rule_name}"))?;
+    if config.rule[index].id.is_none() && tracking.is_empty() {
+        return Ok(());
+    }
+    if config.rule[index].id.is_none() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let mut id = format!("rule_{seed:x}_{index}");
+        while config.rule.iter().any(|rule| rule.id.as_ref() == Some(&id)) {
+            id.push('_');
+        }
+        config.rule[index].id = Some(id);
+    }
+    let source = config.rule[index].id.as_ref().unwrap();
+    let mut ids: HashSet<_> = config
+        .track
+        .iter()
+        .filter(|track| track.source.as_ref() != Some(source))
+        .map(|track| track.id.clone())
+        .collect();
+    for track in &mut tracking {
+        if !ids.insert(track.id.clone()) {
+            return Err(format!("跟踪ID重复：{}", track.id));
+        }
+        track.source = Some(source.clone());
+        track.start = track.start.take().filter(|value| !value.trim().is_empty());
+        TrackProgram::compile(track)
+            .map_err(|error| format!("后续跟踪 {}：{error}", track.name))?;
+    }
+    config
+        .track
+        .retain(|track| track.source.as_ref() != Some(source));
+    config.track.extend(tracking);
+    Ok(())
+}
+
 fn scene_draft_to_file(draft: StrategyManageSceneDraft) -> Result<StrategyRuleFileScene, String> {
     Ok(StrategyRuleFileScene {
         name: draft.name.trim().to_string(),
+        enabled: draft.enabled,
         direction: parse_scene_direction(&draft.direction)?,
         observe_threshold: draft.observe_threshold,
         trigger_threshold: draft.trigger_threshold,
@@ -673,70 +767,263 @@ fn scene_draft_to_file(draft: StrategyManageSceneDraft) -> Result<StrategyRuleFi
 
 pub fn get_strategy_manage_page(source_path: &str) -> Result<StrategyManagePageData, String> {
     let config = load_rule_file(source_path)?;
-    Ok((|config: &StrategyRuleFile| -> StrategyManagePageData {
-        let mut rule_count_map: HashMap<&str, usize> = HashMap::new();
-        for rule in &config.rule {
-            *rule_count_map.entry(rule.scene_name.trim()).or_default() += 1;
+    Ok(strategy_manage_page_from_config(&config))
+}
+
+fn strategy_manage_page_from_config(config: &StrategyRuleFile) -> StrategyManagePageData {
+    let mut rule_count_map: HashMap<&str, usize> = HashMap::new();
+    for rule in &config.rule {
+        *rule_count_map.entry(rule.scene_name.trim()).or_default() += 1;
+    }
+
+    let scenes = config
+        .scene
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| StrategyManageSceneItem {
+            index,
+            name: scene.name.clone(),
+            enabled: scene.enabled,
+            direction: scene.direction.as_str().to_string(),
+            observe_threshold: scene.observe_threshold,
+            trigger_threshold: scene.trigger_threshold,
+            confirm_threshold: scene.confirm_threshold,
+            fail_threshold: scene.fail_threshold,
+            rule_count: rule_count_map.get(scene.name.trim()).copied().unwrap_or(0),
+        })
+        .collect();
+
+    let rules = config
+        .rule
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| StrategyManageRuleItem {
+            index,
+            name: rule.name.clone(),
+            enabled: rule.enabled,
+            scene_name: rule.scene_name.clone(),
+            kind: rule.kind,
+            stage: (|stage: RuleStage| -> String {
+                match stage {
+                    RuleStage::Base => "base",
+                    RuleStage::Trigger => "trigger",
+                    RuleStage::Confirm => "confirm",
+                    RuleStage::Risk => "risk",
+                    RuleStage::Fail => "fail",
+                }
+                .to_string()
+            })(rule.stage),
+            scope_way: rule.scope_way.clone(),
+            scope_windows: rule.scope_windows,
+            points: rule.points,
+            explain: rule.explain.clone(),
+            when: rule.when.clone(),
+            dist_points: rule.dist_points.clone(),
+            conditions: rule
+                .conditions
+                .iter()
+                .map(|condition| StrategyManageRuleCondition {
+                    name: condition.name.clone(),
+                    when: condition.when.clone(),
+                    bonus_points: condition.bonus_points,
+                })
+                .collect(),
+            points_by_hits: rule.points_by_hits.clone(),
+            max_points: rule.max_points,
+            max_bonus_points: rule.max_bonus_points,
+            tracking: config
+                .track
+                .iter()
+                .filter(|track| rule.id.is_some() && track.source == rule.id)
+                .cloned()
+                .collect(),
+        })
+        .collect();
+
+    StrategyManagePageData { scenes, rules }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum StrategyBacktestEdit {
+    Rule {
+        original_name: Option<String>,
+        draft: StrategyManageRuleDraft,
+    },
+    RuleEnabled {
+        name: String,
+        enabled: bool,
+    },
+    RemoveRules {
+        names: Vec<String>,
+    },
+    Scene {
+        original_name: Option<String>,
+        draft: StrategyManageSceneDraft,
+    },
+    SceneEnabled {
+        name: String,
+        enabled: bool,
+    },
+    RemoveScene {
+        name: String,
+    },
+}
+
+#[derive(Serialize)]
+pub struct StrategyBacktestConfig {
+    pub configuration: String,
+    pub page: StrategyManagePageData,
+}
+
+pub fn edit_strategy_backtest_config(
+    configuration: &str,
+    edit: Option<StrategyBacktestEdit>,
+) -> Result<StrategyBacktestConfig, String> {
+    let mut config =
+        parse_rule_file_text(configuration).map_err(|e| format!("解析策略配置失败: {e}"))?;
+    if config
+        .rule
+        .iter()
+        .any(|rule| !rule.unbound_bonuses.is_empty())
+    {
+        return Err("旧版独立 bonus 请改为 condition.bonus_points".into());
+    }
+    let changed = edit.is_some();
+    match edit {
+        Some(StrategyBacktestEdit::Rule {
+            original_name,
+            draft,
+        }) => {
+            let tracking = draft.tracking.clone();
+            let mut rule = draft_to_rule(draft)?;
+            if config.rule.iter().any(|item| {
+                item.name.trim() == rule.name && original_name.as_deref() != Some(item.name.trim())
+            }) {
+                return Err(format!("规则名称重复: {}", rule.name));
+            }
+            validate_rule_definition("", None, None, None, None, None, &rule, &config.scene)?;
+            let name = rule.name.clone();
+            if let Some(original_name) = original_name {
+                let old = config
+                    .rule
+                    .iter_mut()
+                    .find(|item| item.name.trim() == original_name.trim())
+                    .ok_or_else(|| format!("规则不存在: {original_name}"))?;
+                rule.id = old.id.clone();
+                *old = rule;
+            } else {
+                config.rule.push(rule);
+            }
+            apply_rule_tracking(&mut config, &name, tracking)?;
         }
-
-        let scenes = config
-            .scene
-            .iter()
-            .enumerate()
-            .map(|(index, scene)| StrategyManageSceneItem {
-                index,
-                name: scene.name.clone(),
-                direction: scene.direction.as_str().to_string(),
-                observe_threshold: scene.observe_threshold,
-                trigger_threshold: scene.trigger_threshold,
-                confirm_threshold: scene.confirm_threshold,
-                fail_threshold: scene.fail_threshold,
-                rule_count: rule_count_map.get(scene.name.trim()).copied().unwrap_or(0),
-            })
-            .collect();
-
-        let rules = config
-            .rule
-            .iter()
-            .enumerate()
-            .map(|(index, rule)| StrategyManageRuleItem {
-                index,
-                name: rule.name.clone(),
-                scene_name: rule.scene_name.clone(),
-                kind: rule.kind,
-                stage: (|stage: RuleStage| -> String {
-                    match stage {
-                        RuleStage::Base => "base",
-                        RuleStage::Trigger => "trigger",
-                        RuleStage::Confirm => "confirm",
-                        RuleStage::Risk => "risk",
-                        RuleStage::Fail => "fail",
+        Some(StrategyBacktestEdit::RuleEnabled { name, enabled }) => {
+            config
+                .rule
+                .iter_mut()
+                .find(|item| item.name == name)
+                .ok_or_else(|| format!("规则不存在: {name}"))?
+                .enabled = enabled;
+        }
+        Some(StrategyBacktestEdit::RemoveRules { names }) => {
+            let removed: HashSet<_> = config
+                .rule
+                .iter()
+                .filter(|rule| names.contains(&rule.name))
+                .filter_map(|rule| rule.id.clone())
+                .collect();
+            config.rule.retain(|rule| !names.contains(&rule.name));
+            config
+                .track
+                .retain(|track| track.source.as_ref().is_none_or(|id| !removed.contains(id)));
+        }
+        Some(StrategyBacktestEdit::Scene {
+            original_name,
+            draft,
+        }) => {
+            validate_scene_values(&draft)?;
+            if config.scene.iter().any(|item| {
+                item.name.trim() == draft.name.trim()
+                    && original_name.as_deref() != Some(item.name.trim())
+            }) {
+                return Err(format!("scene 名称重复: {}", draft.name));
+            }
+            let scene = scene_draft_to_file(draft)?;
+            if let Some(original_name) = original_name {
+                let old = config
+                    .scene
+                    .iter_mut()
+                    .find(|item| item.name == original_name)
+                    .ok_or_else(|| format!("scene 不存在: {original_name}"))?;
+                for rule in &mut config.rule {
+                    if rule.scene_name == original_name {
+                        rule.scene_name = scene.name.clone();
                     }
-                    .to_string()
-                })(rule.stage),
-                scope_way: rule.scope_way.clone(),
-                scope_windows: rule.scope_windows,
-                points: rule.points,
-                explain: rule.explain.clone(),
-                when: rule.when.clone(),
-                dist_points: rule.dist_points.clone(),
-                conditions: rule
-                    .conditions
-                    .iter()
-                    .map(|condition| StrategyManageRuleCondition {
-                        name: condition.name.clone(),
-                        when: condition.when.clone(),
-                        bonus_points: condition.bonus_points,
-                    })
-                    .collect(),
-                points_by_hits: rule.points_by_hits.clone(),
-                max_points: rule.max_points,
-                max_bonus_points: rule.max_bonus_points,
-            })
-            .collect();
+                }
+                *old = scene;
+            } else {
+                config.scene.push(scene);
+            }
+        }
+        Some(StrategyBacktestEdit::SceneEnabled { name, enabled }) => {
+            config
+                .scene
+                .iter_mut()
+                .find(|item| item.name == name)
+                .ok_or_else(|| format!("scene 不存在: {name}"))?
+                .enabled = enabled;
+        }
+        Some(StrategyBacktestEdit::RemoveScene { name }) => {
+            if config.rule.iter().any(|rule| rule.scene_name == name) {
+                return Err(format!("scene 仍被 rule 引用，不能删除: {name}"));
+            }
+            config.scene.retain(|scene| scene.name != name);
+        }
+        None => {}
+    }
+    let text = if changed {
+        toml::to_string_pretty(&config).map_err(|e| e.to_string())?
+    } else {
+        configuration.to_string()
+    };
+    let parsed: ScoreConfig = toml::from_str(&text).map_err(|e| format!("策略配置错误：{e}"))?;
+    ScoreConfig::validate(&parsed)?;
+    Ok(StrategyBacktestConfig {
+        configuration: text,
+        page: strategy_manage_page_from_config(&config),
+    })
+}
 
-        StrategyManagePageData { scenes, rules }
-    })(&config))
+pub fn set_strategy_manage_scene_enabled(
+    source_path: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<StrategyManagePageData, String> {
+    let mut config = load_rule_file(source_path)?;
+    let scene = config
+        .scene
+        .iter_mut()
+        .find(|scene| scene.name == name)
+        .ok_or_else(|| format!("scene 不存在: {name}"))?;
+    scene.enabled = enabled;
+    save_rule_file(source_path, &config)?;
+    get_strategy_manage_page(source_path)
+}
+
+pub fn set_strategy_manage_rule_enabled(
+    source_path: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<StrategyManagePageData, String> {
+    let mut config = load_rule_file(source_path)?;
+    let rule = config
+        .rule
+        .iter_mut()
+        .find(|rule| rule.name == name)
+        .ok_or_else(|| format!("规则不存在: {name}"))?;
+    rule.enabled = enabled;
+    save_rule_file(source_path, &config)?;
+    get_strategy_manage_page(source_path)
 }
 
 pub fn check_strategy_manage_scene_draft(
@@ -775,6 +1062,7 @@ pub fn update_strategy_manage_scene(
 
     let new_name = draft.name.trim().to_string();
     scene.name = new_name.clone();
+    scene.enabled = draft.enabled;
     scene.direction = parse_scene_direction(&draft.direction)?;
     scene.observe_threshold = draft.observe_threshold;
     scene.trigger_threshold = draft.trigger_threshold;
@@ -826,7 +1114,8 @@ pub fn check_strategy_manage_rule_draft(
     original_name: Option<&str>,
     draft: StrategyManageRuleDraft,
 ) -> Result<String, String> {
-    let config = load_rule_file(source_path)?;
+    let mut config = load_rule_file(source_path)?;
+    let tracking = draft.tracking.clone();
     let rule = draft_to_rule(draft)?;
     if config.rule.iter().any(|item| {
         item.name.trim() == rule.name.trim()
@@ -846,6 +1135,22 @@ pub fn check_strategy_manage_rule_draft(
         &rule,
         &config.scene,
     )?;
+    let name = rule.name.clone();
+    if let Some(old) = config
+        .rule
+        .iter_mut()
+        .find(|item| original_name.is_some_and(|name| item.name.trim() == name.trim()))
+    {
+        let id = old.id.clone();
+        *old = rule;
+        old.id = id;
+    } else {
+        config.rule.push(rule);
+    }
+    apply_rule_tracking(&mut config, &name, tracking)?;
+    let parsed: ScoreConfig = toml::from_str(&toml::to_string(&config).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("策略配置错误：{e}"))?;
+    ScoreConfig::validate(&parsed)?;
     Ok("rule 草稿检查通过".to_string())
 }
 
@@ -855,7 +1160,10 @@ pub fn create_strategy_manage_rule(
 ) -> Result<StrategyManagePageData, String> {
     check_strategy_manage_rule_draft(source_path, None, draft.clone())?;
     let mut config = load_rule_file(source_path)?;
+    let tracking = draft.tracking.clone();
+    let name = draft.name.trim().to_string();
     config.rule.push(draft_to_rule(draft)?);
+    apply_rule_tracking(&mut config, &name, tracking)?;
     save_rule_file(source_path, &config)?;
     get_strategy_manage_page(source_path)
 }
@@ -870,6 +1178,18 @@ pub fn remove_strategy_manage_rules(
         .filter(|item| !item.is_empty())
         .collect();
     let mut config = load_rule_file(source_path)?;
+    let removed_ids: HashSet<_> = config
+        .rule
+        .iter()
+        .filter(|rule| name_set.contains(rule.name.trim()))
+        .filter_map(|rule| rule.id.clone())
+        .collect();
+    config.track.retain(|track| {
+        track
+            .source
+            .as_ref()
+            .is_none_or(|id| !removed_ids.contains(id))
+    });
     config
         .rule
         .retain(|item| !name_set.contains(item.name.trim()));
@@ -891,7 +1211,12 @@ pub fn update_strategy_manage_rule(
     else {
         return Err(format!("规则不存在: {}", original_name.trim()));
     };
+    let id = rule.id.clone();
+    let tracking = draft.tracking.clone();
+    let name = draft.name.trim().to_string();
     *rule = draft_to_rule(draft)?;
+    rule.id = id;
+    apply_rule_tracking(&mut config, &name, tracking)?;
     save_rule_file(source_path, &config)?;
     get_strategy_manage_page(source_path)
 }
@@ -927,6 +1252,7 @@ pub fn save_strategy_manage_refactor_file(
     for scene in draft.scenes {
         let checked = StrategyManageSceneDraft {
             name: scene.name.trim().to_string(),
+            enabled: scene.enabled,
             direction: scene.direction.trim().to_string(),
             observe_threshold: scene.observe_threshold,
             trigger_threshold: scene.trigger_threshold,
@@ -962,10 +1288,30 @@ pub fn save_strategy_manage_refactor_file(
         rule_items.push(rule);
     }
 
+    let current = load_rule_file(source_path)?;
+    for rule in &mut rule_items {
+        rule.id = current
+            .rule
+            .iter()
+            .find(|old| old.name == rule.name)
+            .and_then(|old| old.id.clone());
+    }
+    if current.track.iter().any(|track| {
+        track.source.as_ref().is_some_and(|source| {
+            !rule_items
+                .iter()
+                .any(|rule| rule.id.as_ref() == Some(source))
+        })
+    }) {
+        return Err(
+            "整体编辑不能移除或重命名被跟踪引用的规则，请先单条改名或调整跟踪起点".to_string(),
+        );
+    }
     let file = StrategyRuleFile {
         version: 1,
         scene: scene_items,
         rule: rule_items,
+        track: current.track,
     };
 
     let text = toml::to_string_pretty(&file).map_err(|e| format!("序列化策略规则文件失败: {e}"))?;
@@ -988,7 +1334,10 @@ mod tests {
 
     use duckdb::{Connection, params};
 
-    use super::{StrategyManageRuleDraft, check_strategy_manage_rule_draft, parse_rule_file_text};
+    use super::{
+        StrategyManageRuleDraft, apply_rule_tracking, check_strategy_manage_rule_draft,
+        parse_rule_file_text, set_strategy_manage_rule_enabled, set_strategy_manage_scene_enabled,
+    };
     use crate::data::source_db_path;
 
     fn temp_source_dir() -> std::path::PathBuf {
@@ -997,6 +1346,125 @@ mod tests {
             .expect("clock")
             .as_nanos();
         std::env::temp_dir().join(format!("lianghua_strategy_manage_{unique}"))
+    }
+
+    #[test]
+    fn backtest_editor_changes_configuration_without_losing_rule_identity() {
+        let original = r#"
+version = 1
+[[scene]]
+name = "趋势"
+direction = "long"
+observe_threshold = 1.0
+trigger_threshold = 2.0
+confirm_threshold = 3.0
+fail_threshold = 1.0
+[[rule]]
+id = "discovery"
+name = "发现"
+scene = "趋势"
+kind = "single"
+stage = "base"
+scope_windows = 1
+scope_way = "LAST"
+when = "C > O"
+points = 2.0
+explain = "测试"
+[[track]]
+id = "confirmation"
+name = "确认"
+source = "discovery"
+start = "C > O"
+ttl = 20
+points = 3.0
+"#;
+        let preview = super::edit_strategy_backtest_config(original, None).unwrap();
+        assert_eq!(preview.configuration, original);
+        let mut draft: StrategyManageRuleDraft =
+            serde_json::from_value(serde_json::to_value(&preview.page.rules[0]).unwrap()).unwrap();
+        draft.name = "调整后".into();
+        draft.when = "C > REF(C, 3)".into();
+        draft.points = 5.0;
+        let edited = super::edit_strategy_backtest_config(
+            original,
+            Some(super::StrategyBacktestEdit::Rule {
+                original_name: Some("发现".into()),
+                draft: draft.clone(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(edited.page.rules[0].points, 5.0);
+        assert_eq!(edited.page.rules[0].name, "调整后");
+        assert_eq!(
+            edited.page.rules[0].tracking[0].source.as_deref(),
+            Some("discovery")
+        );
+        assert_eq!(
+            edited.page.rules[0].tracking[0].start.as_deref(),
+            Some("C > O")
+        );
+        assert_eq!(parse_rule_file_text(original).unwrap().rule[0].points, 2.0);
+        draft.when = "C > (".into();
+        assert!(
+            super::edit_strategy_backtest_config(
+                original,
+                Some(super::StrategyBacktestEdit::Rule {
+                    original_name: Some("发现".into()),
+                    draft
+                })
+            )
+            .is_err()
+        );
+        let removed = super::edit_strategy_backtest_config(
+            &edited.configuration,
+            Some(super::StrategyBacktestEdit::RemoveRules {
+                names: vec!["调整后".into()],
+            }),
+        )
+        .unwrap();
+        assert!(removed.page.rules.is_empty());
+        assert!(
+            parse_rule_file_text(&removed.configuration)
+                .unwrap()
+                .track
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn editing_zero_score_rule_preserves_explicit_tracking_start() {
+        let mut file = parse_rule_file_text(
+            r#"
+version = 1
+scene = []
+[[rule]]
+id = "discovery"
+name = "发现"
+scene = "洗盘"
+kind = "single"
+stage = "confirm"
+scope_windows = 1
+scope_way = "LAST"
+when = "C > O"
+points = 0.0
+explain = "观察"
+[[track]]
+id = "confirmation"
+name = "确认"
+source = "discovery"
+start = "C > O"
+ttl = 20
+points = 3.0
+"#,
+        )
+        .expect("parse zero-score discovery and explicit start");
+        let tracking = file.track.clone();
+        apply_rule_tracking(&mut file, "发现", Some(tracking)).expect("edit rule tracking");
+        let saved = toml::to_string(&file).expect("serialize edited rule");
+        let saved = parse_rule_file_text(&saved).expect("reload edited rule");
+        assert_eq!(saved.track[0].source.as_deref(), Some("discovery"));
+        assert_eq!(saved.track[0].start.as_deref(), Some("C > O"));
+        assert_eq!(saved.track[0].points, 3.0);
     }
 
     #[test]
@@ -1027,6 +1495,84 @@ explain = "test"
         assert_eq!(file.scene.len(), 1);
         assert_eq!(file.rule.len(), 1);
         assert_eq!(file.rule[0].name, "启动测试");
+    }
+
+    #[test]
+    fn scene_and_rule_exclusion_skip_scoring_inputs_and_restore_independent_state() {
+        let source_dir = temp_source_dir();
+        create_dir_all(&source_dir).expect("create temp source");
+        write(
+            source_dir.join("score_rule.toml"),
+            r#"
+version = 1
+
+[[scene]]
+name = "趋势启动"
+direction = "long"
+observe_threshold = 1.0
+trigger_threshold = 2.0
+confirm_threshold = 3.0
+fail_threshold = 1.0
+
+[[rule]]
+name = "启动测试"
+scene = "趋势启动"
+stage = "base"
+scope_windows = 1
+scope_way = "LAST"
+when = "C > O"
+points = 2.0
+explain = "test"
+"#,
+        )
+        .expect("write strategy");
+        let path = source_dir.to_str().expect("utf8");
+        assert_eq!(
+            crate::data::ScoreRule::load_rules(path)
+                .expect("load")
+                .len(),
+            1
+        );
+        set_strategy_manage_rule_enabled(path, "启动测试", false).expect("disable rule");
+        assert!(
+            crate::data::ScoreRule::load_rules(path)
+                .expect("load")
+                .is_empty()
+        );
+        assert!(
+            crate::scoring::rule_cache::cache_rule_build(path, None)
+                .expect("build cache")
+                .is_empty()
+        );
+        assert_eq!(
+            crate::scoring::tools::warmup_rows_estimate(path, None).expect("warmup"),
+            0
+        );
+        set_strategy_manage_scene_enabled(path, "趋势启动", false).expect("disable scene");
+        set_strategy_manage_rule_enabled(path, "启动测试", true).expect("enable rule");
+        assert!(
+            crate::data::ScoreRule::load_rules(path)
+                .expect("load")
+                .is_empty()
+        );
+        assert!(
+            crate::data::ScoreScene::load_scenes(path)
+                .expect("load")
+                .is_empty()
+        );
+        assert!(
+            crate::scoring::rule_cache::cache_rule_build(path, None)
+                .expect("build cache")
+                .is_empty()
+        );
+        set_strategy_manage_scene_enabled(path, "趋势启动", true).expect("enable scene");
+        assert_eq!(
+            crate::data::ScoreRule::load_rules(path)
+                .expect("load")
+                .len(),
+            1
+        );
+        remove_dir_all(source_dir).expect("remove temp source");
     }
 
     #[test]
@@ -1184,6 +1730,7 @@ explain = "test"
             None,
             StrategyManageRuleDraft {
                 name: "攻击K".to_string(),
+                enabled: true,
                 scene_name: "趋势启动".to_string(),
                 kind: crate::data::RuleKind::Single,
                 stage: "trigger".to_string(),
@@ -1206,6 +1753,7 @@ AND C >= H * 0.98
                 max_points: None,
                 max_bonus_points: None,
                 explain: "大量解放套牢盘".to_string(),
+                tracking: None,
             },
         );
 

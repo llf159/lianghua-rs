@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import type { TrackDefinition } from './strategyTracking'
 
 export type StrategyManageDistPoint = {
   min: number
@@ -17,6 +18,7 @@ export type StrategyManageRuleCondition = {
 export type StrategyManageSceneItem = {
   index: number
   name: string
+  enabled: boolean
   direction: string
   observe_threshold: number
   trigger_threshold: number
@@ -27,6 +29,7 @@ export type StrategyManageSceneItem = {
 
 export type StrategyManageSceneDraft = {
   name: string
+  enabled: boolean
   direction: string
   observe_threshold: number
   trigger_threshold: number
@@ -37,6 +40,7 @@ export type StrategyManageSceneDraft = {
 export type StrategyManageRuleItem = {
   index: number
   name: string
+  enabled: boolean
   scene_name: string
   kind: StrategyManageRuleKind
   stage: string
@@ -50,10 +54,12 @@ export type StrategyManageRuleItem = {
   points_by_hits?: number[] | null
   max_points?: number | null
   max_bonus_points?: number | null
+  tracking: TrackDefinition[]
 }
 
 export type StrategyManageRuleDraft = {
   name: string
+  enabled: boolean
   scene_name: string
   kind: StrategyManageRuleKind
   stage: string
@@ -67,6 +73,7 @@ export type StrategyManageRuleDraft = {
   max_points?: number | null
   max_bonus_points?: number | null
   explain: string
+  tracking?: TrackDefinition[]
 }
 
 export type StrategyManagePageData = {
@@ -81,6 +88,14 @@ export type StrategyManageRefactorDraft = {
 
 export async function getStrategyManagePage(sourcePath: string) {
   return invoke<StrategyManagePageData>('get_strategy_manage_page', { sourcePath })
+}
+
+export async function setStrategyManageSceneEnabled(sourcePath: string, name: string, enabled: boolean) {
+  return invoke<StrategyManagePageData>('set_strategy_manage_scene_enabled', { sourcePath, name, enabled })
+}
+
+export async function setStrategyManageRuleEnabled(sourcePath: string, name: string, enabled: boolean) {
+  return invoke<StrategyManagePageData>('set_strategy_manage_rule_enabled', { sourcePath, name, enabled })
 }
 
 export async function checkStrategyManageSceneDraft(
@@ -175,4 +190,16 @@ export async function saveStrategyManageRefactorFile(
     fileName,
     draft,
   })
+}
+
+export type StrategyBacktestEdit =
+  | { action: 'rule'; original_name?: string; draft: StrategyManageRuleDraft }
+  | { action: 'rule_enabled'; name: string; enabled: boolean }
+  | { action: 'remove_rules'; names: string[] }
+  | { action: 'scene'; original_name?: string; draft: StrategyManageSceneDraft }
+  | { action: 'scene_enabled'; name: string; enabled: boolean }
+  | { action: 'remove_scene'; name: string }
+
+export async function editStrategyBacktestConfig(configuration: string, edit?: StrategyBacktestEdit) {
+  return invoke<{ configuration: string; page: StrategyManagePageData }>('edit_strategy_backtest_config', { configuration, edit })
 }

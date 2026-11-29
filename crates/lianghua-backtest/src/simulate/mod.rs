@@ -1,6 +1,8 @@
+pub mod comparison;
 pub mod dimension;
 pub mod fp_utils;
 pub mod rank;
+pub mod research_statistics;
 pub mod rule;
 pub mod scene;
 
@@ -12,6 +14,46 @@ use crate::data::concept_performance_data::{
     load_concept_trend_series, load_industry_trend_series,
 };
 use crate::data::{load_trade_date_list, stock_list_path};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestReturnMetric {
+    #[default]
+    ResidualReturn,
+    RiseAmount,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BacktestTargetConfig {
+    pub return_metric: BacktestReturnMetric,
+    pub total_mv_min: Option<f64>,
+    pub total_mv_max: Option<f64>,
+}
+
+impl BacktestTargetConfig {
+    pub fn needs_market_cap(&self) -> bool {
+        self.return_metric == BacktestReturnMetric::RiseAmount
+            || self.total_mv_min.is_some()
+            || self.total_mv_max.is_some()
+    }
+
+    pub fn apply(&self, residual_return: f64, market_cap: Option<f64>) -> Option<f64> {
+        if !self.needs_market_cap() {
+            return Some(residual_return);
+        }
+        let market_cap = market_cap.filter(|v| v.is_finite() && *v > 0.0)?;
+        if self.total_mv_min.is_some_and(|min| market_cap < min)
+            || self.total_mv_max.is_some_and(|max| market_cap > max)
+        {
+            return None;
+        }
+        let value = match self.return_metric {
+            BacktestReturnMetric::ResidualReturn => residual_return,
+            BacktestReturnMetric::RiseAmount => residual_return / 100.0 * market_cap,
+        };
+        value.is_finite().then_some(value)
+    }
+}
 
 pub const DEFAULT_BACKTEST_MIN_LISTED_TRADE_DAYS: usize = 60;
 
@@ -84,18 +126,19 @@ pub struct BacktestSampleEligibility {
 
 impl BacktestSampleEligibility {
     pub fn allows_sample(&self, ts_code: &str, trade_date: &str) -> bool {
-        if self.min_listed_trade_days == 0 {
-            return true;
-        }
-
-        let Some(sample_idx) = self.trade_date_to_index.get(trade_date).copied() else {
+        if self.min_listed_trade_days > 0 && !self.trade_date_to_index.contains_key(trade_date) {
             return false;
-        };
-        let Some(listed_idx) = self.listed_trade_index_by_ts.get(ts_code).copied() else {
-            return true;
-        };
+        }
+        self.sample_status(ts_code, trade_date).unwrap_or(true)
+    }
 
-        sample_idx + 1 >= listed_idx + self.min_listed_trade_days
+    pub fn sample_status(&self, ts_code: &str, trade_date: &str) -> Option<bool> {
+        if self.min_listed_trade_days == 0 {
+            return Some(true);
+        }
+        let sample_idx = self.trade_date_to_index.get(trade_date).copied()?;
+        let listed_idx = self.listed_trade_index_by_ts.get(ts_code).copied()?;
+        Some(sample_idx + 1 >= listed_idx + self.min_listed_trade_days)
     }
 }
 

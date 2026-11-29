@@ -31,8 +31,6 @@ use crate::data::{
 const CYQ_SNAPSHOT_TABLE: &str = "cyq_snapshot";
 const CYQ_BIN_TABLE: &str = "cyq_bin";
 const DEFAULT_ADJ_TYPE: &str = "qfq";
-const CYQ_GROUP_SIZE_INCREMENTAL: usize = 8;
-const CYQ_QUEUE_BOUND: usize = 8;
 const CYQ_FLUSH_BATCH_SIZE: usize = 32;
 const CYQ_RUNTIME_KEYS: [&str; 5] = ["O", "H", "L", "C", "TOR"];
 
@@ -55,6 +53,34 @@ struct ComputedCyqStock {
 #[derive(Debug, Default)]
 struct CyqWriteBatch {
     stocks: Vec<ComputedCyqStock>,
+    memory_permit: Option<Arc<lianghua_model::resource::BytePermit>>,
+}
+impl CyqWriteBatch {
+    fn reserve_memory(
+        &mut self,
+        budget: &Arc<lianghua_model::resource::ByteBudget>,
+    ) -> Result<(), String> {
+        let bytes = self
+            .stocks
+            .iter()
+            .map(|stock| {
+                stock.ts_code.capacity()
+                    + stock.snapshots.capacity() * std::mem::size_of::<(String, CyqSnapshot)>()
+                    + stock
+                        .snapshots
+                        .iter()
+                        .map(|(date, snapshot)| {
+                            date.capacity()
+                                + snapshot.trade_date.as_ref().map_or(0, String::capacity)
+                                + snapshot.bins.capacity()
+                                    * std::mem::size_of::<super::cyq::CyqBin>()
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        self.memory_permit = Some(budget.acquire(bytes as u64)?);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -147,103 +173,113 @@ fn clear_cyq_tables(db_path: &Path) -> Result<(), String> {
 }
 
 fn source_stock_data_exists(conn: &Connection) -> Result<bool, String> {
-    let table_exists = conn
-        .query_row(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'stock_data'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|e| format!("检查stock_data表失败:{e}"))?;
-    Ok(table_exists > 0)
+    crate::data::read_with_retry("读取行情表状态", || -> Result<_, String> {
+        let table_exists = conn
+            .query_row(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'stock_data'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("检查stock_data表失败:{e}"))?;
+        Ok(table_exists > 0)
+    })
 }
 
 fn cyq_table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
-    let table_exists = conn
-        .query_row(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
-            [table_name],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|e| format!("检查筹码库表结构失败:{e}"))?;
-    Ok(table_exists > 0)
+    crate::data::read_with_retry("读取筹码表状态", || -> Result<_, String> {
+        let table_exists = conn
+            .query_row(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                [table_name],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("检查筹码库表结构失败:{e}"))?;
+        Ok(table_exists > 0)
+    })
 }
 
 fn query_latest_cyq_metadata(db_path: &Path) -> Result<Option<(String, CyqConfig)>, String> {
-    let conn = Connection::open(db_path).map_err(|e| format!("打开筹码库失败:{e}"))?;
+    let conn = crate::data::open_db_readonly(db_path).map_err(|e| format!("打开筹码库失败:{e}"))?;
     if !cyq_table_exists(&conn, CYQ_SNAPSHOT_TABLE)? {
         return Ok(None);
     }
 
-    let mut stmt = conn
-        .prepare(
-            r#"
+    crate::data::read_with_retry("读取旧筹码最新状态", || -> Result<_, String> {
+        let mut stmt = conn
+            .prepare(
+                r#"
             SELECT trade_date, range, factor, min_accuracy
             FROM cyq_snapshot
             WHERE adj_type = ?
             ORDER BY trade_date DESC
             LIMIT 1
             "#,
-        )
-        .map_err(|e| format!("预编译最新筹码元数据查询失败:{e}"))?;
-    let mut rows = stmt
-        .query(params![DEFAULT_ADJ_TYPE])
-        .map_err(|e| format!("查询最新筹码元数据失败:{e}"))?;
+            )
+            .map_err(|e| format!("预编译最新筹码元数据查询失败:{e}"))?;
+        let mut rows = stmt
+            .query(params![DEFAULT_ADJ_TYPE])
+            .map_err(|e| format!("查询最新筹码元数据失败:{e}"))?;
 
-    let Some(row) = rows
-        .next()
-        .map_err(|e| format!("读取最新筹码元数据失败:{e}"))?
-    else {
-        return Ok(None);
-    };
+        let Some(row) = rows
+            .next()
+            .map_err(|e| format!("读取最新筹码元数据失败:{e}"))?
+        else {
+            return Ok(None);
+        };
 
-    let trade_date: String = row
-        .get(0)
-        .map_err(|e| format!("读取最新筹码日期失败:{e}"))?;
-    let range: Option<i64> = row.get(1).map_err(|e| format!("读取筹码 range 失败:{e}"))?;
-    let factor: Option<i64> = row
-        .get(2)
-        .map_err(|e| format!("读取筹码 factor 失败:{e}"))?;
-    let min_accuracy: Option<f64> = row
-        .get(3)
-        .map_err(|e| format!("读取筹码 min_accuracy 失败:{e}"))?;
-    let default_config = CyqConfig::default();
-    let config = CyqConfig {
-        range: range
-            .filter(|value| *value > 0)
-            .map(|value| value as usize)
-            .unwrap_or(default_config.range),
-        factor: factor
-            .filter(|value| *value >= 2)
-            .map(|value| value as usize)
-            .unwrap_or(default_config.factor),
-        min_accuracy: min_accuracy
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or(default_config.min_accuracy),
-    };
+        let trade_date: String = row
+            .get(0)
+            .map_err(|e| format!("读取最新筹码日期失败:{e}"))?;
+        let range: Option<i64> = row.get(1).map_err(|e| format!("读取筹码 range 失败:{e}"))?;
+        let factor: Option<i64> = row
+            .get(2)
+            .map_err(|e| format!("读取筹码 factor 失败:{e}"))?;
+        let min_accuracy: Option<f64> = row
+            .get(3)
+            .map_err(|e| format!("读取筹码 min_accuracy 失败:{e}"))?;
+        let default_config = CyqConfig::default();
+        let config = CyqConfig {
+            range: range
+                .filter(|value| *value > 0)
+                .map(|value| value as usize)
+                .unwrap_or(default_config.range),
+            factor: factor
+                .filter(|value| *value >= 2)
+                .map(|value| value as usize)
+                .unwrap_or(default_config.factor),
+            min_accuracy: min_accuracy
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(default_config.min_accuracy),
+        };
 
-    Ok(Some((trade_date, config)))
+        Ok(Some((trade_date, config)))
+    })
 }
 
 fn query_source_trade_date_range(conn: &Connection) -> Result<Option<(String, String)>, String> {
-    let mut stmt = conn
-        .prepare("SELECT MIN(trade_date), MAX(trade_date) FROM stock_data WHERE adj_type = ?")
-        .map_err(|e| format!("预编译筹码计算日期范围失败:{e}"))?;
-    let mut rows = stmt
-        .query(params![DEFAULT_ADJ_TYPE])
-        .map_err(|e| format!("查询筹码计算日期范围失败:{e}"))?;
-    let Some(row) = rows
-        .next()
-        .map_err(|e| format!("读取筹码计算日期范围失败:{e}"))?
-    else {
-        return Ok(None);
-    };
+    crate::data::read_with_retry("读取行情日期范围", || -> Result<_, String> {
+        let mut stmt = conn
+            .prepare("SELECT MIN(trade_date), MAX(trade_date) FROM stock_data WHERE adj_type = ?")
+            .map_err(|e| format!("预编译筹码计算日期范围失败:{e}"))?;
+        let mut rows = stmt
+            .query(params![DEFAULT_ADJ_TYPE])
+            .map_err(|e| format!("查询筹码计算日期范围失败:{e}"))?;
+        let Some(row) = rows
+            .next()
+            .map_err(|e| format!("读取筹码计算日期范围失败:{e}"))?
+        else {
+            return Ok(None);
+        };
 
-    let min_trade_date: Option<String> = row.get(0).map_err(|e| format!("读取最早日期失败:{e}"))?;
-    let max_trade_date: Option<String> = row.get(1).map_err(|e| format!("读取最晚日期失败:{e}"))?;
+        let min_trade_date: Option<String> =
+            row.get(0).map_err(|e| format!("读取最早日期失败:{e}"))?;
+        let max_trade_date: Option<String> =
+            row.get(1).map_err(|e| format!("读取最晚日期失败:{e}"))?;
 
-    Ok(match (min_trade_date, max_trade_date) {
-        (Some(min_trade_date), Some(max_trade_date)) => Some((min_trade_date, max_trade_date)),
-        _ => None,
+        Ok(match (min_trade_date, max_trade_date) {
+            (Some(min_trade_date), Some(max_trade_date)) => Some((min_trade_date, max_trade_date)),
+            _ => None,
+        })
     })
 }
 
@@ -441,6 +477,7 @@ fn append_cyq_batch_rows(
     batch: CyqWriteBatch,
     config: CyqConfig,
 ) -> Result<(usize, usize), String> {
+    let _memory_permit = batch.memory_permit;
     let snapshot_rows = batch
         .stocks
         .iter()
@@ -688,6 +725,7 @@ fn cyq_float64_array(values: Vec<f64>) -> ArrayRef {
 pub fn maintain_cyq_incremental_if_db_exists(
     source_dir: &str,
 ) -> Result<Option<CyqRebuildSummary>, String> {
+    crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
     let cyq_db = cyq_db_path(source_dir);
     if !cyq_db.exists() {
         return Ok(None);
@@ -710,7 +748,8 @@ pub fn maintain_cyq_incremental_if_db_exists(
     let source_db_str = source_db
         .to_str()
         .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-    let source_conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+    let source_conn =
+        crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
     if !source_stock_data_exists(&source_conn)? {
         return Ok(Some(CyqRebuildSummary {
             snapshot_rows: 0,
@@ -784,14 +823,16 @@ pub fn maintain_cyq_incremental_if_db_exists(
         }));
     };
 
-    let reader = DataReader::new(source_dir)?;
+    let reader = DataReader::new_with_optional_tor_r(source_dir, None, false)?;
     let ts_codes = reader.list_ts_code(DEFAULT_ADJ_TYPE, &load_start_date, &end_date)?;
     let cyq_db_str = cyq_db
         .to_str()
         .ok_or_else(|| "筹码库路径不是有效UTF-8".to_string())?
         .to_string();
 
-    let (tx, rx) = sync_channel(CYQ_QUEUE_BOUND);
+    let queue_memory = lianghua_model::resource::ByteBudget::new(32, 256 << 20);
+    let (tx, rx) =
+        sync_channel(lianghua_model::resource::ResourcePlan::detect().batch(16 << 20, 16));
     let abort_tx = tx.clone();
     let write_start_date = start_date.clone();
     let write_end_date = end_date.clone();
@@ -870,29 +911,39 @@ pub fn maintain_cyq_incremental_if_db_exists(
                 return Err(format!("筹码增量计算中断，结果库已回滚:{reason}"));
             }
 
+            lianghua_model::task::checkpoint()?;
             tx.commit().map_err(|e| format!("提交筹码库事务失败:{e}"))?;
             Ok((snapshot_rows, bin_rows))
         })(&cyq_db_str, rx, config, &write_start_date, &write_end_date)
     });
 
-    let compute_result = ts_codes
-        .par_chunks(CYQ_GROUP_SIZE_INCREMENTAL)
-        .try_for_each_with(tx, |sender, ts_group| -> Result<(), String> {
-            let worker_reader = DataReader::new(source_dir)?;
-            let batch = compute_cyq_stock_group_batch(
-                &worker_reader,
-                &load_start_date,
-                &start_date,
-                &end_date,
-                config,
-                ts_group,
-                None,
-            )?;
-            sender
-                .send(CyqWriteMessage::Batch(batch))
-                .map_err(|e| format!("发送筹码增量批次失败:{e}"))?;
-            Ok(())
-        });
+    let reader_template = std::sync::Mutex::new(reader);
+    let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
+    let compute_result = compute_pool.install(|| {
+        ts_codes
+            .par_chunks(lianghua_model::resource::ResourcePlan::detect().batch(8 << 20, 32))
+            .try_for_each_with(tx, |sender, ts_group| -> Result<(), String> {
+                lianghua_model::task::checkpoint()?;
+                let worker_reader = reader_template
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .try_clone()?;
+                let mut batch = compute_cyq_stock_group_batch(
+                    &worker_reader,
+                    &load_start_date,
+                    &start_date,
+                    &end_date,
+                    config,
+                    ts_group,
+                    None,
+                )?;
+                batch.reserve_memory(&queue_memory)?;
+                sender
+                    .send(CyqWriteMessage::Batch(batch))
+                    .map_err(|e| format!("发送筹码增量批次失败:{e}"))?;
+                Ok(())
+            })
+    });
 
     if let Err(err) = &compute_result {
         let _ = abort_tx.send(CyqWriteMessage::Abort(err.clone()));
@@ -938,6 +989,7 @@ pub fn repair_cyq_stocks_if_db_exists(
     ts_codes: &[String],
     progress_cb: Option<&DownloadProgressCallback<'_>>,
 ) -> Result<Option<CyqRebuildSummary>, String> {
+    crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
     let cyq_db = cyq_db_path(source_dir);
     if !cyq_db.exists() {
         return Ok(None);
@@ -1039,7 +1091,8 @@ pub fn repair_cyq_stocks_if_db_exists(
     let source_db_str = source_db
         .to_str()
         .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-    let source_conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+    let source_conn =
+        crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
     let Some((start_date, end_date)) = resolve_cyq_rebuild_trade_date_range(
         &source_conn,
         Some(&existing_start_date),
@@ -1072,6 +1125,10 @@ pub fn repair_cyq_stocks_if_db_exists(
         .iter()
         .map(|key| (*key).to_string())
         .collect();
+    let reader_template = std::sync::Mutex::new(DataReader::new_with_runtime_keys(
+        source_dir,
+        &required_runtime_keys,
+    )?);
     let cyq_db_str = cyq_db
         .to_str()
         .ok_or_else(|| "筹码库路径不是有效UTF-8".to_string())?
@@ -1091,7 +1148,9 @@ pub fn repair_cyq_stocks_if_db_exists(
         });
     }
 
-    let (tx, rx) = sync_channel(CYQ_QUEUE_BOUND);
+    let queue_memory = lianghua_model::resource::ByteBudget::new(32, 256 << 20);
+    let (tx, rx) =
+        sync_channel(lianghua_model::resource::ResourcePlan::detect().batch(16 << 20, 16));
     let abort_tx = tx.clone();
     let writer_ts_codes = ts_codes.clone();
     let write_start_date = start_date.clone();
@@ -1175,6 +1234,7 @@ pub fn repair_cyq_stocks_if_db_exists(
                 return Err(format!("筹码局部修复中断，结果库已回滚:{reason}"));
             }
 
+            lianghua_model::task::checkpoint()?;
             tx.commit().map_err(|e| format!("提交筹码库事务失败:{e}"))?;
             Ok((snapshot_rows, bin_rows))
         })(
@@ -1188,46 +1248,66 @@ pub fn repair_cyq_stocks_if_db_exists(
     });
 
     let finished_stock_count = std::sync::atomic::AtomicUsize::new(0);
-    let compute_result = ts_codes
-        .par_chunks(CYQ_GROUP_SIZE_INCREMENTAL)
-        .try_for_each_with(tx, |sender, ts_group| -> Result<(), String> {
-            let worker_reader =
-                DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?;
-            let progress_stock_done = |ts_code: &str| {
-                if let Some(progress_cb) = progress_cb {
-                    let finished =
-                        finished_stock_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    progress_cb(DownloadProgress {
-                        phase: "compute_cyq".to_string(),
-                        finished,
-                        total: ts_codes.len(),
-                        current_label: Some(ts_code.to_string()),
-                        message: format!(
-                            "筹码局部修复中，已完成 {finished} / {} 只股票。",
-                            ts_codes.len()
-                        ),
-                    });
-                }
-            };
-            let batch = compute_cyq_stock_group_batch(
-                &worker_reader,
-                &load_start_date,
-                &start_date,
-                &end_date,
-                config,
-                ts_group,
-                Some(&progress_stock_done),
-            )?;
-            sender
-                .send(CyqWriteMessage::Batch(batch))
-                .map_err(|e| format!("发送筹码局部修复批次失败:{e}"))?;
-            Ok(())
-        });
+    let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
+    let compute_result = compute_pool.install(|| {
+        ts_codes
+            .par_chunks(lianghua_model::resource::ResourcePlan::detect().batch(8 << 20, 32))
+            .try_for_each_with(tx, |sender, ts_group| -> Result<(), String> {
+                lianghua_model::task::checkpoint()?;
+                let worker_reader = reader_template
+                    .lock()
+                    .map_err(|_| "行情读取模板连接锁异常".to_string())?
+                    .try_clone()?;
+                let progress_stock_done = |ts_code: &str| {
+                    if let Some(progress_cb) = progress_cb {
+                        let finished = finished_stock_count
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        progress_cb(DownloadProgress {
+                            phase: "compute_cyq".to_string(),
+                            finished,
+                            total: ts_codes.len(),
+                            current_label: Some(ts_code.to_string()),
+                            message: format!(
+                                "筹码局部修复计算中，已计算 {finished} / {} 只股票。",
+                                ts_codes.len()
+                            ),
+                        });
+                    }
+                };
+                let mut batch = compute_cyq_stock_group_batch(
+                    &worker_reader,
+                    &load_start_date,
+                    &start_date,
+                    &end_date,
+                    config,
+                    ts_group,
+                    Some(&progress_stock_done),
+                )?;
+                batch.reserve_memory(&queue_memory)?;
+                sender
+                    .send(CyqWriteMessage::Batch(batch))
+                    .map_err(|e| format!("发送筹码局部修复批次失败:{e}"))?;
+                Ok(())
+            })
+    });
 
     if let Err(err) = &compute_result {
         let _ = abort_tx.send(CyqWriteMessage::Abort(err.clone()));
     }
     drop(abort_tx);
+
+    if compute_result.is_ok() {
+        if let Some(progress_cb) = progress_cb {
+            progress_cb(DownloadProgress {
+                phase: "compute_cyq".to_string(),
+                finished: ts_codes.len(),
+                total: ts_codes.len(),
+                current_label: None,
+                message: "筹码计算已结束，正在等待写入、事务提交及结果库收尾。".to_string(),
+            });
+        }
+    }
 
     let writer_result = match writer_handle.join() {
         Ok(result) => result,
@@ -1272,6 +1352,7 @@ pub fn rebuild_cyq_all_with_progress(
     end_date: Option<&str>,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
 ) -> Result<CyqRebuildSummary, String> {
+    crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
     let cyq_db = cyq_db_path(source_dir);
     init_cyq_db(&cyq_db)?;
 
@@ -1291,7 +1372,8 @@ pub fn rebuild_cyq_all_with_progress(
     let source_db_str = source_db
         .to_str()
         .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-    let source_conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+    let source_conn =
+        crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
     if !source_stock_data_exists(&source_conn)? {
         clear_cyq_tables(&cyq_db)?;
         return Ok(CyqRebuildSummary {
@@ -1356,7 +1438,10 @@ pub fn rebuild_cyq_all_with_progress(
         });
     }
 
-    let (tx, rx) = sync_channel(CYQ_QUEUE_BOUND);
+    let reader_template = std::sync::Mutex::new(reader);
+    let queue_memory = lianghua_model::resource::ByteBudget::new(32, 256 << 20);
+    let (tx, rx) =
+        sync_channel(lianghua_model::resource::ResourcePlan::detect().batch(16 << 20, 16));
     let abort_tx = tx.clone();
     let writer_handle = thread::spawn(move || {
         (|db_path: &str,
@@ -1425,18 +1510,23 @@ pub fn rebuild_cyq_all_with_progress(
                 return Err(format!("筹码计算中断，结果库已回滚:{reason}"));
             }
 
+            lianghua_model::task::checkpoint()?;
             tx.commit().map_err(|e| format!("提交筹码库事务失败:{e}"))?;
             Ok((snapshot_rows, bin_rows))
         })(&cyq_db_str, rx, config)
     });
 
     let finished_stock_count = std::sync::atomic::AtomicUsize::new(0);
-    let compute_result =
+    let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
+    let compute_result = compute_pool.install(|| {
         ts_codes
-            .par_chunks(128)
+            .par_chunks(lianghua_model::resource::ResourcePlan::detect().batch(8 << 20, 128))
             .try_for_each_with(tx, |sender, ts_group| -> Result<(), String> {
-                let worker_reader =
-                    DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?;
+                lianghua_model::task::checkpoint()?;
+                let worker_reader = reader_template
+                    .lock()
+                    .map_err(|_| "行情读取模板连接锁异常".to_string())?
+                    .try_clone()?;
                 let progress_stock_done = |ts_code: &str| {
                     if let Some(progress_cb) = progress_cb {
                         let finished = finished_stock_count
@@ -1448,13 +1538,13 @@ pub fn rebuild_cyq_all_with_progress(
                             total: ts_codes.len(),
                             current_label: Some(ts_code.to_string()),
                             message: format!(
-                                "筹码计算中，已完成 {finished} / {} 只股票。",
+                                "筹码计算中，已计算 {finished} / {} 只股票。",
                                 ts_codes.len()
                             ),
                         });
                     }
                 };
-                let batch = compute_cyq_stock_group_batch(
+                let mut batch = compute_cyq_stock_group_batch(
                     &worker_reader,
                     &load_start_date,
                     &start_date,
@@ -1463,16 +1553,30 @@ pub fn rebuild_cyq_all_with_progress(
                     ts_group,
                     Some(&progress_stock_done),
                 )?;
+                batch.reserve_memory(&queue_memory)?;
                 sender
                     .send(CyqWriteMessage::Batch(batch))
                     .map_err(|e| format!("发送筹码批次失败:{e}"))?;
                 Ok(())
-            });
+            })
+    });
 
     if let Err(err) = &compute_result {
         let _ = abort_tx.send(CyqWriteMessage::Abort(err.clone()));
     }
     drop(abort_tx);
+
+    if compute_result.is_ok() {
+        if let Some(progress_cb) = progress_cb {
+            progress_cb(DownloadProgress {
+                phase: "compute_cyq".to_string(),
+                finished: ts_codes.len(),
+                total: ts_codes.len(),
+                current_label: None,
+                message: "筹码计算已结束，正在等待写入、事务提交及结果库收尾。".to_string(),
+            });
+        }
+    }
 
     let writer_result = match writer_handle.join() {
         Ok(result) => result,
@@ -1481,6 +1585,14 @@ pub fn rebuild_cyq_all_with_progress(
 
     compute_result?;
     let (snapshot_rows, bin_rows) = writer_result?;
+    drop(reader_template);
+    drop(source_conn);
+    crate::data::download_state::complete_chip_rebuild(
+        source_dir,
+        "legacy",
+        &start_date,
+        &end_date,
+    )?;
     if let Some(progress_cb) = progress_cb {
         progress_cb(DownloadProgress {
             phase: "done".to_string(),

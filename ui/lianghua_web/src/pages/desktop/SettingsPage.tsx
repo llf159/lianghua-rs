@@ -3,51 +3,47 @@ import {
   getChartIndicatorSettings,
   type ChartIndicatorSettingsPayload,
 } from '../../apis/chartIndicatorSettings'
-import { ensureManagedSourcePath } from '../../apis/managedSource'
+import {
+  ensureManagedSourcePath,
+  getWarehouseRoot,
+  isAndroidClient,
+  isDirectoryImportSupported,
+  moveWarehouseSource,
+  pickAndroidWarehouseDirectory,
+  requestAndroidWarehouseAccess,
+  setWarehouseRoot,
+} from '../../apis/managedSource'
+import { open } from '@tauri-apps/plugin-dialog'
 import { getStockPickOptions } from '../../apis/stockPick'
 import { filterConceptItems, useConceptExclusions } from '../../shared/conceptExclusions'
 import ChartIndicatorSettingsModal from './components/ChartIndicatorSettingsModal'
 import StrategySyntaxGuideModal from './components/StrategySyntaxGuideModal'
 import AlgorithmGuideModal from './components/AlgorithmGuideModal'
+import CloudSyncSettingsModal from './components/CloudSyncSettingsModal'
 import {
   CHART_DEFAULT_VISIBLE_BARS_MAX,
-  CHART_DEFAULT_VISIBLE_BARS_MIN,
+  CHART_VISIBLE_BARS_MIN,
   DETAILS_NAV_LONG_PRESS_INTERVAL_SECONDS_MAX,
   DETAILS_NAV_LONG_PRESS_INTERVAL_SECONDS_MIN,
   CHART_INDICATOR_WIDTH_RATIO_MAX,
   CHART_INDICATOR_WIDTH_RATIO_MIN,
-  CHART_MAIN_PERCENT_HEIGHT_LIMIT_MAX,
-  CHART_MAIN_PERCENT_HEIGHT_LIMIT_MIN,
-  CHART_MAIN_PERCENT_PIXELS_MAX,
-  CHART_MAIN_PERCENT_PIXELS_MIN,
   CHART_MAIN_WIDTH_RATIO_MAX,
   CHART_MAIN_WIDTH_RATIO_MIN,
   clampChartDefaultVisibleBars,
-  clampChartMainPercentHeight,
-  clampChartMainPercentPixels,
   clampChartIndicatorWidthRatio,
   clampChartMainWidthRatio,
   clampDetailsNavLongPressIntervalSeconds,
   readStoredChartDefaultVisibleBars,
   readStoredChartIndicatorWidthRatio,
-  readStoredChartMainHeightMode,
-  readStoredChartMainPercentMaxHeight,
-  readStoredChartMainPercentMinHeight,
-  readStoredChartMainPercentPixels,
   readStoredChartMainWidthRatio,
   readStoredDetailCyqModel,
   readStoredDetailsNavLongPressIntervalSeconds,
   writeStoredChartDefaultVisibleBars,
   writeStoredChartIndicatorWidthRatio,
-  writeStoredChartMainHeightMode,
-  writeStoredChartMainPercentMaxHeight,
-  writeStoredChartMainPercentMinHeight,
-  writeStoredChartMainPercentPixels,
   writeStoredChartMainWidthRatio,
   writeStoredDetailCyqModel,
   writeStoredDetailsNavLongPressIntervalSeconds,
   type DetailCyqModel,
-  type ChartMainHeightMode,
 } from '../../shared/chartSettings'
 import {
   DEFAULT_BOARD_FILTER_OPTIONS,
@@ -98,6 +94,7 @@ type SettingsModalType =
   | 'details-nav-long-press'
   | 'backtest-highlight'
   | 'realtime-provider'
+  | 'warehouse-root'
   | null
 
 function getDetailCyqModelLabel(value: DetailCyqModel) {
@@ -117,6 +114,7 @@ export default function SettingsPage() {
   const [activeModal, setActiveModal] = useState<SettingsModalType>(null)
   const [isSyntaxGuideOpen, setIsSyntaxGuideOpen] = useState(false)
   const [isAlgorithmGuideOpen, setIsAlgorithmGuideOpen] = useState(false)
+  const [isCloudSyncSettingsOpen, setIsCloudSyncSettingsOpen] = useState(false)
   const [chartMainRatioInput, setChartMainRatioInput] = useState(() =>
     readStoredChartMainWidthRatio().toFixed(2),
   )
@@ -130,18 +128,6 @@ export default function SettingsPage() {
   )
   const [chartIndicatorRatioInput, setChartIndicatorRatioInput] = useState(() =>
     readStoredChartIndicatorWidthRatio().toFixed(2),
-  )
-  const [chartMainHeightMode, setChartMainHeightMode] = useState<ChartMainHeightMode>(
-    () => readStoredChartMainHeightMode(),
-  )
-  const [chartMainPercentPixelsInput, setChartMainPercentPixelsInput] = useState(
-    () => String(readStoredChartMainPercentPixels()),
-  )
-  const [chartMainPercentMinHeightInput, setChartMainPercentMinHeightInput] = useState(
-    () => String(readStoredChartMainPercentMinHeight()),
-  )
-  const [chartMainPercentMaxHeightInput, setChartMainPercentMaxHeightInput] = useState(
-    () => String(readStoredChartMainPercentMaxHeight()),
   )
   const [chartLayoutSettingError, setChartLayoutSettingError] = useState('')
   const [chartLayoutSettingNotice, setChartLayoutSettingNotice] = useState('')
@@ -181,6 +167,10 @@ export default function SettingsPage() {
   )
   const [backtestHighlightSettingError, setBacktestHighlightSettingError] = useState('')
   const [backtestHighlightSettingNotice, setBacktestHighlightSettingNotice] = useState('')
+  const [warehouseRoot, setWarehouseRootPath] = useState('')
+  const [warehouseTarget, setWarehouseTargetPath] = useState('')
+  const [warehouseMoveBusy, setWarehouseMoveBusy] = useState(false)
+  const [warehouseRootError, setWarehouseRootError] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const deferredConceptKeyword = useDeferredValue(conceptKeyword)
@@ -194,6 +184,30 @@ export default function SettingsPage() {
   const isDetailsNavLongPressSettingOpen = activeModal === 'details-nav-long-press'
   const isBacktestHighlightSettingOpen = activeModal === 'backtest-highlight'
   const isRealtimeProviderSettingOpen = activeModal === 'realtime-provider'
+  const isWarehouseRootSettingOpen = activeModal === 'warehouse-root'
+
+  useEffect(() => {
+    if (!isDirectoryImportSupported() && !isAndroidClient()) {
+      return
+    }
+
+    let cancelled = false
+    void getWarehouseRoot()
+      .then((root) => {
+        if (!cancelled) {
+          setWarehouseRootPath(root)
+        }
+      })
+      .catch((rootError) => {
+        if (!cancelled) {
+          setWarehouseRootError(`读取数据仓库目录失败: ${String(rootError)}`)
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -323,8 +337,6 @@ export default function SettingsPage() {
 
   const currentChartMainWidthRatio = readStoredChartMainWidthRatio()
   const currentChartIndicatorWidthRatio = readStoredChartIndicatorWidthRatio()
-  const currentChartMainHeightMode = readStoredChartMainHeightMode()
-  const currentChartMainPercentPixels = readStoredChartMainPercentPixels()
   const currentDetailsNavLongPressInterval = readStoredDetailsNavLongPressIntervalSeconds()
   const currentBacktestHighlightSettings = readStoredBacktestHighlightSettings()
   const detailsNavLongPressIntervalPreview = useMemo(() => {
@@ -350,10 +362,6 @@ export default function SettingsPage() {
     setActiveModal('chart-layout')
     setChartMainRatioInput(readStoredChartMainWidthRatio().toFixed(2))
     setChartIndicatorRatioInput(readStoredChartIndicatorWidthRatio().toFixed(2))
-    setChartMainHeightMode(readStoredChartMainHeightMode())
-    setChartMainPercentPixelsInput(String(readStoredChartMainPercentPixels()))
-    setChartMainPercentMinHeightInput(String(readStoredChartMainPercentMinHeight()))
-    setChartMainPercentMaxHeightInput(String(readStoredChartMainPercentMaxHeight()))
     setChartLayoutSettingError('')
     setChartLayoutSettingNotice('')
   }
@@ -417,18 +425,62 @@ export default function SettingsPage() {
     setLookupFocused(false)
   }
 
+  function openWarehouseRootSetting() {
+    setWarehouseRootError('')
+    setWarehouseTargetPath('')
+    setActiveModal('warehouse-root')
+  }
+
+  async function onPickWarehouseRoot() {
+    setWarehouseRootError('')
+    try {
+      if (isAndroidClient()) {
+        if (!await requestAndroidWarehouseAccess()) {
+          setWarehouseRootError('请在打开的系统设置中授予文件读写权限，返回后再次点击选择目录。')
+          return
+        }
+        const picked = await pickAndroidWarehouseDirectory()
+        if (picked) setWarehouseTargetPath(picked)
+      } else {
+        const picked = await open({ directory: true, title: '选择数据仓库目录' })
+        if (picked && !Array.isArray(picked)) setWarehouseTargetPath(picked)
+      }
+    } catch (rootError) {
+      setWarehouseRootError(`选择数据仓库目录失败: ${String(rootError)}`)
+    }
+  }
+
+  async function onApplyWarehouseRoot(move: boolean) {
+    const target = warehouseTarget.trim()
+    if (target === '') {
+      return
+    }
+
+    setWarehouseRootError('')
+    setWarehouseMoveBusy(true)
+    try {
+      if (move) {
+        await moveWarehouseSource(target)
+      }
+      const resolved = await setWarehouseRoot(target)
+      await ensureManagedSourcePath()
+      setWarehouseRootPath(resolved)
+      window.location.reload()
+    } catch (rootError) {
+      setWarehouseRootError(`${move ? '移动' : '切换'}数据仓库目录失败: ${String(rootError)}`)
+    } finally {
+      setWarehouseMoveBusy(false)
+    }
+  }
+
   function onSaveChartLayoutRatios() {
     const parsedMainValue = Number(chartMainRatioInput.trim())
     const parsedIndicatorValue = Number(chartIndicatorRatioInput.trim())
-    const parsedPercentPixels = Number(chartMainPercentPixelsInput.trim())
-    const parsedPercentMinHeight = Number(chartMainPercentMinHeightInput.trim())
-    const parsedPercentMaxHeight = Number(chartMainPercentMaxHeightInput.trim())
     if (
+      chartMainRatioInput.trim() === '' ||
+      chartIndicatorRatioInput.trim() === '' ||
       !Number.isFinite(parsedMainValue) ||
-      !Number.isFinite(parsedIndicatorValue) ||
-      !Number.isFinite(parsedPercentPixels) ||
-      !Number.isFinite(parsedPercentMinHeight) ||
-      !Number.isFinite(parsedPercentMaxHeight)
+      !Number.isFinite(parsedIndicatorValue)
     ) {
       setChartLayoutSettingError('请输入有效数字。')
       setChartLayoutSettingNotice('')
@@ -437,32 +489,10 @@ export default function SettingsPage() {
 
     const normalizedMainValue = clampChartMainWidthRatio(parsedMainValue)
     const normalizedIndicatorValue = clampChartIndicatorWidthRatio(parsedIndicatorValue)
-    const normalizedPercentPixels = clampChartMainPercentPixels(parsedPercentPixels)
-    const normalizedPercentMinHeight = clampChartMainPercentHeight(
-      parsedPercentMinHeight,
-      readStoredChartMainPercentMinHeight(),
-    )
-    const normalizedPercentMaxHeight = clampChartMainPercentHeight(
-      parsedPercentMaxHeight,
-      readStoredChartMainPercentMaxHeight(),
-    )
-    if (normalizedPercentMinHeight > normalizedPercentMaxHeight) {
-      setChartLayoutSettingError('百分比模式的最小高度不能大于最大高度。')
-      setChartLayoutSettingNotice('')
-      return
-    }
-
     writeStoredChartMainWidthRatio(normalizedMainValue)
     writeStoredChartIndicatorWidthRatio(normalizedIndicatorValue)
-    writeStoredChartMainHeightMode(chartMainHeightMode)
-    writeStoredChartMainPercentPixels(normalizedPercentPixels)
-    writeStoredChartMainPercentMinHeight(normalizedPercentMinHeight)
-    writeStoredChartMainPercentMaxHeight(normalizedPercentMaxHeight)
     setChartMainRatioInput(normalizedMainValue.toFixed(2))
     setChartIndicatorRatioInput(normalizedIndicatorValue.toFixed(2))
-    setChartMainPercentPixelsInput(String(normalizedPercentPixels))
-    setChartMainPercentMinHeightInput(String(normalizedPercentMinHeight))
-    setChartMainPercentMaxHeightInput(String(normalizedPercentMaxHeight))
     setChartLayoutSettingError('')
     setChartLayoutSettingNotice('已保存。切回详情页后会使用新的高度设置。')
   }
@@ -470,16 +500,16 @@ export default function SettingsPage() {
   function onSaveChartDefaultVisibleBars() {
     const parsedValue = Number(chartDefaultVisibleBarsInput.trim())
     if (!Number.isInteger(parsedValue)) {
-      setChartDefaultVisibleBarsError('请输入整数根数。')
+      setChartDefaultVisibleBarsError('请输入整数交易日数量。')
       setChartDefaultVisibleBarsNotice('')
       return
     }
     if (
-      parsedValue < CHART_DEFAULT_VISIBLE_BARS_MIN ||
+      parsedValue < CHART_VISIBLE_BARS_MIN ||
       parsedValue > CHART_DEFAULT_VISIBLE_BARS_MAX
     ) {
       setChartDefaultVisibleBarsError(
-        `根数需在 ${CHART_DEFAULT_VISIBLE_BARS_MIN} 到 ${CHART_DEFAULT_VISIBLE_BARS_MAX} 之间。`,
+        `交易日数量需在 ${CHART_VISIBLE_BARS_MIN} 到 ${CHART_DEFAULT_VISIBLE_BARS_MAX} 之间。`,
       )
       setChartDefaultVisibleBarsNotice('')
       return
@@ -489,7 +519,7 @@ export default function SettingsPage() {
     writeStoredChartDefaultVisibleBars(normalizedValue)
     setChartDefaultVisibleBarsInput(String(normalizedValue))
     setChartDefaultVisibleBarsError('')
-    setChartDefaultVisibleBarsNotice('已保存。之后打开个股详情时会使用新的默认根数。')
+    setChartDefaultVisibleBarsNotice('已保存。之后打开个股详情时会使用新的默认交易日范围。')
   }
 
   function onSelectDefaultBoardFilter(nextValue: DefaultBoardFilter) {
@@ -590,7 +620,6 @@ export default function SettingsPage() {
         <div className="settings-head">
           <div>
             <h2 className="settings-title">设置</h2>
-            <p className="settings-section-note">每项设置单独编辑，点击条目打开对应设置弹窗。</p>
           </div>
           <div className="settings-actions">
             <button
@@ -610,13 +639,23 @@ export default function SettingsPage() {
           </div>
         </div>
 
+        {isCloudSyncSettingsOpen && <CloudSyncSettingsModal onClose={() => setIsCloudSyncSettingsOpen(false)} />}
         <div className="settings-list">
-          <button className="settings-list-item" type="button" onClick={openConceptEditor}>
+          <h3 className="settings-subtitle-head">行情与筛选</h3>
+          <button className="settings-list-item" type="button" onClick={openRealtimeProviderSetting}>
             <div className="settings-list-item-main">
-              <strong>概念排除</strong>
-              <span>已排除 {excludedConcepts.length} 项，影响选股页概念过滤。</span>
+              <strong>实时行情源</strong>
+              <span>控制实时监控及详情日 K 刷新使用的股票行情源；指数表现会自动使用另一个行情源。</span>
             </div>
-            <span className="settings-list-item-value">编辑</span>
+            <span className="settings-list-item-value">{getRealtimeQuoteProviderLabel(realtimeQuoteProvider)}</span>
+          </button>
+
+          <button className="settings-list-item" type="button" onClick={openDefaultBoardFilterSetting}>
+            <div className="settings-list-item-main">
+              <strong>默认板块筛选</strong>
+              <span>作为排名展示和选股页面没有当前会话筛选时的默认板块。</span>
+            </div>
+            <span className="settings-list-item-value">{defaultBoardFilter}</span>
           </button>
 
           <button className="settings-list-item" type="button" onClick={openStSetting}>
@@ -627,33 +666,30 @@ export default function SettingsPage() {
             <span className="settings-list-item-value">{excludeStBoard ? '已开启' : '未开启'}</span>
           </button>
 
+          <button className="settings-list-item" type="button" onClick={openConceptEditor}>
+            <div className="settings-list-item-main">
+              <strong>概念排除</strong>
+              <span>已排除 {excludedConcepts.length} 项，影响选股页概念过滤。</span>
+            </div>
+            <span className="settings-list-item-value">编辑</span>
+          </button>
+          <h3 className="settings-subtitle-head">详情与图表</h3>
           <button className="settings-list-item" type="button" onClick={openChartLayoutSetting}>
             <div className="settings-list-item-main">
               <strong>图表高度</strong>
-              <span>主图区可切换固定高度与百分比高度，指标区仍使用固定比例。</span>
+              <span>调整主图和指标区相对于容器宽度的高度比例。</span>
             </div>
             <span className="settings-list-item-value">
-              {currentChartMainHeightMode === 'percent'
-                ? `主 ${currentChartMainPercentPixels}px / 1%`
-                : `主 ${currentChartMainWidthRatio.toFixed(2)}`}
-              {' / '}指标 {currentChartIndicatorWidthRatio.toFixed(2)}
+              主 {currentChartMainWidthRatio.toFixed(2)} / 指标 {currentChartIndicatorWidthRatio.toFixed(2)}
             </span>
           </button>
 
           <button className="settings-list-item" type="button" onClick={openChartDefaultVisibleBarsSetting}>
             <div className="settings-list-item-main">
-              <strong>主图默认根数</strong>
-              <span>控制新打开个股详情时，主图默认展示的 K 线根数。</span>
+              <strong>主图默认范围</strong>
+              <span>控制打开个股详情时主图覆盖的交易日数量。</span>
             </div>
             <span className="settings-list-item-value">{readStoredChartDefaultVisibleBars()} 根</span>
-          </button>
-
-          <button className="settings-list-item" type="button" onClick={openDefaultBoardFilterSetting}>
-            <div className="settings-list-item-main">
-              <strong>默认板块筛选</strong>
-              <span>作为排名展示和选股页面没有当前会话筛选时的默认板块。</span>
-            </div>
-            <span className="settings-list-item-value">{defaultBoardFilter}</span>
           </button>
 
           <button className="settings-list-item" type="button" onClick={openChartIndicatorSetting}>
@@ -674,14 +710,6 @@ export default function SettingsPage() {
             <span className="settings-list-item-value">{getDetailCyqModelLabel(detailCyqModel)}</span>
           </button>
 
-          <button className="settings-list-item" type="button" onClick={openRealtimeProviderSetting}>
-            <div className="settings-list-item-main">
-              <strong>实时行情源</strong>
-              <span>控制实时监控及详情日 K 刷新使用的股票行情源；指数表现会自动使用另一个行情源。</span>
-            </div>
-            <span className="settings-list-item-value">{getRealtimeQuoteProviderLabel(realtimeQuoteProvider)}</span>
-          </button>
-
           <button className="settings-list-item" type="button" onClick={openDetailsNavLongPressSetting}>
             <div className="settings-list-item-main">
               <strong>详情长按切换间隔</strong>
@@ -689,7 +717,7 @@ export default function SettingsPage() {
             </div>
             <span className="settings-list-item-value">{currentDetailsNavLongPressInterval} 秒</span>
           </button>
-
+          <h3 className="settings-subtitle-head">研究与回测</h3>
           <button className="settings-list-item" type="button" onClick={openBacktestHighlightSetting}>
             <div className="settings-list-item-main">
               <strong>回测指标高亮阈值</strong>
@@ -699,6 +727,20 @@ export default function SettingsPage() {
               残差 {currentBacktestHighlightSettings.residualThreshold} · IC {currentBacktestHighlightSettings.icThreshold} · IR {currentBacktestHighlightSettings.irThreshold} · t {currentBacktestHighlightSettings.tThreshold}
             </span>
           </button>
+          <h3 className="settings-subtitle-head">存储与云端</h3>
+          <button className="settings-list-item" type="button" onClick={() => setIsCloudSyncSettingsOpen(true)}>
+            <div className="settings-list-item-main"><strong>WebDAV 云同步</strong><span>坚果云连接、账号及独立同步文件夹。</span></div>
+            <span className="settings-list-item-value">配置</span>
+          </button>
+          {isDirectoryImportSupported() || isAndroidClient() ? (
+            <button className="settings-list-item" type="button" onClick={openWarehouseRootSetting}>
+              <div className="settings-list-item-main">
+                <strong>数据仓库目录</strong>
+                <span>行情、筹码、评分结果等库文件所在目录，默认在应用数据目录下。</span>
+              </div>
+              <span className="settings-list-item-value">编辑</span>
+            </button>
+          ) : null}
         </div>
 
         {error && !activeModal ? <div className="settings-error">{error}</div> : null}
@@ -752,7 +794,7 @@ export default function SettingsPage() {
               <div>
                 <h3 className="settings-subtitle-head">图表高度</h3>
                 <p className="settings-section-note">
-                  固定高度沿用容器宽度比例；百分比高度让主图中相同涨跌幅尽量保持相同像素距离。
+                  主图和指标区的高度按容器宽度计算。
                 </p>
               </div>
               <div className="settings-actions">
@@ -762,80 +804,20 @@ export default function SettingsPage() {
               </div>
             </div>
 
-            <div className="settings-toggle-row" role="group" aria-label="主图高度模式">
-              <button
-                className={chartMainHeightMode === 'fixed' ? 'settings-secondary-btn is-active' : 'settings-secondary-btn'}
-                type="button"
-                onClick={() => setChartMainHeightMode('fixed')}
-              >
-                固定高度
-              </button>
-              <button
-                className={chartMainHeightMode === 'percent' ? 'settings-secondary-btn is-active' : 'settings-secondary-btn'}
-                type="button"
-                onClick={() => setChartMainHeightMode('percent')}
-              >
-                百分比高度
-              </button>
+            <div className="settings-field settings-field-textarea">
+              <span>主图区高度 / 容器宽度</span>
+              <input
+                type="number"
+                min={CHART_MAIN_WIDTH_RATIO_MIN}
+                max={CHART_MAIN_WIDTH_RATIO_MAX}
+                step={RATIO_INPUT_STEP}
+                value={chartMainRatioInput}
+                onChange={(event) => setChartMainRatioInput(event.target.value)}
+              />
+              <small>
+                比例预览：{chartMainWidthRatioPreview === null ? '--' : chartMainWidthRatioPreview.toFixed(2)}
+              </small>
             </div>
-
-            {chartMainHeightMode === 'fixed' ? (
-              <div className="settings-field settings-field-textarea">
-                <span>主图区高度 / 容器宽度</span>
-                <input
-                  type="number"
-                  min={CHART_MAIN_WIDTH_RATIO_MIN}
-                  max={CHART_MAIN_WIDTH_RATIO_MAX}
-                  step={RATIO_INPUT_STEP}
-                  value={chartMainRatioInput}
-                  onChange={(event) => setChartMainRatioInput(event.target.value)}
-                />
-                <small>
-                  比例预览：{chartMainWidthRatioPreview === null ? '--' : chartMainWidthRatioPreview.toFixed(2)}
-                </small>
-              </div>
-            ) : (
-              <>
-                <div className="settings-field settings-field-textarea">
-                  <span>每 1% 像素数</span>
-                  <input
-                    type="number"
-                    min={CHART_MAIN_PERCENT_PIXELS_MIN}
-                    max={CHART_MAIN_PERCENT_PIXELS_MAX}
-                    step={0.5}
-                    value={chartMainPercentPixelsInput}
-                    onChange={(event) => setChartMainPercentPixelsInput(event.target.value)}
-                  />
-                  <small>以价格区间中点为基准，与主图现有 10% 分隔线使用同一口径。</small>
-                </div>
-
-                <div className="settings-field settings-field-textarea">
-                  <span>最小高度（px）</span>
-                  <input
-                    type="number"
-                    min={CHART_MAIN_PERCENT_HEIGHT_LIMIT_MIN}
-                    max={CHART_MAIN_PERCENT_HEIGHT_LIMIT_MAX}
-                    step={20}
-                    value={chartMainPercentMinHeightInput}
-                    onChange={(event) => setChartMainPercentMinHeightInput(event.target.value)}
-                  />
-                  <small>小波动区间不会低于此高度，避免主图过扁。</small>
-                </div>
-
-                <div className="settings-field settings-field-textarea">
-                  <span>最大高度（px）</span>
-                  <input
-                    type="number"
-                    min={CHART_MAIN_PERCENT_HEIGHT_LIMIT_MIN}
-                    max={CHART_MAIN_PERCENT_HEIGHT_LIMIT_MAX}
-                    step={20}
-                    value={chartMainPercentMaxHeightInput}
-                    onChange={(event) => setChartMainPercentMaxHeightInput(event.target.value)}
-                  />
-                  <small>大波动区间不会超过此高度，避免极端行情把页面拉得过长。</small>
-                </div>
-              </>
-            )}
 
             <div className="settings-field settings-field-textarea">
               <span>指标区总高度 / 容器宽度</span>
@@ -874,11 +856,11 @@ export default function SettingsPage() {
             }
           }}
         >
-          <section className="settings-modal settings-modal-narrow" role="dialog" aria-modal="true" aria-label="主图默认根数设置">
+          <section className="settings-modal settings-modal-narrow" role="dialog" aria-modal="true" aria-label="主图默认范围设置">
             <div className="settings-modal-head">
               <div>
-                <h3 className="settings-subtitle-head">主图默认根数</h3>
-                <p className="settings-section-note">设置新打开个股详情时主图默认显示多少根 K 线，当前默认值为 90。</p>
+                <h3 className="settings-subtitle-head">主图默认范围</h3>
+                <p className="settings-section-note">主图默认覆盖 90 个交易日，并按范围自动选择 K 线周期。</p>
               </div>
               <button className="settings-secondary-btn" type="button" onClick={closeActiveModal}>
                 关闭
@@ -886,16 +868,16 @@ export default function SettingsPage() {
             </div>
 
             <div className="settings-field settings-field-textarea">
-              <span>K 线根数</span>
+              <span>交易日数量</span>
               <input
                 type="number"
-                min={CHART_DEFAULT_VISIBLE_BARS_MIN}
+                min={CHART_VISIBLE_BARS_MIN}
                 max={CHART_DEFAULT_VISIBLE_BARS_MAX}
                 step={1}
                 value={chartDefaultVisibleBarsInput}
                 onChange={(event) => setChartDefaultVisibleBarsInput(event.target.value)}
               />
-              <small>预览：{chartDefaultVisibleBarsPreview === null ? '--' : `${chartDefaultVisibleBarsPreview} 根`}</small>
+              <small>预览：{chartDefaultVisibleBarsPreview === null ? '--' : `${chartDefaultVisibleBarsPreview} 个交易日`}</small>
             </div>
 
             {chartDefaultVisibleBarsError ? <div className="settings-error">{chartDefaultVisibleBarsError}</div> : null}
@@ -1232,7 +1214,7 @@ export default function SettingsPage() {
             <div className="settings-modal-head">
               <div>
                 <h3 className="settings-subtitle-head">概念筛选</h3>
-                <p className="settings-section-note">点击概念可加入或移出排除名单，结果会即时保存。</p>
+                <p className="settings-section-note">更改即时保存。</p>
               </div>
               <div className="settings-actions">
                 <button
@@ -1379,6 +1361,88 @@ export default function SettingsPage() {
                     )
                   })}
                 </div>
+              )}
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {isWarehouseRootSettingOpen ? (
+        <div
+          className="settings-modal-backdrop"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              closeActiveModal()
+            }
+          }}
+        >
+          <section className="settings-modal settings-modal-narrow" role="dialog" aria-modal="true" aria-label="数据仓库目录">
+            <div className="settings-modal-head">
+              <div>
+                <h3 className="settings-subtitle-head">数据仓库目录</h3>
+                <p className="settings-section-note">
+                  该目录下的 source 子目录存放行情、筹码、评分结果等库文件。移动会先把现有数据复制并校验到新目录再切换，旧目录不会自动删除；复制期间请勿操作其它页面。{isAndroidClient() ? 'Android 需授予文件读写权限，并选择内部共享存储中的子目录。' : ''}
+                </p>
+              </div>
+              <div className="settings-actions">
+                <button className="settings-secondary-btn" type="button" onClick={closeActiveModal}>
+                  关闭
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-field settings-field-textarea">
+              <span>当前目录</span>
+              <small className="settings-path-value">{warehouseRoot || '读取中...'}</small>
+            </div>
+
+            {warehouseTarget ? (
+              <div className="settings-field settings-field-textarea">
+                <span>目标目录</span>
+                <small className="settings-path-value">{warehouseTarget}</small>
+              </div>
+            ) : null}
+
+            {warehouseRootError ? <div className="settings-error">{warehouseRootError}</div> : null}
+
+            <div className="settings-actions">
+              {warehouseTarget ? (
+                <>
+                  <button
+                    className="settings-secondary-btn"
+                    type="button"
+                    disabled={warehouseMoveBusy}
+                    onClick={() => setWarehouseTargetPath('')}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className="settings-secondary-btn"
+                    type="button"
+                    disabled={warehouseMoveBusy}
+                    onClick={() => void onApplyWarehouseRoot(false)}
+                  >
+                    只切换目录
+                  </button>
+                  <button
+                    className="settings-primary-btn"
+                    type="button"
+                    disabled={warehouseMoveBusy}
+                    onClick={() => void onApplyWarehouseRoot(true)}
+                  >
+                    {warehouseMoveBusy ? '复制中…' : '移动现有数据并切换'}
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="settings-primary-btn"
+                  type="button"
+                  disabled={warehouseMoveBusy}
+                  onClick={() => void onPickWarehouseRoot()}
+                >
+                  选择目录
+                </button>
               )}
             </div>
           </section>

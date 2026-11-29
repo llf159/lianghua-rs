@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import { listRankTradeDates } from "../../apis/reader";
@@ -41,6 +42,18 @@ import {
   pickDateValue,
 } from "../../shared/tradeDate";
 import "./css/WatchObservePage.css";
+import {
+  checkWatchlistCloudAtStartup,
+  getCloudConfig,
+  listCloudData,
+  readWatchlistSyncFingerprint,
+  syncCloud,
+  watchlistStartupPhase,
+  type WatchlistTransferMode,
+} from "../../apis/cloudSync";
+import { listen } from "@tauri-apps/api/event";
+import "./css/CloudSync.css";
+import "./css/DataImportPage.css";
 
 type ViewMode = "db" | "realtime";
 type WatchObserveSortKey =
@@ -51,6 +64,7 @@ type WatchObserveSortKey =
   | "postWatchReturnPct"
   | "todayRank";
 const WATCH_OBSERVE_STATE_KEY = "lh_watch_observe_page_state_v1";
+let cloudStartupHandled = false;
 
 type PersistedWatchObserveState = {
   rows: WatchObserveRow[];
@@ -149,6 +163,83 @@ export default function WatchObservePage() {
         typeof parsed.refreshSummary === "string" ? parsed.refreshSummary : "",
     } satisfies PersistedWatchObserveState;
   }, []);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const cloudStartupPhase = useSyncExternalStore(
+    (onChange) => {
+      window.addEventListener("watchlist-startup-phase-changed", onChange);
+      return () =>
+        window.removeEventListener("watchlist-startup-phase-changed", onChange);
+    },
+    () => watchlistStartupPhase,
+  );
+  const cloudBusyRef = useRef(false);
+  const [cloudConflict, setCloudConflict] = useState(false);
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [cloudInfoLoading, setCloudInfoLoading] = useState(false);
+  const [cloudInfoError, setCloudInfoError] = useState(false);
+  const [cloudLastModified, setCloudLastModified] = useState<string | null>(
+    null,
+  );
+  const [cloudProgress, setCloudProgress] = useState("");
+  const [cloudAction, setCloudAction] = useState<WatchlistTransferMode | null>(
+    null,
+  );
+  const [cloudFeedback, setCloudFeedback] = useState<{
+    text: string;
+    kind: "success" | "warning" | "error";
+  } | null>(null);
+  const [cloudInfoRefresh, setCloudInfoRefresh] = useState(0);
+  useEffect(() => {
+    if (!cloudModalOpen) return;
+    let cancelled = false;
+    void listCloudData()
+      .then((items) => {
+        if (cancelled) return;
+        if (
+          items.some(
+            (item) =>
+              item.isHead &&
+              item.conflict &&
+              (item.path === "bundles/watchlists.zip" ||
+                item.path === "app/watch_observe.json" ||
+                item.path === "settings/am_board_filter" ||
+                item.path.startsWith("settings/lh_intraday_monitor_watchlist")),
+          )
+        )
+          setCloudConflict(true);
+        const dates = items
+          .filter(
+            (item) =>
+              item.isHead &&
+              (item.path === "bundles/watchlists.zip" ||
+                item.path === "app/watch_observe.json" ||
+                item.path.startsWith("settings/lh_intraday_monitor_watchlist")),
+          )
+          .map((item) => item.version.createdAt)
+          .filter((value) => Number.isFinite(Date.parse(value)));
+        dates.sort((left, right) => Date.parse(right) - Date.parse(left));
+        setCloudLastModified(dates[0] ?? null);
+      })
+      .catch((infoError) => {
+        if (!cancelled) {
+          setCloudInfoError(true);
+          setCloudFeedback({
+            kind: "error",
+            text: `读取云端失败：${String(infoError)}`,
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCloudInfoLoading(false);
+      });
+    const subscription = listen<string>("cloud-sync-progress", (event) => {
+      if (!cancelled) setCloudProgress(event.payload);
+    });
+    return () => {
+      cancelled = true;
+      void subscription.then((unlisten) => unlisten());
+    };
+  }, [cloudModalOpen, cloudInfoRefresh]);
   const [rows, setRows] = useState<WatchObserveRow[]>(
     () => persistedState?.rows ?? [],
   );
@@ -245,7 +336,7 @@ export default function WatchObservePage() {
   );
   const detailNavigationItems = displayRows.map((row) => ({
     tsCode: row.tsCode,
-    tradeDate: resolvedReferenceTradeDate ?? row.markedDate,
+    tradeDate: row.watchDate || undefined,
     sourcePath: sourcePathTrimmed || undefined,
     name: row.name || undefined,
   }));
@@ -385,6 +476,129 @@ export default function WatchObservePage() {
 
     void loadDatabaseRows();
   }, [loadDatabaseRows, viewMode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const autoSync = async () => {
+      const startupResult = await checkWatchlistCloudAtStartup();
+      if (
+        cancelled ||
+        document.hidden ||
+        !navigator.onLine ||
+        cloudBusyRef.current ||
+        cloudModalOpen ||
+        isDeleteMode ||
+        editingTsCode ||
+        editingMarkedDateTsCode ||
+        refreshingRealtime
+      )
+        return;
+      const fingerprint = readWatchlistSyncFingerprint();
+      const previous = readJsonStorage<{
+        fingerprint: string;
+        conflict: boolean;
+      }>(localStorage, `lh_watchlist_auto_sync_v1:${sourcePathTrimmed}`);
+      if (
+        previous?.fingerprint === fingerprint &&
+        (cloudStartupHandled || !startupResult)
+      ) {
+        setCloudConflict(previous.conflict);
+        return;
+      }
+      cloudBusyRef.current = true;
+      try {
+        const config = await getCloudConfig();
+        if (cancelled || !config.endpoint.trim()) return;
+        setCloudBusy(true);
+        const result =
+          !cloudStartupHandled &&
+          startupResult &&
+          previous?.fingerprint === fingerprint
+            ? startupResult
+            : await syncCloud(undefined, false, "watchlists");
+        cloudStartupHandled = true;
+        if (cancelled) return;
+        writeJsonStorage(
+          localStorage,
+          `lh_watchlist_auto_sync_v1:${sourcePathTrimmed}`,
+          {
+            fingerprint:
+              result.watchRows && result.conflicts.length === 0
+                ? readWatchlistSyncFingerprint()
+                : fingerprint,
+            conflict: result.conflicts.length > 0,
+          },
+        );
+        setCloudConflict(result.conflicts.length > 0);
+        setCloudLastModified(result.lastModified ?? null);
+        setCloudFeedback(
+          result.conflicts.length > 0
+            ? {
+                kind: "warning",
+                text: "两端自选存在冲突，请选择上传、下载或合并。",
+              }
+            : result.warnings.length > 0
+              ? { kind: "warning", text: result.warnings.join("；") }
+              : null,
+        );
+        if (result.watchRows) {
+          if (viewMode === "db") await loadDatabaseRows({ showLoading: false });
+          else
+            setRows((current) =>
+              result.watchRows!.map((row) => ({
+                latestClose: null,
+                latestChangePct: null,
+                volumeRatio: null,
+                return3dPct: null,
+                postWatchReturnPct: null,
+                todayRank: null,
+                sceneMarker: null,
+                ...current.find((old) => old.tsCode === row.tsCode),
+                ...row,
+              })),
+            );
+        }
+        scheduleSync();
+      } catch (syncError) {
+        if (!cancelled)
+          setCloudFeedback({
+            kind: "error",
+            text: `自动同步失败：${String(syncError)}`,
+          });
+      } finally {
+        cloudBusyRef.current = false;
+        setCloudBusy(false);
+      }
+    };
+    let timer = window.setTimeout(() => void autoSync(), 1500);
+    const scheduleSync = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void autoSync(), 1500);
+    };
+    window.addEventListener("watch-observe-changed", scheduleSync);
+    window.addEventListener("storage", scheduleSync);
+    window.addEventListener("focus", scheduleSync);
+    window.addEventListener("online", scheduleSync);
+    document.addEventListener("visibilitychange", scheduleSync);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("watch-observe-changed", scheduleSync);
+      window.removeEventListener("storage", scheduleSync);
+      window.removeEventListener("focus", scheduleSync);
+      window.removeEventListener("online", scheduleSync);
+      document.removeEventListener("visibilitychange", scheduleSync);
+    };
+  }, [
+    loadDatabaseRows,
+    viewMode,
+    cloudModalOpen,
+    isDeleteMode,
+    editingTsCode,
+    editingMarkedDateTsCode,
+    refreshingRealtime,
+    sourcePathTrimmed,
+  ]);
 
   useEffect(() => {
     if (viewMode !== "db") {
@@ -628,6 +842,146 @@ export default function WatchObservePage() {
             <div className="watch-observe-tip">{topStatusText}</div>
           </div>
         </div>
+        <div className="watch-observe-table-toolbar">
+          <div className="watch-observe-table-toolbar-left">
+            <label className="watch-observe-filter-field">
+              <span>排名参考日</span>
+              <select
+                value={referenceTradeDate}
+                onChange={(event) => setReferenceTradeDate(event.target.value)}
+                disabled={
+                  cloudBusy ||
+                  dateOptionsLoading ||
+                  dateOptions.length === 0 ||
+                  refreshingRealtime
+                }
+              >
+                {dateOptions.length === 0 ? (
+                  <option value="">
+                    {dateOptionsLoading ? "读取中..." : "暂无可选日期"}
+                  </option>
+                ) : null}
+                {dateOptions.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {viewMode === "realtime" ? (
+              <button
+                className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
+                type="button"
+                disabled={cloudBusy || isDeleteMode}
+                onClick={() => void onRestoreDatabase()}
+              >
+                恢复数据库
+              </button>
+            ) : null}
+
+            {isDeleteMode ? (
+              <>
+                <button
+                  className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
+                  type="button"
+                  onClick={onCancelDeleteMode}
+                >
+                  取消
+                </button>
+                <button
+                  className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
+                  type="button"
+                  onClick={onSaveDeleteChanges}
+                >
+                  保存
+                </button>
+              </>
+            ) : null}
+          </div>
+          <div className="watch-observe-table-toolbar-right">
+            <button
+              className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
+              type="button"
+              onClick={isDeleteMode ? undefined : onEnterDeleteMode}
+              disabled={
+                loading ||
+                rows.length === 0 ||
+                cloudBusy ||
+                isDeleteMode ||
+                refreshingRealtime
+              }
+            >
+              {isDeleteMode ? "删除中" : "删除"}
+            </button>
+            <button
+              className={`watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary${cloudConflict ? " has-sync-conflict" : ""}${cloudBusy || cloudStartupPhase ? " is-loading" : ""}`}
+              type="button"
+              disabled={
+                loading ||
+                cloudBusy ||
+                cloudStartupPhase !== null ||
+                refreshingRealtime ||
+                isDeleteMode
+              }
+              aria-busy={cloudBusy || cloudStartupPhase !== null}
+              aria-haspopup="dialog"
+              aria-expanded={cloudModalOpen}
+              title={
+                cloudStartupPhase === "checking"
+                  ? "正在检查云端自选"
+                  : cloudBusy || cloudStartupPhase === "syncing"
+                    ? "正在同步自选"
+                    : cloudConflict
+                      ? "自选同步冲突，点击选择上传、下载或合并"
+                      : (cloudFeedback?.text ?? "自选自动同步已启用")
+              }
+              onClick={() => {
+                setCloudProgress("");
+                setCloudLastModified(null);
+                setCloudInfoLoading(true);
+                setCloudInfoError(false);
+                setCloudModalOpen(true);
+              }}
+            >
+              {cloudStartupPhase === "checking"
+                ? "检查云端…"
+                : cloudBusy || cloudStartupPhase === "syncing"
+                  ? cloudConflict
+                    ? "同步中 · 有冲突"
+                    : cloudAction
+                      ? "同步中…"
+                      : "后台同步中…"
+                  : cloudConflict
+                    ? "同步 · 有冲突"
+                    : cloudFeedback?.kind === "error"
+                      ? "同步 · 失败"
+                      : "同步"}
+            </button>
+
+            <button
+              className={[
+                "watch-observe-toolbar-btn",
+                "watch-observe-toolbar-btn-primary",
+                refreshingRealtime ? "is-loading" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              type="button"
+              disabled={
+                loading ||
+                rows.length === 0 ||
+                cloudBusy ||
+                refreshingRealtime ||
+                isDeleteMode
+              }
+              onClick={() => void onRefreshRealtime()}
+            >
+              {refreshingRealtime ? "刷新实时中" : "刷新实时"}
+            </button>
+          </div>
+        </div>
+
         {error ? <div className="watch-observe-empty">{error}</div> : null}
         {loading ? (
           <div className="watch-observe-empty">读取自选观察中...</div>
@@ -635,91 +989,6 @@ export default function WatchObservePage() {
           <div className="watch-observe-empty">暂无自选观察数据。</div>
         ) : (
           <>
-            <div className="watch-observe-table-toolbar">
-              <div className="watch-observe-table-toolbar-left">
-                <label className="watch-observe-filter-field">
-                  <span>排名参考日</span>
-                  <select
-                    value={referenceTradeDate}
-                    onChange={(event) =>
-                      setReferenceTradeDate(event.target.value)
-                    }
-                    disabled={
-                      dateOptionsLoading ||
-                      dateOptions.length === 0 ||
-                      refreshingRealtime
-                    }
-                  >
-                    {dateOptions.length === 0 ? (
-                      <option value="">
-                        {dateOptionsLoading ? "读取中..." : "暂无可选日期"}
-                      </option>
-                    ) : null}
-                    {dateOptions.map((option) => (
-                      <option key={option} value={option}>
-                        {option}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <button
-                  className={[
-                    "watch-observe-toolbar-btn",
-                    "watch-observe-toolbar-btn-primary",
-                    refreshingRealtime ? "is-loading" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  type="button"
-                  disabled={refreshingRealtime || isDeleteMode}
-                  onClick={() => void onRefreshRealtime()}
-                >
-                  {refreshingRealtime ? "刷新实时中" : "刷新实时"}
-                </button>
-
-                {viewMode === "realtime" ? (
-                  <button
-                    className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
-                    type="button"
-                    disabled={isDeleteMode}
-                    onClick={() => void onRestoreDatabase()}
-                  >
-                    恢复数据库
-                  </button>
-                ) : null}
-
-                {isDeleteMode ? (
-                  <>
-                    <button
-                      className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
-                      type="button"
-                      onClick={onCancelDeleteMode}
-                    >
-                      取消
-                    </button>
-                    <button
-                      className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
-                      type="button"
-                      onClick={onSaveDeleteChanges}
-                    >
-                      保存
-                    </button>
-                  </>
-                ) : null}
-              </div>
-              <div className="watch-observe-table-toolbar-right">
-                <button
-                  className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
-                  type="button"
-                  onClick={isDeleteMode ? undefined : onEnterDeleteMode}
-                  disabled={isDeleteMode || refreshingRealtime}
-                >
-                  {isDeleteMode ? "删除中" : "删除"}
-                </button>
-              </div>
-            </div>
-
             <div
               className={[
                 "watch-observe-table-wrap",
@@ -912,9 +1181,7 @@ export default function WatchObservePage() {
                             <DetailsLink
                               className="watch-observe-stock-link"
                               tsCode={splitTsCode(row.tsCode)}
-                              tradeDate={
-                                resolvedReferenceTradeDate ?? row.markedDate
-                              }
+                              tradeDate={row.watchDate || undefined}
                               sourcePath={sourcePathTrimmed}
                               title={`查看 ${row.name || row.tsCode} 详情`}
                               navigationItems={detailNavigationItems}
@@ -1094,6 +1361,158 @@ export default function WatchObservePage() {
           </>
         )}
       </section>
+      {cloudModalOpen ? (
+        <div
+          className="settings-modal-backdrop cloud-modal-overlay"
+          onClick={(event) => {
+            if (!cloudBusy && event.target === event.currentTarget)
+              setCloudModalOpen(false);
+          }}
+        >
+          <section
+            className="settings-modal cloud-watch-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="自选网盘同步"
+          >
+            <div className="cloud-config-head">
+              <div>
+                <h3>自选同步</h3>
+                <p>自选观察与监控自选</p>
+              </div>
+              <button
+                className="cloud-config-close"
+                type="button"
+                aria-label="关闭自选同步"
+                disabled={cloudBusy}
+                onClick={() => setCloudModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="cloud-watch-modified">
+              <span>云端最后修改</span>
+              <time dateTime={cloudLastModified ?? undefined}>
+                {cloudInfoLoading
+                  ? "读取中…"
+                  : cloudLastModified
+                    ? new Date(cloudLastModified).toLocaleString("zh-CN", {
+                        hour12: false,
+                      })
+                    : cloudInfoError
+                      ? "读取失败"
+                      : "暂无云端自选"}
+              </time>
+              <button
+                type="button"
+                disabled={cloudBusy || cloudInfoLoading}
+                aria-label="刷新云端修改时间"
+                onClick={() => {
+                  setCloudFeedback(null);
+                  setCloudInfoLoading(true);
+                  setCloudInfoError(false);
+                  setCloudLastModified(null);
+                  setCloudInfoRefresh((value) => value + 1);
+                }}
+              >
+                刷新
+              </button>
+            </div>
+            <div className="cloud-watch-actions">
+              {(
+                [
+                  ["upload", "上传", "本地替换云端"],
+                  ["download", "下载", "云端替换本地"],
+                  ["merge", "合并", "两端去重，本地信息优先"],
+                ] as const
+              ).map(([mode, label, description]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={mode === "merge" ? "is-primary" : ""}
+                  disabled={cloudBusy || cloudInfoLoading}
+                  onClick={async () => {
+                    if (cloudBusyRef.current) return;
+                    await checkWatchlistCloudAtStartup();
+                    if (cloudBusyRef.current) return;
+                    cloudStartupHandled = true;
+                    cloudBusyRef.current = true;
+                    setCloudBusy(true);
+                    setCloudAction(mode);
+                    setCloudFeedback(null);
+                    setCloudProgress("准备中…");
+                    const fingerprint = readWatchlistSyncFingerprint();
+                    try {
+                      const result = await syncCloud(
+                        undefined,
+                        false,
+                        "watchlists",
+                        mode,
+                      );
+                      if (mode !== "upload")
+                        await loadDatabaseRows({ showLoading: false });
+                      setCloudLastModified(result.lastModified ?? null);
+                      setCloudConflict(result.conflicts.length > 0);
+                      writeJsonStorage(
+                        localStorage,
+                        `lh_watchlist_auto_sync_v1:${sourcePathTrimmed}`,
+                        {
+                          fingerprint:
+                            result.watchRows && result.conflicts.length === 0
+                              ? readWatchlistSyncFingerprint()
+                              : fingerprint,
+                          conflict: result.conflicts.length > 0,
+                        },
+                      );
+                      setCloudFeedback({
+                        kind: result.warnings.length ? "warning" : "success",
+                        text: `${label}完成${result.warnings.length ? `；${result.warnings.join("；")}` : ""}`,
+                      });
+                    } catch (syncError) {
+                      setCloudFeedback({
+                        kind: "error",
+                        text: `${label}失败：${String(syncError)}`,
+                      });
+                    } finally {
+                      cloudBusyRef.current = false;
+                      setCloudBusy(false);
+                      setCloudAction(null);
+                      setCloudProgress("");
+                    }
+                  }}
+                >
+                  <strong>
+                    {cloudAction === mode ? `${label}中…` : label}
+                  </strong>
+                  <span>{description}</span>
+                </button>
+              ))}
+            </div>
+            <p className="cloud-watch-hint">
+              启动时检查一次云端，之后本地自选变化才自动同步，无定时轮询。冲突需手动处理。合并保留两端股票；上传以本地为准，下载以云端为准。
+            </p>
+            {cloudBusy && cloudProgress ? (
+              <p className="cloud-notice cloud-progress" role="status">
+                {cloudProgress}
+              </p>
+            ) : null}
+            {cloudFeedback ? (
+              <p
+                className={
+                  cloudFeedback.kind === "error"
+                    ? "cloud-error"
+                    : cloudFeedback.kind === "warning"
+                      ? "cloud-warning"
+                      : "cloud-notice"
+                }
+                role={cloudFeedback.kind === "error" ? "alert" : "status"}
+              >
+                {cloudFeedback.text}
+              </p>
+            ) : null}
+          </section>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,13 +1,25 @@
+pub mod bulk_write;
+pub mod company_data;
 pub mod concept_performance_data;
 pub mod cyq;
 pub mod cyq_chen;
 pub mod cyq_chen_data;
 pub mod cyq_data;
 pub mod download_data;
+pub mod download_state;
 pub mod dragon_tiger_data;
 pub mod extras;
+pub mod panel;
+mod panel_scale;
+mod read_retry;
+pub mod resource;
 pub mod runtime;
+pub use read_retry::read_with_retry;
 pub mod scoring_store;
+pub mod similarity_data;
+pub use similarity_data::{
+    SIMILARITY_ALGORITHM_VERSION, attach_similarity_db, similarity_algorithm_is_current,
+};
 mod stock_data_fields;
 
 pub use stock_data_fields::{STOCK_DATA_KEY_COLUMN_DEFS, STOCK_DATA_RUNTIME_FIELDS};
@@ -18,13 +30,68 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use duckdb::{Connection, params};
+use duckdb::{
+    Connection,
+    arrow::array::{Array, Float64Array, StringArray},
+    params,
+};
 use serde::{Deserialize, Deserializer, de};
 
 use crate::expr::{
     parser::{Expr, Stmt, Stmts},
     validation::{parse_expression_program, validate_expression_functions},
 };
+
+// 查询入口显式只读，避免独立打开同文件的实例在关闭时 checkpoint 覆盖写入实例。
+pub fn open_db_readonly(path: impl AsRef<Path>) -> Result<Connection, duckdb::Error> {
+    read_with_retry(
+        &format!("打开只读数据库 {}", path.as_ref().display()),
+        || {
+            open_db_with_wal_recovery(path.as_ref(), || {
+                Connection::open_with_flags(
+                    path.as_ref(),
+                    duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
+                )
+            })
+        },
+    )
+}
+
+/// WAL 重放损坏时丢弃未 checkpoint 的数据，只重试一次；锁和权限错误不触发删除。
+pub(super) fn open_db_with_wal_recovery(
+    path: &Path,
+    mut open: impl FnMut() -> Result<Connection, duckdb::Error>,
+) -> Result<Connection, duckdb::Error> {
+    match open() {
+        Err(error) => {
+            let message = error.to_string().to_ascii_lowercase();
+            if !message.contains("failure while replaying wal file")
+                || !(message.contains("corruption")
+                    || message.contains("serialization")
+                    || message.contains("checksum"))
+            {
+                return Err(error);
+            }
+            let mut wal_path = path.as_os_str().to_os_string();
+            wal_path.push(".wal");
+            let wal_path = PathBuf::from(wal_path);
+            match fs::remove_file(&wal_path) {
+                Ok(()) => {}
+                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(remove_error) => {
+                    eprintln!("删除损坏 WAL {} 失败: {remove_error}", wal_path.display());
+                    return Err(error);
+                }
+            }
+            eprintln!(
+                "已清理损坏 WAL {}，重新打开数据库: {error}",
+                wal_path.display()
+            );
+            open()
+        }
+        result => result,
+    }
+}
 
 pub fn source_db_path(source_dir: &str) -> PathBuf {
     Path::new(source_dir).join("stock_data.db")
@@ -36,6 +103,10 @@ pub fn dragon_tiger_db_path(source_dir: &str) -> PathBuf {
 
 pub fn result_db_path(source_dir: &str) -> PathBuf {
     Path::new(source_dir).join("scoring_result.db")
+}
+
+pub fn similarity_db_path(source_dir: &str) -> PathBuf {
+    Path::new(source_dir).join("strategy_similarity.db")
 }
 
 pub fn concept_performance_db_path(source_dir: &str) -> PathBuf {
@@ -192,8 +263,6 @@ pub fn load_ths_concepts_named_map(
     Ok(out)
 }
 
-// ============================================ 原数据部分 ================================================
-
 #[derive(Debug, Clone)]
 pub struct RowData {
     pub trade_dates: Vec<String>,
@@ -303,7 +372,11 @@ fn collect_expr_runtime_keys(
 
             let runtime_key = name.to_ascii_uppercase();
             if runtime_key == "TOTAL_MV_YI" {
-                keys.insert("C".to_string());
+                keys.insert("AMOUNT".to_string());
+                keys.insert("TOR".to_string());
+                return;
+            }
+            if runtime_key == "BOARD_ID" {
                 return;
             }
             if let Some((_, db_key)) = options
@@ -355,8 +428,12 @@ pub struct DataReader {
     pub conn: Connection,
     pub query_sql: String,
     pub query_tail_rows_sql: String,
-    pub cols_table: Vec<(String, String)>, // 数据库列名, runtime规范列名
+    pub cols_table: Vec<(String, String)>,
     pub runtime_index_cols: Vec<RuntimeIndexCol>,
+    pub runtime_panel_fields: Vec<String>,
+    pub source_dir: String,
+    shareholder_conn: Option<Connection>,
+    inject_tor_r: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -378,38 +455,77 @@ const RUNTIME_INDEX_COLS: [(&str, &str); 7] = [
 
 impl DataReader {
     pub fn new(source_dir: &str) -> Result<Self, String> {
-        Self::new_inner(source_dir, None)
+        Self::new_inner(source_dir, None, None, Some(true))
+    }
+
+    pub fn new_with_connection(source_dir: &str, conn: Connection) -> Result<Self, String> {
+        Self::new_inner(source_dir, None, Some(conn), Some(true))
     }
 
     pub fn new_with_runtime_keys(
         source_dir: &str,
         required_runtime_keys: &HashSet<String>,
     ) -> Result<Self, String> {
-        Self::new_inner(source_dir, Some(required_runtime_keys))
+        Self::new_inner(source_dir, Some(required_runtime_keys), None, None)
+    }
+
+    /// Independent query connections sharing the same read-only database instances and schema.
+    pub fn try_clone(&self) -> Result<Self, String> {
+        Ok(Self {
+            conn: self
+                .conn
+                .try_clone()
+                .map_err(|e| format!("克隆行情读取连接失败:{e}"))?,
+            query_sql: self.query_sql.clone(),
+            query_tail_rows_sql: self.query_tail_rows_sql.clone(),
+            cols_table: self.cols_table.clone(),
+            runtime_index_cols: self.runtime_index_cols.clone(),
+            runtime_panel_fields: self.runtime_panel_fields.clone(),
+            source_dir: self.source_dir.clone(),
+            shareholder_conn: self
+                .shareholder_conn
+                .as_ref()
+                .map(Connection::try_clone)
+                .transpose()
+                .map_err(|e| format!("克隆股东数据读取连接失败:{e}"))?,
+            inject_tor_r: self.inject_tor_r,
+        })
+    }
+
+    pub fn new_with_optional_tor_r(
+        source_dir: &str,
+        conn: Option<Connection>,
+        enabled: bool,
+    ) -> Result<Self, String> {
+        Self::new_inner(source_dir, None, conn, Some(enabled))
     }
 
     fn new_inner(
         source_dir: &str,
         required_runtime_keys: Option<&HashSet<String>>,
+        conn: Option<Connection>,
+        tor_r_override: Option<bool>,
     ) -> Result<Self, String> {
-        let source_db = source_db_path(source_dir);
-        let source_db_str = source_db
-            .to_str()
-            .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-        let conn = Connection::open(source_db_str).map_err(|e| format!("数据库连接错误:{e}"))?;
+        let conn = match conn {
+            Some(conn) => conn,
+            None => download_state::open_source_db_readonly(source_dir)?,
+        };
 
-        let mut sql_to_colsname = conn
-            .prepare("DESCRIBE stock_data")
-            .map_err(|e| format!("预编译SQL失败:{e}"))?;
-        let mut all_cols = sql_to_colsname
-            .query([])
-            .map_err(|e| format!("执行查询失败:{e}"))?;
+        let all_cols_name = read_with_retry("读取行情表结构", || -> Result<_, String> {
+            let mut sql_to_colsname = conn
+                .prepare("DESCRIBE stock_data")
+                .map_err(|e| format!("预编译SQL失败:{e}"))?;
+            let mut all_cols = sql_to_colsname
+                .query([])
+                .map_err(|e| format!("执行查询失败:{e}"))?;
 
-        let mut all_cols_name: Vec<String> = Vec::with_capacity(128);
-        while let Some(col) = all_cols.next().map_err(|e| format!("读取表名失败:{e}"))? {
-            let name: String = col.get(0).map_err(|e| format!("读取列名失败:{e}"))?;
-            all_cols_name.push(name);
-        }
+            let mut all_cols_name: Vec<String> = Vec::with_capacity(128);
+            while let Some(col) = all_cols.next().map_err(|e| format!("读取表名失败:{e}"))? {
+                let name: String = col.get(0).map_err(|e| format!("读取列名失败:{e}"))?;
+                all_cols_name.push(name);
+            }
+            Ok(all_cols_name)
+        })?;
 
         let mut db_cols_table: Vec<(String, String)> = Vec::new();
         if required_runtime_keys.is_none() {
@@ -453,7 +569,10 @@ impl DataReader {
                 continue;
             }
             if required_runtime_keys
-                .map(|keys| !runtime_key_required(keys, &runtime_key))
+                .map(|keys| {
+                    !runtime_key_required(keys, &runtime_key)
+                        && !matches!(runtime_key.as_str(), "AMOUNT" | "TOR")
+                })
                 .unwrap_or(false)
             {
                 continue;
@@ -461,9 +580,13 @@ impl DataReader {
             db_cols_table.push((col.clone(), runtime_key));
         }
 
+        let configured_panel = panel::configured_fields(source_dir)?;
         let mut runtime_index_cols = Vec::new();
         if let Some(required_runtime_keys) = required_runtime_keys {
             for runtime_key in required_runtime_keys {
+                if configured_panel.iter().any(|(name, _)| name == runtime_key) {
+                    continue;
+                }
                 let (prefix, field_name) = runtime_key
                     .split_once('_')
                     .map_or((runtime_key.as_str(), "PCT_CHG"), |(prefix, field)| {
@@ -492,6 +615,17 @@ impl DataReader {
                 });
             }
         }
+        let include_panel = required_runtime_keys.is_none();
+        let runtime_panel_fields = configured_panel
+            .iter()
+            .filter(|(key, _)| {
+                required_runtime_keys
+                    .map_or(include_panel && !key.starts_with("CYQ_MKT_"), |keys| {
+                        keys.contains(key)
+                    })
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
         if let Some(required_runtime_keys) = required_runtime_keys {
             let mut selected_runtime_keys = db_cols_table
                 .iter()
@@ -500,6 +634,9 @@ impl DataReader {
             for index_col in &runtime_index_cols {
                 selected_runtime_keys.insert(index_col.runtime_key.clone());
             }
+            selected_runtime_keys.extend(runtime_panel_fields.iter().cloned());
+            selected_runtime_keys.insert("TOTAL_MV_YI".to_string());
+            selected_runtime_keys.insert("TOR_R".to_string());
             let mut missing_runtime_keys = required_runtime_keys
                 .iter()
                 .filter(|runtime_key| !runtime_key_required(&selected_runtime_keys, runtime_key))
@@ -551,12 +688,28 @@ impl DataReader {
             select_cols.join(",\n")
         );
 
+        let inject_tor_r = tor_r_override
+            .unwrap_or_else(|| required_runtime_keys.is_none_or(|keys| keys.contains("TOR_R")));
+        let shareholder_path =
+            Path::new(source_dir).join(company_data::CompanyDbKind::Fundamentals.file_name());
+        let shareholder_conn = if inject_tor_r && shareholder_path.is_file() {
+            duckdb::Config::default()
+                .access_mode(duckdb::AccessMode::ReadOnly)
+                .ok()
+                .and_then(|config| Connection::open_with_flags(shareholder_path, config).ok())
+        } else {
+            None
+        };
         Ok(Self {
             conn,
+            shareholder_conn,
+            inject_tor_r,
             query_sql,
             query_tail_rows_sql,
             cols_table: db_cols_table,
             runtime_index_cols,
+            runtime_panel_fields,
+            source_dir: source_dir.to_string(),
         })
     }
 
@@ -567,35 +720,40 @@ impl DataReader {
         start_date: &str,
         end_date: &str,
     ) -> Result<RowData, String> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(&self.query_sql)
-            .map_err(|e| format!("预编译SQL失败:{e}"))?;
-        let mut rows = stmt
-            .query(params![ts_code, adj_type, start_date, end_date])
-            .map_err(|e| format!("执行查询失败:{e}"))?;
+        let mut out = read_with_retry("读取单股行情", || -> Result<_, String> {
+            let mut stmt = self
+                .conn
+                .prepare_cached(&self.query_sql)
+                .map_err(|e| format!("预编译SQL失败:{e}"))?;
+            let mut rows = stmt
+                .query(params![ts_code, adj_type, start_date, end_date])
+                .map_err(|e| format!("执行查询失败:{e}"))?;
 
-        let mut trade_dates = Vec::new();
-        let mut cols: HashMap<String, Vec<Option<f64>>> = HashMap::new();
-        for (_, key) in &self.cols_table {
-            cols.entry(key.clone()).or_default();
-        }
+            let mut trade_dates = Vec::new();
+            let mut cols: HashMap<String, Vec<Option<f64>>> = HashMap::new();
+            for (_, key) in &self.cols_table {
+                cols.entry(key.clone()).or_default();
+            }
 
-        while let Some(row) = rows.next().map_err(|e| format!("读取数据行失败:{e}"))? {
-            let trade_date: String = row.get(0).map_err(|e| format!("读取trade_date失败:{e}"))?;
-            trade_dates.push(trade_date);
+            while let Some(row) = rows.next().map_err(|e| format!("读取数据行失败:{e}"))? {
+                let trade_date: String =
+                    row.get(0).map_err(|e| format!("读取trade_date失败:{e}"))?;
+                trade_dates.push(trade_date);
 
-            for (i, (_, key)) in self.cols_table.iter().enumerate() {
-                let value: Option<f64> =
-                    row.get(i + 1).map_err(|e| format!("读取{}失败:{e}", key))?;
-                if let Some(series) = cols.get_mut(key) {
-                    series.push(value);
+                for (i, (_, key)) in self.cols_table.iter().enumerate() {
+                    let value: Option<f64> =
+                        row.get(i + 1).map_err(|e| format!("读取{}失败:{e}", key))?;
+                    if let Some(series) = cols.get_mut(key) {
+                        series.push(value);
+                    }
                 }
             }
-        }
-
-        let mut out = RowData { trade_dates, cols };
+            Ok(RowData { trade_dates, cols })
+        })?;
+        self.inject_estimated_market_cap(&mut out)?;
+        self.inject_tor_r(ts_code, &mut out);
         self.inject_runtime_index(&mut out)?;
+        self.inject_panel(ts_code, &mut out)?;
         out.validate()?;
         Ok(out)
     }
@@ -611,40 +769,45 @@ impl DataReader {
             return Err("need_rows不能为0".to_string());
         }
 
-        let mut stmt = self
-            .conn
-            .prepare_cached(&self.query_tail_rows_sql)
-            .map_err(|e| format!("预编译SQL失败:{e}"))?;
-        let mut rows = stmt
-            .query(params![ts_code, adj_type, end_date, need_rows as i64])
-            .map_err(|e| format!("执行查询失败:{e}"))?;
+        let mut out = read_with_retry("读取单股尾部行情", || -> Result<_, String> {
+            let mut stmt = self
+                .conn
+                .prepare_cached(&self.query_tail_rows_sql)
+                .map_err(|e| format!("预编译SQL失败:{e}"))?;
+            let mut rows = stmt
+                .query(params![ts_code, adj_type, end_date, need_rows as i64])
+                .map_err(|e| format!("执行查询失败:{e}"))?;
 
-        let mut trade_dates = Vec::new();
-        let mut cols: HashMap<String, Vec<Option<f64>>> = HashMap::new();
-        for (_, key) in &self.cols_table {
-            cols.entry(key.clone()).or_default();
-        }
+            let mut trade_dates = Vec::new();
+            let mut cols: HashMap<String, Vec<Option<f64>>> = HashMap::new();
+            for (_, key) in &self.cols_table {
+                cols.entry(key.clone()).or_default();
+            }
 
-        while let Some(row) = rows.next().map_err(|e| format!("读取数据行失败:{e}"))? {
-            let trade_date: String = row.get(0).map_err(|e| format!("读取trade_date失败:{e}"))?;
-            trade_dates.push(trade_date);
+            while let Some(row) = rows.next().map_err(|e| format!("读取数据行失败:{e}"))? {
+                let trade_date: String =
+                    row.get(0).map_err(|e| format!("读取trade_date失败:{e}"))?;
+                trade_dates.push(trade_date);
 
-            for (i, (_, key)) in self.cols_table.iter().enumerate() {
-                let value: Option<f64> =
-                    row.get(i + 1).map_err(|e| format!("读取{}失败:{e}", key))?;
-                if let Some(series) = cols.get_mut(key) {
-                    series.push(value);
+                for (i, (_, key)) in self.cols_table.iter().enumerate() {
+                    let value: Option<f64> =
+                        row.get(i + 1).map_err(|e| format!("读取{}失败:{e}", key))?;
+                    if let Some(series) = cols.get_mut(key) {
+                        series.push(value);
+                    }
                 }
             }
-        }
 
-        trade_dates.reverse();
-        for series in cols.values_mut() {
-            series.reverse();
-        }
-
-        let mut out = RowData { trade_dates, cols };
+            trade_dates.reverse();
+            for series in cols.values_mut() {
+                series.reverse();
+            }
+            Ok(RowData { trade_dates, cols })
+        })?;
+        self.inject_estimated_market_cap(&mut out)?;
+        self.inject_tor_r(ts_code, &mut out);
         self.inject_runtime_index(&mut out)?;
+        self.inject_panel(ts_code, &mut out)?;
         out.validate()?;
         Ok(out)
     }
@@ -656,10 +819,296 @@ impl DataReader {
         start_date: &str,
         end_date: &str,
     ) -> Result<HashMap<String, RowData>, String> {
+        self.load_batch_rows(ts_codes, adj_type, start_date, end_date, None)
+    }
+
+    /// Keep the same per-stock row-count warmup as load_one_tail_rows, including suspensions.
+    pub fn load_batch_tail_rows(
+        &self,
+        ts_codes: &[String],
+        adj_type: &str,
+        end_date: &str,
+        need_rows: usize,
+    ) -> Result<HashMap<String, RowData>, String> {
+        if need_rows == 0 {
+            return Err("need_rows不能为0".to_string());
+        }
+        self.load_batch_rows(ts_codes, adj_type, "", end_date, Some(need_rows))
+    }
+
+    fn load_batch_rows(
+        &self,
+        ts_codes: &[String],
+        adj_type: &str,
+        start_date: &str,
+        end_date: &str,
+        tail_rows: Option<usize>,
+    ) -> Result<HashMap<String, RowData>, String> {
         if ts_codes.is_empty() {
             return Ok(HashMap::new());
         }
+        let sql = self.batch_query_sql(ts_codes, tail_rows);
 
+        let mut result = read_with_retry("读取批量行情", || -> Result<_, String> {
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("预编译批量查询SQL失败:{e}"))?;
+            stmt
+            .execute(params![adj_type, start_date, end_date])
+            .map_err(|e| {
+                format!(
+                    "执行批量查询失败: 原始行情库={}, adj_type={adj_type}, 区间={start_date}-{end_date}, 股票={}: {e}",
+                    self.conn.path().map_or_else(|| "<内存>".to_string(), |path| path.display().to_string()),
+                    ts_codes.join(",")
+                )
+            })?;
+
+            let mut result: HashMap<String, RowData> = HashMap::new();
+            // SQL above fixes numeric columns to DOUBLE; decode each Arrow column
+            // once per batch rather than redispatching types for every cell.
+            while let Some(array) = stmt
+                .step()
+                .map_err(|e| format!("读取批量行情数据块失败:{e}"))?
+            {
+                let batch = duckdb::arrow::record_batch::RecordBatch::from(&array);
+                let codes = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("批量查询ts_code不是字符串")?;
+                let dates = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("批量查询trade_date不是字符串")?;
+                let numeric = (0..self.cols_table.len())
+                    .map(|index| {
+                        batch
+                            .column(index + 2)
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or("批量查询数值列不是DOUBLE")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for index in 0..batch.num_rows() {
+                    if codes.is_null(index) || dates.is_null(index) {
+                        return Err("批量行情的股票代码或交易日为空".into());
+                    }
+                    let entry = result
+                        .entry(codes.value(index).to_string())
+                        .or_insert_with(|| RowData {
+                            trade_dates: Vec::new(),
+                            cols: self
+                                .cols_table
+                                .iter()
+                                .map(|(_, key)| (key.clone(), Vec::new()))
+                                .collect(),
+                        });
+                    entry.trade_dates.push(dates.value(index).to_string());
+                    for ((_, key), column) in self.cols_table.iter().zip(&numeric) {
+                        entry
+                            .cols
+                            .get_mut(key)
+                            .expect("selected column")
+                            .push((!column.is_null(index)).then(|| column.value(index)));
+                    }
+                }
+            }
+            drop(stmt);
+            Ok(result)
+        })?;
+
+        let start_date = if tail_rows.is_some() {
+            result
+                .values()
+                .filter_map(|row| row.trade_dates.first())
+                .min()
+                .map(String::as_str)
+                .unwrap_or(end_date)
+                .to_string()
+        } else {
+            start_date.to_string()
+        };
+        let shareholder_reports = self.load_tor_r_reports(ts_codes);
+        for (code, row_data) in &mut result {
+            self.inject_estimated_market_cap(row_data)?;
+            self.apply_tor_r(row_data, shareholder_reports.get(code));
+        }
+        result.retain(|_, row_data| !row_data.trade_dates.is_empty());
+        if !result.is_empty() && !self.runtime_index_cols.is_empty() {
+            let index_values_by_key = self.load_runtime_index_values(&start_date, end_date)?;
+            for row_data in result.values_mut() {
+                self.inject_runtime_index_series(row_data, &index_values_by_key);
+                row_data.validate()?;
+            }
+        }
+
+        if !result.is_empty() && !self.runtime_panel_fields.is_empty() {
+            let values = panel::load_values(
+                &self.conn,
+                &self.source_dir,
+                &self.runtime_panel_fields,
+                ts_codes,
+                &start_date,
+                end_date,
+            )?;
+            for (code, row) in result.iter_mut() {
+                panel::inject_values(row, code, &self.runtime_panel_fields, &values);
+                row.validate()?;
+            }
+        }
+
+        Ok(result)
+    }
+
+    pub fn load_batch_streaming(
+        &self,
+        ts_codes: &[String],
+        adj_type: &str,
+        start_date: &str,
+        end_date: &str,
+        mut consume: impl FnMut(String, Result<RowData, String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if ts_codes.is_empty() {
+            return Ok(());
+        }
+        let index_values_by_key = if self.runtime_index_cols.is_empty() {
+            None
+        } else {
+            Some(self.load_runtime_index_values(start_date, end_date)?)
+        };
+        let panel_values = if self.runtime_panel_fields.is_empty() {
+            None
+        } else {
+            Some(panel::load_values(
+                &self.conn,
+                &self.source_dir,
+                &self.runtime_panel_fields,
+                ts_codes,
+                start_date,
+                end_date,
+            )?)
+        };
+        let shareholder_reports = self.load_tor_r_reports(ts_codes);
+        let empty_row = || RowData {
+            trade_dates: Vec::new(),
+            cols: self
+                .cols_table
+                .iter()
+                .map(|(_, key)| (key.clone(), Vec::new()))
+                .collect(),
+        };
+        let finish_row = |ts_code: &str, mut row: RowData| -> Result<RowData, String> {
+            self.inject_estimated_market_cap(&mut row)?;
+            self.apply_tor_r(&mut row, shareholder_reports.get(ts_code));
+            if let Some(values) = &index_values_by_key {
+                self.inject_runtime_index_series(&mut row, values);
+            }
+            if let Some(values) = &panel_values {
+                panel::inject_values(&mut row, ts_code, &self.runtime_panel_fields, values);
+            }
+            row.validate()?;
+            Ok(row)
+        };
+        let mut delivered = HashSet::new();
+        let mut consumer_error = None;
+        let result = read_with_retry("读取流式批量行情", || -> Result<(), String> {
+            let remaining = ts_codes
+                .iter()
+                .filter(|code| !delivered.contains(code.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            let sql = self.batch_query_sql(&remaining, None);
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("预编译流式批量查询SQL失败:{e}"))?;
+            stmt.execute(params![adj_type, start_date, end_date]).map_err(|e| format!(
+                "执行流式批量查询失败: 原始行情库={}, adj_type={adj_type}, 区间={start_date}-{end_date}, 股票={}: {e}",
+                self.conn.path().map_or_else(|| "<内存>".to_string(), |path| path.display().to_string()), remaining.join(",")
+            ))?;
+            let mut deliver = |code: String, row: RowData| {
+                let row = finish_row(&code, row);
+                match consume(code.clone(), row) {
+                    Ok(()) => {
+                        delivered.insert(code);
+                        true
+                    }
+                    Err(error) => {
+                        // 回调可能已经计算或写入，不能因其错误中包含 I/O 文本就重放。
+                        consumer_error = Some(error);
+                        false
+                    }
+                }
+            };
+            let mut current_code: Option<String> = None;
+            let mut current_row = empty_row();
+            while let Some(array) = stmt
+                .step()
+                .map_err(|e| format!("读取流式行情数据块失败:{e}"))?
+            {
+                let batch = duckdb::arrow::record_batch::RecordBatch::from(&array);
+                let codes = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("流式批量查询ts_code不是字符串")?;
+                let dates = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or("流式批量查询trade_date不是字符串")?;
+                let numeric = (0..self.cols_table.len())
+                    .map(|index| {
+                        batch
+                            .column(index + 2)
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or("流式批量查询数值列不是DOUBLE")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for index in 0..batch.num_rows() {
+                    if codes.is_null(index) || dates.is_null(index) {
+                        return Err("流式批量行情的股票代码或交易日为空".into());
+                    }
+                    let ts_code = codes.value(index);
+                    if current_code.as_deref() != Some(ts_code) {
+                        if let Some(previous_code) = current_code.replace(ts_code.to_string()) {
+                            let previous_row = std::mem::replace(&mut current_row, empty_row());
+                            if !deliver(previous_code, previous_row) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    current_row.trade_dates.push(dates.value(index).to_string());
+                    for ((_, key), column) in self.cols_table.iter().zip(&numeric) {
+                        current_row
+                            .cols
+                            .get_mut(key)
+                            .expect("selected column")
+                            .push((!column.is_null(index)).then(|| column.value(index)));
+                    }
+                }
+            }
+            drop(stmt);
+            if let Some(last_code) = current_code {
+                if !deliver(last_code, current_row) {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        });
+        match consumer_error {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
+    fn batch_query_sql(&self, ts_codes: &[String], tail_rows: Option<usize>) -> String {
         let mut select_cols = vec!["ts_code".to_string(), "trade_date".to_string()];
         for (db_col, _) in &self.cols_table {
             select_cols.push(format!(
@@ -667,13 +1116,11 @@ impl DataReader {
                 db_col, db_col
             ));
         }
-
-        let escaped: Vec<String> = ts_codes
+        let escaped = ts_codes
             .iter()
-            .map(|c| format!("'{}'", c.replace('\'', "''")))
-            .collect();
-
-        let sql = format!(
+            .map(|code| format!("'{}'", code.replace('\'', "''")))
+            .collect::<Vec<_>>();
+        format!(
             r#"
             SELECT
                 {}
@@ -682,57 +1129,106 @@ impl DataReader {
               AND adj_type = ?
               AND trade_date >= ?
               AND trade_date <= ?
+            {}
             ORDER BY ts_code, trade_date ASC
             "#,
             select_cols.join(",\n"),
-            escaped.join(", ")
-        );
+            escaped.join(", "),
+            tail_rows.map(|count| format!("QUALIFY row_number() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) <= {count}")).unwrap_or_default()
+        )
+    }
 
-        let mut stmt = self
-            .conn
-            .prepare(&sql)
-            .map_err(|e| format!("预编译批量查询SQL失败:{e}"))?;
-        let mut rows = stmt
-            .query(params![adj_type, start_date, end_date])
-            .map_err(|e| format!("执行批量查询失败:{e}"))?;
+    fn inject_panel(&self, ts_code: &str, row: &mut RowData) -> Result<(), String> {
+        panel::inject_fields(
+            &self.conn,
+            &self.source_dir,
+            ts_code,
+            row,
+            &self.runtime_panel_fields.iter().cloned().collect(),
+        )
+    }
 
-        let mut result: HashMap<String, RowData> = HashMap::new();
-        while let Some(row) = rows.next().map_err(|e| format!("读取批量数据行失败:{e}"))? {
-            let ts_code: String = row.get(0).map_err(|e| format!("读取ts_code失败:{e}"))?;
-            let trade_date: String = row.get(1).map_err(|e| format!("读取trade_date失败:{e}"))?;
+    fn inject_estimated_market_cap(&self, row_data: &mut RowData) -> Result<(), String> {
+        let series = (0..row_data.trade_dates.len())
+            .map(|index| {
+                extras::estimate_market_cap(
+                    row_data.cols.get("AMOUNT").and_then(|v| v[index]),
+                    row_data.cols.get("TOR").and_then(|v| v[index]),
+                )
+            })
+            .collect();
+        row_data.cols.insert("TOTAL_MV_YI".to_string(), series);
+        Ok(())
+    }
 
-            let entry = result.entry(ts_code).or_insert_with(|| {
-                let mut cols: HashMap<String, Vec<Option<f64>>> = HashMap::new();
-                for (_, key) in &self.cols_table {
-                    cols.insert(key.clone(), Vec::new());
-                }
-                RowData {
-                    trade_dates: Vec::new(),
-                    cols,
-                }
-            });
-
-            entry.trade_dates.push(trade_date);
-
-            for (i, (_, key)) in self.cols_table.iter().enumerate() {
-                let value: Option<f64> =
-                    row.get(i + 2).map_err(|e| format!("读取{}失败:{e}", key))?;
-                if let Some(series) = entry.cols.get_mut(key) {
-                    series.push(value);
-                }
-            }
+    pub fn load_tor_r_reports(
+        &self,
+        codes: &[String],
+    ) -> HashMap<String, Vec<(String, String, Option<f64>)>> {
+        if !self.inject_tor_r || codes.is_empty() {
+            return HashMap::new();
         }
-
-        result.retain(|_, row_data| !row_data.trade_dates.is_empty());
-        if !result.is_empty() && !self.runtime_index_cols.is_empty() {
-            let index_values_by_key = self.load_runtime_index_values(start_date, end_date)?;
-            for row_data in result.values_mut() {
-                self.inject_runtime_index_series(row_data, &index_values_by_key);
-                row_data.validate()?;
+        (|| {
+            let conn = self.shareholder_conn.as_ref()?;
+            let placeholders = vec!["?"; codes.len()].join(",");
+            let sql = format!("SELECT ts_code, end_date, ann_date, CASE WHEN count(*) = count(TRY_CAST(hold_float_ratio AS DOUBLE)) AND count(*) = count(DISTINCT holder_name) AND count(*) BETWEEN 1 AND 10 AND min(TRY_CAST(hold_float_ratio AS DOUBLE)) >= 0 THEN sum(TRY_CAST(hold_float_ratio AS DOUBLE)) ELSE NULL END FROM top10_holders WHERE ts_code IN ({placeholders}) AND end_date IS NOT NULL AND ann_date IS NOT NULL GROUP BY ts_code, end_date, ann_date");
+            let mut stmt = conn.prepare(&sql).ok()?;
+            let records = stmt.query_map(duckdb::params_from_iter(codes.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?))).ok()?;
+            let mut reports = HashMap::<String, Vec<(String, String, Option<f64>)>>::new();
+            for record in records {
+                let (code, end, announced, ratio) = record.ok()?;
+                reports.entry(code).or_default().push((end, announced, ratio));
             }
-        }
+            for entries in reports.values_mut() {
+                entries.sort_by(|a, b| a.0.as_str().max(a.1.as_str()).cmp(b.0.as_str().max(b.1.as_str())));
+            }
+            Some(reports)
+        })().unwrap_or_default()
+    }
 
-        Ok(result)
+    pub fn inject_tor_r(&self, ts_code: &str, row: &mut RowData) {
+        let reports = self.load_tor_r_reports(&[ts_code.to_string()]);
+        self.apply_tor_r(row, reports.get(ts_code));
+    }
+
+    pub fn apply_tor_r(
+        &self,
+        row: &mut RowData,
+        reports: Option<&Vec<(String, String, Option<f64>)>>,
+    ) {
+        if !self.inject_tor_r {
+            return;
+        }
+        let mut next = 0;
+        let mut latest: Option<&(String, String, Option<f64>)> = None;
+        let values = row
+            .trade_dates
+            .iter()
+            .enumerate()
+            .map(|(index, date)| {
+                if let Some(reports) = reports {
+                    while next < reports.len()
+                        && &reports[next].0 <= date
+                        && &reports[next].1 < date
+                    {
+                        let report = &reports[next];
+                        if latest.is_none_or(|old| report.0 >= old.0) {
+                            latest = Some(report);
+                        }
+                        next += 1;
+                    }
+                }
+                let ratio = latest?.2?;
+                let tor = row.cols.get("TOR")?.get(index).copied().flatten()?;
+                (ratio.is_finite()
+                    && (0.0..100.0).contains(&ratio)
+                    && tor.is_finite()
+                    && tor >= 0.0)
+                    .then_some(tor / (1.0 - ratio / 100.0))
+                    .filter(|value| value.is_finite())
+            })
+            .collect();
+        row.cols.insert("TOR_R".into(), values);
     }
 
     pub fn list_ts_code(
@@ -750,21 +1246,23 @@ impl DataReader {
             ORDER BY ts_code ASC
         "#;
 
-        let mut list = Vec::with_capacity(512);
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|e| format!("sql预编译失败:{e}"))?;
-        let mut rows = stmt
-            .query(params![adj_type, start_date, end_date])
-            .map_err(|e| format!("数据库查询失败:{e}"))?;
+        read_with_retry("读取行情股票列表", || -> Result<_, String> {
+            let mut list = Vec::with_capacity(512);
+            let mut stmt = self
+                .conn
+                .prepare(sql)
+                .map_err(|e| format!("sql预编译失败:{e}"))?;
+            let mut rows = stmt
+                .query(params![adj_type, start_date, end_date])
+                .map_err(|e| format!("数据库查询失败:{e}"))?;
 
-        while let Some(row) = rows.next().map_err(|e| format!("{e}"))? {
-            let ts_code: String = row.get(0).map_err(|e| format!("{e}"))?;
-            list.push(ts_code);
-        }
+            while let Some(row) = rows.next().map_err(|e| format!("{e}"))? {
+                let ts_code: String = row.get(0).map_err(|e| format!("{e}"))?;
+                list.push(ts_code);
+            }
 
-        Ok(list)
+            Ok(list)
+        })
     }
 
     fn inject_runtime_index(&self, row_data: &mut RowData) -> Result<(), String> {
@@ -823,40 +1321,42 @@ impl DataReader {
                 ORDER BY ts_code ASC, trade_date ASC
                 "#
         );
-        let mut stmt = self
-            .conn
-            .prepare(&sql)
-            .map_err(|e| format!("预编译指数运行时列SQL失败:{e}"))?;
-        let mut rows = stmt
-            .query(params!["ind", start_date, end_date])
-            .map_err(|e| format!("查询指数运行时列失败:{e}"))?;
+        read_with_retry("读取指数行情", || -> Result<_, String> {
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("预编译指数运行时列SQL失败:{e}"))?;
+            let mut rows = stmt
+                .query(params!["ind", start_date, end_date])
+                .map_err(|e| format!("查询指数运行时列失败:{e}"))?;
 
-        let mut out = self
-            .runtime_index_cols
-            .iter()
-            .map(|item| (item.runtime_key.clone(), HashMap::new()))
-            .collect::<HashMap<_, _>>();
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("读取指数运行时列失败:{e}"))?
-        {
-            let ts_code: String = row.get(0).map_err(|e| format!("读取指数ts_code失败:{e}"))?;
-            let trade_date: String = row
-                .get(1)
-                .map_err(|e| format!("读取指数trade_date失败:{e}"))?;
-            for (i, index_col) in self.runtime_index_cols.iter().enumerate() {
-                if ts_code == index_col.ts_code {
-                    let value: Option<f64> = row
-                        .get(i + 2)
-                        .map_err(|e| format!("读取指数{}失败:{e}", index_col.runtime_key))?;
-                    if let Some(values_by_date) = out.get_mut(&index_col.runtime_key) {
-                        values_by_date.insert(trade_date.clone(), value);
+            let mut out = self
+                .runtime_index_cols
+                .iter()
+                .map(|item| (item.runtime_key.clone(), HashMap::new()))
+                .collect::<HashMap<_, _>>();
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| format!("读取指数运行时列失败:{e}"))?
+            {
+                let ts_code: String = row.get(0).map_err(|e| format!("读取指数ts_code失败:{e}"))?;
+                let trade_date: String = row
+                    .get(1)
+                    .map_err(|e| format!("读取指数trade_date失败:{e}"))?;
+                for (i, index_col) in self.runtime_index_cols.iter().enumerate() {
+                    if ts_code == index_col.ts_code {
+                        let value: Option<f64> = row
+                            .get(i + 2)
+                            .map_err(|e| format!("读取指数{}失败:{e}", index_col.runtime_key))?;
+                        if let Some(values_by_date) = out.get_mut(&index_col.runtime_key) {
+                            values_by_date.insert(trade_date.clone(), value);
+                        }
                     }
                 }
             }
-        }
 
-        Ok(out)
+            Ok(out)
+        })
     }
 
     fn inject_runtime_index_series(
@@ -884,9 +1384,6 @@ fn runtime_key_required(required_runtime_keys: &HashSet<String>, runtime_key: &s
     required_runtime_keys.contains(runtime_key)
 }
 
-// ============================================ 策略部分 ================================================
-
-// 设计的时候字段要完全适配文本,用Deserialize映射key
 impl<'de> Deserialize<'de> for ScopeWay {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -924,6 +1421,12 @@ pub struct ScoreConfig {
     pub version: u32,
     pub scene: Vec<ScoreScene>,
     pub rule: Vec<ScoreRule>,
+    #[serde(default)]
+    pub track: Vec<lianghua_core::tracking::TrackDefinition>,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -977,6 +1480,8 @@ impl SceneDirection {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScoreScene {
     pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub direction: SceneDirection,
     pub observe_threshold: f64,
     pub trigger_threshold: f64,
@@ -1020,7 +1525,11 @@ pub struct ScoreRuleBonus {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScoreRule {
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     #[serde(rename = "scene")]
     pub scene_name: String,
     #[serde(default)]
@@ -1067,7 +1576,70 @@ impl ScoreConfig {
         Ok(cfg)
     }
 
-    fn validate(cfg: &ScoreConfig) -> Result<(), String> {
+    pub fn validate(cfg: &ScoreConfig) -> Result<(), String> {
+        let mut rule_ids = HashSet::new();
+        for rule in &cfg.rule {
+            if let Some(id) = &rule.id
+                && (id.trim().is_empty() || !rule_ids.insert(id.as_str()))
+            {
+                return Err("规则ID不能为空或重复".to_string());
+            }
+        }
+        let mut track_ids = HashSet::new();
+        let mut score_names = cfg
+            .rule
+            .iter()
+            .map(|rule| rule.name.clone())
+            .collect::<HashSet<_>>();
+        for track in &cfg.track {
+            lianghua_core::tracking::TrackProgram::compile(track)
+                .map_err(|error| format!("跟踪 {}：{error}", track.name))?;
+            if track.source.is_none()
+                && (track.points != 0.0 || track.steps.iter().any(|step| step.points != 0.0))
+            {
+                return Err(format!(
+                    "跟踪 {} 计分需要关联原规则，以确定场景与评分阶段",
+                    track.name
+                ));
+            }
+            if !track_ids.insert(&track.id) {
+                return Err(format!("跟踪ID重复：{}", track.id));
+            }
+            if !score_names.insert(track.score_name()) {
+                return Err(format!(
+                    "跟踪计分名称与其他策略重复：{}",
+                    track.score_name()
+                ));
+            }
+            if let Some(source) = &track.source
+                && !rule_ids.contains(source.as_str())
+            {
+                return Err(format!(
+                    "跟踪 {} 引用的原规则ID不存在：{source}",
+                    track.name
+                ));
+            }
+            if let Some(rule) = cfg.rule.iter().find(|rule| {
+                track
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| rule.id.as_ref() == Some(source))
+            }) {
+                for expression in std::iter::once(rule.when.as_str())
+                    .filter(|_| rule.kind == RuleKind::Single)
+                    .chain(
+                        rule.conditions
+                            .iter()
+                            .map(|condition| condition.when.as_str()),
+                    )
+                {
+                    lianghua_core::tracking::TrackExpression::compile(expression, &HashSet::new())
+                        .map_err(|error| {
+                            format!("跟踪 {} 的来源规则 {}：{error}", track.name, rule.name)
+                        })?;
+                }
+            }
+        }
         let mut scene_name_set = HashSet::new();
         for (i, scene) in cfg.scene.iter().enumerate() {
             let n = i + 1;
@@ -1317,27 +1889,44 @@ fn parse_and_validate_score_rule_expression(
 
 impl ScoreScene {
     pub fn load_scenes(source_dir: &str) -> Result<Vec<ScoreScene>, String> {
-        Ok(ScoreConfig::load(source_dir)?.scene)
+        Self::load_scenes_with_strategy_path(source_dir, None)
     }
 
     pub fn load_scenes_with_strategy_path(
         source_dir: &str,
         strategy_path: Option<&str>,
     ) -> Result<Vec<ScoreScene>, String> {
-        Ok(ScoreConfig::load_with_strategy_path(source_dir, strategy_path)?.scene)
+        Ok(
+            ScoreConfig::load_with_strategy_path(source_dir, strategy_path)?
+                .scene
+                .into_iter()
+                .filter(|scene| scene.enabled)
+                .collect(),
+        )
     }
 }
 
 impl ScoreRule {
     pub fn load_rules(source_dir: &str) -> Result<Vec<ScoreRule>, String> {
-        Ok(ScoreConfig::load(source_dir)?.rule)
+        Self::load_rules_with_strategy_path(source_dir, None)
     }
 
     pub fn load_rules_with_strategy_path(
         source_dir: &str,
         strategy_path: Option<&str>,
     ) -> Result<Vec<ScoreRule>, String> {
-        Ok(ScoreConfig::load_with_strategy_path(source_dir, strategy_path)?.rule)
+        let config = ScoreConfig::load_with_strategy_path(source_dir, strategy_path)?;
+        let enabled_scenes: HashSet<String> = config
+            .scene
+            .into_iter()
+            .filter(|scene| scene.enabled)
+            .map(|scene| scene.name)
+            .collect();
+        Ok(config
+            .rule
+            .into_iter()
+            .filter(|rule| rule.enabled && enabled_scenes.contains(&rule.scene_name))
+            .collect())
     }
 
     pub fn representative_points(&self) -> f64 {
@@ -1401,16 +1990,25 @@ impl ScoreRule {
     }
 }
 
-// ============================================ 指标部分 ================================================
-
 #[derive(Deserialize)]
 pub struct IndsData {
     pub version: u32,
     pub ind: Vec<IndData>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndicatorScope {
+    #[default]
+    Stock,
+    Market,
+    CrossSection,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct IndData {
+    #[serde(default)]
+    pub scope: IndicatorScope,
     pub name: String,
     pub expr: String,
     pub prec: usize,
@@ -1446,6 +2044,28 @@ impl IndsData {
         for (i, ind) in inds.iter().enumerate() {
             let n = i + 1;
             let name = ind.name.trim();
+            if name.starts_with("__CS_INTERNAL_") {
+                return Err("指标名不能使用内部前缀__CS_INTERNAL_".into());
+            }
+            if ind.scope != IndicatorScope::Stock
+                && (STOCK_DATA_RUNTIME_FIELDS.iter().any(|field| {
+                    field.runtime_key == name || field.db_column.eq_ignore_ascii_case(name)
+                }) || RUNTIME_INDEX_COLS.iter().any(|(_, key)| *key == name)
+                    || matches!(
+                        name,
+                        "SESSION"
+                            | "LISTED_DAYS"
+                            | "TOTAL_MV_YI"
+                            | "TOR_R"
+                            | "RANK"
+                            | "SCORE"
+                            | "S_RANK"
+                            | "ZHANG"
+                            | "BOARD_ID"
+                    ))
+            {
+                return Err(format!("跨股票指标{name}不能覆盖基础输入字段"));
+            }
 
             if name.is_empty() {
                 return Err(format!("第{n}个指标的输出名称为空"));
@@ -1504,6 +2124,62 @@ mod tests {
             .expect("system time")
             .as_nanos();
         std::env::temp_dir().join(format!("lianghua-rs-{prefix}-{nanos}"))
+    }
+
+    #[test]
+    fn wal_recovery_only_removes_corrupt_wal_and_retries_once() {
+        let dir = temp_dir_path("wal-recovery");
+        create_dir_all(&dir).unwrap();
+        let path = dir.join("result.db");
+        let wal = dir.join("result.db.wal");
+        for (message, expected_calls, keep_wal) in [
+            (
+                "Data Corruption Error: Failure while replaying WAL file result.db.wal: WAL cannot contain more than one checkpoint marker",
+                2,
+                false,
+            ),
+            (
+                "IO Error: Failure while replaying WAL file result.db.wal: Permission denied",
+                1,
+                true,
+            ),
+            ("Data Corruption Error: invalid database header", 1, true),
+            ("IO Error: Could not set lock on file", 1, true),
+        ] {
+            std::fs::write(&wal, b"wal").unwrap();
+            let mut calls = 0;
+            let result = super::open_db_with_wal_recovery(&path, || {
+                calls += 1;
+                Err(duckdb::Error::DuckDBFailure(
+                    duckdb::ffi::Error::new(1),
+                    Some(message.to_string()),
+                ))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, expected_calls);
+            assert_eq!(wal.exists(), keep_wal);
+        }
+        std::fs::write(&wal, b"wal").unwrap();
+        let mut calls = 0;
+        let conn = super::open_db_with_wal_recovery(&path, || {
+            calls += 1;
+            if calls == 1 {
+                Err(duckdb::Error::DuckDBFailure(
+                    duckdb::ffi::Error::new(1),
+                    Some(
+                        "Data Corruption Error: Failure while replaying WAL file result.db.wal"
+                            .into(),
+                    ),
+                ))
+            } else {
+                Connection::open_in_memory()
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(!wal.exists());
+        drop(conn);
+        remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1720,7 +2396,70 @@ when = "C > O"
     }
 
     #[test]
-    fn total_mv_yi_expression_collects_close_dependency() {
+    fn cloned_reader_shares_database_but_has_independent_connection() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE stock_data(ts_code VARCHAR,trade_date VARCHAR,adj_type VARCHAR,close DOUBLE)").unwrap();
+        let keys = ["C".to_string()].into_iter().collect();
+        let reader = DataReader::new_inner("", Some(&keys), Some(conn), None).unwrap();
+        let cloned = reader.try_clone().unwrap();
+        cloned
+            .conn
+            .execute_batch("INSERT INTO stock_data VALUES ('A','20240101','qfq',12)")
+            .unwrap();
+        assert_eq!(
+            reader
+                .conn
+                .query_row("SELECT close FROM stock_data", [], |r| r.get::<_, f64>(0))
+                .unwrap(),
+            12.0
+        );
+        drop(reader);
+        assert_eq!(
+            cloned
+                .load_one("A", "qfq", "20240101", "20240101")
+                .unwrap()
+                .cols["C"],
+            vec![Some(12.0)]
+        );
+    }
+
+    #[test]
+    fn tor_r_uses_announced_float_ratios_and_missing_data_is_unknown() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, tor DOUBLE)").unwrap();
+        let keys = ["TOR_R".to_string()].into_iter().collect();
+        let mut reader = DataReader::new_inner("", Some(&keys), Some(conn), None).unwrap();
+        let company = Connection::open_in_memory().unwrap();
+        company.execute_batch("CREATE TABLE top10_holders (ts_code VARCHAR, end_date VARCHAR, ann_date VARCHAR, holder_name VARCHAR, hold_float_ratio DOUBLE); INSERT INTO top10_holders VALUES ('A','20240331','20240430','one',20), ('A','20240331','20240430','two',30), ('A','20240630','20240801','one',NULL)").unwrap();
+        reader.shareholder_conn = Some(company);
+        let mut row = super::RowData {
+            trade_dates: ["20240430", "20240506", "20240802"]
+                .map(str::to_string)
+                .to_vec(),
+            cols: [("TOR".into(), vec![Some(5.0); 3])].into_iter().collect(),
+        };
+        reader.inject_tor_r("A", &mut row);
+        assert_eq!(row.cols["TOR_R"], vec![None, Some(10.0), None]);
+        reader.shareholder_conn.as_ref().unwrap().execute_batch("INSERT INTO top10_holders VALUES ('A','20240331','20240510','one',10), ('A','20240331','20240510','two',30)").unwrap();
+        row.trade_dates = ["20240506", "20240510", "20240513"]
+            .map(str::to_string)
+            .to_vec();
+        reader.inject_tor_r("A", &mut row);
+        assert_eq!(
+            row.cols["TOR_R"],
+            vec![Some(10.0), Some(10.0), Some(5.0 / 0.6)]
+        );
+        reader.shareholder_conn = None;
+        reader.inject_tor_r("A", &mut row);
+        assert_eq!(row.cols["TOR_R"], vec![None; 3]);
+        reader.inject_tor_r = false;
+        row.cols.remove("TOR_R");
+        reader.inject_tor_r("A", &mut row);
+        assert!(!row.cols.contains_key("TOR_R"));
+    }
+
+    #[test]
+    fn total_mv_yi_expression_collects_amount_and_turnover_dependencies() {
         use super::{RuntimeKeyCollectOptions, collect_runtime_keys_from_expr_programs};
         use crate::expr::parser::{Parser, lex_all};
 
@@ -1736,7 +2475,9 @@ when = "C > O"
             },
         );
 
-        assert!(keys.contains("C"));
+        assert!(keys.contains("AMOUNT"));
+        assert!(keys.contains("TOR"));
+        assert!(!keys.contains("C"));
         assert!(!keys.contains("TOTAL_MV"));
         assert!(!keys.contains("TOTAL_MV_YI"));
     }
@@ -1826,6 +2567,14 @@ when = "C > O"
             .expect("insert row");
         }
 
+        conn.execute_batch(
+            "INSERT INTO stock_data VALUES
+            ('000002.SZ','20231229','qfq',9,9.5,NULL,100,NULL),
+            ('000002.SZ','20240103','qfq',10,11,1,200,10),
+            ('000002.SZ','20240104','qfq',11,12,1,300,11)",
+        )
+        .unwrap();
+
         let program = parse_expression_program(
             "C > 0 AND I > 0 AND I300 > 0 AND I1000 > 0 AND I_PCT_CHG > 0 AND I_V > 0 AND I_O > 0 AND I300_C > 0 AND I300_MA5 > 0",
         )
@@ -1869,6 +2618,70 @@ when = "C > O"
             batch["000001.SZ"].cols["I300_MA5"],
             row_data.cols["I300_MA5"]
         );
+        // Suspension gaps, short histories, missing stocks and index fields must match
+        // the original per-stock tail query, rather than a shared calendar cutoff.
+        let codes = [
+            "000001.SZ".to_string(),
+            "000002.SZ".to_string(),
+            "missing".to_string(),
+        ];
+        for count in [1, 2, 9] {
+            let tails = reader
+                .load_batch_tail_rows(&codes, "qfq", "20240103", count)
+                .unwrap();
+            assert!(!tails.contains_key("missing"));
+            for code in &codes[..2] {
+                let expected = reader
+                    .load_one_tail_rows(code, "qfq", "20240103", count)
+                    .unwrap();
+                if expected.trade_dates.is_empty() {
+                    assert!(!tails.contains_key(code));
+                } else {
+                    assert_eq!(tails[code].trade_dates, expected.trade_dates);
+                    assert_eq!(tails[code].cols, expected.cols);
+                }
+            }
+        }
+        assert!(
+            reader
+                .load_batch_tail_rows(&codes, "qfq", "20240103", 0)
+                .is_err()
+        );
+
+        let mut streamed = None;
+        reader
+            .load_batch_streaming(
+                &["000001.SZ".to_string()],
+                "qfq",
+                "20240102",
+                "20240103",
+                |ts_code, row| {
+                    assert_eq!(ts_code, "000001.SZ");
+                    streamed = Some(row?);
+                    Ok(())
+                },
+            )
+            .expect("stream batch");
+        assert_eq!(
+            streamed.expect("streamed row").cols["I300_MA5"],
+            row_data.cols["I300_MA5"]
+        );
+
+        let mut callback_calls = 0;
+        let error = reader
+            .load_batch_streaming(
+                &["000001.SZ".to_string()],
+                "qfq",
+                "20240102",
+                "20240103",
+                |_, _| {
+                    callback_calls += 1;
+                    Err("IO Error: downstream write failed".to_string())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(callback_calls, 1);
+        assert_eq!(error, "IO Error: downstream write failed");
 
         let _ = remove_dir_all(source_dir);
     }

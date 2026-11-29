@@ -1,9 +1,15 @@
+use crate::{
+    daily_baseline::{self, DailyBaseline},
+    open_monitor_result_conn as open_result_conn,
+};
 use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::{Arc, Mutex, OnceLock},
+    time::Instant,
 };
 
+use chrono::{FixedOffset, NaiveDateTime, Timelike, Utc};
 use duckdb::{Connection, params};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -11,7 +17,8 @@ use serde::Serialize;
 use crate::{
     crawler::{SinaQuote, default_realtime_index_ts_codes},
     data::{
-        DataReader, RowData, load_stock_list, result_db_path, runtime::row_into_rt, source_db_path,
+        DataReader, RowData, ind_toml_path, load_stock_list, load_trade_date_list, result_db_path,
+        runtime::row_into_rt, source_db_path,
     },
     download::ind_calc::{
         IndsCache, cache_ind_build, calc_inds_with_cache_lossy, warmup_ind_estimate,
@@ -34,12 +41,14 @@ use crate::{
         compile_intraday_templates, merge_realtime_quote_into_row_data, normalize_runtime_row_data,
     },
     realtime::{
-        RealtimeFetchMeta, fetch_all_market_realtime_quote_map_for_codes,
-        fetch_all_market_tencent_realtime_quote_map_for_codes,
+        RealtimeFetchMeta, fetch_all_market_mixed_realtime_quote_map_for_codes,
+        fetch_all_market_realtime_quote_map_for_codes,
+        fetch_all_market_tencent_realtime_quote_map_for_codes, normalize_quote_time,
     },
 };
 use lianghua_app_expression::{
-    RT_AVERAGE_PRICE, RT_FALL_FROM_HIGH_PCT, RT_OPEN_CHANGE_PCT, RT_VOLUME_RATIO,
+    RT_AVERAGE_PRICE, RT_FALL_FROM_HIGH_PCT, RT_OPEN_CHANGE_PCT, RT_OPENING_VOLUME_RATIO_HIGH,
+    RT_VOLUME_RATIO,
 };
 use lianghua_app_shared::build_concepts_map;
 
@@ -50,19 +59,21 @@ struct StockMeta {
     ts_code: String,
     name: String,
     board: String,
+    industry: String,
     total_mv_yi: Option<f64>,
     concept: String,
 }
 
 #[derive(Debug, Clone)]
-struct SourceMetaCacheEntry {
+pub(super) struct SourceMetaCacheEntry {
     stocks: Vec<StockMeta>,
+    warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct RankContext {
     rank: Option<i64>,
-    best_rank_3d: Option<i64>,
+    best_rank_5d: Option<i64>,
     similarity_rank: Option<i64>,
     total_score: Option<f64>,
 }
@@ -70,7 +81,8 @@ struct RankContext {
 #[derive(Debug, Clone)]
 struct RankCacheEntry {
     rank_date: String,
-    ranks: HashMap<String, RankContext>,
+    ranks: Arc<HashMap<String, RankContext>>,
+    scene_candidates: Arc<HashMap<String, Vec<SceneMarkerCandidate>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,19 +90,6 @@ struct SceneMarkerCandidate {
     scene_name: String,
     scene_rank: Option<i64>,
     stage_level: i32,
-}
-
-#[derive(Debug, Clone)]
-struct SceneMarkerCacheEntry {
-    rank_date: String,
-    candidates: HashMap<String, Vec<SceneMarkerCandidate>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Return5dContext {
-    latest_close: Option<f64>,
-    realtime_base_close: Option<f64>,
-    daily_base_close: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,9 +103,10 @@ pub struct AllMarketMonitorRow {
     pub ts_code: String,
     pub name: String,
     pub board: String,
+    pub industry: String,
     pub concept: String,
     pub rank: Option<i64>,
-    pub best_rank_3d: Option<i64>,
+    pub best_rank_5d: Option<i64>,
     pub similarity_rank: Option<i64>,
     pub total_score: Option<f64>,
     pub realtime_trade_date: Option<String>,
@@ -121,6 +121,8 @@ pub struct AllMarketMonitorRow {
     pub realtime_vol: Option<f64>,
     pub realtime_amount: Option<f64>,
     pub realtime_vol_ratio: Option<f64>,
+    pub realtime_vol_ratio_high: Option<f64>,
+    pub realtime_vol_ratio_opening_high: Option<f64>,
     pub return_5d_pct: Option<f64>,
     pub other_sort_value: Option<f64>,
     pub scene_marker: Option<String>,
@@ -136,6 +138,19 @@ pub struct AllMarketIndexRow {
     pub realtime_trade_date: Option<String>,
     pub realtime_price: Option<f64>,
     pub realtime_change_pct: Option<f64>,
+    pub realtime_amount: Option<f64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct AllMarketMonitorTimings {
+    pub metadata_ms: f64,
+    pub quotes_ms: f64,
+    pub volume_ratio_ms: f64,
+    pub rows_ms: f64,
+    pub templates_ms: f64,
+    pub other_sort_ms: f64,
+    pub indices_ms: f64,
+    pub total_ms: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,19 +159,76 @@ pub struct AllMarketMonitorSnapshotData {
     pub index_rows: Vec<AllMarketIndexRow>,
     pub data_version: Option<String>,
     pub has_new_data: bool,
+    pub market_active: bool,
+    pub market_status_message: Option<String>,
     pub refreshed_at: Option<String>,
     pub rank_date: Option<String>,
     pub requested_count: usize,
     pub fetched_count: usize,
     pub template_warning_message: Option<String>,
+    pub volume_ratio_status_message: Option<String>,
+    pub volume_ratio_has_tasks: bool,
+    pub volume_ratio_source_statuses: Vec<super::volume_ratio::VolumeRatioSourceStatus>,
+    pub timings: AllMarketMonitorTimings,
 }
 
-static SOURCE_META_CACHE: OnceLock<Mutex<HashMap<String, SourceMetaCacheEntry>>> = OnceLock::new();
+pub(crate) fn check_market_activity(
+    now: NaiveDateTime,
+    quotes: &HashMap<String, SinaQuote>,
+    calendar_trading_day: impl FnOnce() -> Option<bool>,
+) -> (bool, Option<String>) {
+    let seconds = now.time().num_seconds_from_midnight();
+    let session_start = if (9 * 3600 + 30 * 60..11 * 3600 + 30 * 60).contains(&seconds) {
+        9 * 3600 + 30 * 60
+    } else if (13 * 3600..15 * 3600).contains(&seconds) {
+        13 * 3600
+    } else {
+        return (
+            false,
+            Some("非连续交易时段，已刷新一次并暂停爬虫".to_string()),
+        );
+    };
+    let mut available = 0;
+    let mut fresh = 0;
+    let mut freshness_by_timestamp = HashMap::new();
+    for quote in quotes
+        .values()
+        .filter(|quote| quote.price.is_finite() && quote.price > 0.0)
+    {
+        available += 1;
+        let is_fresh = freshness_by_timestamp
+            .entry((quote.date.as_str(), quote.time.as_str()))
+            .or_insert_with(|| {
+                let timestamp = normalize_quote_trade_date(&quote.date)
+                    .zip(normalize_quote_time(&quote.time))
+                    .and_then(|(date, time)| {
+                        NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y%m%d %H:%M:%S")
+                            .ok()
+                    });
+                timestamp.is_some_and(|timestamp| {
+                    let age = (now - timestamp).num_seconds();
+                    timestamp.date() == now.date()
+                        && timestamp.time().num_seconds_from_midnight() >= session_start
+                        && (0..=180).contains(&age)
+                })
+            });
+        fresh += usize::from(*is_fresh);
+    }
+    if available > 0 && fresh * 2 > available {
+        // 当天多数有效行情能纠正缺失、过期或误标休市的本地交易日历。
+        return (true, None);
+    }
+    let reason = if calendar_trading_day() == Some(false) {
+        "本地日历未标为交易日，且行情未确认当前正在交易"
+    } else {
+        "行情日期或更新时间未确认当前正在交易"
+    };
+    (false, Some(format!("{reason}，已刷新一次并暂停爬虫")))
+}
+
+static SOURCE_META_CACHE: OnceLock<Mutex<HashMap<String, Arc<SourceMetaCacheEntry>>>> =
+    OnceLock::new();
 static RANK_CONTEXT_CACHE: OnceLock<Mutex<HashMap<String, RankCacheEntry>>> = OnceLock::new();
-static SCENE_MARKER_CACHE: OnceLock<Mutex<HashMap<String, SceneMarkerCacheEntry>>> =
-    OnceLock::new();
-static RETURN_5D_CONTEXT_CACHE: OnceLock<Mutex<HashMap<String, HashMap<String, Return5dContext>>>> =
-    OnceLock::new();
 static TEMPLATE_RUNTIME_CACHE: OnceLock<
     Mutex<HashMap<String, Arc<AllMarketTemplateRuntimeCacheEntry>>>,
 > = OnceLock::new();
@@ -171,6 +243,8 @@ struct TemplateRankScoreInfo {
 }
 
 struct AllMarketTemplateRuntimeCacheEntry {
+    cache_key: String,
+    cache_prefix: String,
     template_order: Vec<String>,
     compiled_templates: HashMap<String, CompiledIntradayMonitorTemplate>,
     base_rows: HashMap<String, RowData>,
@@ -180,7 +254,7 @@ struct AllMarketTemplateRuntimeCacheEntry {
     warning_messages: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TemplateRuntimeDataMode {
     QuoteOnly,
     History,
@@ -190,6 +264,7 @@ enum TemplateRuntimeDataMode {
 enum RealtimeQuoteProvider {
     Sina,
     Tencent,
+    Mixed,
 }
 
 impl RealtimeQuoteProvider {
@@ -200,19 +275,20 @@ impl RealtimeQuoteProvider {
         match normalized.as_str() {
             "" | "sina" | "sinajs" => Ok(Self::Sina),
             "tencent" | "qq" | "gtimg" => Ok(Self::Tencent),
-            _ => Err("实时行情源仅支持 sina 或 tencent".to_string()),
+            "mixed" => Ok(Self::Mixed),
+            _ => Err("实时行情源仅支持 sina、tencent 或 mixed".to_string()),
         }
     }
 
     fn opposite(self) -> Self {
         match self {
             Self::Sina => Self::Tencent,
-            Self::Tencent => Self::Sina,
+            Self::Tencent | Self::Mixed => Self::Sina,
         }
     }
 }
 
-fn source_meta_cache() -> &'static Mutex<HashMap<String, SourceMetaCacheEntry>> {
+pub(super) fn source_meta_cache() -> &'static Mutex<HashMap<String, Arc<SourceMetaCacheEntry>>> {
     SOURCE_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -220,12 +296,120 @@ fn rank_context_cache() -> &'static Mutex<HashMap<String, RankCacheEntry>> {
     RANK_CONTEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn scene_marker_cache() -> &'static Mutex<HashMap<String, SceneMarkerCacheEntry>> {
-    SCENE_MARKER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn return_5d_context_cache() -> &'static Mutex<HashMap<String, HashMap<String, Return5dContext>>> {
-    RETURN_5D_CONTEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn load_rank_context(conn: &Connection) -> Result<RankCacheEntry, String> {
+    let similarity_board = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary')",
+        [], |row| row.get::<_, bool>(0),
+    ).unwrap_or(false);
+    let similarity_board = similarity_board
+        && crate::data::similarity_algorithm_is_current(conn, "similarity_db").unwrap_or(false);
+    let latest_sim_cte = if similarity_board {
+        r#",
+        latest_sim AS (
+            SELECT ts_code, rank AS similarity_rank
+            FROM similarity_db.main.strategy_trigger_similarity_summary
+            WHERE trade_date = (SELECT MAX(trade_date) FROM similarity_db.main.strategy_trigger_similarity_summary)
+                AND rank IS NOT NULL
+        )"#
+    } else {
+        ""
+    };
+    let (ts_code_column, sim_column, sim_join) = if similarity_board {
+        (
+            "COALESCE(agg.ts_code, sim.ts_code)",
+            "sim.similarity_rank",
+            "FULL OUTER JOIN latest_sim sim ON sim.ts_code = agg.ts_code",
+        )
+    } else {
+        ("agg.ts_code", "CAST(NULL AS BIGINT)", "")
+    };
+    let sql = format!(
+        r#"
+        WITH recent_dates AS (
+            SELECT DISTINCT trade_date FROM score_summary
+            ORDER BY trade_date DESC LIMIT 5
+        ), latest AS (
+            SELECT MAX(trade_date) AS rd FROM recent_dates
+        ), agg AS (
+            SELECT s.ts_code,
+                MAX(CASE WHEN s.trade_date = latest.rd THEN s.rank END) AS current_rank,
+                MIN(s.rank) AS best_rank_5d,
+                MAX(CASE WHEN s.trade_date = latest.rd THEN s.total_score END) AS current_total_score
+            FROM score_summary s
+            INNER JOIN recent_dates d ON s.trade_date = d.trade_date
+            CROSS JOIN latest
+            GROUP BY s.ts_code
+        ){latest_sim_cte}
+        SELECT latest.rd, {ts_code_column}, agg.current_rank, agg.best_rank_5d,
+            agg.current_total_score, {sim_column},
+            CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR), CAST(NULL AS BIGINT)
+        FROM agg {sim_join} CROSS JOIN latest
+        UNION ALL
+        SELECT latest.rd, ts_code, NULL, NULL, NULL, NULL, scene_name, stage, scene_rank
+        FROM scene_details CROSS JOIN latest
+        WHERE trade_date = latest.rd AND scene_name IS NOT NULL AND TRIM(scene_name) <> ''
+        "#,
+    );
+    // 两类记录直接拼接，避免同股多条场景重复展开排名。
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("预编译监控排名与场景失败: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("查询监控排名与场景失败: {e}"))?;
+    let mut rank_date = String::new();
+    let mut ranks = HashMap::new();
+    let mut scene_candidates = HashMap::<String, Vec<SceneMarkerCandidate>>::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("读取监控排名与场景失败: {e}"))?
+    {
+        let ts_code: String = row.get(1).map_err(|e| format!("读取排名代码失败: {e}"))?;
+        if ts_code.trim().is_empty() {
+            continue;
+        }
+        if rank_date.is_empty() {
+            rank_date = row
+                .get::<_, Option<String>>(0)
+                .map_err(|e| format!("读取最新总榜日期失败: {e}"))?
+                .unwrap_or_default();
+        }
+        let scene_name: Option<String> = row
+            .get(6)
+            .map_err(|e| format!("读取场景标记名称失败: {e}"))?;
+        if let Some(scene_name) = scene_name {
+            let stage: Option<String> = row
+                .get(7)
+                .map_err(|e| format!("读取场景标记等级失败: {e}"))?;
+            scene_candidates
+                .entry(ts_code)
+                .or_default()
+                .push(SceneMarkerCandidate {
+                    scene_name: scene_name.trim().to_string(),
+                    scene_rank: row
+                        .get(8)
+                        .map_err(|e| format!("读取场景标记排名失败: {e}"))?,
+                    stage_level: scene_stage_level(stage.as_deref()),
+                });
+        } else {
+            ranks.insert(
+                ts_code,
+                RankContext {
+                    rank: row.get(2).map_err(|e| format!("读取排名失败: {e}"))?,
+                    best_rank_5d: row
+                        .get(3)
+                        .map_err(|e| format!("读取五日最优排名失败: {e}"))?,
+                    total_score: row.get(4).map_err(|e| format!("读取总分失败: {e}"))?,
+                    similarity_rank: row.get(5).map_err(|e| format!("读取相似排名失败: {e}"))?,
+                },
+            );
+        }
+    }
+    Ok(RankCacheEntry {
+        rank_date,
+        ranks: Arc::new(ranks),
+        scene_candidates: Arc::new(scene_candidates),
+    })
 }
 
 fn template_runtime_cache()
@@ -236,97 +420,6 @@ fn template_runtime_cache()
 fn other_sort_daily_value_cache()
 -> &'static Mutex<HashMap<String, Arc<HashMap<String, Option<f64>>>>> {
     OTHER_SORT_DAILY_VALUE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn open_result_conn(source_path: &str) -> Result<Connection, String> {
-    let result_db = result_db_path(source_path);
-    let result_db_str = result_db
-        .to_str()
-        .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
-    Connection::open(result_db_str).map_err(|e| format!("打开结果库失败: {e}"))
-}
-
-fn open_source_conn(source_path: &str) -> Result<Connection, String> {
-    let source_db = source_db_path(source_path);
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "原始库路径不是有效UTF-8".to_string())?;
-    Connection::open(source_db_str).map_err(|e| format!("打开原始库失败: {e}"))
-}
-
-fn table_exists(conn: &Connection, table_name: &str) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema='main' AND table_name=?",
-        params![table_name],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
-}
-
-fn load_return_5d_context_map(
-    conn: &Connection,
-    ts_codes: &[String],
-) -> Result<HashMap<String, Return5dContext>, String> {
-    if ts_codes.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let placeholders = std::iter::repeat_n("?", ts_codes.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        r#"
-        SELECT
-            ts_code,
-            MAX(CASE WHEN row_num = 1 THEN close_value ELSE NULL END) AS latest_close,
-            MAX(CASE WHEN row_num = 5 THEN close_value ELSE NULL END) AS realtime_base_close,
-            MAX(CASE WHEN row_num = 6 THEN close_value ELSE NULL END) AS daily_base_close
-        FROM (
-            SELECT
-                ts_code,
-                TRY_CAST(close AS DOUBLE) AS close_value,
-                ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS row_num
-            FROM stock_data
-            WHERE adj_type = ? AND ts_code IN ({placeholders})
-        ) ranked
-        WHERE row_num IN (1, 5, 6)
-        GROUP BY ts_code
-        "#
-    );
-
-    let mut params = Vec::with_capacity(ts_codes.len() + 1);
-    params.push("qfq".to_string());
-    params.extend(ts_codes.iter().cloned());
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("预编译五日涨幅查询失败: {e}"))?;
-    let mut rows = stmt
-        .query(duckdb::params_from_iter(params.iter()))
-        .map_err(|e| format!("查询五日涨幅失败: {e}"))?;
-    let mut out = HashMap::new();
-
-    while let Some(row) = rows.next().map_err(|e| format!("读取五日涨幅失败: {e}"))? {
-        let ts_code: String = row
-            .get(0)
-            .map_err(|e| format!("读取五日涨幅代码失败: {e}"))?;
-        out.insert(
-            ts_code,
-            Return5dContext {
-                latest_close: row
-                    .get(1)
-                    .map_err(|e| format!("读取五日涨幅最新收盘失败: {e}"))?,
-                realtime_base_close: row
-                    .get(2)
-                    .map_err(|e| format!("读取五日涨幅实时基准失败: {e}"))?,
-                daily_base_close: row
-                    .get(3)
-                    .map_err(|e| format!("读取五日涨幅日线基准失败: {e}"))?,
-            },
-        );
-    }
-
-    Ok(out)
 }
 
 fn calc_return_pct(price: Option<f64>, base: Option<f64>) -> Option<f64> {
@@ -347,8 +440,6 @@ fn normalize_quote_trade_date(raw: &str) -> Option<String> {
     }
 }
 
-/// 将 Runtime 中所有 NumSeries 替换为 SharedNumSeries，
-/// 后续 clone 时只需增加 Arc 引用计数，不再深拷贝序列数据。
 fn freeze_runtime_series(rt: &mut Runtime) {
     for value in rt.vars.values_mut() {
         if let Value::NumSeries(series) = value {
@@ -362,10 +453,6 @@ fn hash_to_hex<T: Hash>(value: &T) -> String {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
-}
-
-fn fingerprint_strings(values: &[String]) -> String {
-    hash_to_hex(&values)
 }
 
 fn expr_uses_ident(expr: &Expr, targets: &HashSet<&str>) -> bool {
@@ -447,6 +534,50 @@ fn cached_template_runtime(
     templates: &[IntradayMonitorTemplate],
     data_mode: TemplateRuntimeDataMode,
 ) -> Result<Arc<AllMarketTemplateRuntimeCacheEntry>, String> {
+    let lookup_prefix = format!(
+        "{}|tpl:{}|mode:{:?}|",
+        source_path,
+        hash_to_hex(
+            &templates
+                .iter()
+                .map(|item| (item.id.trim(), item.name.trim(), item.expression.trim(),))
+                .collect::<Vec<_>>()
+        ),
+        data_mode,
+    );
+    let source_stamps = [
+        source_db_path(source_path),
+        result_db_path(source_path),
+        ind_toml_path(source_path),
+    ]
+    .map(|path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.modified().ok(), metadata.len()))
+    });
+    let stock_fingerprint = hash_to_hex(
+        &stocks
+            .iter()
+            .map(|stock| (stock.ts_code.as_str(), stock.board.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    let today = Utc::now()
+        .with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap())
+        .date_naive();
+    let lookup_key = format!(
+        "{lookup_prefix}stocks:{stock_fingerprint}|source:{}|date:{today}",
+        hash_to_hex(&source_stamps)
+    );
+    // 命中时连编译、字段依赖分析和指标预热估算也一并跳过。
+    if let Some(entry) = template_runtime_cache()
+        .lock()
+        .map_err(|_| "模板预热缓存锁已损坏".to_string())?
+        .get(&lookup_key)
+        .cloned()
+    {
+        return Ok(entry);
+    }
+
     let compiled_templates = compile_intraday_templates(templates);
     let template_order = (|templates: &[IntradayMonitorTemplate]| -> Vec<String> {
         let mut seen = HashSet::new();
@@ -511,51 +642,11 @@ fn cached_template_runtime(
         || uses_rank_score
         || uses_similarity_rank
         || !cyq_chen_runtime_keys.is_empty();
-    let resolved_data_mode = if needs_history {
-        TemplateRuntimeDataMode::History
-    } else {
-        TemplateRuntimeDataMode::QuoteOnly
-    };
     let need_rows = template_warmup_need.max(indicator_warmup_need).max(1);
     let ts_codes = stocks
         .iter()
         .map(|item| item.ts_code.clone())
         .collect::<Vec<_>>();
-
-    let lookup_key = format!(
-        "{}|tpl:{}|mode:{:?}|keys:{}|rows:{}|stocks:{}",
-        source_path,
-        (|templates: &[IntradayMonitorTemplate]| -> String {
-            let parts = templates
-                .iter()
-                .map(|item| {
-                    (
-                        item.id.trim().to_string(),
-                        item.name.trim().to_string(),
-                        item.expression.trim().to_string(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            hash_to_hex(&parts)
-        })(templates),
-        resolved_data_mode,
-        (|keys: &HashSet<String>| -> String {
-            let mut values = keys.iter().cloned().collect::<Vec<_>>();
-            values.sort();
-            hash_to_hex(&values)
-        })(&required_runtime_keys),
-        need_rows,
-        fingerprint_strings(&ts_codes),
-    );
-
-    if let Some(entry) = template_runtime_cache()
-        .lock()
-        .map_err(|_| "模板预热缓存锁已损坏".to_string())?
-        .get(&lookup_key)
-        .cloned()
-    {
-        return Ok(entry);
-    }
 
     let total_share_map = load_total_share_map(source_path).unwrap_or_default();
     let warning_messages = template_order
@@ -571,8 +662,10 @@ fn cached_template_runtime(
     let has_ready_template = compiled_templates
         .values()
         .any(|item| matches!(item, CompiledIntradayMonitorTemplate::Ready(_)));
-    if !has_ready_template {
+    if !has_ready_template || !needs_history {
         let entry = Arc::new(AllMarketTemplateRuntimeCacheEntry {
+            cache_key: lookup_key.clone(),
+            cache_prefix: lookup_prefix.clone(),
             template_order,
             compiled_templates,
             base_rows: HashMap::new(),
@@ -581,27 +674,11 @@ fn cached_template_runtime(
             cyq_chen_runtime_keys,
             warning_messages,
         });
-        template_runtime_cache()
+        let mut cache = template_runtime_cache()
             .lock()
-            .map_err(|_| "模板预热缓存锁已损坏".to_string())?
-            .insert(lookup_key, entry.clone());
-        return Ok(entry);
-    }
-
-    if !needs_history {
-        let entry = Arc::new(AllMarketTemplateRuntimeCacheEntry {
-            template_order,
-            compiled_templates,
-            base_rows: HashMap::new(),
-            indicator_cache,
-            total_share_map,
-            cyq_chen_runtime_keys,
-            warning_messages,
-        });
-        template_runtime_cache()
-            .lock()
-            .map_err(|_| "模板预热缓存锁已损坏".to_string())?
-            .insert(lookup_key, entry.clone());
+            .map_err(|_| "模板预热缓存锁已损坏".to_string())?;
+        cache.retain(|key, _| !key.starts_with(&lookup_prefix));
+        cache.insert(lookup_key, entry.clone());
         return Ok(entry);
     }
 
@@ -733,8 +810,9 @@ fn cached_template_runtime(
         base_rows.insert(ts_code, row_data);
     }
 
-    let _cache_key = format!("{lookup_key}|history:{start_date}..{end_date}");
     let entry = Arc::new(AllMarketTemplateRuntimeCacheEntry {
+        cache_key: lookup_key.clone(),
+        cache_prefix: lookup_prefix.clone(),
         template_order,
         compiled_templates,
         base_rows,
@@ -746,6 +824,7 @@ fn cached_template_runtime(
     let mut cache = template_runtime_cache()
         .lock()
         .map_err(|_| "模板预热缓存锁已损坏".to_string())?;
+    cache.retain(|key, _| !key.starts_with(&lookup_prefix));
     cache.insert(lookup_key, entry.clone());
     Ok(entry)
 }
@@ -800,6 +879,10 @@ fn build_template_runtime_row_data(
                 })(quote),
             ),
             (RT_VOLUME_RATIO, row.realtime_vol_ratio),
+            (
+                RT_OPENING_VOLUME_RATIO_HIGH,
+                row.realtime_vol_ratio_opening_high,
+            ),
             (RT_AVERAGE_PRICE, row.realtime_avg_price),
             ("S_RANK", row.similarity_rank.map(|value| value as f64)),
         ],
@@ -827,8 +910,8 @@ fn eval_other_sort_value(
     (|value: &Value, len: usize| -> Result<Option<f64>, String> {
         match value {
             Value::Num(value) => Ok(value.is_finite().then_some(*value)),
-            Value::Bool(value) => Ok(Some(if *value { 1.0 } else { 0.0 })),
-            Value::NumSeries(_) | Value::SharedNumSeries(_) => {
+            Value::Bool(value) => Ok(value.as_num()),
+            Value::NumSeries(_) | Value::SharedNumSeries(_) | Value::NumWindow { .. } => {
                 let series = Value::as_num_series(value, len)
                     .map_err(|error| format!("表达式返回值非数值:{}", error.msg))?;
                 Ok(series
@@ -838,9 +921,9 @@ fn eval_other_sort_value(
                     .filter(|value| value.is_finite()))
             }
             Value::BoolSeries(_) => {
-                let series = Value::as_bool_series(value, len)
+                let series = Value::as_truth_series(value, len)
                     .map_err(|error| format!("表达式返回值非布尔:{}", error.msg))?;
-                Ok(series.last().map(|value| if *value { 1.0 } else { 0.0 }))
+                Ok(series.last().and_then(|value| value.as_num()))
             }
         }
     })(&value, len)
@@ -878,7 +961,7 @@ fn build_rows(
     quotes: &HashMap<String, SinaQuote>,
     volume_ratio_map: &HashMap<String, f64>,
     avg_price_map: &HashMap<String, f64>,
-    return_5d_map: &HashMap<String, Return5dContext>,
+    return_5d_map: &HashMap<String, DailyBaseline>,
     scene_marker_map: &HashMap<String, String>,
     fetch_meta: &RealtimeFetchMeta,
 ) -> Vec<AllMarketMonitorRow> {
@@ -907,9 +990,10 @@ fn build_rows(
                     .unwrap_or(stock.name.as_str())
                     .to_string(),
                 board: stock.board.clone(),
+                industry: stock.industry.clone(),
                 concept: stock.concept.clone(),
                 rank: rank.and_then(|item| item.rank),
-                best_rank_3d: rank.and_then(|item| item.best_rank_3d),
+                best_rank_5d: rank.and_then(|item| item.best_rank_5d),
                 similarity_rank: rank.and_then(|item| item.similarity_rank),
                 total_score: rank.and_then(|item| item.total_score),
                 realtime_trade_date: quote.and_then(|item| normalize_quote_trade_date(&item.date)),
@@ -930,6 +1014,8 @@ fn build_rows(
                 realtime_vol: quote.map(|item| item.vol),
                 realtime_amount: quote.map(|item| item.amount),
                 realtime_vol_ratio: volume_ratio_map.get(&stock.ts_code).copied(),
+                realtime_vol_ratio_high: None,
+                realtime_vol_ratio_opening_high: None,
                 return_5d_pct,
                 other_sort_value: None,
                 scene_marker: scene_marker_map.get(&stock.ts_code).cloned(),
@@ -966,8 +1052,12 @@ pub fn get_all_market_monitor_snapshot(
     other_sort_expression: Option<String>,
     other_sort_use_realtime: Option<bool>,
     last_data_version: Option<String>,
+    volume_ratio_fetch_enabled: Option<bool>,
 ) -> Result<AllMarketMonitorSnapshotData, String> {
-    let mut meta = (|source_path: &str| -> Result<SourceMetaCacheEntry, String> {
+    let started = Instant::now();
+    let mut stage_started = started;
+    let mut timings = AllMarketMonitorTimings::default();
+    let mut meta = (|source_path: &str| -> Result<Arc<SourceMetaCacheEntry>, String> {
         if let Some(entry) = source_meta_cache()
             .lock()
             .map_err(|_| "股票基础信息缓存锁已损坏".to_string())?
@@ -979,7 +1069,13 @@ pub fn get_all_market_monitor_snapshot(
 
         let entry = (|source_path: &str| -> Result<SourceMetaCacheEntry, String> {
             let mut stocks = Vec::new();
-            let concepts_map = build_concepts_map(source_path).unwrap_or_default();
+            let (concepts_map, warning) = match build_concepts_map(source_path) {
+                Ok(concepts) => (concepts, None),
+                Err(error) => (
+                    HashMap::new(),
+                    Some(format!("读取概念资料失败，概念榜暂不可用: {error}")),
+                ),
+            };
             for cols in load_stock_list(source_path)? {
                 let Some(ts_code) = cols.first().map(|value| value.trim()) else {
                     continue;
@@ -992,6 +1088,11 @@ pub fn get_all_market_monitor_snapshot(
                     ts_code: ts_code.to_string(),
                     name: name.to_string(),
                     board: board_category(ts_code, Some(name)).to_string(),
+                    industry: cols
+                        .get(4)
+                        .map(|value| value.trim())
+                        .unwrap_or_default()
+                        .to_string(),
                     total_mv_yi: (|raw: Option<&String>| -> Option<f64> {
                         raw?.trim()
                             .parse::<f64>()
@@ -1002,17 +1103,21 @@ pub fn get_all_market_monitor_snapshot(
                     concept: concepts_map.get(ts_code).cloned().unwrap_or_default(),
                 });
             }
-            Ok(SourceMetaCacheEntry { stocks })
+            Ok(SourceMetaCacheEntry { stocks, warning })
         })(source_path)?;
-        source_meta_cache()
-            .lock()
-            .map_err(|_| "股票基础信息缓存锁已损坏".to_string())?
-            .insert(source_path.to_string(), entry.clone());
+        let entry = Arc::new(entry);
+        if entry.warning.is_none() {
+            source_meta_cache()
+                .lock()
+                .map_err(|_| "股票基础信息缓存锁已损坏".to_string())?
+                .insert(source_path.to_string(), entry.clone());
+        }
         Ok(entry)
     })(source_path)?;
     if let Some(ref codes) = ts_codes {
         let code_set: HashSet<&str> = codes.iter().map(|s| s.as_str()).collect();
-        meta.stocks
+        Arc::make_mut(&mut meta)
+            .stocks
             .retain(|s| code_set.contains(s.ts_code.as_str()));
     }
     let ts_codes = meta
@@ -1021,268 +1126,214 @@ pub fn get_all_market_monitor_snapshot(
         .map(|item| item.ts_code.clone())
         .collect::<Vec<_>>();
     let provider = RealtimeQuoteProvider::parse(realtime_provider.as_deref())?;
-    let (quotes, volume_ratio_map, avg_price_map, fetch_meta) = match provider {
-        RealtimeQuoteProvider::Sina => {
-            let (quotes, fetch_meta) = fetch_all_market_realtime_quote_map_for_codes(&ts_codes)?;
-            (quotes, HashMap::new(), HashMap::new(), fetch_meta)
-        }
-        RealtimeQuoteProvider::Tencent => {
-            let (tencent_quotes, fetch_meta) =
-                fetch_all_market_tencent_realtime_quote_map_for_codes(&ts_codes)?;
-            let volume_ratio_map = tencent_quotes
-                .iter()
-                .filter_map(|(ts_code, quote)| {
-                    quote.volume_ratio.map(|value| (ts_code.clone(), value))
-                })
-                .collect::<HashMap<_, _>>();
-            let avg_price_map = tencent_quotes
-                .iter()
-                .filter_map(|(ts_code, quote)| {
-                    quote.avg_price.map(|value| (ts_code.clone(), value))
-                })
-                .collect::<HashMap<_, _>>();
-            let quotes = tencent_quotes
-                .into_iter()
-                .map(|(ts_code, quote)| (ts_code, quote.into_sina_quote()))
-                .collect::<HashMap<_, _>>();
-            (quotes, volume_ratio_map, avg_price_map, fetch_meta)
-        }
-    };
+    timings.metadata_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
+    // Index quotes use a separate source; start them alongside stock quotes.
+    let ((quotes_result, quotes_ms), (index_rows, indices_ms)) = std::thread::scope(|scope| {
+        let indices = scope.spawn(|| {
+            let started = Instant::now();
+            let index_rows = (|provider: RealtimeQuoteProvider| -> Vec<AllMarketIndexRow> {
+                let index_ts_codes = default_realtime_index_ts_codes();
+                let quote_result = match provider {
+                    RealtimeQuoteProvider::Sina | RealtimeQuoteProvider::Mixed => {
+                        fetch_all_market_realtime_quote_map_for_codes(&index_ts_codes)
+                            .map(|(quotes, _)| quotes)
+                    }
+                    RealtimeQuoteProvider::Tencent => {
+                        fetch_all_market_tencent_realtime_quote_map_for_codes(&index_ts_codes).map(
+                            |(quotes, _)| {
+                                quotes
+                                    .into_iter()
+                                    .map(|(ts_code, quote)| (ts_code, quote.into_sina_quote()))
+                                    .collect::<HashMap<_, _>>()
+                            },
+                        )
+                    }
+                };
 
-    let data_version = fetch_meta.refreshed_at.clone();
+                quote_result
+                    .map(|quotes| {
+                        (|quotes: &HashMap<String, SinaQuote>| -> Vec<AllMarketIndexRow> {
+                            default_realtime_index_ts_codes()
+                                .into_iter()
+                                .map(|ts_code| {
+                                    let quote = quotes.get(&ts_code);
+                                    AllMarketIndexRow {
+                                        ts_code: ts_code.clone(),
+                                        name: quote
+                                            .map(|item| item.name.trim())
+                                            .filter(|value| !value.is_empty())
+                                            .unwrap_or(ts_code.as_str())
+                                            .to_string(),
+                                        realtime_trade_date: quote.and_then(|item| {
+                                            normalize_quote_trade_date(&item.date)
+                                        }),
+                                        realtime_price: quote.map(|item| item.price),
+                                        realtime_change_pct: quote.and_then(|item| item.change_pct),
+                                        realtime_amount: quote
+                                            .map(|item| item.amount)
+                                            .filter(|value| value.is_finite() && *value >= 0.0),
+                                    }
+                                })
+                                .collect()
+                        })(&quotes)
+                    })
+                    .unwrap_or_else(|_| Vec::new())
+            })(provider.opposite());
+            (index_rows, started.elapsed().as_secs_f64() * 1000.0)
+        });
+        let started = Instant::now();
+        let quotes_result = (|| -> Result<_, String> {
+            Ok(match provider {
+                RealtimeQuoteProvider::Sina => {
+                    let (quotes, fetch_meta) =
+                        fetch_all_market_realtime_quote_map_for_codes(&ts_codes)?;
+                    (quotes, HashMap::new(), HashMap::new(), fetch_meta)
+                }
+                RealtimeQuoteProvider::Tencent | RealtimeQuoteProvider::Mixed => {
+                    let (tencent_quotes, fetch_meta) = if provider == RealtimeQuoteProvider::Mixed {
+                        fetch_all_market_mixed_realtime_quote_map_for_codes(&ts_codes)?
+                    } else {
+                        fetch_all_market_tencent_realtime_quote_map_for_codes(&ts_codes)?
+                    };
+                    let mut volume_ratio_map = HashMap::with_capacity(tencent_quotes.len());
+                    let mut avg_price_map = HashMap::with_capacity(tencent_quotes.len());
+                    let mut quotes = HashMap::with_capacity(tencent_quotes.len());
+                    for (ts_code, quote) in tencent_quotes {
+                        if let Some(value) = quote.volume_ratio {
+                            volume_ratio_map.insert(ts_code.clone(), value);
+                        }
+                        if let Some(value) = quote.avg_price {
+                            avg_price_map.insert(ts_code.clone(), value);
+                        }
+                        quotes.insert(ts_code, quote.into_sina_quote());
+                    }
+                    (quotes, volume_ratio_map, avg_price_map, fetch_meta)
+                }
+            })
+        })();
+        let quotes_ms = started.elapsed().as_secs_f64() * 1000.0;
+        (
+            (quotes_result, quotes_ms),
+            indices.join().expect("index quote worker panicked"),
+        )
+    });
+    let (quotes, mut volume_ratio_map, avg_price_map, fetch_meta) = quotes_result?;
+    timings.quotes_ms = quotes_ms;
+    timings.indices_ms = indices_ms;
+    stage_started = Instant::now();
+    let now = Utc::now()
+        .with_timezone(&FixedOffset::east_opt(8 * 3600).expect("valid China offset"))
+        .naive_local();
+    let (market_active, market_status_message) = check_market_activity(now, &quotes, || {
+        let today = now.format("%Y%m%d").to_string();
+        load_trade_date_list(source_path).ok().map(|dates| {
+            dates
+                .iter()
+                .any(|date| normalize_quote_trade_date(date).as_deref() == Some(today.as_str()))
+        })
+    });
+    // 手动补齐可以在休市后拉取行情所带日期；分时响应仍严格校验日期。
+    let mut volume_ratio_source_statuses = Vec::new();
+    let volume_ratios = if (market_active || volume_ratio_fetch_enabled.unwrap_or(false))
+        && matches!(
+            provider,
+            RealtimeQuoteProvider::Tencent | RealtimeQuoteProvider::Mixed
+        ) {
+        fetch_meta.quote_trade_date.as_deref().and_then(|date| {
+            match super::volume_ratio::snapshot(source_path, &quotes, date) {
+                Ok(snapshot) => Some(snapshot),
+                Err(_) => {
+                    // 量比本地检查失败只停止补齐，行情和原榜单继续刷新。
+                    let _ = super::volume_ratio::set_fetch_paused(true);
+                    volume_ratio_source_statuses = super::volume_ratio::VOLUME_RATIO_SOURCES
+                        .into_iter()
+                        .chain(std::iter::once("local"))
+                        .map(|source| super::volume_ratio::VolumeRatioSourceStatus {
+                            source,
+                            state: if source == "local" {
+                                "blocked"
+                            } else {
+                                "paused"
+                            },
+                        })
+                        .collect();
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(snapshot) = &volume_ratios {
+        volume_ratio_source_statuses = snapshot.source_statuses.clone();
+        for (code, value) in &snapshot.values {
+            volume_ratio_map.insert(code.clone(), value.current);
+        }
+    }
+    timings.volume_ratio_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
+    stage_started = Instant::now();
+    let data_version = fetch_meta.refreshed_at.as_ref().map(|version| {
+        format!(
+            "{version}|volume-ratio:{}",
+            volume_ratios
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.revision)
+        )
+    });
+    let mut volume_ratio_status_message = volume_ratios
+        .as_ref()
+        .and_then(|snapshot| snapshot.status.clone());
+    if meta.warning.is_some() {
+        if let Some(local) = volume_ratio_source_statuses
+            .iter_mut()
+            .find(|item| item.source == "local")
+        {
+            if local.state == "available" {
+                local.state = "incomplete";
+            }
+        } else {
+            volume_ratio_source_statuses.push(super::volume_ratio::VolumeRatioSourceStatus {
+                source: "local",
+                state: "incomplete",
+            });
+        }
+    }
     if !has_new_realtime_data(last_data_version.as_deref(), data_version.as_deref()) {
+        timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         return Ok(AllMarketMonitorSnapshotData {
             rows: Vec::new(),
             index_rows: Vec::new(),
             data_version,
             has_new_data: false,
+            market_active,
+            market_status_message,
             refreshed_at: fetch_meta.refreshed_at,
             rank_date: None,
             requested_count: fetch_meta.requested_count,
             fetched_count: fetch_meta.fetched_count,
             template_warning_message: None,
+            volume_ratio_status_message,
+            volume_ratio_has_tasks: volume_ratios
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.has_tasks),
+            volume_ratio_source_statuses,
+            timings,
         });
     }
 
-    let conn = open_result_conn(source_path)?;
-    let (rank_date, ranks) = (|source_path: &str,
-                               conn: &Connection|
-     -> Result<(String, HashMap<String, RankContext>), String> {
-        {
-            let cache = rank_context_cache()
-                .lock()
-                .map_err(|_| "排名缓存锁已损坏".to_string())?;
-            if let Some(entry) = cache.get(source_path) {
-                return Ok((entry.rank_date.clone(), entry.ranks.clone()));
-            }
-        }
-
-        let (rank_date, ranks) =
-            (|conn: &Connection| -> Result<(String, HashMap<String, RankContext>), String> {
-                let similarity_board = (|conn: &Connection| -> bool {
-                    table_exists(conn, "strategy_trigger_similarity_summary")
-                })(conn);
-                let latest_sim_cte = if similarity_board {
-                    r#",
-            latest_sim AS (
-                SELECT r.ts_code, r.rank AS similarity_rank
-                FROM strategy_trigger_similarity_summary r
-                WHERE r.trade_date = (
-                      SELECT MAX(m.trade_date)
-                      FROM strategy_trigger_similarity_summary m
-                  )
-                  AND r.rank IS NOT NULL
-            )"#
-                } else {
-                    ""
-                };
-                let sim_column = if similarity_board {
-                    "sim.similarity_rank"
-                } else {
-                    "CAST(NULL AS BIGINT)"
-                };
-                let sim_join = if similarity_board {
-                    "LEFT JOIN latest_sim sim ON sim.ts_code = agg.ts_code"
-                } else {
-                    ""
-                };
-
-                let sql = format!(
-                    r#"
-        WITH recent_dates AS (
-            SELECT
-                trade_date,
-                ROW_NUMBER() OVER (ORDER BY trade_date DESC) AS date_rank
-            FROM (
-                SELECT trade_date
-                FROM score_summary
-                GROUP BY trade_date
-                ORDER BY trade_date DESC
-                LIMIT 3
-            ) dates
-        ),
-        agg AS (
-            SELECT
-                s.ts_code,
-                MAX(CASE WHEN s.trade_date = latest.rd THEN s.rank ELSE NULL END) AS current_rank,
-                MIN(CASE WHEN d.date_rank <= 3 AND s.rank IS NOT NULL THEN s.rank ELSE NULL END) AS best_rank_3d,
-                MAX(CASE WHEN s.trade_date = latest.rd THEN s.total_score ELSE NULL END) AS current_total_score
-            FROM score_summary s
-            INNER JOIN recent_dates d ON s.trade_date = d.trade_date
-            CROSS JOIN (SELECT MAX(trade_date) AS rd FROM score_summary) latest
-            GROUP BY s.ts_code
-        ){latest_sim_cte}
-        SELECT
-            (SELECT MAX(trade_date) FROM score_summary),
-            agg.ts_code,
-            agg.current_rank,
-            agg.best_rank_3d,
-            agg.current_total_score,
-            {sim_column}
-        FROM agg
-        {sim_join}
-        "#
-                );
-
-                let mut stmt = conn
-                    .prepare(&sql)
-                    .map_err(|e| format!("预编译全市场总榜排名失败: {e}"))?;
-                let mut rows = stmt
-                    .query([])
-                    .map_err(|e| format!("查询全市场总榜排名失败: {e}"))?;
-                let mut out = HashMap::new();
-                let mut rank_date: Option<String> = None;
-
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| format!("读取全市场总榜排名失败: {e}"))?
-                {
-                    let ts_code: String =
-                        row.get(1).map_err(|e| format!("读取排名代码失败: {e}"))?;
-                    if ts_code.trim().is_empty() {
-                        continue;
-                    }
-                    if rank_date.is_none() {
-                        let date: Option<String> = row
-                            .get(0)
-                            .map_err(|e| format!("读取最新总榜日期字段失败: {e}"))?;
-                        rank_date = date.filter(|value| !value.trim().is_empty());
-                    }
-                    out.insert(
-                        ts_code,
-                        RankContext {
-                            rank: row.get(2).map_err(|e| format!("读取排名失败: {e}"))?,
-                            best_rank_3d: row
-                                .get(3)
-                                .map_err(|e| format!("读取三日最优排名失败: {e}"))?,
-                            similarity_rank: row
-                                .get(5)
-                                .map_err(|e| format!("读取相似榜单排名失败: {e}"))?,
-                            total_score: row.get(4).map_err(|e| format!("读取总分失败: {e}"))?,
-                        },
-                    );
-                }
-
-                let rank_date =
-                    rank_date.ok_or_else(|| "score_summary 没有可用交易日".to_string())?;
-                Ok((rank_date, out))
-            })(conn)?;
-        rank_context_cache()
+    let rank_context = (|| -> Result<RankCacheEntry, String> {
+        let mut cache = rank_context_cache()
             .lock()
-            .map_err(|_| "排名缓存锁已损坏".to_string())?
-            .insert(
-                source_path.to_string(),
-                RankCacheEntry {
-                    rank_date: rank_date.clone(),
-                    ranks: ranks.clone(),
-                },
-            );
-        Ok((rank_date, ranks))
-    })(source_path, &conn)?;
-    let scene_marker_candidates =
-        (|source_path: &str,
-          conn: &Connection,
-          rank_date: &str|
-         -> Result<HashMap<String, Vec<SceneMarkerCandidate>>, String> {
-            if let Some(entry) = scene_marker_cache()
-                .lock()
-                .map_err(|_| "场景标记缓存锁已损坏".to_string())?
-                .get(source_path)
-                .filter(|entry| entry.rank_date == rank_date)
-                .cloned()
-            {
-                return Ok(entry.candidates);
-            }
-
-            let candidates =
-                (|conn: &Connection,
-                  rank_date: &str|
-                 -> Result<HashMap<String, Vec<SceneMarkerCandidate>>, String> {
-                    let mut stmt = conn
-                        .prepare(
-                            r#"
-            SELECT
-                ts_code,
-                scene_name,
-                stage,
-                scene_rank
-            FROM scene_details
-            WHERE trade_date = ?
-              AND scene_name IS NOT NULL
-              AND TRIM(scene_name) <> ''
-            ORDER BY
-                ts_code ASC,
-                COALESCE(scene_rank, 999999) ASC,
-                scene_name ASC
-            "#,
-                        )
-                        .map_err(|e| format!("预编译全市场场景标记失败: {e}"))?;
-                    let mut rows = stmt
-                        .query(params![rank_date])
-                        .map_err(|e| format!("查询全市场场景标记失败: {e}"))?;
-                    let mut out = HashMap::<String, Vec<SceneMarkerCandidate>>::new();
-
-                    while let Some(row) = rows
-                        .next()
-                        .map_err(|e| format!("读取全市场场景标记失败: {e}"))?
-                    {
-                        let ts_code: String = row
-                            .get(0)
-                            .map_err(|e| format!("读取场景标记代码失败: {e}"))?;
-                        let scene_name: String = row
-                            .get(1)
-                            .map_err(|e| format!("读取场景标记名称失败: {e}"))?;
-                        let stage: Option<String> = row
-                            .get(2)
-                            .map_err(|e| format!("读取场景标记等级失败: {e}"))?;
-                        let scene_rank: Option<i64> = row
-                            .get(3)
-                            .map_err(|e| format!("读取场景标记排名失败: {e}"))?;
-                        if ts_code.trim().is_empty() || scene_name.trim().is_empty() {
-                            continue;
-                        }
-                        out.entry(ts_code).or_default().push(SceneMarkerCandidate {
-                            scene_name: scene_name.trim().to_string(),
-                            scene_rank,
-                            stage_level: scene_stage_level(stage.as_deref()),
-                        });
-                    }
-
-                    Ok(out)
-                })(conn, rank_date)?;
-            scene_marker_cache()
-                .lock()
-                .map_err(|_| "场景标记缓存锁已损坏".to_string())?
-                .insert(
-                    source_path.to_string(),
-                    SceneMarkerCacheEntry {
-                        rank_date: rank_date.to_string(),
-                        candidates: candidates.clone(),
-                    },
-                );
-            Ok(candidates)
-        })(source_path, &conn, &rank_date)
-        .unwrap_or_default();
+            .map_err(|_| "排名与场景缓存锁已损坏".to_string())?;
+        if let Some(entry) = cache.get(source_path) {
+            return Ok(entry.clone());
+        }
+        let entry = load_rank_context(&open_result_conn(source_path)?)?;
+        if !entry.rank_date.is_empty() {
+            cache.insert(source_path.to_string(), entry.clone());
+        }
+        Ok(entry)
+    })()?;
     let scene_marker_map = (|candidates: &HashMap<String, Vec<SceneMarkerCandidate>>,
                              threshold_level: i32|
      -> HashMap<String, String> {
@@ -1307,43 +1358,73 @@ pub fn get_all_market_monitor_snapshot(
         }
         out
     })(
-        &scene_marker_candidates,
+        &rank_context.scene_candidates,
         parse_scene_stage_threshold(scene_stage_threshold.as_deref()),
     );
-    let return_5d_map = open_source_conn(source_path)
-        .and_then(|conn| {
-            (|source_path: &str,
-              conn: &Connection,
-              ts_codes: &[String]|
-             -> Result<HashMap<String, Return5dContext>, String> {
-                if let Some(entry) = return_5d_context_cache()
-                    .lock()
-                    .map_err(|_| "五日涨幅缓存锁已损坏".to_string())?
-                    .get(source_path)
-                    .cloned()
-                {
-                    return Ok(entry);
+    let daily_baselines = daily_baseline::load(
+        source_path,
+        fetch_meta
+            .quote_trade_date
+            .as_deref()
+            .unwrap_or(&now.format("%Y%m%d").to_string()),
+        false,
+    );
+    let daily_baselines = match daily_baselines {
+        Ok(baselines) => baselines,
+        Err(_) => {
+            volume_ratio_status_message = Some("本地日线基准不可用，五日涨幅暂不可用".to_string());
+            if let Some(local) = volume_ratio_source_statuses
+                .iter_mut()
+                .find(|item| item.source == "local")
+            {
+                if local.state != "blocked" {
+                    local.state = "data_unavailable";
                 }
-
-                let entry = load_return_5d_context_map(conn, ts_codes)?;
-                return_5d_context_cache()
-                    .lock()
-                    .map_err(|_| "五日涨幅缓存锁已损坏".to_string())?
-                    .insert(source_path.to_string(), entry.clone());
-                Ok(entry)
-            })(source_path, &conn, &ts_codes)
-        })
-        .unwrap_or_default();
+            } else {
+                volume_ratio_source_statuses.push(super::volume_ratio::VolumeRatioSourceStatus {
+                    source: "local",
+                    state: "data_unavailable",
+                });
+            }
+            Default::default()
+        }
+    };
+    // Sina has no vendor volume ratio. Current ratio needs daily volume, not a minute download.
+    if provider == RealtimeQuoteProvider::Mixed {
+        for (code, quote) in &quotes {
+            if !volume_ratio_map.contains_key(code)
+                && normalize_quote_trade_date(&quote.date).as_deref()
+                    == fetch_meta.quote_trade_date.as_deref()
+                && let Some(average) = daily_baselines
+                    .rows
+                    .get(code)
+                    .and_then(|row| row.average_volume)
+                && let Some(value) = super::volume_ratio::current_volume_ratio(quote, average, 1.0)
+            {
+                volume_ratio_map.insert(code.clone(), value);
+            }
+        }
+    }
     let mut rows = build_rows(
         &meta,
-        &ranks,
+        &rank_context.ranks,
         &quotes,
         &volume_ratio_map,
         &avg_price_map,
-        &return_5d_map,
+        &daily_baselines.rows,
         &scene_marker_map,
         &fetch_meta,
     );
+    if let Some(snapshot) = &volume_ratios {
+        for row in &mut rows {
+            if let Some(value) = snapshot.values.get(&row.ts_code) {
+                row.realtime_vol_ratio_high = Some(value.high);
+                row.realtime_vol_ratio_opening_high = value.opening_high;
+            }
+        }
+    }
+    timings.rows_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
+    stage_started = Instant::now();
     let template_warning_message = if template_enabled.unwrap_or(false) {
         (|source_path: &str,
           stocks: &[StockMeta],
@@ -1373,113 +1454,76 @@ pub fn get_all_market_monitor_snapshot(
 
             let mut warning_messages = entry.warning_messages.clone();
 
-            // Step 1: build Runtime for every row in parallel
-            struct RowEvalCtx {
-                row_index: usize,
-                ts_code: String,
-                runtime: Runtime,
+            let ready_templates = entry
+                .template_order
+                .iter()
+                .filter_map(|id| match entry.compiled_templates.get(id) {
+                    Some(CompiledIntradayMonitorTemplate::Ready(template)) => Some((id, template)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if ready_templates.is_empty() {
+                return build_template_warning_message(warning_messages);
             }
 
-            let build_results: Vec<Option<Result<RowEvalCtx, String>>> = rows
-                .par_iter()
-                .enumerate()
-                .map(|(i, row)| {
+            // 按股票完成构建和全部模板求值，工作线程处理完就释放 runtime。
+            let eval_warnings = rows
+                .par_iter_mut()
+                .filter_map(|row| {
                     let quote = quotes.get(&row.ts_code)?;
                     let row_data = match build_template_runtime_row_data(&entry, row, quote) {
-                        Ok(d) => d,
-                        Err(e) => return Some(Err(format!("{}: {}", row.ts_code, e))),
+                        Ok(data) => data,
+                        Err(error) => return Some(vec![format!("{}: {}", row.ts_code, error)]),
                     };
+                    let series_len = row_data.trade_dates.len();
                     let mut runtime = match row_into_rt(row_data) {
-                        Ok(rt) => rt,
-                        Err(e) => {
-                            return Some(Err(format!("{}: runtime 构建失败: {}", row.ts_code, e)));
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            return Some(vec![format!(
+                                "{}: runtime 构建失败: {}",
+                                row.ts_code, error
+                            )]);
                         }
                     };
                     freeze_runtime_series(&mut runtime);
-                    Some(Ok(RowEvalCtx {
-                        row_index: i,
-                        ts_code: row.ts_code.clone(),
-                        runtime,
-                    }))
-                })
-                .collect();
-
-            let mut valid: Vec<RowEvalCtx> = Vec::with_capacity(rows.len());
-            for result in build_results.into_iter().flatten() {
-                match result {
-                    Ok(ctx) => valid.push(ctx),
-                    Err(w) => warning_messages.push(w),
-                }
-            }
-
-            // Step 2: evaluate every (row, template) pair in a single flat parallel pass
-            let tpl_count = entry.template_order.len();
-            let total = valid.len().checked_mul(tpl_count).unwrap_or(0);
-
-            if total > 0 {
-                let tpl_order = &entry.template_order;
-                let compiled = &entry.compiled_templates;
-
-                let eval_results: Vec<Option<Result<(usize, AllMarketTemplateHit), String>>> = (0
-                    ..total)
-                    .into_par_iter()
-                    .map(|idx| {
-                        let row_idx = idx / tpl_count;
-                        let tpl_idx = idx % tpl_count;
-                        let ctx = &valid[row_idx];
-                        let tpl_id = &tpl_order[tpl_idx];
-
-                        let tpl = match compiled.get(tpl_id) {
-                            Some(CompiledIntradayMonitorTemplate::Ready(t)) => t,
-                            _ => return None,
-                        };
-
-                        let mut rt = ctx.runtime.clone();
-                        let hit = match (|| -> Result<bool, String> {
+                    let mut warnings = Vec::new();
+                    for (id, template) in &ready_templates {
+                        let hit = (|| -> Result<bool, String> {
+                            if let Some(hit) = runtime
+                                .eval_program_bool_at(&template.ast, series_len.saturating_sub(1))
+                                .map_err(|error| format!("表达式计算错误:{}", error.msg))?
+                            {
+                                return Ok(hit);
+                            }
+                            // 含函数的程序仍按完整序列求值，各模板赋值互相隔离。
+                            let mut rt = runtime.clone();
                             let value = rt
-                                .eval_program(&tpl.ast)
-                                .map_err(|e| format!("表达式计算错误:{}", e.msg))?;
+                                .eval_program(&template.ast)
+                                .map_err(|error| format!("表达式计算错误:{}", error.msg))?;
                             let len = rt_max_len(&rt);
                             let series = Value::as_bool_series(&value, len)
-                                .map_err(|e| format!("表达式返回值非布尔:{}", e.msg))?;
+                                .map_err(|error| format!("表达式返回值非布尔:{}", error.msg))?;
                             Ok(series.last().copied().unwrap_or(false))
-                        })() {
-                            Ok(true) => true,
-                            Ok(false) => false,
-                            Err(err) => {
-                                return Some(Err(format!(
-                                    "{}: {} · {}",
-                                    ctx.ts_code, tpl.name, err
-                                )));
+                        })();
+                        match hit {
+                            Ok(true) => {
+                                row.template_hits
+                                    .as_mut()
+                                    .unwrap()
+                                    .push(AllMarketTemplateHit {
+                                        template_id: (*id).clone(),
+                                        template_name: template.name.clone(),
+                                    })
                             }
-                        };
-
-                        if hit {
-                            Some(Ok((
-                                ctx.row_index,
-                                AllMarketTemplateHit {
-                                    template_id: tpl_id.clone(),
-                                    template_name: tpl.name.clone(),
-                                },
-                            )))
-                        } else {
-                            None
+                            Ok(false) => {}
+                            Err(error) => warnings
+                                .push(format!("{}: {} · {}", row.ts_code, template.name, error)),
                         }
-                    })
-                    .collect();
-
-                for result in eval_results.into_iter().flatten() {
-                    match result {
-                        Ok((row_idx, hit)) => {
-                            rows[row_idx]
-                                .template_hits
-                                .get_or_insert_with(Vec::new)
-                                .push(hit);
-                        }
-                        Err(w) => warning_messages.push(w),
                     }
-                }
-            }
+                    Some(warnings)
+                })
+                .collect::<Vec<_>>();
+            warning_messages.extend(eval_warnings.into_iter().flatten());
 
             build_template_warning_message(warning_messages)
         })(
@@ -1492,6 +1536,8 @@ pub fn get_all_market_monitor_snapshot(
     } else {
         None
     };
+    timings.templates_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
+    stage_started = Instant::now();
     let other_sort_warning_message = (|source_path: &str,
                                        stocks: &[StockMeta],
                                        rows: &mut [AllMarketMonitorRow],
@@ -1512,24 +1558,13 @@ pub fn get_all_market_monitor_snapshot(
             > {
                 let template = build_other_sort_template(expression);
                 let templates = vec![template.clone()];
-                let lookup_key = format!(
-                    "{}|other-sort-daily:{}|stocks:{}",
-                    source_path,
-                    hash_to_hex(&template.expression),
-                    fingerprint_strings(
-                        &stocks
-                            .iter()
-                            .map(|item| item.ts_code.clone())
-                            .collect::<Vec<_>>()
-                    ),
-                );
-
                 let entry = cached_template_runtime(
                     source_path,
                     stocks,
                     &templates,
                     TemplateRuntimeDataMode::History,
                 )?;
+                let lookup_key = format!("{}|other-sort-daily", entry.cache_key);
                 if let Some(values) = other_sort_daily_value_cache()
                     .lock()
                     .map_err(|_| "其他排序日K缓存锁已损坏".to_string())?
@@ -1594,10 +1629,11 @@ pub fn get_all_market_monitor_snapshot(
                 }
 
                 let values = Arc::new(values);
-                other_sort_daily_value_cache()
+                let mut cache = other_sort_daily_value_cache()
                     .lock()
-                    .map_err(|_| "其他排序日K缓存锁已损坏".to_string())?
-                    .insert(lookup_key, values.clone());
+                    .map_err(|_| "其他排序日K缓存锁已损坏".to_string())?;
+                cache.retain(|key, _| !key.starts_with(&entry.cache_prefix));
+                cache.insert(lookup_key, values.clone());
                 Ok((values, build_other_sort_warning(warnings)))
             })(source_path, stocks, expression)
             {
@@ -1675,61 +1711,26 @@ pub fn get_all_market_monitor_snapshot(
         (Some(message), None) | (None, Some(message)) => Some(message),
         (None, None) => None,
     };
-    let index_rows = (|provider: RealtimeQuoteProvider| -> Vec<AllMarketIndexRow> {
-        let index_ts_codes = default_realtime_index_ts_codes();
-        let quote_result = match provider {
-            RealtimeQuoteProvider::Sina => {
-                fetch_all_market_realtime_quote_map_for_codes(&index_ts_codes)
-                    .map(|(quotes, _)| quotes)
-            }
-            RealtimeQuoteProvider::Tencent => {
-                fetch_all_market_tencent_realtime_quote_map_for_codes(&index_ts_codes).map(
-                    |(quotes, _)| {
-                        quotes
-                            .into_iter()
-                            .map(|(ts_code, quote)| (ts_code, quote.into_sina_quote()))
-                            .collect::<HashMap<_, _>>()
-                    },
-                )
-            }
-        };
-
-        quote_result
-            .map(|quotes| {
-                (|quotes: &HashMap<String, SinaQuote>| -> Vec<AllMarketIndexRow> {
-                    default_realtime_index_ts_codes()
-                        .into_iter()
-                        .map(|ts_code| {
-                            let quote = quotes.get(&ts_code);
-                            AllMarketIndexRow {
-                                ts_code: ts_code.clone(),
-                                name: quote
-                                    .map(|item| item.name.trim())
-                                    .filter(|value| !value.is_empty())
-                                    .unwrap_or(ts_code.as_str())
-                                    .to_string(),
-                                realtime_trade_date: quote
-                                    .and_then(|item| normalize_quote_trade_date(&item.date)),
-                                realtime_price: quote.map(|item| item.price),
-                                realtime_change_pct: quote.and_then(|item| item.change_pct),
-                            }
-                        })
-                        .collect()
-                })(&quotes)
-            })
-            .unwrap_or_else(|_| Vec::new())
-    })(provider.opposite());
-
+    timings.other_sort_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
+    timings.total_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(AllMarketMonitorSnapshotData {
         rows,
         index_rows,
         data_version,
         has_new_data: true,
+        market_active,
+        market_status_message,
         refreshed_at: fetch_meta.refreshed_at,
-        rank_date: Some(rank_date),
+        rank_date: (!rank_context.rank_date.is_empty()).then_some(rank_context.rank_date),
         requested_count: fetch_meta.requested_count,
         fetched_count: fetch_meta.fetched_count,
         template_warning_message,
+        volume_ratio_status_message,
+        volume_ratio_has_tasks: volume_ratios
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.has_tasks),
+        volume_ratio_source_statuses,
+        timings,
     })
 }
 
@@ -1744,6 +1745,215 @@ mod tests {
     fn parse_program(expr: &str) -> Stmts {
         let mut parser = Parser::new(lex_all(expr));
         parser.parse_main().expect("expression should parse")
+    }
+
+    #[test]
+    fn combined_ranks_and_scenes_preserve_dates_and_independent_records() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE score_summary(trade_date VARCHAR, ts_code VARCHAR, rank BIGINT, total_score DOUBLE);
+            CREATE TABLE scene_details(trade_date VARCHAR, ts_code VARCHAR, scene_name VARCHAR,
+                stage VARCHAR, scene_rank BIGINT);
+            INSERT INTO score_summary VALUES
+                ('20261007','a',1,999), ('20261008','a',5,150),
+                ('20261009','a',7,200), ('20261010','a',10,100),
+                ('20261011','a',30,110), ('20261012','a',50,120),
+                ('20261007','old',2,200), ('20261011','previous',8,80);
+            INSERT INTO scene_details VALUES
+                ('20261012','a',' observe ','observe',2),
+                ('20261012','a','confirmed','confirm',9),
+                ('20261012','scene_only','triggered','trigger',3),
+                ('20261011','a','old_scene','confirm',1),
+                ('20261012','a','  ','confirm',1);",
+        ).unwrap();
+        for similarity_board in [false, true] {
+            if similarity_board {
+                conn.execute_batch(
+                    "ATTACH ':memory:' AS similarity_db;
+                    CREATE TABLE similarity_db.strategy_trigger_similarity_summary
+                        (trade_date VARCHAR, ts_code VARCHAR, rank BIGINT);
+                    INSERT INTO similarity_db.strategy_trigger_similarity_summary VALUES
+                        ('20261012','a',99), ('20261013','a',7),
+                        ('20261013','similarity_only',1);",
+                )
+                .unwrap();
+                conn.execute_batch("CREATE TABLE similarity_db.strategy_trigger_similarity_active_config(id INTEGER, algorithm_version VARCHAR)").unwrap();
+                conn.execute("INSERT INTO similarity_db.strategy_trigger_similarity_active_config VALUES (1, ?)", [crate::data::SIMILARITY_ALGORITHM_VERSION]).unwrap();
+            }
+            let context = load_rank_context(&conn).unwrap();
+            assert_eq!(context.rank_date, "20261012");
+            assert_eq!(context.ranks["a"].rank, Some(50));
+            assert_eq!(context.ranks["a"].best_rank_5d, Some(5));
+            if similarity_board {
+                conn.execute("UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version='old'", []).unwrap();
+                assert_eq!(
+                    load_rank_context(&conn).unwrap().ranks["a"].similarity_rank,
+                    None
+                );
+                conn.execute("UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version=?", [crate::data::SIMILARITY_ALGORITHM_VERSION]).unwrap();
+            }
+            assert_eq!(context.ranks["a"].total_score, Some(120.0));
+            assert_eq!(
+                context.ranks["a"].similarity_rank,
+                similarity_board.then_some(7)
+            );
+            assert_eq!(context.ranks["previous"].rank, None);
+            assert_eq!(context.ranks["previous"].best_rank_5d, Some(8));
+            assert!(!context.ranks.contains_key("old"));
+            assert!(!context.ranks.contains_key("scene_only"));
+            assert_eq!(context.scene_candidates["a"].len(), 2);
+            let observed = context.scene_candidates["a"]
+                .iter()
+                .find(|candidate| candidate.scene_name == "observe")
+                .unwrap();
+            assert_eq!(observed.stage_level, 1);
+            assert_eq!(observed.scene_rank, Some(2));
+            assert_eq!(
+                context.scene_candidates["scene_only"][0].scene_name,
+                "triggered"
+            );
+            if similarity_board {
+                assert_eq!(context.ranks["similarity_only"].rank, None);
+                assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
+            }
+        }
+        conn.execute_batch("DELETE FROM score_summary; DELETE FROM scene_details;")
+            .unwrap();
+        let context = load_rank_context(&conn).unwrap();
+        assert!(context.rank_date.is_empty());
+        assert!(context.scene_candidates.is_empty());
+        assert_eq!(context.ranks["a"].similarity_rank, Some(7));
+    }
+
+    #[test]
+    fn market_activity_requires_session_and_fresh_quote_majority() {
+        let quote = SinaQuote {
+            date: "20261009".to_string(),
+            time: "10:00:00".to_string(),
+            ts_code: "000001.SZ".to_string(),
+            name: "test".to_string(),
+            open: 10.0,
+            high: 10.0,
+            low: 10.0,
+            pre_close: 10.0,
+            price: 10.0,
+            vol: 100.0,
+            amount: 1000.0,
+            change_pct: Some(0.0),
+        };
+        for (now, date, time, calendar, expected) in [
+            (
+                "20261009 10:01:00",
+                "20261009",
+                "10:00:00",
+                Some(true),
+                true,
+            ),
+            (
+                "20261009 10:01:00",
+                "20261009",
+                "10:00:00",
+                Some(false),
+                true,
+            ),
+            ("20261009 10:01:00", "20261009", "10:00:00", None, true),
+            (
+                "20261009 09:29:59",
+                "20261009",
+                "09:29:59",
+                Some(true),
+                false,
+            ),
+            (
+                "20261009 09:30:00",
+                "20261009",
+                "09:30:00",
+                Some(true),
+                true,
+            ),
+            (
+                "20261009 11:30:00",
+                "20261009",
+                "11:30:00",
+                Some(true),
+                false,
+            ),
+            (
+                "20261009 13:00:00",
+                "20261009",
+                "11:30:00",
+                Some(true),
+                false,
+            ),
+            (
+                "20261009 13:00:00",
+                "20261009",
+                "13:00:00",
+                Some(true),
+                true,
+            ),
+            (
+                "20261009 15:00:00",
+                "20261009",
+                "15:00:00",
+                Some(true),
+                false,
+            ),
+            (
+                "20261010 10:01:00",
+                "20261009",
+                "10:00:00",
+                Some(true),
+                false,
+            ),
+            (
+                "20261009 10:04:00",
+                "20261009",
+                "10:00:00",
+                Some(true),
+                false,
+            ),
+            (
+                "20261009 10:01:00",
+                "20261009",
+                "10:02:00",
+                Some(true),
+                false,
+            ),
+        ] {
+            let now = NaiveDateTime::parse_from_str(now, "%Y%m%d %H:%M:%S").unwrap();
+            let mut quote = quote.clone();
+            quote.date = date.to_string();
+            quote.time = time.to_string();
+            let quotes = HashMap::from([(quote.ts_code.clone(), quote)]);
+            assert_eq!(
+                check_market_activity(now, &quotes, || calendar).0,
+                expected,
+                "{now}"
+            );
+        }
+        let now = NaiveDateTime::parse_from_str("20261009 10:01:00", "%Y%m%d %H:%M:%S").unwrap();
+        assert!(!check_market_activity(now, &HashMap::new(), || Some(true)).0);
+        let mut quotes = HashMap::from([(quote.ts_code.clone(), quote.clone())]);
+        let mut stale = quote.clone();
+        stale.date = "20261008".to_string();
+        quotes.insert("stale".to_string(), stale);
+        assert!(!check_market_activity(now, &quotes, || Some(true)).0);
+        quotes.insert("fresh".to_string(), quote);
+        assert!(check_market_activity(now, &quotes, || Some(false)).0);
+        assert!(
+            check_market_activity(now, &quotes, || panic!(
+                "fresh quotes must not read calendar"
+            ))
+            .0
+        );
+        let closed = NaiveDateTime::parse_from_str("20261009 15:00:00", "%Y%m%d %H:%M:%S").unwrap();
+        assert!(
+            !check_market_activity(closed, &quotes, || panic!(
+                "closed session must not read calendar"
+            ))
+            .0
+        );
     }
 
     #[test]
@@ -1806,7 +2016,7 @@ mod tests {
             "000001.SZ".to_string(),
             RankContext {
                 rank: Some(12),
-                best_rank_3d: Some(5),
+                best_rank_5d: Some(5),
                 similarity_rank: Some(3),
                 total_score: Some(88.5),
             },
@@ -1830,7 +2040,7 @@ mod tests {
             },
         );
 
-        let rows = build_rows(
+        let mut rows = build_rows(
             &(|| -> SourceMetaCacheEntry {
                 SourceMetaCacheEntry {
                     stocks: vec![
@@ -1838,6 +2048,7 @@ mod tests {
                             ts_code: "000001.SZ".to_string(),
                             name: "平安银行".to_string(),
                             board: "主板".to_string(),
+                            industry: "银行".to_string(),
                             total_mv_yi: Some(100.0),
                             concept: "银行;互联金融".to_string(),
                         },
@@ -1845,10 +2056,12 @@ mod tests {
                             ts_code: "300001.SZ".to_string(),
                             name: "特锐德".to_string(),
                             board: "创业板".to_string(),
+                            industry: "电气设备".to_string(),
                             total_mv_yi: None,
                             concept: String::new(),
                         },
                     ],
+                    warning: None,
                 }
             })(),
             &ranks,
@@ -1872,7 +2085,7 @@ mod tests {
 
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].rank, Some(12));
-        assert_eq!(rows[0].best_rank_3d, Some(5));
+        assert_eq!(rows[0].best_rank_5d, Some(5));
         assert_eq!(rows[0].similarity_rank, Some(3));
         assert_eq!(rows[0].total_score, Some(88.5));
         assert_eq!(rows[0].concept, "银行;互联金融");
@@ -1883,5 +2096,94 @@ mod tests {
         assert!((change_open_pct - 1.0204081632653061).abs() < 1e-9);
         assert_eq!(rows[1].rank, None);
         assert_eq!(rows[1].realtime_price, None);
+
+        let entry = AllMarketTemplateRuntimeCacheEntry {
+            cache_key: String::new(),
+            cache_prefix: String::new(),
+            template_order: Vec::new(),
+            compiled_templates: HashMap::new(),
+            base_rows: HashMap::from([(
+                rows[0].ts_code.clone(),
+                RowData {
+                    trade_dates: vec!["20240531".to_string()],
+                    cols: HashMap::new(),
+                },
+            )]),
+            indicator_cache: Vec::new(),
+            total_share_map: HashMap::new(),
+            cyq_chen_runtime_keys: HashSet::new(),
+            warning_messages: Vec::new(),
+        };
+        let program = parse_program("RT_VR > RT_VR5H");
+        rows[0].realtime_vol_ratio = Some(3.0);
+        for (opening_high, expected) in [(Some(2.0), true), (Some(4.0), false), (None, false)] {
+            rows[0].realtime_vol_ratio_opening_high = opening_high;
+            let row_data =
+                build_template_runtime_row_data(&entry, &rows[0], &quotes["000001.SZ"]).unwrap();
+            assert_eq!(
+                row_data.cols[RT_OPENING_VOLUME_RATIO_HIGH],
+                vec![None, opening_high]
+            );
+            let mut runtime = row_into_rt(row_data).unwrap();
+            let value = runtime.eval_program(&program).unwrap();
+            assert_eq!(
+                Value::as_bool_series(&value, 2).unwrap(),
+                vec![false, expected]
+            );
+        }
+    }
+
+    #[test]
+    fn template_runtime_plan_is_reused_and_invalidated_by_indicator_edits() {
+        let directory = std::env::temp_dir().join(format!(
+            "lianghua-template-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source_path = directory.to_str().unwrap();
+        let templates = vec![IntradayMonitorTemplate {
+            id: "rt".to_string(),
+            name: "实时条件".to_string(),
+            expression: "RT_OP > 1 AND RT_VR > 2".to_string(),
+        }];
+        let first = cached_template_runtime(
+            source_path,
+            &[],
+            &templates,
+            TemplateRuntimeDataMode::QuoteOnly,
+        )
+        .unwrap();
+        let second = cached_template_runtime(
+            source_path,
+            &[],
+            &templates,
+            TemplateRuntimeDataMode::QuoteOnly,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        std::fs::write(ind_toml_path(source_path), "version = 1\n").unwrap();
+        let revised = cached_template_runtime(
+            source_path,
+            &[],
+            &templates,
+            TemplateRuntimeDataMode::QuoteOnly,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first, &revised));
+        assert_ne!(first.cache_key, revised.cache_key);
+        let cache = template_runtime_cache().lock().unwrap();
+        assert_eq!(
+            cache
+                .keys()
+                .filter(|key| key.starts_with(&first.cache_prefix))
+                .count(),
+            1
+        );
+        drop(cache);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

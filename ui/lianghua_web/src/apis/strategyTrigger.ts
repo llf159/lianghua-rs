@@ -1,3 +1,6 @@
+import type { TrackDefinition } from "./strategyTracking"
+export type BacktestReturnMetric = "residual_return" | "rise_amount"
+
 import { invoke } from '@tauri-apps/api/core'
 
 export type StrategyHeatmapCell = {
@@ -168,6 +171,7 @@ export type SceneLayerBacktestData = {
   min_samples_per_scene_day: number
   min_listed_trade_days: number
   backtest_period: number
+  return_metric: BacktestReturnMetric
   points: SceneLayerPoint[]
   spread_mean?: number | null
   ic_mean?: number | null
@@ -242,6 +246,7 @@ export type RuleLayerBacktestData = {
   min_samples_per_rule_day: number
   min_listed_trade_days: number
   backtest_period: number
+  return_metric: BacktestReturnMetric
   points: RuleLayerPoint[]
   avg_residual_mean?: number | null
   avg_excess_residual_mean?: number | null
@@ -308,6 +313,7 @@ export type RankLayerBacktestData = {
   min_samples_per_rank_day: number
   min_listed_trade_days: number
   backtest_period: number
+  return_metric: BacktestReturnMetric
   layer_count: number
   layer_method: RankLayerMethod
   layer_method_label: string
@@ -321,9 +327,24 @@ export type RankLayerBacktestData = {
   ic_t_value?: number | null
   top_k_summaries?: RankTopKSummary[]
   top_k_period_summaries?: RankTopKPeriodSummary[]
+  fixed_top_k_summaries?: FixedRankTopKSummary[]
   layer_summaries: RankLayerBucketSummary[]
   layer_sample_groups?: RankLayerSampleGroup[]
   market_value_summaries?: RankLayerMarketValueSummary[]
+}
+
+export type FixedRankTopKSummary = {
+  period_label: string
+  top_k: number
+  ranking_days: number
+  calendar_days?: number | null
+  quarter_status?: string
+  observed_days: number
+  member_count: number
+  ineligible_count: number
+  unknown_eligibility_count: number
+  label_count: number
+  avg_daily_return?: number | null
 }
 
 export type RankTopKSummary = {
@@ -356,6 +377,8 @@ export type RankLayerMarketValueSummary = {
   group_label: string
   total_mv_min?: number | null
   total_mv_max?: number | null
+  member_count: number
+  label_count: number
   point_count: number
   sample_count: number
   avg_er_change?: number | null
@@ -380,12 +403,77 @@ export type RuleValidationUnknownValue = {
 }
 
 export type RuleValidationSimilarityRow = {
+  period?: string
+  universe_samples?: number | null
+  candidate_available_samples?: number | null
+  baseline_available_samples?: number | null
+  shared_score_samples?: number | null
   rule_name: string
   explain?: string | null
   overlap_samples: number
   overlap_rate_vs_validation?: number | null
   overlap_rate_vs_existing?: number | null
   overlap_lift?: number | null
+  jaccard?: number | null
+  phi?: number | null
+  score_pearson?: number | null
+  return_pearson?: number | null
+  shared_return_days: number
+}
+
+export type RuleValidationWalkForwardFold = {
+  fold_index: number
+  status: string
+  train_start_date: string
+  train_end_date: string
+  test_start_date: string
+  test_end_date: string
+  test_day_count: number
+  test_sample_count: number
+  ic_mean?: number | null
+  ic_t_value?: number | null
+  avg_residual_return?: number | null
+  spread_mean?: number | null
+}
+
+export type RuleValidationWalkForwardData = {
+  fold_count: number
+  purge_days: number
+  label_boundaries_checked?: boolean
+  label_boundary_excluded_days?: number
+  folds: RuleValidationWalkForwardFold[]
+  ic_positive_folds: number
+  residual_positive_folds: number
+  spread_positive_folds: number
+}
+
+export type RuleValidationIncrementalFold = {
+  fold_index: number
+  status: string
+  train_start_date: string
+  train_end_date: string
+  test_start_date: string
+  test_end_date: string
+  train_day_count: number
+  test_day_count: number
+  incremental_mean?: number | null
+  incremental_hac_t?: number | null
+  positive_day_ratio?: number | null
+}
+
+export type RuleValidationIncrementalData = {
+  core_rule_names: string[]
+  purge_days: number
+  label_boundaries_checked?: boolean
+  label_boundary_excluded_days?: number
+  folds: RuleValidationIncrementalFold[]
+  positive_folds: number
+}
+
+export type RuleValidationDailyMetric = {
+  trade_date: string
+  ic?: number | null
+  avg_residual_return?: number | null
 }
 
 export type RuleValidationSampleStats = {
@@ -423,6 +511,8 @@ export type RuleValidationReturnDistributionBucket = {
 }
 
 export type RuleValidationComboResult = {
+  component?: string
+  component_label?: string
   combo_key: string
   combo_label: string
   formula: string
@@ -435,70 +525,39 @@ export type RuleValidationComboResult = {
   sample_groups: RuleValidationSampleGroups
   return_distribution: RuleValidationReturnDistributionBucket[]
   backtest: RuleLayerBacktestData
+  quarter_summaries?: Array<{period: string; return_days: number; mean_return: number | null; ic_days: number; mean_ic: number | null}>
+  evidence_summaries?: Array<{dimension: string; rows: ResearchEvidenceSummary[]}>
+  daily_metrics?: RuleValidationDailyMetric[] | null
+  walk_forward?: RuleValidationWalkForwardData | null
+  incremental?: RuleValidationIncrementalData | null
   similarity_rows: RuleValidationSimilarityRow[]
 }
 
 export type RuleExpressionValidationData = {
+  horizon?: number
+  label_algorithm?: string
+  archive_run_id?: string | null
+  membership_saved?: boolean
+  input_identity?: string
+  input_manifest?: unknown
+  baseline_origin?: string
+  additional_periods?: RuleExpressionValidationData[]
   import_rule_name: string
   import_rule_explain: string
   scope_way: string
   scope_windows: number
   sample_limit_per_group: number
+  random_sample_method?: string
+  walk_forward_folds: number
+  core_rule_names: string[]
   combo_results: RuleValidationComboResult[]
-  best_combo_key?: string | null
-  continuation_id?: string | null
 }
 
-export type RuleExpressionCalibrationBucket = {
-  score_multiplier: number
-  sample_count: number
-  avg_residual_return?: number | null
-}
-
-export type RuleExpressionCalibrationDistancePoint = {
-  min: number
-  max: number
-  points: number
-}
-
-export type RuleExpressionCalibrationCandidate = {
-  candidate_key: string
-  scope_way: string
-  scope_label: string
-  scope_windows: number
-  is_current: boolean
-  trigger_samples: number
-  triggered_days: number
-  avg_daily_trigger: number
-  avg_residual_mean?: number | null
-  avg_excess_residual_mean?: number | null
-  daily_std?: number | null
-  standard_error?: number | null
-  conservative_edge?: number | null
-  early_excess_residual_mean?: number | null
-  late_excess_residual_mean?: number | null
-  ic_mean?: number | null
-  ic_t_value?: number | null
-  score_monotonicity?: number | null
-  avg_score_multiplier?: number | null
-  suggested_points: number
-  suggested_total_points: number
-  calibration_score: number
-  status: string
-  status_label: string
-  score_buckets: RuleExpressionCalibrationBucket[]
-  suggested_dist_points: RuleExpressionCalibrationDistancePoint[]
-}
-
-export type RuleExpressionCalibrationData = {
-  continuation_id: string
-  combo_key: string
-  combo_label: string
-  direction: string
-  candidate_count: number
-  point_scale_description: string
-  recommended_candidate_key?: string | null
-  candidates: RuleExpressionCalibrationCandidate[]
+export type ValidationCoreRuleOption = {
+  native_recompute?: boolean
+  name: string
+  trigger_count: number
+  valid_trigger_count: number
 }
 
 export type MarketRankItem = {
@@ -535,6 +594,90 @@ export type MarketAnalysisData = {
   resolved_board?: string | null
   interval: MarketAnalysisSnapshot
   daily: MarketAnalysisSnapshot
+}
+
+export type MarketEnvironmentGroup = 'direction' | 'volume' | 'risk'
+
+export type MarketEnvironmentPoint = {
+  trade_date: string
+  value: number | null
+}
+
+export type MarketEnvironmentDimension = {
+  group: MarketEnvironmentGroup
+  key: string
+  label: string
+  unit: string
+  value: number | null
+  change_5d: number | null
+  interpretation: string
+  sample_count: number
+  sample_label: string
+  history: MarketEnvironmentPoint[]
+}
+
+export type MarketEnvironmentCoverage = {
+  expected_stocks: number
+  quoted_stocks: number
+  suspended_or_gapped_stocks: number
+  missing_stocks: number
+  unknown_listing_stocks: number
+  ratio: number | null
+  required_ratio: number
+}
+
+export type MarketEnvironmentFeedback = {
+  key: string
+  label: string
+  rate_pct: number | null
+  change_5d_pp: number | null
+  events: number
+  successes: number
+  stocks: number
+  description: string
+}
+
+export type MarketReversalEstimate = {
+  status: 'estimated' | 'not_applicable' | 'unavailable'
+  method: 'evidence' | 'price' | 'historical_rate' | null
+  direction: 'up' | 'down' | null
+  probability: number | null
+  horizon_sessions: number
+  reason: string
+  version: string
+  training_days: number
+  training_successes: number
+  training_last_date: string | null
+  training_labels_through: string | null
+  review_after: string | null
+  evaluation_days: number
+  evaluation_successes: number
+  evidence: { label: string; contribution: number }[]
+}
+
+export type MarketEnvironmentData = {
+  reference_trade_date: string | null
+  analysis_trade_date: string | null
+  latest_trade_date: string | null
+  fallback_reason: string | null
+  coverage: MarketEnvironmentCoverage | null
+  return_5d_pct: number | null
+  return_10d_pct: number | null
+  breadth_10d_pct: number | null
+  feedback: MarketEnvironmentFeedback[]
+  reversal: MarketReversalEstimate | null
+  phase: string | null
+  headline: string
+  summary: string
+  status: 'ok' | 'insufficient'
+  dimensions: MarketEnvironmentDimension[]
+}
+
+export async function getMarketEnvironment(query: {
+  sourcePath: string
+  referenceTradeDate?: string
+}) {
+  return invoke<MarketEnvironmentData>('get_market_environment', query)
 }
 
 export type DragonTigerMarketSummary = {
@@ -666,6 +809,7 @@ export type SceneLayerBacktestQuery = {
   minSamplesPerSceneDay?: number
   minListedTradeDays?: number
   backtestPeriod?: number
+  returnMetric?: BacktestReturnMetric
   board?: string
   excludeStBoard?: boolean
   totalMvMin?: number
@@ -684,6 +828,7 @@ export type RuleLayerBacktestQuery = {
   minSamplesPerRuleDay?: number
   minListedTradeDays?: number
   backtestPeriod?: number
+  returnMetric?: BacktestReturnMetric
   parallelBatchSize?: number
   board?: string
   excludeStBoard?: boolean
@@ -703,16 +848,35 @@ export type RankLayerBacktestQuery = {
   minSamplesPerRankDay?: number
   minListedTradeDays?: number
   backtestPeriod?: number
+  returnMetric?: BacktestReturnMetric
   layerCount?: number
   layerMethod?: RankLayerMethod
   board?: string
   excludeStBoard?: boolean
+  marketValueBoundaries?: number[]
 }
 
 export type RuleExpressionValidationQuery = {
+  baselineDiagnostics?: boolean
+  additionalPeriods?: number[]
+  researchGrouping?: ResearchGrouping
+  researchStatistics?: ResearchStatisticsSettings
+  researchQuestion?: string
+  researchConfiguration?: unknown
+  parentRunId?: string | null
+  verifyInputs?: boolean
+  taskId?: string
   sourcePath: string
   importRuleName: string
   manualStrategy?: {
+    tracking?: TrackDefinition[]
+    nativeRule?: {
+      name: string; enabled: boolean; scene: string; kind: "single" | "combination"; stage: string;
+      scope_way: string; scope_windows: number; when: string; points: number; explain: string;
+      dist_points?: Array<{min: number; max: number; points: number}> | null;
+      condition: Array<{name: string; when: string; bonus_points: number}>;
+      points_by_hits?: number[] | null; max_points?: number | null; max_bonus_points?: number | null;
+    }
     name?: string
     sceneName?: string
     stage?: string
@@ -737,12 +901,15 @@ export type RuleExpressionValidationQuery = {
   minSamplesPerRuleDay?: number
   minListedTradeDays?: number
   backtestPeriod?: number
+  returnMetric?: BacktestReturnMetric
   unknownConfigs?: RuleValidationUnknownConfig[]
   sampleLimitPerGroup?: number
   board?: string
   excludeStBoard?: boolean
   totalMvMin?: number
   totalMvMax?: number
+  walkForwardFolds?: number
+  coreRuleNames?: string[]
 }
 
 export async function getSceneLayerBacktestDefaults(sourcePath: string) {
@@ -788,11 +955,12 @@ export async function runRuleExpressionValidation(query: RuleExpressionValidatio
   return invoke<RuleExpressionValidationData>('run_rule_expression_validation', query)
 }
 
-export async function runRuleExpressionCalibration(continuationId: string, comboKey: string) {
-  return invoke<RuleExpressionCalibrationData>('run_rule_expression_calibration', {
-    continuationId,
-    comboKey,
-  })
+export async function cancelRuleExpressionValidation(taskId: string, rollback: boolean) {
+  return invoke<void>('cancel_rule_expression_validation', { taskId, rollback })
+}
+
+export async function getValidationCoreRuleOptions(sourcePath: string) {
+  return invoke<ValidationCoreRuleOption[]>('get_validation_core_rule_options', { sourcePath })
 }
 
 export async function getMarketAnalysis(query: {
@@ -840,4 +1008,190 @@ export async function getMarketContribution(query: {
   referenceTradeDate?: string
 }) {
   return invoke<MarketContributionData>('get_market_contribution', query)
+}
+
+export type ResearchArchiveHeader = {
+  version: number
+  run_id: string
+  parent_run_id?: string | null
+  created_ms: number
+  question: string
+  note?: string | null
+  summary?: string
+  kind: string
+  status?: string
+  membership_saved?: boolean
+  input_identity: string
+}
+
+export async function listResearchArchives(sourcePath: string) {
+  return invoke<ResearchArchiveHeader[]>('list_research_archives', { sourcePath })
+}
+
+export async function saveResearchArchive(sourcePath: string, parentRunId: string | null, question: string, configuration: unknown, result: unknown, kind = "expression_validation", membershipSourceRunId: string | null = null, status = "completed") {
+  return invoke<ResearchArchiveHeader>('save_research_archive', { sourcePath, parentRunId, question, configuration, result, kind, membershipSourceRunId, status })
+}
+
+export async function readResearchArchive<T = RuleExpressionValidationData>(sourcePath: string, runId: string) {
+  return invoke<{ header: ResearchArchiveHeader; configuration: unknown; result: T }>('read_research_archive', { sourcePath, runId })
+}
+
+export async function updateResearchArchiveMetadata(sourcePath: string, runId: string, name: string, note: string) {
+  return invoke<ResearchArchiveHeader>('update_research_archive_metadata', { sourcePath, runId, name, note })
+}
+
+export async function deleteResearchArchive(sourcePath: string, runId: string) {
+  return invoke<void>('delete_research_archive', { sourcePath, runId })
+}
+
+export type RankComparisonRequest = {
+  grouping?: ResearchGrouping
+  statistics?: ResearchStatisticsSettings
+  source_path: string
+  candidate_config: string
+  retain_membership?: boolean
+  stock_adj_type: string
+  index_ts_code: string
+  index_beta: number
+  concept_beta: number
+  industry_beta: number
+  start_date: string
+  end_date: string
+  min_listed_trade_days: number
+  backtest_period: number
+  verify_inputs?: boolean
+  task_id?: string
+  research_question?: string
+  research_notes?: unknown
+  parent_run_id?: string | null
+}
+
+export type RankComparisonSummary = {
+  dimension?: string
+  bucket?: string
+  statistics?: ResearchSeriesStatistics | null
+  period: string
+  pool_kind: string
+  top_k: number
+  common_ranking_days: number
+  calendar_days: number | null
+  quarter_status: string
+  paired_return_days: number
+  baseline_members: number
+  baseline_scored_members: number
+  baseline_labels: number
+  candidate_members: number
+  candidate_scored_members: number
+  candidate_labels: number
+  unknown_eligibility: number
+  added: number
+  removed: number
+  added_labels: number
+  removed_labels: number
+  added_return_mean: number | null
+  removed_return_mean: number | null
+  baseline_paired_daily_mean: number | null
+  candidate_paired_daily_mean: number | null
+  paired_daily_difference: number | null
+  common_score_label_members: number
+  paired_ic_days: number
+  baseline_ic_mean: number | null
+  candidate_ic_mean: number | null
+  ic_difference: number | null
+  baseline_icir: number | null
+  candidate_icir: number | null
+  icir_difference?: number | null
+  paired_spread_days: number
+  baseline_spread_mean: number | null
+  candidate_spread_mean: number | null
+  spread_difference: number | null
+  net_contribution_days: number
+  net_contribution_mean: number | null
+}
+
+export type RankComparisonResult = {
+  baseline_config: string
+  candidate_config: string
+  baseline_rule_names: string[]
+  candidate_rule_names: string[]
+  baseline_warnings: string[]
+  candidate_warnings: string[]
+  scoring_start_date: string
+  baseline_ranking_days: number
+  candidate_ranking_days: number
+  input_identity: string
+  label_algorithm: string
+  ranking_algorithm: string
+  input_digests: Array<{ file: string; bytes: number | null; sha256: string | null }>
+  archive_run_id?: string | null
+  archive_error?: string | null
+  membership_saved?: boolean
+  summaries: RankComparisonSummary[]
+}
+
+export async function readRankComparisonBaseline(sourcePath: string) {
+  return invoke<string>('read_rank_comparison_baseline', { sourcePath })
+}
+
+export async function cancelRankComparison(taskId: string, rollback: boolean) {
+  return invoke<void>('cancel_rank_comparison', { taskId, rollback })
+}
+
+export async function runRankComparison(request: RankComparisonRequest) {
+  return invoke<RankComparisonResult>('run_rank_comparison', { request })
+}
+
+export type RankComparisonMember = {
+  trade_date: string
+  ts_code: string
+  membership: "added" | "removed" | "shared"
+  baseline_score: number | null
+  baseline_rank: number | null
+  candidate_score: number | null
+  candidate_rank: number | null
+  residual_return: number | null
+  entry_date?: string | null
+  label_end_date?: string | null
+  missing_reason: string | null
+}
+
+export async function listRankComparisonMembers(query: {
+  dimension?: string
+  bucket?: string
+  sourcePath: string
+  runId: string
+  startDate: string
+  endDate: string
+  poolKind: string
+  topK: number
+  membership: string
+  offset: number
+  limit: number
+}) {
+  return invoke<{ total: number; offset: number; items: RankComparisonMember[] }>('list_rank_comparison_members', query)
+}
+
+export type ResearchGrouping = { baseline_score_boundaries?: number[]; market_cap_boundaries: number[]; market_metric: string; market_boundaries: number[] }
+export type ResearchEvidenceQuery = {run_id: string; combo_key: string; horizon: number; start_date: string; end_date: string; dimension: string; bucket: string | null; state: string; offset: number; limit: number}
+export type ResearchEvidenceSample = {baseline_score: number | null; baseline_rank: number | null; ts_code: string; trade_date: string; board: string; market_cap: number | null; bucket: string; score: number | null; residual_return: number | null; entry_date: string | null; label_end_date: string | null; missing_reason: string | null}
+export type ResearchEvidenceSummary = {market_status: string; statistics: ResearchSeriesStatistics;period: string; bucket: string; observations: number; triggered: number; labeled: number; different_stocks: number; unknown_eligibility: number; ineligible: number; unavailable: number; missing_history: number; missing_label: number; immature_label: number; insufficient_quote_label: number; missing_factor_label: number; matched_triggered: number; matched_days: number; raw_mean: number | null; stock_day_mean: number | null; control_mean: number | null; matched_difference: number | null; label_end_date: string | null}
+export async function listResearchEvidence(sourcePath: string, query: ResearchEvidenceQuery) {
+  return invoke<{total: number; items: ResearchEvidenceSample[]}>('list_research_evidence', {sourcePath, query})
+}
+export async function summarizeResearchEvidence(sourcePath: string, query: ResearchEvidenceQuery, frequency: string) {
+  return invoke<ResearchEvidenceSummary[]>('summarize_research_evidence', {sourcePath, query, frequency})
+}
+export async function exportResearchArchive(sourcePath: string, runId: string, destinationFile?: string) {
+  return invoke<string>('export_research_archive', {sourcePath, runId, destinationFile})
+}
+
+export type ResearchStatisticsSettings = {block_length: number; resamples: number; seed: number}
+export type ResearchSeriesStatistics = {valid_days: number; calendar_days: number; mean: number | null; hac_t: number | null; normal_approx_p: number | null; family_adjusted_p: number | null; lower: number | null; upper: number | null; bootstrap_valid: number; status: string}
+
+export async function importResearchArchive(sourcePath: string, packagePath: string) {
+  return invoke<ResearchArchiveHeader>('import_research_archive', {sourcePath, packagePath})
+}
+
+export function researchRunStatusLabel(status?: string) {
+  return (({draft: "草稿", running: "运行中", completed: "完成", failed: "失败", cancelled: "已取消", interrupted: "异常中断"} as Record<string,string>)[status ?? ""] ?? status) || "旧存档（未记录状态）"
 }

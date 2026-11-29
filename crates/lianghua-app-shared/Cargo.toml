@@ -1,8 +1,9 @@
 [package]
 name = "lianghua-app-shared"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+lianghua-model = { path = "../lianghua-model" }
 lianghua-data = { path = "../lianghua-data" }
-duckdb = { version = "1.4.4", features = ["appender-arrow"] }
+duckdb = { package = "lianghua-duckdb", path = "../lianghua-duckdb", features = ["appender-arrow"] }

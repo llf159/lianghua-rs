@@ -215,7 +215,7 @@
 
 .strategy-manage-score-mode-btn {
   border: 1px solid #cdd8e4;
-  border-radius: 999px;
+  border-radius: 6px;
   background: var(--theme-orange-50);
   color: #4e6277;
   padding: 7px 12px;
@@ -444,6 +444,17 @@
   cursor: pointer;
 }
 
+.strategy-manage-scene-card.is-excluded,
+.strategy-manage-rule-card.is-excluded {
+  border-color: #bdc9d6;
+  background: #f4f6f8;
+}
+
+.strategy-manage-rule-status {
+  color: #607286;
+  font-size: 12px;
+}
+
 .strategy-manage-scene-card-head {
   display: flex;
   justify-content: space-between;
@@ -477,14 +488,12 @@
   font-size: 12px;
 }
 
-.strategy-manage-scene-rule-list {
+.strategy-manage-scene-rule-list,
+.strategy-manage-recent-rule-grid,
+.strategy-manage-chip-rule-grid {
   display: grid;
-  gap: 10px;
-}
-
-.strategy-manage-recent-rule-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 12px;
 }
 
@@ -492,52 +501,77 @@
   border-color: #cfd9e6;
 }
 
-.strategy-manage-chip-group-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-
-.strategy-manage-chip-group {
-  border: 1px solid #d7dfe8;
-  border-radius: 10px;
-  background: #f8fafc;
-  padding: 12px;
-  display: grid;
-  gap: 10px;
-  align-content: start;
-}
-
-.strategy-manage-chip-group-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.strategy-manage-chip-group-head strong {
-  color: #1f2a37;
-  font-size: 14px;
-}
-
-.strategy-manage-chip-group-head span,
-.strategy-manage-chip-group-empty {
-  color: #607286;
+.strategy-manage-field-help {
+  color: #56677b;
   font-size: 12px;
+  line-height: 1.6;
 }
 
-.strategy-manage-chip-group-empty {
-  border: 1px dashed #cfd9e6;
+.strategy-manage-field-help {
+  display: block;
+}
+
+.strategy-manage-rule-card-column {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 12px;
+}
+
+.strategy-manage-chip-browser {
+  display: grid;
+  gap: 12px;
+}
+
+.strategy-manage-chip-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding-bottom: 2px;
+  overflow-x: auto;
+}
+
+.strategy-manage-chip-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #d3dce7;
   border-radius: 8px;
   background: #fff;
-  padding: 14px;
+  padding: 7px 11px;
+  color: #45566a;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.strategy-manage-chip-tab strong {
+  min-width: 20px;
+  border-radius: 999px;
+  background: #edf1f6;
+  padding: 1px 6px;
+  color: #607286;
+  font-size: 11px;
   text-align: center;
 }
 
-.strategy-manage-chip-rule-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
+.strategy-manage-chip-tab:hover,
+.strategy-manage-chip-tab:focus-visible {
+  border-color: var(--theme-orange-400);
+  outline: none;
+}
+
+.strategy-manage-chip-tab.is-active {
+  border-color: var(--theme-orange-500);
+  background: var(--theme-orange-50);
+  color: var(--theme-orange-800);
+  font-weight: 700;
+}
+
+.strategy-manage-chip-tab.is-active strong {
+  background: var(--theme-orange-600);
+  color: #fff;
 }
 
 .strategy-manage-chip-backup-grid {
@@ -980,11 +1014,10 @@
 
 .strategy-manage-rule-card-compact {
   height: auto;
-  min-height: 220px;
-}
-
-.strategy-manage-rule-card-recent {
-  grid-template-rows: auto auto auto minmax(120px, 1fr);
+  min-height: 0;
+  align-self: start;
+  grid-template-rows: none;
+  align-content: start;
 }
 
 .strategy-manage-rule-card-head {
@@ -1029,7 +1062,7 @@
 
 .strategy-manage-inline-btn {
   border: 1px solid #d0d8e2;
-  border-radius: 999px;
+  border-radius: 6px;
   background: #fff;
   color: #526173;
   padding: 4px 10px;
@@ -1049,17 +1082,59 @@
 }
 
 .strategy-manage-expression-preview {
+  min-width: 0;
   margin: 0;
   padding: 10px 12px;
   border: 1px solid #d6dde7;
   border-radius: 10px;
-  background: #fff;
+  background: #f8fafc;
   overflow: auto;
   font-size: 13px;
   line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
+  white-space: pre;
+  word-break: normal;
+  tab-size: 2;
   font-family: "JetBrains Mono", "SFMono-Regular", "Consolas", monospace;
+}
+
+.strategy-manage-expression-preview code {
+  font: inherit;
+}
+
+.strategy-expression-keyword {
+  color: #805229;
+  font-weight: 600;
+}
+
+.strategy-expression-comment {
+  color: #687b8d;
+}
+
+.strategy-expression-conditions {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  min-width: 0;
+}
+
+.strategy-expression-condition {
+  min-width: 0;
+}
+
+.strategy-expression-condition-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 6px;
+  color: #526173;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.strategy-manage-rule-explanation {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .strategy-manage-rule-metrics-detail {
@@ -1072,6 +1147,10 @@
 
 .strategy-manage-rule-metrics-recent {
   grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.strategy-manage-rule-metrics-recent.is-direction {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .strategy-manage-rule-metric {
@@ -1368,16 +1447,18 @@
     grid-template-columns: 1fr;
   }
 
-  .strategy-manage-recent-rule-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .strategy-manage-rule-metrics-detail {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 900px) {
+  .strategy-manage-scene-rule-list,
+  .strategy-manage-recent-rule-grid,
+  .strategy-manage-chip-rule-grid {
+    grid-template-columns: 1fr;
+  }
+
   .strategy-manage-workspace {
     grid-template-columns: 1fr;
   }
@@ -1385,11 +1466,7 @@
   .strategy-manage-rule-metrics,
   .strategy-manage-rule-metrics-compact,
   .strategy-manage-rule-metrics-recent {
-    grid-template-columns: 1fr;
-  }
-
-  .strategy-manage-chip-group-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .strategy-manage-bulk-kpi {
@@ -1409,8 +1486,7 @@
 @media (max-width: 720px) {
   .strategy-manage-summary,
   .strategy-manage-filter-grid,
-  .strategy-manage-editor-grid,
-  .strategy-manage-recent-rule-grid {
+  .strategy-manage-editor-grid {
     grid-template-columns: 1fr;
   }
 
@@ -1449,5 +1525,203 @@
 
   .strategy-manage-modal {
     max-height: calc(100vh - 20px);
+  }
+}
+
+/* Keep the rule form scrollable while its title, feedback and actions stay visible. */
+.strategy-manage-modal.strategy-rule-editor-modal {
+  width: min(1120px, 100%);
+  height: min(980px, calc(100dvh - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
+}
+
+.strategy-rule-editor-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 22px;
+  border-bottom: 1px solid #e1e7ef;
+  background: #fff;
+}
+
+.strategy-rule-editor-header > div {
+  min-width: 0;
+}
+
+.strategy-rule-editor-header h3 {
+  font-size: 19px;
+  color: #1f2a37;
+}
+
+.strategy-rule-editor-header p {
+  margin-top: 5px;
+  color: #607286;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.strategy-rule-editor-scene {
+  flex: 0 1 auto;
+  max-width: 40%;
+  padding: 6px 10px;
+  border: 1px solid var(--theme-orange-200);
+  border-radius: 7px;
+  color: var(--theme-orange-800);
+  background: var(--theme-orange-50);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.strategy-rule-editor-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 18px 22px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scroll-padding-block: 18px;
+  background: #f7f9fc;
+}
+
+.strategy-rule-editor-fields {
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  display: grid;
+  gap: 16px;
+}
+
+.strategy-rule-editor-section {
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid #dfe5ed;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.strategy-rule-editor-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+}
+
+.strategy-rule-editor-section-head h4 {
+  margin: 0;
+  color: #243247;
+  font-size: 16px;
+}
+
+.strategy-rule-editor-section-head > span {
+  color: #607286;
+  font-size: 12px;
+}
+
+.strategy-rule-editor-help {
+  min-width: 0;
+  color: #607286;
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.strategy-rule-editor-help > summary {
+  width: fit-content;
+  padding-block: 8px;
+  cursor: pointer;
+}
+
+.strategy-rule-editor-help > ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+}
+
+.strategy-rule-editor-section .strategy-manage-editor-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.strategy-rule-editor-modal .strategy-manage-field > span {
+  font-size: 13px;
+  color: #425164;
+}
+
+.strategy-rule-editor-modal .strategy-manage-field input,
+.strategy-rule-editor-modal .strategy-manage-field select,
+.strategy-rule-editor-modal .strategy-manage-field textarea {
+  min-height: 44px;
+  font-size: 15px;
+}
+
+.strategy-rule-editor-modal textarea {
+  line-height: 1.6;
+  tab-size: 2;
+}
+
+.strategy-rule-editor-modal input:disabled,
+.strategy-rule-editor-modal select:disabled {
+  color: #758295;
+  background: #f1f4f8;
+}
+
+.strategy-rule-editor-footer {
+  flex: 0 0 auto;
+  padding: 12px 22px;
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+  border-top: 1px solid #dfe5ed;
+  background: #fff;
+}
+
+.strategy-rule-editor-footer .strategy-manage-message {
+  margin: 0 0 10px;
+  max-height: 20dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.strategy-rule-editor-footer .strategy-manage-editor-actions {
+  display: grid;
+  grid-template-columns: repeat(3, max-content);
+  justify-content: end;
+  gap: 10px;
+}
+
+.strategy-rule-editor-footer button {
+  min-height: 44px;
+  padding-inline: 20px;
+}
+
+@media (max-width: 600px) {
+  .strategy-rule-editor-header,
+  .strategy-rule-editor-body,
+  .strategy-rule-editor-footer {
+    padding-inline: 14px;
+  }
+
+  .strategy-rule-editor-section {
+    padding: 14px;
+  }
+
+  .strategy-rule-editor-section .strategy-manage-editor-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .strategy-rule-editor-footer .strategy-manage-editor-actions {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .strategy-rule-editor-footer button {
+    padding-inline: 6px;
   }
 }

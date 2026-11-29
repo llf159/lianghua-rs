@@ -1,0 +1,858 @@
+use crate::data::cyq_chen_data::{
+    CYQ_CHEN_META_TABLE, CYQ_CHEN_SCHEMA_VERSION, CYQ_CHEN_SNAPSHOT_TABLE, CyqChenRebuildError,
+    CyqChenStrategyMaintenanceStatus,
+};
+
+use crate::data::chip_change_rule_path;
+use crate::data::cyq_chen::ChenChipConfig;
+use crate::data::cyq_chen::round_chen_chip_value;
+use crate::data::cyq_chen_db_path;
+use duckdb::Connection;
+use duckdb::params;
+use std::fs;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::path::Path;
+pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
+    if let Some(parent_dir) = db_path.parent() {
+        if !parent_dir.as_os_str().is_empty() {
+            create_dir_all(parent_dir).map_err(|e| format!("创建筹码库目录失败:{e}"))?;
+        }
+    }
+
+    if db_path.file_name().and_then(|name| name.to_str()) == Some("cyq_chen.db") {
+        let source_dir = db_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Some(_lock) = crate::data::cyq_chen_temp::lock_rebuild_directory(source_dir)? {
+            crate::data::cyq_chen_temp::remove_stale_rebuilds(source_dir)?;
+        }
+    }
+
+    let conn = Connection::open(db_path).map_err(|e| format!("打开筹码库失败:{e}"))?;
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS cyq_chen_snapshot (
+            ts_code VARCHAR,
+            trade_date VARCHAR,
+            adj_type VARCHAR,
+            warmup_days INTEGER,
+            bucket_pct DOUBLE,
+            close DOUBLE,
+            min_price DOUBLE,
+            max_price DOUBLE,
+            main_total DOUBLE,
+            retail_total DOUBLE,
+            total_chips DOUBLE,
+            total_profit_ratio DOUBLE,
+            total_trapped_ratio DOUBLE,
+            main_avg_cost DOUBLE,
+            chip_peak_price DOUBLE,
+            percent_70_price_low DOUBLE,
+            percent_70_price_high DOUBLE,
+            percent_70_concentration DOUBLE,
+            percent_90_price_low DOUBLE,
+            percent_90_price_high DOUBLE,
+            percent_90_concentration DOUBLE,
+            main_profit_ratio DOUBLE,
+            main_trapped_ratio DOUBLE
+        )
+        "#,
+        [],
+    )
+    .map_err(|e| format!("创建cyq_chen_snapshot失败:{e}"))?;
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS cyq_chen_bin (
+            ts_code VARCHAR,
+            trade_date VARCHAR,
+            adj_type VARCHAR,
+            bin_index INTEGER,
+            price DOUBLE,
+            price_low DOUBLE,
+            price_high DOUBLE,
+            main_chip DOUBLE,
+            retail_chip DOUBLE,
+            total_chip DOUBLE
+        )
+        "#,
+        [],
+    )
+    .map_err(|e| format!("创建cyq_chen_bin失败:{e}"))?;
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS cyq_chen_meta (
+            key VARCHAR PRIMARY KEY,
+            value VARCHAR
+        )
+        "#,
+        [],
+    )
+    .map_err(|e| format!("创建cyq_chen_meta失败:{e}"))?;
+
+    (|conn: &Connection| -> Result<(), String> {
+        for (column_name, column_type) in [
+            ("total_profit_ratio", "DOUBLE"),
+            ("total_trapped_ratio", "DOUBLE"),
+            ("main_avg_cost", "DOUBLE"),
+            ("chip_peak_price", "DOUBLE"),
+            ("percent_70_price_low", "DOUBLE"),
+            ("percent_70_price_high", "DOUBLE"),
+            ("percent_70_concentration", "DOUBLE"),
+            ("percent_90_price_low", "DOUBLE"),
+            ("percent_90_price_high", "DOUBLE"),
+            ("percent_90_concentration", "DOUBLE"),
+            ("main_profit_ratio", "DOUBLE"),
+            ("main_trapped_ratio", "DOUBLE"),
+            ("trap_coef", "DOUBLE"),
+            ("real_loss20", "DOUBLE"),
+            ("feature_version", "INTEGER"),
+            ("feature_days", "INTEGER"),
+            ("unknown_trapped", "DOUBLE"),
+            ("age_summary", "VARCHAR"),
+            ("age_summary_version", "INTEGER"),
+            ("age_new5", "DOUBLE"),
+            ("age_known_ge20", "DOUBLE"),
+            ("age_initial", "DOUBLE"),
+            ("main_age_new5", "DOUBLE"),
+            ("main_age_known_ge20", "DOUBLE"),
+            ("main_age_initial", "DOUBLE"),
+            ("retail_age_new5", "DOUBLE"),
+            ("retail_age_known_ge20", "DOUBLE"),
+            ("retail_age_initial", "DOUBLE"),
+            ("main_bought", "DOUBLE"),
+            ("main_sold", "DOUBLE"),
+            ("retail_bought", "DOUBLE"),
+            ("retail_sold", "DOUBLE"),
+            ("reclassified_to_main", "DOUBLE"),
+            ("reclassified_to_retail", "DOUBLE"),
+        ] {
+            let exists = conn
+                .query_row(
+                    r#"
+                SELECT COUNT(*)
+                FROM information_schema.columns
+                WHERE table_name = ? AND column_name = ?
+                "#,
+                    params![CYQ_CHEN_SNAPSHOT_TABLE, column_name],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("检查cyq_chen_snapshot字段失败:{e}"))?;
+            if exists <= 0 {
+                conn.execute(
+                &format!(
+                    "ALTER TABLE {CYQ_CHEN_SNAPSHOT_TABLE} ADD COLUMN {column_name} {column_type}"
+                ),
+                [],
+            )
+            .map_err(|e| format!("补充cyq_chen_snapshot字段 {column_name} 失败:{e}"))?;
+            }
+        }
+
+        Ok(())
+    })(&conn)?;
+    conn.execute("CREATE TABLE IF NOT EXISTS cyq_chen_checkpoint (ts_code VARCHAR, adj_type VARCHAR, trade_date VARCHAR, bins VARCHAR, PRIMARY KEY(ts_code, adj_type))", [])
+        .map_err(|e| format!("创建新筹码续算状态表失败: {e}"))?;
+    let feature_state_exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_name = 'cyq_chen_checkpoint' AND column_name = 'feature_state'",
+        [], |row| row.get(0),
+    ).map_err(|e| format!("检查筹码特征续算字段失败: {e}"))?;
+    if !feature_state_exists {
+        conn.execute(
+            "ALTER TABLE cyq_chen_checkpoint ADD COLUMN feature_state VARCHAR",
+            [],
+        )
+        .map_err(|e| format!("创建筹码特征续算字段失败: {e}"))?;
+    }
+    let has_snapshots: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cyq_chen_snapshot LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("检查新筹码摘要数据失败:{e}"))?;
+    if !has_snapshots {
+        ensure_cyq_chen_snapshot_index(&conn)?;
+    }
+
+    Ok(())
+}
+
+pub(super) fn drop_cyq_chen_db_indexes(conn: &Connection) -> Result<(), String> {
+    conn.execute("DROP INDEX IF EXISTS idx_cyq_chen_snapshot_stock_date", [])
+        .map_err(|e| format!("删除cyq_chen_snapshot股票日期索引失败:{e}"))?;
+    Ok(())
+}
+
+pub(super) fn ensure_cyq_chen_db_indexes(conn: &Connection) -> Result<(), String> {
+    ensure_cyq_chen_snapshot_index(conn)
+}
+
+pub(super) fn ensure_cyq_chen_snapshot_index(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cyq_chen_snapshot_stock_date ON cyq_chen_snapshot(ts_code, adj_type, trade_date)",
+        [],
+    )
+    .map_err(|e| format!("创建cyq_chen_snapshot股票日期索引失败:{e}"))?;
+    Ok(())
+}
+
+pub(super) fn path_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    value.into()
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("删除失败, path={}: {error}", path.display())),
+    }
+}
+
+pub(super) fn remove_cyq_chen_db_sidecars(db_path: &Path) -> Result<(), String> {
+    remove_path_if_exists(&path_with_suffix(db_path, ".wal"))?;
+    let scratch_path = path_with_suffix(db_path, ".tmp");
+    match fs::remove_dir_all(&scratch_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "删除临时目录失败, path={}: {error}",
+            scratch_path.display()
+        )),
+    }
+}
+
+pub(super) fn remove_cyq_chen_db_artifacts(db_path: &Path) -> Result<(), String> {
+    remove_path_if_exists(db_path)?;
+    remove_cyq_chen_db_sidecars(db_path)
+}
+
+pub(super) fn checkpoint_cyq_chen_db_if_exists(db_path: &Path) -> Result<(), String> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("替换前打开旧新筹码库失败, path={}: {e}", db_path.display()))?;
+    conn.execute_batch("CHECKPOINT").map_err(|e| {
+        format!(
+            "替换前检查点旧新筹码库失败, path={}: {e}",
+            db_path.display()
+        )
+    })
+}
+
+pub(super) fn verify_cyq_chen_db(
+    db_path: &Path,
+    ts_codes: Option<&[String]>,
+) -> Result<(), String> {
+    // Writers must be quiescent and checkpointed throughout this independent read-only open.
+    let conn = crate::data::open_db_readonly(db_path)
+        .map_err(|e| format!("打开新筹码回读校验库失败, path={}: {e}", db_path.display()))?;
+    conn.execute_batch("SET threads = 1")
+        .map_err(|e| format!("设置新筹码回读校验资源上限失败:{e}"))?;
+    for table in ["cyq_chen_snapshot", "cyq_chen_bin", "cyq_chen_checkpoint"] {
+        // count(*) can use metadata; hashing every column forces actual block reads and decoding.
+        let mut sql = format!("SELECT bit_xor(hash(*COLUMNS(*))) FROM {table}");
+        let codes = ts_codes.unwrap_or_default();
+        if ts_codes.is_some() {
+            if codes.is_empty() {
+                continue;
+            }
+            let filter = format!("ts_code IN ({})", vec!["?"; codes.len()].join(","));
+            // Find the batch through the narrow code column first. Filtering a wide scan
+            // only by code can still decompress old string dictionaries in every row group.
+            let (first, last): (Option<i64>, Option<i64>) = conn
+                .query_row(
+                    &format!("SELECT min(rowid), max(rowid) FROM {table} WHERE {filter}"),
+                    duckdb::params_from_iter(codes.iter()),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| {
+                    format!(
+                        "定位新筹码回读批次失败，文件保留在 {}，表 {table}: {e}",
+                        db_path.display()
+                    )
+                })?;
+            let (Some(first), Some(last)) = (first, last) else {
+                continue;
+            };
+            // The exclusive verification gate keeps these rowids valid across both reads.
+            // Keep the code predicate as concurrent writer batches may be interleaved.
+            sql.push_str(&format!(
+                " WHERE rowid BETWEEN {first} AND {last} AND {filter}"
+            ));
+        }
+        conn.query_row(&sql, duckdb::params_from_iter(codes.iter()), |row| {
+            row.get::<_, Option<u64>>(0)
+        })
+        .map_err(|e| {
+            format!(
+                "新筹码回读校验失败，正式库未替换；文件保留在 {}，表 {table}: {e}",
+                db_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn reset_unverified_cyq_batches(
+    conn: &mut Connection,
+    prefix: &str,
+) -> Result<(), String> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {prefix}_unverified(ts_code VARCHAR PRIMARY KEY)"
+    ))
+    .map_err(|e| format!("创建新筹码待校验批次表失败:{e}"))?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    // Only unverified stocks are replayed after interruption; validated batches remain resumable.
+    for table in ["cyq_chen_snapshot", "cyq_chen_bin", "cyq_chen_checkpoint"] {
+        tx.execute_batch(&format!(
+            "DELETE FROM {table} WHERE adj_type = 'qfq' AND ts_code IN (SELECT ts_code FROM {prefix}_unverified)"
+        ))
+        .map_err(|e| format!("清理未校验批次失败，进度保留，请检查存储，表 {table}: {e}"))?;
+    }
+    tx.execute_batch(&format!("DELETE FROM {prefix}_done WHERE ts_code IN (SELECT ts_code FROM {prefix}_unverified); DELETE FROM {prefix}_unverified"))
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+pub(super) fn replace_cyq_chen_db(temp_path: &Path, db_path: &Path) -> Result<(), String> {
+    checkpoint_cyq_chen_db_if_exists(db_path)?;
+    remove_cyq_chen_db_sidecars(db_path)?;
+    remove_cyq_chen_db_sidecars(temp_path)?;
+    fs::rename(temp_path, db_path).map_err(|e| {
+        format!(
+            "替换新筹码库失败, temp={}, target={}: {e}",
+            temp_path.display(),
+            db_path.display()
+        )
+    })?;
+    remove_cyq_chen_db_sidecars(temp_path)
+}
+
+#[cfg(not(unix))]
+pub(super) fn replace_cyq_chen_db(temp_path: &Path, db_path: &Path) -> Result<(), String> {
+    checkpoint_cyq_chen_db_if_exists(db_path)?;
+    let backup_path = path_with_suffix(db_path, ".replace-backup");
+    remove_cyq_chen_db_artifacts(&backup_path)?;
+
+    if db_path.exists() {
+        fs::rename(db_path, &backup_path).map_err(|e| {
+            format!(
+                "备份旧新筹码库失败, source={}, backup={}: {e}",
+                db_path.display(),
+                backup_path.display()
+            )
+        })?;
+    }
+
+    match fs::rename(temp_path, db_path) {
+        Ok(()) => {
+            remove_cyq_chen_db_artifacts(&backup_path)?;
+            remove_cyq_chen_db_sidecars(temp_path)
+        }
+        Err(error) => {
+            if backup_path.exists() {
+                let _ = fs::rename(&backup_path, db_path);
+            }
+            Err(format!(
+                "替换新筹码库失败, temp={}, target={}: {error}",
+                temp_path.display(),
+                db_path.display()
+            ))
+        }
+    }
+}
+
+pub(super) fn current_chip_change_strategy_hash(source_dir: &str) -> Result<String, String> {
+    let path = chip_change_rule_path(source_dir);
+    let text = read_to_string(&path).map_err(|e| {
+        format!(
+            "读取筹码变化策略文件失败，无法校验增量状态: path={}, err={e}",
+            path.display()
+        )
+    })?;
+    let header =
+        toml::from_str::<toml::Table>(&text).map_err(|e| format!("读取筹码算法版本失败: {e}"))?;
+    let market_response = header
+        .get("independent_buy")
+        .and_then(|model| model.get("positive_market_response"))
+        .is_some()
+        || header
+            .get("strategy")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|rules| {
+                rules
+                    .iter()
+                    .any(|rule| rule.get("market_response").is_some())
+            });
+    let text = if market_response {
+        format!(
+            "{text}\n{}",
+            read_to_string(std::path::Path::new(source_dir).join("ind.toml"))
+                .map_err(|e| format!("读取筹码市场指标定义失败: {e}"))?
+        )
+    } else {
+        text
+    };
+    let algorithm = match header.get("version").and_then(toml::Value::as_integer) {
+        Some(2) => "inventory-memory-v1:",
+        Some(3) if market_response => "market-independent-buyer-v2:",
+        Some(3) => "independent-buyer-v1:",
+        _ => "",
+    };
+    Ok((|text: &str| -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!(
+            "{algorithm}{CYQ_CHEN_SCHEMA_VERSION}:{hash:016x}:{:016x}",
+            text.len()
+        )
+    })(&text))
+}
+
+pub(super) fn chip_strategy_hash_matches(stored: Option<&str>, current: &str) -> bool {
+    let Some(stored) = stored else {
+        return false;
+    };
+    stored == current || chip_strategy_hash_payload(stored) == chip_strategy_hash_payload(current)
+}
+
+fn chip_strategy_hash_payload(hash: &str) -> Option<(&str, &str)> {
+    let (head, length) = hash.rsplit_once(':')?;
+    let (_, digest) = head.rsplit_once(':')?;
+    Some((digest, length))
+}
+
+pub(super) fn query_cyq_chen_meta_value(
+    db_path: &Path,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let conn =
+        crate::data::open_db_readonly(db_path).map_err(|e| format!("打开新筹码库失败:{e}"))?;
+    crate::data::read_with_retry("读取新筹码元信息", || -> Result<_, String> {
+        let table_exists = conn
+            .query_row(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                [CYQ_CHEN_META_TABLE],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("检查新筹码元信息表失败:{e}"))?;
+        if table_exists == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            &format!("SELECT value FROM {CYQ_CHEN_META_TABLE} WHERE key = ?"),
+            params![key],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .or_else(|e| match e {
+            duckdb::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+        .map_err(|e| format!("读取新筹码元信息失败:{e}"))
+    })
+}
+
+pub(super) fn write_cyq_chen_meta(
+    tx: &duckdb::Transaction<'_>,
+    config: ChenChipConfig,
+    strategy_hash: &str,
+) -> Result<(), String> {
+    tx.execute(&format!("DELETE FROM {CYQ_CHEN_META_TABLE}"), [])
+        .map_err(|e| format!("清空cyq_chen_meta失败:{e}"))?;
+    for (key, value) in [
+        ("schema_version", CYQ_CHEN_SCHEMA_VERSION.to_string()),
+        ("warmup_days", config.warmup_days.to_string()),
+        (
+            "bucket_pct",
+            round_chen_chip_value(config.bucket_pct).to_string(),
+        ),
+        ("strategy_hash", strategy_hash.to_string()),
+        (
+            "feature_version",
+            crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION.to_string(),
+        ),
+    ] {
+        tx.execute(
+            &format!("INSERT INTO {CYQ_CHEN_META_TABLE} (key, value) VALUES (?, ?)"),
+            params![key, value],
+        )
+        .map_err(|e| format!("写入cyq_chen_meta失败:{e}"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn query_latest_cyq_chen_metadata(
+    db_path: &Path,
+) -> Result<Option<(String, ChenChipConfig)>, String> {
+    let conn =
+        crate::data::open_db_readonly(db_path).map_err(|e| format!("打开新筹码库失败:{e}"))?;
+    crate::data::read_with_retry("读取新筹码最新状态", || -> Result<_, String> {
+        let table_exists = conn
+            .query_row(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                [CYQ_CHEN_SNAPSHOT_TABLE],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("检查新筹码库表结构失败:{e}"))?;
+        if table_exists <= 0 {
+            return Ok(None);
+        }
+
+        let mut stmt = conn
+            .prepare(
+                r#"
+            SELECT trade_date, warmup_days, bucket_pct
+            FROM cyq_chen_snapshot
+            WHERE trade_date = (SELECT MAX(trade_date) FROM cyq_chen_snapshot)
+            LIMIT 1
+            "#,
+            )
+            .map_err(|e| format!("预编译最新新筹码元数据查询失败:{e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("查询最新新筹码元数据失败:{e}"))?;
+        let Some(row) = rows
+            .next()
+            .map_err(|e| format!("读取最新新筹码元数据失败:{e}"))?
+        else {
+            return Ok(None);
+        };
+
+        let trade_date: String = row.get(0).map_err(|e| format!("读取新筹码日期失败:{e}"))?;
+        let warmup_days: Option<i64> = row
+            .get(1)
+            .map_err(|e| format!("读取新筹码 warmup_days 失败:{e}"))?;
+        let bucket_pct: Option<f64> = row
+            .get(2)
+            .map_err(|e| format!("读取新筹码 bucket_pct 失败:{e}"))?;
+        let default_config = ChenChipConfig::default();
+        let config = ChenChipConfig {
+            warmup_days: warmup_days
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(default_config.warmup_days),
+            bucket_pct: bucket_pct
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(default_config.bucket_pct),
+        };
+
+        Ok(Some((trade_date, config)))
+    })
+}
+
+pub fn query_cyq_chen_rebuild_status(
+    source_dir: &str,
+) -> Result<Option<super::CyqChenRebuildStatus>, String> {
+    let path = Path::new(source_dir).join(".cyq_chen.db.resume.tmp");
+    if !path.exists() {
+        return Ok(None);
+    }
+    // 只读取原始任务参数；是否仍可续算由重建入口的完整输入签名校验决定。
+    let conn =
+        crate::data::open_db_readonly(&path).map_err(|e| format!("读取新筹码重建进度失败: {e}"))?;
+    let has_manifest: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'cyq_chen_rebuild_input')",
+        [], |row| row.get(0),
+    ).map_err(|e| format!("检查新筹码重建记录失败: {e}"))?;
+    if !has_manifest {
+        return Ok(None);
+    }
+    use duckdb::OptionalExt;
+    let signature: Option<String> = conn
+        .query_row("SELECT signature FROM cyq_chen_rebuild_input", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|e| format!("读取新筹码重建参数失败: {e}"))?;
+    let Some(signature) = signature else {
+        return Ok(None);
+    };
+    use serde::de::IgnoredAny;
+    let (_, _, config, start_date, end_date, _, ts_codes, _, _): (
+        IgnoredAny,
+        IgnoredAny,
+        ChenChipConfig,
+        String,
+        String,
+        IgnoredAny,
+        Vec<String>,
+        IgnoredAny,
+        IgnoredAny,
+    ) = serde_json::from_str(&signature).map_err(|e| format!("解析新筹码重建参数失败: {e}"))?;
+    let has_unverified: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'cyq_chen_rebuild_unverified')",
+        [], |row| row.get(0),
+    ).map_err(|e| format!("检查新筹码待校验进度失败:{e}"))?;
+    let completed_stocks = conn
+        .query_row(if has_unverified {
+            "SELECT count(*) FROM cyq_chen_rebuild_done WHERE ts_code NOT IN (SELECT ts_code FROM cyq_chen_rebuild_unverified)"
+        } else {
+            "SELECT count(*) FROM cyq_chen_rebuild_done"
+        }, [], |row| row.get(0))
+        .map_err(|e| format!("读取新筹码已提交进度失败: {e}"))?;
+    Ok(Some(super::CyqChenRebuildStatus {
+        start_date,
+        end_date,
+        warmup_days: config.warmup_days,
+        bucket_pct: config.bucket_pct,
+        completed_stocks,
+        total_stocks: ts_codes.len(),
+    }))
+}
+
+pub fn query_cyq_chen_rebuild_errors(source_dir: &str) -> Result<Vec<CyqChenRebuildError>, String> {
+    let stage = Path::new(source_dir).join(".cyq_chen.db.resume.tmp");
+    let db_path = if stage.exists() {
+        stage
+    } else {
+        cyq_chen_db_path(source_dir)
+    };
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = crate::data::open_db_readonly(&db_path)
+        .map_err(|e| format!("读取新筹码个股错误失败: {e}"))?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'cyq_chen_rebuild_error')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("检查新筹码个股错误表失败: {e}"))?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT ts_code, error FROM cyq_chen_rebuild_error ORDER BY ts_code")
+        .map_err(|e| format!("预编译新筹码个股错误查询失败: {e}"))?;
+    stmt.query_map([], |row| {
+        Ok(CyqChenRebuildError {
+            ts_code: row.get(0)?,
+            error: row.get(1)?,
+        })
+    })
+    .map_err(|e| format!("查询新筹码个股错误失败: {e}"))?
+    .collect::<Result<_, _>>()
+    .map_err(|e| format!("读取新筹码个股错误失败: {e}"))
+}
+
+pub fn query_cyq_chen_strategy_maintenance_status(
+    source_dir: &str,
+) -> Result<CyqChenStrategyMaintenanceStatus, String> {
+    let cyq_chen_db = cyq_chen_db_path(source_dir);
+    if !cyq_chen_db.exists() {
+        return Ok(CyqChenStrategyMaintenanceStatus {
+            db_exists: false,
+            has_data: false,
+            strategy_changed: false,
+            feature_changed: false,
+            detail: "未发现新筹码库 cyq_chen.db，下载后会跳过新筹码维护。".to_string(),
+        });
+    }
+
+    let latest_metadata = query_latest_cyq_chen_metadata(&cyq_chen_db)?;
+    if latest_metadata.is_none() {
+        return Ok(CyqChenStrategyMaintenanceStatus {
+            db_exists: true,
+            has_data: false,
+            strategy_changed: false,
+            feature_changed: false,
+            detail: "新筹码库已存在，但还没有可维护的筹码数据。".to_string(),
+        });
+    }
+
+    let stored_hash = query_cyq_chen_meta_value(&cyq_chen_db, "strategy_hash")?;
+    let current_hash = match current_chip_change_strategy_hash(source_dir) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(CyqChenStrategyMaintenanceStatus {
+                db_exists: true,
+                has_data: true,
+                strategy_changed: false,
+                feature_changed: false,
+                detail: format!("无法检查筹码策略变化: {error}"),
+            });
+        }
+    };
+    let strategy_changed = !chip_strategy_hash_matches(stored_hash.as_deref(), &current_hash);
+    let feature_changed = query_cyq_chen_meta_value(&cyq_chen_db, "feature_version")?.as_deref()
+        != Some(
+            crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
+                .to_string()
+                .as_str(),
+        );
+
+    Ok(CyqChenStrategyMaintenanceStatus {
+        db_exists: true,
+        has_data: true,
+        strategy_changed,
+        feature_changed,
+        detail: if strategy_changed {
+            "检测到 chip_change_rule.toml 与新筹码库记录的策略快照不一致，增量维护会触发全量重建。"
+                .to_string()
+        } else if feature_changed {
+            "筹码时长与20日模拟亏损特征缺少当前版本，下一次维护会从原历史起点重放。".to_string()
+        } else {
+            "新筹码策略与当前库记录一致，下载后可按增量维护。".to_string()
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::data::chip_change_rule_path;
+    use crate::data::cyq_chen_data::store::query_cyq_chen_strategy_maintenance_status;
+    use crate::data::cyq_chen_data::test_support::*;
+    use crate::data::cyq_chen_db_path;
+    use duckdb::Connection;
+    use std::fs;
+
+    #[test]
+    fn inventory_negative_scale_changes_strategy_identity() {
+        let source_dir = unique_temp_source_dir();
+        fs::create_dir_all(&source_dir).unwrap();
+        let path = chip_change_rule_path(source_dir.to_str().unwrap());
+        fs::write(&path, "version = 2\nstrategy = []\n").unwrap();
+        let old = super::current_chip_change_strategy_hash(source_dir.to_str().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "version = 2\nnegative_evidence_scale = 1.0\nstrategy = []\n",
+        )
+        .unwrap();
+        let new = super::current_chip_change_strategy_hash(source_dir.to_str().unwrap()).unwrap();
+        assert!(!super::chip_strategy_hash_matches(Some(&old), &new));
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+
+    #[test]
+    fn cyq_readback_verification_rejects_corrupt_persisted_block() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let source_dir = unique_temp_source_dir();
+        let db_path = source_dir.join("verify.db");
+        super::init_cyq_chen_db(&db_path).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cyq_chen_bin SELECT '000001.SZ', '20261029', 'qfq', i::INTEGER,
+             (hash(i) % 100000)::DOUBLE, 1, 2, 3, 4, 7 FROM range(10000) t(i);
+             CHECKPOINT;",
+        )
+        .unwrap();
+        let block_id: u64 = conn
+            .query_row(
+                "SELECT block_id FROM pragma_storage_info('cyq_chen_bin')
+             WHERE column_name = 'price' AND segment_type = 'DOUBLE' AND block_id >= 0 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let block_size: u64 = conn
+            .query_row("PRAGMA database_size", [], |row| row.get(2))
+            .unwrap();
+        drop(conn);
+        super::verify_cyq_chen_db(&db_path, None).unwrap();
+
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let offset = 3 * 4096 + block_id * block_size + 128;
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut byte = [0];
+        file.read_exact(&mut byte).unwrap();
+        byte[0] ^= 1;
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&byte).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let corrupted = fs::read(&db_path).unwrap();
+        let error = super::verify_cyq_chen_db(&db_path, None).unwrap_err();
+        assert!(error.contains("computed checksum"), "{error}");
+        assert!(error.contains("正式库未替换"), "{error}");
+        assert_eq!(fs::read(&db_path).unwrap(), corrupted);
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+
+    #[test]
+    fn age_columns_migrate_without_filling_legacy_rows() {
+        let source_dir = unique_temp_source_dir();
+        fs::create_dir_all(&source_dir).unwrap();
+        let path = source_dir.join("legacy.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE cyq_chen_snapshot(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR,
+            warmup_days INTEGER, bucket_pct DOUBLE, close DOUBLE, min_price DOUBLE, max_price DOUBLE,
+            main_total DOUBLE, retail_total DOUBLE, total_chips DOUBLE);
+            INSERT INTO cyq_chen_snapshot(ts_code, trade_date) VALUES('000001.SZ', '20240102');").unwrap();
+        drop(conn);
+        super::init_cyq_chen_db(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let legacy: (Option<String>, Option<u32>, Option<f64>) = conn
+            .query_row(
+                "SELECT age_summary, age_summary_version, age_new5 FROM cyq_chen_snapshot",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy, (None, None, None));
+        let process: (Option<f64>, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT main_age_new5, retail_age_known_ge20, main_bought FROM cyq_chen_snapshot",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(process, (None, None, None));
+        drop(conn);
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+
+    #[test]
+    fn maintenance_status_does_not_initialize_or_clean_rebuild_files() {
+        let source_dir = unique_temp_source_dir();
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir(source_dir.join(".cyq_chen.rebuild.lock")).unwrap();
+        let stale = source_dir.join(".cyq_chen.db.rebuild-123-456.tmp");
+        fs::write(&stale, "keep").unwrap();
+        let source_path = source_dir.to_str().unwrap();
+        fs::write(chip_change_rule_path(source_path), "version = 1\n").unwrap();
+        let db_path = cyq_chen_db_path(source_path);
+        let conn = Connection::open(&db_path).unwrap();
+        let status = query_cyq_chen_strategy_maintenance_status(source_path).unwrap();
+        assert!(status.db_exists);
+        assert!(!status.has_data);
+        conn.execute_batch(
+            "CREATE TABLE cyq_chen_snapshot (trade_date VARCHAR, warmup_days BIGINT, bucket_pct DOUBLE);
+             INSERT INTO cyq_chen_snapshot VALUES ('20260401', 120, 1.0);",
+        )
+        .unwrap();
+        // 状态查询不能重放 WAL 后把另一个写实例的目录 checkpoint 回正式文件。
+        let db_before = fs::read(&db_path).unwrap();
+        let wal_path = db_path.with_extension("db.wal");
+        let wal_before = fs::read(&wal_path).unwrap();
+        let status = query_cyq_chen_strategy_maintenance_status(source_path).unwrap();
+        assert_eq!(fs::read(&db_path).unwrap(), db_before);
+        assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+        assert!(status.has_data);
+        assert!(status.strategy_changed);
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM information_schema.tables",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1);
+        assert!(stale.exists());
+        drop(conn);
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+}

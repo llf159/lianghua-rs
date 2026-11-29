@@ -30,10 +30,18 @@ const DATASET_OPTIONS: DatasetOption[] = [
   {
     id: 'stock-data-base',
     label: '原始行情库',
-    description: '查看 stock_data，基础列在前，指标列紧随其后。',
+    description: '查看原始行情、个股及横截面指标。',
     requiredFileId: 'source-db',
     supportsTradeDate: true,
     supportsTsCode: true,
+  },
+  {
+    id: 'ind_m',
+    label: 'ind_m',
+    description: '按交易日查看市场指标，数值保留三位小数。',
+    requiredFileId: 'source-db',
+    supportsTradeDate: true,
+    supportsTsCode: false,
   },
   {
     id: 'dragon-tiger-top-list',
@@ -78,8 +86,8 @@ const DATASET_OPTIONS: DatasetOption[] = [
   {
     id: 'strategy-trigger-similarity-rank',
     label: '走势相似排名明细',
-    description: '查看 scoring_result.db 的 strategy_trigger_similarity_rank。',
-    requiredFileId: 'result-db',
+    description: '查看 strategy_similarity.db 的 strategy_trigger_similarity_rank。',
+    requiredFileId: 'similarity-db',
     supportsTradeDate: true,
     supportsTsCode: true,
   },
@@ -87,15 +95,15 @@ const DATASET_OPTIONS: DatasetOption[] = [
     id: 'strategy-trigger-similarity-summary',
     label: '走势相似排名汇总',
     description: '查看供表达式 S_RANK 使用的 strategy_trigger_similarity_summary。',
-    requiredFileId: 'result-db',
+    requiredFileId: 'similarity-db',
     supportsTradeDate: true,
     supportsTsCode: true,
   },
   {
     id: 'strategy-trigger-similarity-meta',
     label: '走势相似排名元数据',
-    description: '查看 scoring_result.db 的 strategy_trigger_similarity_rank_meta。',
-    requiredFileId: 'result-db',
+    description: '查看 strategy_similarity.db 的 strategy_trigger_similarity_rank_meta。',
+    requiredFileId: 'similarity-db',
     supportsTradeDate: true,
     supportsTsCode: false,
   },
@@ -137,6 +145,22 @@ const DATASET_OPTIONS: DatasetOption[] = [
     description: '查看 cyq_chen.db 的 cyq_chen_bin。',
     requiredFileId: 'cyq-chen-db',
     supportsTradeDate: true,
+    supportsTsCode: true,
+  },
+  {
+    id: 'manipulation-events',
+    label: '操盘行为双表：行为',
+    description: '查看操盘行为库中的操盘行为，阶段与日记录可能重叠。',
+    requiredFileId: 'manipulation-behavior-db',
+    supportsTradeDate: false,
+    supportsTsCode: true,
+  },
+  {
+    id: 'manipulation-holdings',
+    label: '操盘行为双表：持仓',
+    description: '查看操盘行为库中的持仓观察、变化及峰值。',
+    requiredFileId: 'manipulation-behavior-db',
+    supportsTradeDate: false,
     supportsTsCode: true,
   },
   {
@@ -349,7 +373,7 @@ export default function DataViewerPage() {
           <div>
             <h2 className="settings-title">数据查看</h2>
             <p className="settings-subtitle">
-              单独查看当前应用数据目录里的原始库、结果库和 CSV。
+              单独查看当前数据仓库目录里的原始库、结果库和 CSV。
             </p>
           </div>
 
@@ -558,7 +582,7 @@ export default function DataViewerPage() {
             )}
           </>
         ) : (
-          <div className="settings-empty-soft">设置好筛选条件后，点击“查询数据”加载结果。</div>
+          <div className="settings-empty-soft">尚未查询</div>
         )}
       </section>
     </div>

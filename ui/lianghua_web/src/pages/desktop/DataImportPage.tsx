@@ -11,14 +11,18 @@ import {
   importManagedSourceZip,
   inspectManagedSourceStatus,
   isDirectoryImportSupported,
+  manageVolumeRatioCache,
   removeManagedSourceFile,
   type ManagedSourceImportProgress,
   type ManagedSourceImportProgressCallback,
   type ManagedSourceDirectoryImportResult,
   type ManagedSourceFileId,
   type ManagedSourceStatus,
+  type VolumeRatioCacheStatus,
 } from '../../apis/managedSource'
+import ConfirmDialog from '../../shared/ConfirmDialog'
 import './css/DataImportPage.css'
+import CloudSyncPanel from './components/CloudSyncPanel'
 
 type BusyAction =
   | 'idle'
@@ -29,6 +33,7 @@ type BusyAction =
   | 'exporting-cache'
   | 'importing-cache'
   | 'clearing'
+  | 'clearing-volume-ratio'
   | `deleting-file:${ManagedSourceFileId}`
   | `exporting-file:${ManagedSourceFileId}`
   | `file:${ManagedSourceFileId}`
@@ -43,8 +48,8 @@ const MANAGED_SOURCE_FILE_GROUPS = [
   {
     id: 'derived',
     label: '下载与计算产物',
-    description: '龙虎榜、评分、概念表现及筹码计算结果。',
-    fileIds: ['dragon-tiger-db', 'result-db', 'concept-performance-db', 'cyq-db', 'cyq-chen-db'],
+    description: '龙虎榜、评分、走势相似度、概念表现及筹码计算结果。',
+    fileIds: ['dragon-tiger-db', 'company-fundamentals-db', 'shareholder-counts-db', 'result-db', 'similarity-db', 'concept-performance-db', 'cyq-db', 'cyq-chen-db'],
   },
   {
     id: 'config',
@@ -121,9 +126,13 @@ export default function DataImportPage() {
   const isMobileClient = !directoryImportSupported
   const visibleManagedFiles = MANAGED_SOURCE_FILES
   const [status, setStatus] = useState<ManagedSourceStatus | null>(null)
+  const [cloudBusy, setCloudBusy] = useState(false)
   const [busyAction, setBusyAction] = useState<BusyAction>('loading')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [volumeRatioCache, setVolumeRatioCache] = useState<VolumeRatioCacheStatus | null>(null)
+  const [volumeRatioCacheError, setVolumeRatioCacheError] = useState('')
+  const [confirmClearVolumeRatio, setConfirmClearVolumeRatio] = useState(false)
   const activeImportSessionRef = useRef<number | null>(null)
   const nextImportSessionRef = useRef(0)
   const busyActionRef = useRef<BusyAction>('loading')
@@ -131,7 +140,16 @@ export default function DataImportPage() {
   const inspectStatusWithTimeout = useCallback(async () => {
     const STATUS_TIMEOUT_MS = 20_000
     return await Promise.race([
-      inspectManagedSourceStatus(),
+      inspectManagedSourceStatus().then(async (nextStatus) => {
+        try {
+          setVolumeRatioCache(await manageVolumeRatioCache())
+          setVolumeRatioCacheError('')
+        } catch (cacheError) {
+          setVolumeRatioCache(null)
+          setVolumeRatioCacheError(String(cacheError))
+        }
+        return nextStatus
+      }),
       new Promise<never>((_, reject) => {
         setTimeout(() => {
           reject(new Error('读取状态超时，请重试'))
@@ -142,7 +160,7 @@ export default function DataImportPage() {
 
   const importedCount = status?.items.filter((item) => item.isImported).length ?? 0
   const visibleStatusItems = status?.items ?? []
-  const isBusy = busyAction !== 'idle'
+  const isBusy = cloudBusy || busyAction !== 'idle'
 
   const updateBusyAction = useCallback((nextBusyAction: BusyAction) => {
     busyActionRef.current = nextBusyAction
@@ -353,7 +371,7 @@ export default function DataImportPage() {
     }
 
     applyStatus(nextStatus)
-    setNotice('当前应用数据目录下的导入文件已清空。')
+    setNotice('当前数据仓库目录下的导入文件已清空。')
   }
 
   async function onDeleteFile(fileId: ManagedSourceFileId) {
@@ -366,7 +384,7 @@ export default function DataImportPage() {
 
     applyStatus(nextStatus)
     const fileLabel = MANAGED_SOURCE_FILES.find((item) => item.id === fileId)?.label ?? fileId
-    setNotice(`${fileLabel} 已从当前应用数据目录删除。`)
+    setNotice(`${fileLabel} 已从当前数据仓库目录删除。`)
   }
 
   async function onExportFile(fileId: ManagedSourceFileId) {
@@ -414,15 +432,24 @@ export default function DataImportPage() {
     )
   }
 
+  async function onClearVolumeRatioCache() {
+    const nextStatus = await runAction('clearing-volume-ratio', '清空量比数据失败', () =>
+      manageVolumeRatioCache(true),
+    )
+    if (!nextStatus) return
+    setVolumeRatioCache(nextStatus)
+    setVolumeRatioCacheError('')
+    setConfirmClearVolumeRatio(false)
+    setNotice('量比缓存已清空，后台拉取已停止。更新原始数据后，可到实时监控页重新开启量比拉取。')
+  }
+
   return (
     <div className="settings-page">
+      <CloudSyncPanel disabled={busyAction !== 'idle'} onBusyChange={setCloudBusy} onSynced={() => void onRefresh()} />
       <section className="settings-card">
         <div className="settings-head">
           <div>
             <h2 className="settings-title">数据管理</h2>
-            <p className="settings-subtitle">
-              统一管理导入文件，支持目录扫描、压缩包恢复、单文件导入、导出和缓存迁移。
-            </p>
           </div>
 
           <div className="settings-actions">
@@ -484,7 +511,7 @@ export default function DataImportPage() {
             </div>
             <small>
               {directoryImportSupported
-                ? '程序固定写入 `AppData/source/`；压缩包导入适用于“导出当前目录 ZIP”生成的文件'
+                ? '程序写入当前数据仓库目录的 source 子目录；压缩包导入适用于“导出当前目录 ZIP”生成的文件'
                 : '当前平台不支持文件夹选择，可使用压缩包导入或下方逐个导入。'}
             </small>
           </div>
@@ -496,8 +523,43 @@ export default function DataImportPage() {
 
       <section className="settings-card">
         <div className="settings-section-head">
+          <div>
+            <h3 className="settings-subtitle-head">量比数据</h3>
+            <p className="settings-section-note">当天的量比分时基准与开盘高点。更新原始行情库后，可清空旧缓存再重新拉取。</p>
+          </div>
+          <button
+            className="settings-danger-btn"
+            type="button"
+            onClick={() => setConfirmClearVolumeRatio(true)}
+            disabled={isBusy || (!volumeRatioCache?.exists && !volumeRatioCacheError)}
+          >
+            {busyAction === 'clearing-volume-ratio' ? '清空中...' : '清空量比数据'}
+          </button>
+        </div>
+        <div className="settings-summary-grid">
+          <div className="settings-summary-item">
+            <span>缓存日期</span>
+            <strong>{volumeRatioCache?.trade_dates.join('、') || '暂无数据'}</strong>
+          </div>
+          <div className="settings-summary-item">
+            <span>已缓存股票</span>
+            <strong>{volumeRatioCache ? `${volumeRatioCache.stock_count} 只` : '--'}</strong>
+          </div>
+          <div className="settings-summary-item">
+            <span>占用空间</span>
+            <strong>{formatBytes(volumeRatioCache?.size_bytes ?? null)}</strong>
+          </div>
+          <div className="settings-summary-item settings-summary-item-wide">
+            <span>缓存路径</span>
+            <strong className="settings-path-value">{volumeRatioCache?.path ?? '--'}</strong>
+          </div>
+        </div>
+        {volumeRatioCacheError ? <div className="settings-error">读取量比数据失败：{volumeRatioCacheError}</div> : null}
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-section-head">
           <h3 className="settings-subtitle-head">文件清单</h3>
-          <p className="settings-section-note">支持逐个导入、导出或删除文件。</p>
         </div>
 
         <div className="settings-file-groups">
@@ -575,6 +637,16 @@ export default function DataImportPage() {
         </div>
       </section>
 
+      <ConfirmDialog
+        open={confirmClearVolumeRatio}
+        title="清空量比数据？"
+        message="将停止后台拉取并清空量比分时基准与开盘高点。之后需重新开启量比拉取。"
+        confirmText="清空"
+        danger
+        busy={isBusy}
+        onConfirm={() => void onClearVolumeRatioCache()}
+        onCancel={() => setConfirmClearVolumeRatio(false)}
+      />
     </div>
   )
 }

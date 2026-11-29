@@ -1,18 +1,28 @@
 use std::{collections::HashSet, path::Path, time::Instant};
 
-use duckdb::Connection;
 use serde::Serialize;
 
 use crate::{
     data::{
-        concept_performance_data::rebuild_concept_performance_all, concept_performance_db_path,
-        cyq::CyqConfig, cyq_chen::ChenChipConfig,
-        cyq_chen_data::rebuild_cyq_chen_all_with_progress, cyq_chen_db_path,
-        cyq_data::rebuild_cyq_all_with_progress, cyq_db_path, load_trade_date_list, result_db_path,
-        scoring_store::build_rank_tiebreak, source_db_path,
+        concept_performance_data::rebuild_concept_performance_all,
+        concept_performance_db_path,
+        cyq::CyqConfig,
+        cyq_chen::ChenChipConfig,
+        cyq_chen_data::rebuild_cyq_chen_all_with_progress,
+        cyq_chen_db_path,
+        cyq_data::rebuild_cyq_all_with_progress,
+        cyq_db_path, load_trade_date_list, result_db_path,
+        scoring_store::{
+            ScoreComputeCheckpoint, ScoreComputeParameters, build_rank_tiebreak,
+            read_score_compute_checkpoint,
+        },
+        source_db_path,
     },
     download::runner::DownloadProgressCallback,
-    scoring::runner::{ScoringRunProfile, preview_scoring_runtime_warnings, scoring_all_to_db},
+    scoring::runner::{
+        ScoringRunProfile, preview_scoring_runtime_warnings, scoring_all_to_db,
+        scoring_compute_resume_key,
+    },
     scoring_model::{RankTiebreakProfile, TieBreakWay},
 };
 
@@ -89,6 +99,7 @@ pub struct RankComputeStatus {
     pub strategy_path: String,
     pub source_db: RankComputeDbRange,
     pub result_db: RankComputeDbRange,
+    pub score_resume: Option<ScoreComputeParameters>,
     pub similarity_rank_db: RankComputeDbRange,
     pub concept_performance_db: RankComputeDbRange,
     pub result_db_continuity: RankComputeResultContinuity,
@@ -99,8 +110,11 @@ pub struct RankComputeStatus {
     pub cyq_chen_bin_row_count: u64,
     pub cyq_chen_warmup_days: Option<u64>,
     pub cyq_chen_bucket_pct: Option<f64>,
+    pub cyq_chen_rebuild: Option<crate::data::cyq_chen_data::CyqChenRebuildStatus>,
+    pub cyq_chen_rebuild_errors: Vec<crate::data::cyq_chen_data::CyqChenRebuildError>,
     pub suggested_start_date: Option<String>,
     pub suggested_end_date: Option<String>,
+    pub pending_ranking_rebuilds: Vec<crate::data::download_state::PendingDerivedRebuild>,
 }
 
 #[derive(Clone, Serialize)]
@@ -163,7 +177,8 @@ fn query_trade_date_range(
     let db_path_str = db_path
         .to_str()
         .ok_or_else(|| format!("{file_name} 路径不是有效 UTF-8"))?;
-    let conn = Connection::open(db_path_str).map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
+    let conn = crate::data::open_db_readonly(db_path_str)
+        .map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
     let table_exists = conn
         .query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -183,8 +198,13 @@ fn query_trade_date_range(
         });
     }
 
+    let filter = if table_name == "stock_data" {
+        " WHERE adj_type='qfq'"
+    } else {
+        ""
+    };
     let sql = format!(
-        "SELECT MIN(trade_date), MAX(trade_date), COUNT(DISTINCT trade_date), COUNT(*) FROM {table_name}"
+        "SELECT MIN(trade_date), MAX(trade_date), COUNT(DISTINCT trade_date), COUNT(*) FROM {table_name}{filter}"
     );
     let mut stmt = conn
         .prepare(&sql)
@@ -239,7 +259,8 @@ fn query_table_row_count(db_path: &Path, file_name: &str, table_name: &str) -> R
     let db_path_str = db_path
         .to_str()
         .ok_or_else(|| format!("{file_name} 路径不是有效 UTF-8"))?;
-    let conn = Connection::open(db_path_str).map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
+    let conn = crate::data::open_db_readonly(db_path_str)
+        .map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
     let table_exists = conn
         .query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -272,6 +293,28 @@ fn get_rank_compute_status_inner(
     let cyq_chen_db = cyq_chen_db_path(source_path);
     let source_db_range = query_trade_date_range(&source_db, "stock_data.db", "stock_data")?;
     let result_db_range = query_trade_date_range(&result_db, "scoring_result.db", "score_summary")?;
+    let checkpoint = if result_db.exists() {
+        let conn = crate::data::open_db_readonly(&result_db)
+            .map_err(|e| format!("打开评分断点失败:{e}"))?;
+        read_score_compute_checkpoint(&conn)?
+    } else {
+        None
+    };
+    let score_resume = match checkpoint {
+        Some(ScoreComputeCheckpoint {
+            resume_key,
+            parameters: Some(parameters),
+        }) if parameters.adj_type == "qfq" => scoring_compute_resume_key(
+            source_path,
+            strategy_path,
+            &parameters.adj_type,
+            &parameters.start_date,
+            &parameters.end_date,
+        )
+        .is_ok_and(|current_key| current_key == resume_key)
+        .then_some(parameters),
+        _ => None,
+    };
     let result_db_continuity = (|source_path: &str,
                                  result_db_range: &RankComputeDbRange|
      -> Result<RankComputeResultContinuity, String> {
@@ -336,8 +379,8 @@ fn get_rank_compute_status_inner(
             let db_path_str = db_path
                 .to_str()
                 .ok_or_else(|| format!("{file_name} 路径不是有效 UTF-8"))?;
-            let conn =
-                Connection::open(db_path_str).map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
+            let conn = crate::data::open_db_readonly(db_path_str)
+                .map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
             let table_exists = conn
                 .query_row(
                     "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -405,7 +448,7 @@ fn get_rank_compute_status_inner(
         String,
     > {
         let empty_range = |exists: bool| RankComputeDbRange {
-            file_name: "scoring_result.db".to_string(),
+            file_name: "strategy_similarity.db".to_string(),
             table_name: "strategy_trigger_similarity_rank".to_string(),
             exists,
             min_trade_date: None,
@@ -418,9 +461,9 @@ fn get_rank_compute_status_inner(
         }
         let db_path_str = db_path
             .to_str()
-            .ok_or_else(|| "scoring_result.db 路径不是有效 UTF-8".to_string())?;
-        let conn = Connection::open(db_path_str)
-            .map_err(|e| format!("打开 scoring_result.db 失败: {e}"))?;
+            .ok_or_else(|| "strategy_similarity.db 路径不是有效 UTF-8".to_string())?;
+        let conn = crate::data::open_db_readonly(db_path_str)
+            .map_err(|e| format!("打开 strategy_similarity.db 失败: {e}"))?;
         let table_exists = conn
         .query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='strategy_trigger_similarity_rank'",
@@ -436,11 +479,12 @@ fn get_rank_compute_status_inner(
             return Ok((empty_range(false), Some(config)));
         }
         let config_key = format!(
-            "{}:w{}:p{}:h{}:b{}",
+            "{}:w{}:p{}:h{}:g{}:b{}",
             config.algorithm_version,
             config.window_trade_days,
             config.pool_segments,
             config.outcome_trade_days,
+            config.sample_gap_trade_days,
             config.benchmark_index_code
         );
         let range = conn
@@ -450,7 +494,7 @@ fn get_rank_compute_status_inner(
                 [&config_key],
                 |row| {
                     Ok(RankComputeDbRange {
-                        file_name: "scoring_result.db".to_string(),
+                        file_name: "strategy_similarity.db".to_string(),
                         table_name: "strategy_trigger_similarity_rank".to_string(),
                         exists: true,
                         min_trade_date: row.get(0)?,
@@ -462,7 +506,9 @@ fn get_rank_compute_status_inner(
             )
             .map_err(|e| format!("读取走势相似排名库状态失败: {e}"))?;
         Ok((range, Some(config)))
-    })(&result_db)?;
+    })(&crate::data::similarity_db_path(
+        source_path,
+    ))?;
     let cyq_bin_row_count = query_table_row_count(&cyq_db, "cyq.db", "cyq_bin")?;
     let cyq_factor = (|db_path: &Path| -> Result<Option<u64>, String> {
         if !db_path.exists() {
@@ -472,7 +518,8 @@ fn get_rank_compute_status_inner(
         let db_path_str = db_path
             .to_str()
             .ok_or_else(|| "cyq.db 路径不是有效 UTF-8".to_string())?;
-        let conn = Connection::open(db_path_str).map_err(|e| format!("打开 cyq.db 失败: {e}"))?;
+        let conn = crate::data::open_db_readonly(db_path_str)
+            .map_err(|e| format!("打开 cyq.db 失败: {e}"))?;
         let table_exists = conn
             .query_row(
                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'cyq_snapshot'",
@@ -508,8 +555,8 @@ fn get_rank_compute_status_inner(
             let db_path_str = db_path
                 .to_str()
                 .ok_or_else(|| "cyq_chen.db 路径不是有效 UTF-8".to_string())?;
-            let conn =
-                Connection::open(db_path_str).map_err(|e| format!("打开 cyq_chen.db 失败: {e}"))?;
+            let conn = crate::data::open_db_readonly(db_path_str)
+                .map_err(|e| format!("打开 cyq_chen.db 失败: {e}"))?;
             let table_exists = conn
         .query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'cyq_chen_snapshot'",
@@ -533,7 +580,17 @@ fn get_rank_compute_status_inner(
             .map_err(|e| format!("读取 cyq_chen.db 参数失败: {e}"))
         })(&cyq_chen_db)?;
 
-    let suggested_end_date = source_db_range.max_trade_date.clone();
+    let pending_ranking_rebuilds = if source_db.exists() {
+        crate::data::download_state::load_pending_derived_rebuild_ranges(source_path, "ranking")?
+    } else {
+        Vec::new()
+    };
+    let suggested_end_date = source_db_range
+        .max_trade_date
+        .iter()
+        .chain(pending_ranking_rebuilds.iter().map(|item| &item.end_date))
+        .max()
+        .cloned();
     let suggested_start_date = match (
         source_db_range.min_trade_date.as_deref(),
         source_db_range.max_trade_date.as_deref(),
@@ -550,7 +607,7 @@ fn get_rank_compute_status_inner(
                 let db_path_str = db_path
                     .to_str()
                     .ok_or_else(|| "原始库路径不是有效 UTF-8".to_string())?;
-                let conn = Connection::open(db_path_str)
+                let conn = crate::data::open_db_readonly(db_path_str)
                     .map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
                 let table_exists = conn
         .query_row(
@@ -564,7 +621,7 @@ fn get_rank_compute_status_inner(
                 }
 
                 conn.query_row(
-                    "SELECT MIN(trade_date) FROM stock_data WHERE trade_date > ?",
+                    "SELECT MIN(trade_date) FROM stock_data WHERE adj_type='qfq' AND trade_date > ?",
                     [after_trade_date],
                     |row| row.get::<_, Option<String>>(0),
                 )
@@ -585,6 +642,7 @@ fn get_rank_compute_status_inner(
         })(source_path, strategy_path),
         source_db: source_db_range,
         result_db: result_db_range,
+        score_resume,
         similarity_rank_db,
         concept_performance_db,
         result_db_continuity,
@@ -595,8 +653,13 @@ fn get_rank_compute_status_inner(
         cyq_chen_bin_row_count,
         cyq_chen_warmup_days,
         cyq_chen_bucket_pct,
+        cyq_chen_rebuild: crate::data::cyq_chen_data::query_cyq_chen_rebuild_status(source_path)?,
+        cyq_chen_rebuild_errors: crate::data::cyq_chen_data::query_cyq_chen_rebuild_errors(
+            source_path,
+        )?,
         suggested_start_date,
         suggested_end_date,
+        pending_ranking_rebuilds,
     })
 }
 
@@ -616,6 +679,7 @@ pub fn run_ranking_score_calculation(
     strategy_path: Option<&str>,
     start_date: &str,
     end_date: &str,
+    progress_cb: Option<&DownloadProgressCallback<'_>>,
 ) -> Result<RankComputeRunResult, String> {
     let source_path = source_path.trim().to_string();
     if source_path.is_empty() {
@@ -629,7 +693,52 @@ pub fn run_ranking_score_calculation(
     }
 
     let started_at = Instant::now();
-    let profile = scoring_all_to_db(&source_path, strategy_path, "qfq", &start_date, &end_date)?;
+    let delays = [250, 500, 1_000];
+    let mut retries = 0;
+    let profile = loop {
+        lianghua_model::task::checkpoint()?;
+        match scoring_all_to_db(
+            &source_path,
+            strategy_path,
+            "qfq",
+            &start_date,
+            &end_date,
+            progress_cb,
+        ) {
+            Ok(profile) => break profile,
+            Err(error) => {
+                let rank_write_failed = ["写入场景排名失败:", "写入J值同分总榜排名失败:"]
+                    .iter()
+                    .any(|prefix| {
+                        error.strip_prefix(prefix).is_some_and(|detail| {
+                            detail.starts_with("INTERNAL Error:")
+                                || detail.starts_with(
+                                    "FATAL Error: Failed: database has been invalidated",
+                                )
+                        })
+                    });
+                let Some(&delay) = delays.get(retries).filter(|_| rank_write_failed) else {
+                    return Err(error);
+                };
+                retries += 1;
+                let message = format!(
+                    "DuckDB 排名写入失败，将重新打开数据库并重试 {retries}/{}。",
+                    delays.len()
+                );
+                eprintln!("{message} {}", error.lines().next().unwrap_or(&error));
+                if let Some(cb) = progress_cb {
+                    cb(lianghua_model::DownloadProgress {
+                        phase: "score_prepare".to_string(),
+                        finished: 0,
+                        total: 0,
+                        current_label: None,
+                        message,
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
+    };
     let status = get_rank_compute_status_inner(&source_path, strategy_path)?;
     Ok(RankComputeRunResult {
         action: "score".to_string(),
@@ -691,7 +800,7 @@ pub fn run_ranking_score_calculation(
                 ),
                 timing_item(
                     "writer-recreate-indexes",
-                    "写库-建索引",
+                    "写库-结果键校验",
                     profile.writer.recreate_indexes_ms,
                     None,
                 ),
@@ -911,4 +1020,89 @@ pub fn run_ranking_tiebreak_fill(
         warnings: Vec::new(),
         status,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranking_suggestions_stay_incremental_with_historical_rebuild_debt() {
+        let directory = std::env::temp_dir().join(format!(
+            "lianghua-ranking-debt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.to_str().unwrap();
+        std::fs::write(
+            directory.join("trade_calendar.csv"),
+            "cal_date\n20260102\n20260105\n20260106\n20260109\n20260112\n",
+        )
+        .unwrap();
+        let conn = duckdb::Connection::open(source_db_path(source)).unwrap();
+        conn.execute_batch("CREATE TABLE stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR);
+            INSERT INTO stock_data VALUES ('A','20260102','qfq'),('A','20260105','qfq'),('A','20260106','qfq'),('A','20260109','qfq'),('A','20260112','qfq'),('INDEX','20100101','ind');
+            CREATE TABLE pending_derived_rebuild(component VARCHAR PRIMARY KEY, start_date VARCHAR, end_date VARCHAR);
+            INSERT INTO pending_derived_rebuild VALUES ('ranking','20260101','20260111')").unwrap();
+        drop(conn);
+        let results = duckdb::Connection::open(result_db_path(source)).unwrap();
+        results
+            .execute_batch(
+                "CREATE TABLE score_summary(trade_date VARCHAR);
+            INSERT INTO score_summary VALUES ('20260105'),('20260106'),('20260109')",
+            )
+            .unwrap();
+        drop(results);
+        let status = get_ranking_compute_status(source, None).unwrap();
+        assert_eq!(status.suggested_start_date.as_deref(), Some("20260112"));
+        assert_eq!(status.suggested_end_date.as_deref(), Some("20260112"));
+        assert_eq!(status.source_db.min_trade_date.as_deref(), Some("20260102"));
+        assert_eq!(status.pending_ranking_rebuilds.len(), 1);
+        assert!(status.result_db_continuity.is_continuous);
+        assert_eq!(status.result_db_continuity.missing_trade_dates_count, 0);
+        assert_eq!(status.result_db_continuity.expected_trade_dates, 3);
+        crate::data::download_state::clear_pending_derived_rebuild(
+            source, "ranking", "20260102", "20260109",
+        )
+        .unwrap();
+        let status = get_ranking_compute_status(source, None).unwrap();
+        assert!(status.pending_ranking_rebuilds.is_empty());
+        assert_eq!(status.suggested_start_date.as_deref(), Some("20260112"));
+        let results = duckdb::Connection::open(result_db_path(source)).unwrap();
+        results
+            .execute("DELETE FROM score_summary WHERE trade_date='20260106'", [])
+            .unwrap();
+        drop(results);
+        let status = get_ranking_compute_status(source, None).unwrap();
+        assert!(!status.result_db_continuity.is_continuous);
+        assert_eq!(
+            status.result_db_continuity.missing_trade_dates_sample,
+            vec!["20260106"]
+        );
+        assert!(status.score_resume.is_none());
+        std::fs::write(directory.join("score_rule.toml"), "rules = []\n").unwrap();
+        let key = scoring_compute_resume_key(source, None, "qfq", "20260101", "20260111").unwrap();
+        let results = duckdb::Connection::open(result_db_path(source)).unwrap();
+        results.execute_batch("CREATE TABLE score_compute_checkpoint(resume_key VARCHAR, start_date VARCHAR, end_date VARCHAR, adj_type VARCHAR)").unwrap();
+        results
+            .execute(
+                "INSERT INTO score_compute_checkpoint VALUES (?, '20260101', '20260111', 'qfq')",
+                [key],
+            )
+            .unwrap();
+        drop(results);
+        let status = get_ranking_compute_status(source, None).unwrap();
+        let parameters = status.score_resume.unwrap();
+        assert_eq!(parameters.start_date, "20260101");
+        assert_eq!(parameters.end_date, "20260111");
+        assert_eq!(status.suggested_start_date.as_deref(), Some("20260112"));
+        // A changed input must not offer the old half-finished run as resumable.
+        std::fs::write(directory.join("score_rule.toml"), "rules = []\n# changed\n").unwrap();
+        let status = get_ranking_compute_status(source, None).unwrap();
+        assert!(status.score_resume.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

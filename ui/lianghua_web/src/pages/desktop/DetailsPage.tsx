@@ -1,8 +1,15 @@
 import {
+  memo,
   useCallback,
   useDeferredValue,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
+  type Dispatch,
+  type SetStateAction,
+  type RefObject,
   useMemo,
   useRef,
   useState,
@@ -12,10 +19,11 @@ import {
   type ReactNode,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { useSearchParams } from "react-router-dom";
 import {
   getStockDetailCyq,
-  getStockDetailIntradaySnapshot,
+  getStockDetailIntraday,
   getStockDetailKlineIndicators,
   getStockDetailOverview,
   getStockDetailRealtime,
@@ -41,6 +49,7 @@ import {
   type StockDetailRealtimeData,
   type StockDetailPageData,
 } from "../../apis/details";
+import DetailCompanySection from "./components/DetailCompanySection";
 import IntradayChart from "./components/IntradayChart";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import { readStoredRealtimeQuoteProvider } from "../../shared/realtimeSettings";
@@ -78,18 +87,12 @@ import {
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
 import {
+  CHART_VISIBLE_BARS_MIN,
   readStoredDetailsNavLongPressIntervalSeconds,
-  readStoredDetailsSimilarityNavMode,
   readStoredChartDefaultVisibleBars,
   readStoredChartIndicatorWidthRatio,
-  readStoredChartMainHeightMode,
-  readStoredChartMainPercentMaxHeight,
-  readStoredChartMainPercentMinHeight,
-  readStoredChartMainPercentPixels,
   readStoredChartMainWidthRatio,
   readStoredDetailCyqModel,
-  writeStoredDetailsSimilarityNavMode,
-  type ChartMainHeightMode,
   type DetailCyqModel,
 } from "../../shared/chartSettings";
 import {
@@ -100,9 +103,9 @@ import {
   upsertWatchObserveRow,
 } from "../../apis/watchObserve";
 import type {
+  DetailsEvidenceSelection,
   DetailsNavigationItem,
   DetailsNavigationRole,
-  DetailsSimilarityNavMode,
 } from "../../shared/detailsLinkState";
 import type { DetailsStrategyCompareSnapshot } from "../../shared/detailsLinkState";
 import DetailsLink from "../../shared/DetailsLink";
@@ -120,12 +123,11 @@ import "./css/DetailsPage.css";
 const DEFAULT_TOP_LIMIT = "100";
 const DETAIL_CHART_WINDOW_DAYS = 280;
 const DETAIL_CYQ_SCALE_WINDOW_DAYS = 60;
-const MIN_VISIBLE_BARS = 20;
 const CHART_MIN_RIGHT_ALIGNED_SLOTS = 60;
 const DEFAULT_INDICATOR_PANEL_COUNT = 3;
 const CHART_VIEWBOX_WIDTH = 1120;
 const CHART_VIEWBOX_HEIGHT = 240;
-const CHART_MARGIN = { top: 12, right: 8, bottom: 28, left: 52 };
+const CHART_MARGIN = { top: 8, right: 8, bottom: 8, left: 52 };
 const CHART_DATE_TICK_COUNT = 6;
 const CHART_CURSOR_Y_MIN = 6;
 const CHART_CURSOR_Y_MAX = 94;
@@ -140,7 +142,6 @@ const CHART_TOUCH_FOCUS_HIT_SLOP = 24;
 const CHART_CYQ_PANEL_WIDTH_RATIO = 0.22;
 const CHART_CYQ_PANEL_GAP = 12;
 const CHART_PANEL_GAP_PX = 8;
-const CHART_MAIN_PANEL_CHROME_HEIGHT_PX = 40;
 const STRATEGY_SPLIT_DEFAULT = 0.64;
 const STRATEGY_SPLIT_MIN = 0.24;
 const STRATEGY_SPLIT_MAX = 0.76;
@@ -204,10 +205,11 @@ type FieldRow = {
   value: string;
 };
 
+type ChartPeriod = "日线" | "周线" | "月线" | "季线";
+
 type ChartFocus = {
   absoluteIndex: number;
   panelKey: string;
-  cursorXPercent: number;
   cursorYPercent: number;
   pinned: boolean;
 };
@@ -218,15 +220,14 @@ type TooltipSection = {
   variant?: "default" | "ohlc";
 };
 
+type ChartPointerInput = Pick<
+  ReactPointerEvent<HTMLDivElement>,
+  "currentTarget" | "pointerId" | "pointerType" | "clientX" | "clientY"
+>;
+
 type ChartPointerSnapshot = {
-  cursorXPercent: number;
   cursorYPercent: number;
   visibleIndex: number;
-};
-
-type ChartAnchorSnapshot = {
-  visiblePosition: number;
-  visibleRatio: number;
 };
 
 type ChartExtremaOverlayPoint = {
@@ -251,6 +252,7 @@ type ChartDragState = {
   panelKey: string;
   mode:
     | "pan"
+    | "pan-dismiss"
     | "focus"
     | "tap"
     | "dismiss"
@@ -320,6 +322,7 @@ type DetailsAutoNavDirection = "prev" | "next";
 export type DetailsPageProps = {
   variant?: DetailsPageVariant;
   navigationItems?: DetailsNavigationItem[] | null;
+  evidenceSelection?: DetailsEvidenceSelection;
   evidenceNavigationItems?: DetailsNavigationItem[] | null;
   strategyCompareSnapshot?: DetailsStrategyCompareSnapshot | null;
 };
@@ -335,7 +338,9 @@ function formatSignedNumber(value: unknown, digits = 2) {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return "";
   }
-  const formatted = Number.isInteger(value) ? String(value) : value.toFixed(digits);
+  const formatted = Number.isInteger(value)
+    ? String(value)
+    : value.toFixed(digits);
   return value > 0 ? `+${formatted}` : formatted;
 }
 
@@ -352,7 +357,9 @@ function formatFieldValue(value: unknown) {
   return String(value);
 }
 
-function getStrategyRuleScore(row: DetailStrategyTriggerRow | null | undefined) {
+function getStrategyRuleScore(
+  row: DetailStrategyTriggerRow | null | undefined,
+) {
   return typeof row?.rule_score === "number" && Number.isFinite(row.rule_score)
     ? row.rule_score
     : 0;
@@ -454,10 +461,6 @@ function getPanelTooltips(panel: DetailKlinePanel): DetailChartTooltip[] {
   return panel.tooltips ?? [];
 }
 
-function findPanelSeries(panel: DetailKlinePanel, key: string) {
-  return getPanelSeries(panel).find((series) => series.key === key) ?? null;
-}
-
 function formatSeriesLabel(key: string, series?: DetailChartSeries | null) {
   const label = series?.label?.trim();
   return label ? label : getFallbackSeriesLabel(key);
@@ -483,7 +486,10 @@ function formatTooltipValue(row: DetailKlineRow, tooltip: DetailChartTooltip) {
   return formatFieldValue(value);
 }
 
-function getSeriesColor(seriesIndex: number, series?: DetailChartSeries | null) {
+function getSeriesColor(
+  seriesIndex: number,
+  series?: DetailChartSeries | null,
+) {
   return series?.color ?? getFallbackSeriesColor(seriesIndex);
 }
 
@@ -496,7 +502,9 @@ function getSeriesColorForRow(
   const matchedRule = series?.color_when?.find(
     (rule) => row[rule.when_key] === true,
   );
-  return matchedRule?.color ?? fallbackColor ?? getSeriesColor(seriesIndex, series);
+  return (
+    matchedRule?.color ?? fallbackColor ?? getSeriesColor(seriesIndex, series)
+  );
 }
 
 function getSeriesLineWidth(series?: DetailChartSeries | null) {
@@ -534,7 +542,9 @@ function buildSeriesRuntimeValue(
 }
 
 function isMainChartPanel(panel: DetailKlinePanel) {
-  return panel.role === "main" || panel.key === "price" || panel.kind === "candles";
+  return (
+    panel.role === "main" || panel.key === "price" || panel.kind === "candles"
+  );
 }
 
 function resolveChartPanelRenderKind(panel: DetailKlinePanel) {
@@ -708,7 +718,10 @@ function resolveIntervalRestore(
     startAbsoluteIndex,
     endAbsoluteIndex,
   );
-  const normalizedEndAbsoluteIndex = Math.max(startAbsoluteIndex, endAbsoluteIndex);
+  const normalizedEndAbsoluteIndex = Math.max(
+    startAbsoluteIndex,
+    endAbsoluteIndex,
+  );
   const resolvedStartTradeDate =
     items[normalizedStartAbsoluteIndex]?.trade_date?.trim() ?? "";
   const resolvedEndTradeDate =
@@ -790,7 +803,7 @@ function buildIntervalSelectionBounds(
   return {
     leftPercent: (left / CHART_VIEWBOX_WIDTH) * 100,
     widthPercent: ((right - left) / CHART_VIEWBOX_WIDTH) * 100,
-    centerPercent: (((startX + endX) / 2) / CHART_VIEWBOX_WIDTH) * 100,
+    centerPercent: ((startX + endX) / 2 / CHART_VIEWBOX_WIDTH) * 100,
   };
 }
 
@@ -977,9 +990,9 @@ function captureContentScroll(chartCard: HTMLElement | null): ScrollSnapshot {
     chartEdge,
     chartEdgeViewportOffset:
       chartEdge === "bottom"
-        ? chartRect?.bottom ?? null
+        ? (chartRect?.bottom ?? null)
         : chartEdge === "top"
-          ? chartRect?.top ?? null
+          ? (chartRect?.top ?? null)
           : null,
   };
 }
@@ -1052,7 +1065,7 @@ function findCyqSnapshotForTradeDate(
     }
     break;
   }
-  return latestBeforeOrEqual ?? snapshots[snapshots.length - 1] ?? null;
+  return latestBeforeOrEqual;
 }
 
 function findCyqSnapshotIndexForTradeDate(
@@ -1079,41 +1092,63 @@ function findCyqSnapshotIndexForTradeDate(
     break;
   }
 
-  return latestBeforeOrEqual >= 0 ? latestBeforeOrEqual : snapshots.length - 1;
+  return latestBeforeOrEqual;
+}
+
+function isCyqWindowCovered(data: StockDetailCyqData, tradeDate: string) {
+  if (data.snapshots.length === 0) return true;
+  return (
+    (!data.has_earlier_snapshots ||
+      findCyqSnapshotIndexForTradeDate(data.snapshots, tradeDate) >=
+        DETAIL_CYQ_SCALE_WINDOW_DAYS - 1) &&
+    (!data.has_later_snapshots ||
+      tradeDate <= data.snapshots[data.snapshots.length - 1].trade_date)
+  );
 }
 
 function getCyqBinChipPct(bin: DetailCyqBin, holderView: DetailCyqHolderView) {
   if (holderView === "main") {
-    return typeof bin.main_chip_pct === "number" && Number.isFinite(bin.main_chip_pct)
+    return typeof bin.main_chip_pct === "number" &&
+      Number.isFinite(bin.main_chip_pct)
       ? bin.main_chip_pct
       : 0;
   }
   if (holderView === "retail") {
-    return typeof bin.retail_chip_pct === "number" && Number.isFinite(bin.retail_chip_pct)
+    return typeof bin.retail_chip_pct === "number" &&
+      Number.isFinite(bin.retail_chip_pct)
       ? bin.retail_chip_pct
       : 0;
   }
-  if (typeof bin.total_chip_pct === "number" && Number.isFinite(bin.total_chip_pct)) {
+  if (
+    typeof bin.total_chip_pct === "number" &&
+    Number.isFinite(bin.total_chip_pct)
+  ) {
     return bin.total_chip_pct;
   }
   return Number.isFinite(bin.chip_pct) ? bin.chip_pct : 0;
 }
 
-function getCyqBinChipValue(bin: DetailCyqBin, holderView: DetailCyqHolderView) {
+function getCyqBinChipValue(
+  bin: DetailCyqBin,
+  holderView: DetailCyqHolderView,
+) {
   if (holderView === "main") {
     return typeof bin.main_chip === "number" && Number.isFinite(bin.main_chip)
       ? bin.main_chip
       : getCyqBinChipPct(bin, holderView);
   }
   if (holderView === "retail") {
-    return typeof bin.retail_chip === "number" && Number.isFinite(bin.retail_chip)
+    return typeof bin.retail_chip === "number" &&
+      Number.isFinite(bin.retail_chip)
       ? bin.retail_chip
       : getCyqBinChipPct(bin, holderView);
   }
   if (typeof bin.total_chip === "number" && Number.isFinite(bin.total_chip)) {
     return bin.total_chip;
   }
-  return Number.isFinite(bin.chip) ? bin.chip : getCyqBinChipPct(bin, holderView);
+  return Number.isFinite(bin.chip)
+    ? bin.chip
+    : getCyqBinChipPct(bin, holderView);
 }
 
 function getCyqSnapshotMaxChip(
@@ -1126,39 +1161,7 @@ function getCyqSnapshotMaxChip(
   );
 }
 
-function getCyqScaleMaxChipInWindow(
-  snapshots: DetailCyqSnapshot[],
-  tradeDate: string | null,
-  holderView: DetailCyqHolderView,
-) {
-  const selectedIndex = findCyqSnapshotIndexForTradeDate(snapshots, tradeDate);
-  if (selectedIndex < 0) {
-    return 0;
-  }
-
-  const startIndex = Math.max(
-    0,
-    selectedIndex - DETAIL_CYQ_SCALE_WINDOW_DAYS + 1,
-  );
-  const windowSnapshots = snapshots.slice(startIndex, selectedIndex + 1);
-  const mixedMaxChip = windowSnapshots.reduce(
-    (acc, snapshot) => Math.max(acc, getCyqSnapshotMaxChip(snapshot, "mixed")),
-    0,
-  );
-  if (holderView === "mixed" || mixedMaxChip > 0) {
-    return mixedMaxChip;
-  }
-
-  return windowSnapshots.reduce(
-    (acc, snapshot) => Math.max(acc, getCyqSnapshotMaxChip(snapshot, holderView)),
-    0,
-  );
-}
-
-function findCyqPeakBin(
-  bins: DetailCyqBin[],
-  holderView: DetailCyqHolderView,
-) {
+function findCyqPeakBin(bins: DetailCyqBin[], holderView: DetailCyqHolderView) {
   return bins.reduce<DetailCyqBin | null>((peak, bin) => {
     const value = getCyqBinChipValue(bin, holderView);
     if (!Number.isFinite(value)) {
@@ -1182,10 +1185,13 @@ function getDetailCyqMainTotal(snapshot: DetailCyqSnapshot | null) {
     return snapshot.main_total;
   }
   const values = snapshot.bins.map((bin) => bin.main_chip);
-  return values.some((value) => typeof value === "number" && Number.isFinite(value))
+  return values.some(
+    (value) => typeof value === "number" && Number.isFinite(value),
+  )
     ? values.reduce<number>(
         (sum, value) =>
-          sum + (typeof value === "number" && Number.isFinite(value) ? value : 0),
+          sum +
+          (typeof value === "number" && Number.isFinite(value) ? value : 0),
         0,
       )
     : null;
@@ -1202,10 +1208,13 @@ function getDetailCyqRetailTotal(snapshot: DetailCyqSnapshot | null) {
     return snapshot.retail_total;
   }
   const values = snapshot.bins.map((bin) => bin.retail_chip);
-  return values.some((value) => typeof value === "number" && Number.isFinite(value))
+  return values.some(
+    (value) => typeof value === "number" && Number.isFinite(value),
+  )
     ? values.reduce<number>(
         (sum, value) =>
-          sum + (typeof value === "number" && Number.isFinite(value) ? value : 0),
+          sum +
+          (typeof value === "number" && Number.isFinite(value) ? value : 0),
         0,
       )
     : null;
@@ -1245,7 +1254,10 @@ function getDetailCyqProfitRatio(snapshot: DetailCyqSnapshot | null) {
   }
   const profitChips = snapshot.bins
     .filter((bin) => bin.price <= snapshot.close)
-    .reduce((sum, bin) => sum + Math.max(getCyqBinChipValue(bin, "mixed"), 0), 0);
+    .reduce(
+      (sum, bin) => sum + Math.max(getCyqBinChipValue(bin, "mixed"), 0),
+      0,
+    );
   return profitChips / totalChips;
 }
 
@@ -1283,7 +1295,10 @@ function getDetailCyqMainProfitRatio(snapshot: DetailCyqSnapshot | null) {
   }
   const profitChips = snapshot.bins
     .filter((bin) => bin.price <= snapshot.close)
-    .reduce((sum, bin) => sum + Math.max(getCyqBinChipValue(bin, "main"), 0), 0);
+    .reduce(
+      (sum, bin) => sum + Math.max(getCyqBinChipValue(bin, "main"), 0),
+      0,
+    );
   return profitChips / mainTotal;
 }
 
@@ -1340,14 +1355,19 @@ function buildFallbackCyqPercentRange(
   const sortedBins = [...snapshot.bins].sort(
     (left, right) => left.price - right.price,
   );
-  const low = interpolateCyqCostByChip(sortedBins, totalChips * (1 - percent) / 2);
-  const high = interpolateCyqCostByChip(sortedBins, totalChips * (1 + percent) / 2);
+  const low = interpolateCyqCostByChip(
+    sortedBins,
+    (totalChips * (1 - percent)) / 2,
+  );
+  const high = interpolateCyqCostByChip(
+    sortedBins,
+    (totalChips * (1 + percent)) / 2,
+  );
   if (low === null || high === null) {
     return null;
   }
-  const concentration = Math.abs(low + high) <= Number.EPSILON
-    ? 0
-    : (high - low) / (low + high);
+  const concentration =
+    Math.abs(low + high) <= Number.EPSILON ? 0 : (high - low) / (low + high);
   return { low, high, concentration };
 }
 
@@ -1397,7 +1417,8 @@ function buildDetailCyqSummaryItems(
       ? snapshot.chip_peak_price
       : mixedPeakBin?.price;
   const holderLabel =
-    DETAIL_CYQ_HOLDER_OPTIONS.find((option) => option.value === holderView)?.label ?? "筹码";
+    DETAIL_CYQ_HOLDER_OPTIONS.find((option) => option.value === holderView)
+      ?.label ?? "筹码";
   const percent70 = getDetailCyqPercentRange(snapshot, 70);
   const percent90 = getDetailCyqPercentRange(snapshot, 90);
 
@@ -1441,13 +1462,17 @@ function buildDetailCyqSummaryItems(
     {
       key: "main-profit",
       label: "主力获利",
-      value: formatCyqRatio(getDetailCyqMainProfitRatio(snapshot) ?? Number.NaN),
+      value: formatCyqRatio(
+        getDetailCyqMainProfitRatio(snapshot) ?? Number.NaN,
+      ),
       priority: "primary",
     },
     {
       key: "main-trapped",
       label: "主力套牢",
-      value: formatCyqRatio(getDetailCyqMainTrappedRatio(snapshot) ?? Number.NaN),
+      value: formatCyqRatio(
+        getDetailCyqMainTrappedRatio(snapshot) ?? Number.NaN,
+      ),
       priority: "primary",
     },
     {
@@ -1460,52 +1485,68 @@ function buildDetailCyqSummaryItems(
       key: "peak",
       label: "总筹码峰",
       value: formatNumber(mixedPeakPrice),
-      subValue: mixedPeakBin ? formatNumber(getCyqBinChipValue(mixedPeakBin, "mixed"), 4) : undefined,
+      subValue: mixedPeakBin
+        ? formatNumber(getCyqBinChipValue(mixedPeakBin, "mixed"), 4)
+        : undefined,
       priority: "primary",
     },
     {
       key: "main-peak",
       label: "主力筹码峰",
       value: mainPeakBin ? formatNumber(mainPeakBin.price) : "--",
-      subValue: mainPeakBin ? formatNumber(getCyqBinChipValue(mainPeakBin, "main"), 4) : undefined,
+      subValue: mainPeakBin
+        ? formatNumber(getCyqBinChipValue(mainPeakBin, "main"), 4)
+        : undefined,
       priority: "secondary",
     },
     {
       key: "retail-peak",
       label: "散户筹码峰",
       value: retailPeakBin ? formatNumber(retailPeakBin.price) : "--",
-      subValue: retailPeakBin ? formatNumber(getCyqBinChipValue(retailPeakBin, "retail"), 4) : undefined,
+      subValue: retailPeakBin
+        ? formatNumber(getCyqBinChipValue(retailPeakBin, "retail"), 4)
+        : undefined,
       priority: "secondary",
     },
     {
       key: "selected-peak",
       label: `${holderLabel}显示峰`,
       value: selectedPeakBin ? formatNumber(selectedPeakBin.price) : "--",
-      subValue: selectedPeakBin ? formatNumber(getCyqBinChipValue(selectedPeakBin, holderView), 4) : undefined,
+      subValue: selectedPeakBin
+        ? formatNumber(getCyqBinChipValue(selectedPeakBin, holderView), 4)
+        : undefined,
       priority: "secondary",
     },
     {
       key: "p70",
       label: "70%区间",
-      value: percent70 ? `${formatNumber(percent70.low)} - ${formatNumber(percent70.high)}` : "--",
+      value: percent70
+        ? `${formatNumber(percent70.low)} - ${formatNumber(percent70.high)}`
+        : "--",
       subValue: `集中度 ${formatCyqRatio(percent70?.concentration ?? Number.NaN)}`,
       priority: "secondary",
     },
     {
       key: "p90",
       label: "90%区间",
-      value: percent90 ? `${formatNumber(percent90.low)} - ${formatNumber(percent90.high)}` : "--",
+      value: percent90
+        ? `${formatNumber(percent90.low)} - ${formatNumber(percent90.high)}`
+        : "--",
       subValue: `集中度 ${formatCyqRatio(percent90?.concentration ?? Number.NaN)}`,
       priority: "secondary",
     },
   ];
 }
 
-function renderCyqSummaryPanel(
-  snapshot: DetailCyqSnapshot | null,
-  holderView: DetailCyqHolderView,
-  isIndicatorSlot = false,
-) {
+const DetailCyqSummaryPanel = memo(function DetailCyqSummaryPanel({
+  snapshot,
+  holderView,
+  isIndicatorSlot,
+}: {
+  snapshot: DetailCyqSnapshot | null;
+  holderView: DetailCyqHolderView;
+  isIndicatorSlot: boolean;
+}) {
   const items = buildDetailCyqSummaryItems(snapshot, holderView);
   if (items.length === 0) {
     return null;
@@ -1539,7 +1580,7 @@ function renderCyqSummaryPanel(
       ))}
     </div>
   );
-}
+});
 
 function getCyqBinMainRetailTotal(bin: DetailCyqBin) {
   const main =
@@ -1743,7 +1784,9 @@ function buildSceneRuleScoreBundle(rows: DetailStrategyTriggerRow[]) {
   return { byScene, triggeredScenes, assignedTotal };
 }
 
-function buildSceneRuleScoreMap(detail: StockDetailPageData | null | undefined) {
+function buildSceneRuleScoreMap(
+  detail: StockDetailPageData | null | undefined,
+) {
   return buildSceneRuleScoreBundle([
     ...(detail?.strategy_triggers?.triggered ?? []),
     ...(detail?.strategy_triggers?.untriggered ?? []),
@@ -1757,8 +1800,10 @@ function buildSceneOverviewItems(
   assignedRuleTotal: number,
 ): SceneOverviewItem[] {
   const sortedRows = [...rows].sort((left, right) => {
-    const leftRank = typeof left.scene_rank === "number" ? left.scene_rank : null;
-    const rightRank = typeof right.scene_rank === "number" ? right.scene_rank : null;
+    const leftRank =
+      typeof left.scene_rank === "number" ? left.scene_rank : null;
+    const rightRank =
+      typeof right.scene_rank === "number" ? right.scene_rank : null;
     if (leftRank !== null && rightRank !== null && leftRank !== rightRank) {
       return leftRank - rightRank;
     }
@@ -1769,12 +1814,15 @@ function buildSceneOverviewItems(
       return 1;
     }
 
-    const leftScore = typeof left.stage_score === "number" && Number.isFinite(left.stage_score)
-      ? left.stage_score
-      : Number.NEGATIVE_INFINITY;
-    const rightScore = typeof right.stage_score === "number" && Number.isFinite(right.stage_score)
-      ? right.stage_score
-      : Number.NEGATIVE_INFINITY;
+    const leftScore =
+      typeof left.stage_score === "number" && Number.isFinite(left.stage_score)
+        ? left.stage_score
+        : Number.NEGATIVE_INFINITY;
+    const rightScore =
+      typeof right.stage_score === "number" &&
+      Number.isFinite(right.stage_score)
+        ? right.stage_score
+        : Number.NEGATIVE_INFINITY;
     if (leftScore !== rightScore) {
       return rightScore - leftScore;
     }
@@ -1801,7 +1849,10 @@ function buildSceneOverviewItems(
           : null,
       sceneRank: typeof row.scene_rank === "number" ? row.scene_rank : null,
       hitDate: row.hit_date?.trim() ?? "",
-      lag: typeof row.lag === "number" && Number.isFinite(row.lag) ? row.lag : null,
+      lag:
+        typeof row.lag === "number" && Number.isFinite(row.lag)
+          ? row.lag
+          : null,
       sceneRuleScore,
       sceneRuleTriggered: triggeredSceneNames.has(normalizedSceneName),
       contributionPct:
@@ -1816,7 +1867,9 @@ function buildSceneOverviewItems(
 
   const validIndices = baseItems
     .map((item, index) => ({ index, value: item.contributionPct }))
-    .filter((item): item is { index: number; value: number } => item.value !== null);
+    .filter(
+      (item): item is { index: number; value: number } => item.value !== null,
+    );
 
   if (validIndices.length === 0) {
     return baseItems;
@@ -1967,7 +2020,9 @@ function buildIntervalStatsSections(
         {
           label: "涨跌额",
           value:
-            changeAmount === null ? "--" : formatSignedNumber(changeAmount) || "--",
+            changeAmount === null
+              ? "--"
+              : formatSignedNumber(changeAmount) || "--",
         },
         { label: "涨跌幅", value: formatPercentValue(changePct) },
         {
@@ -2033,7 +2088,6 @@ function buildDefaultPanels() {
 }
 
 function buildChartPanelHeights(
-  kline: DetailKlinePayload | null | undefined,
   panels: DetailKlinePanel[],
   mainPanelHeight: number,
   indicatorPanelBaseHeight: number,
@@ -2042,8 +2096,9 @@ function buildChartPanelHeights(
     return [mainPanelHeight];
   }
 
-  void kline;
-  const matchedMainPanelIndex = panels.findIndex((panel) => isMainChartPanel(panel));
+  const matchedMainPanelIndex = panels.findIndex((panel) =>
+    isMainChartPanel(panel),
+  );
   const mainPanelIndex = matchedMainPanelIndex >= 0 ? matchedMainPanelIndex : 0;
 
   return panels.map((_, index) => {
@@ -2053,22 +2108,6 @@ function buildChartPanelHeights(
 
     return indicatorPanelBaseHeight;
   });
-}
-
-function buildChartTemplateRows(
-  kline: DetailKlinePayload | null | undefined,
-  panels: DetailKlinePanel[],
-  mainPanelHeight: number,
-  indicatorPanelBaseHeight: number,
-) {
-  return buildChartPanelHeights(
-    kline,
-    panels,
-    mainPanelHeight,
-    indicatorPanelBaseHeight,
-  )
-    .map((panelHeight) => `${panelHeight.toFixed(2)}px`)
-    .join(" ");
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -2108,53 +2147,23 @@ function buildDomain(values: number[], includeZero = false) {
   };
 }
 
-function buildMainPanelPercentSpan(
-  panel: DetailKlinePanel | null | undefined,
+function buildSeriesDomain(
   items: DetailKlineRow[],
+  keys: readonly string[],
+  extraValues: readonly number[] = [],
 ) {
-  if (!panel || items.length === 0) {
-    return null;
+  let min = Math.min(...extraValues);
+  let max = Math.max(...extraValues);
+  for (const row of items) {
+    for (const key of keys) {
+      const value = getNumericField(row, key);
+      if (value !== null) {
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+    }
   }
-
-  const overlayKeys = getPanelSeries(panel).map((series) => series.key);
-  const values = items.flatMap((row) => {
-    const rowValues = ["open", "high", "low", "close", ...overlayKeys]
-      .map((key) => getNumericField(row, key))
-      .filter((value): value is number => value !== null);
-    return rowValues;
-  });
-  const domain = buildDomain(values);
-  if (!domain) {
-    return null;
-  }
-
-  const tenPercentStep = getCenteredPercentStep(domain.min, domain.max);
-  if (!Number.isFinite(tenPercentStep) || tenPercentStep <= 0) {
-    return null;
-  }
-
-  return ((domain.max - domain.min) / tenPercentStep) * 10;
-}
-
-function buildPercentScaledMainPanelHeight(
-  panel: DetailKlinePanel | null | undefined,
-  items: DetailKlineRow[],
-  pixelsPerPercent: number,
-  minHeight: number,
-  maxHeight: number,
-  fallbackHeight: number,
-) {
-  const percentSpan = buildMainPanelPercentSpan(panel, items);
-  if (percentSpan === null) {
-    return fallbackHeight;
-  }
-
-  const plotScale =
-    CHART_VIEWBOX_HEIGHT /
-    (CHART_VIEWBOX_HEIGHT - CHART_MARGIN.top - CHART_MARGIN.bottom);
-  const targetHeight =
-    CHART_MAIN_PANEL_CHROME_HEIGHT_PX + percentSpan * pixelsPerPercent * plotScale;
-  return Math.min(maxHeight, Math.max(minHeight, targetHeight));
+  return min <= max ? buildDomain([min, max]) : null;
 }
 
 function formatAxisValue(value: number) {
@@ -2177,11 +2186,17 @@ function formatAxisValue(value: number) {
   return value.toFixed(3);
 }
 
-function formatTradeDateLabel(value: string) {
+function formatTradeDateLabel(
+  value: string,
+  yearFormat: "full" | "short" | "auto",
+) {
   if (/^\d{8}$/.test(value)) {
     const month = value.slice(4, 6);
     const day = value.slice(6, 8);
-    return month === "01" ? `${value.slice(2, 4)}-${month}-${day}` : `${month}-${day}`;
+    if (yearFormat === "full") return `${value.slice(0, 4)}-${month}-${day}`;
+    return yearFormat === "short" || month === "01"
+      ? `${value.slice(2, 4)}-${month}-${day}`
+      : `${month}-${day}`;
   }
   return value;
 }
@@ -2305,16 +2320,6 @@ function buildDateTickIndices(count: number, maxTicks = CHART_DATE_TICK_COUNT) {
   return [...ticks].sort((left, right) => left - right);
 }
 
-function getChartLayoutSlotCount(itemCount: number, totalItemCount: number) {
-  if (itemCount <= 0) {
-    return 0;
-  }
-
-  return totalItemCount === itemCount && itemCount < CHART_MIN_RIGHT_ALIGNED_SLOTS
-    ? CHART_MIN_RIGHT_ALIGNED_SLOTS
-    : itemCount;
-}
-
 function getChartKlinePlotWidth(reserveCyqPanelWidth: boolean) {
   const plotWidth =
     CHART_VIEWBOX_WIDTH - CHART_MARGIN.left - CHART_MARGIN.right;
@@ -2348,49 +2353,92 @@ function getChartItemX(
       : klinePlotWidth;
   const leadingSlotCount = Math.max(resolvedLayoutSlotCount - itemCount, 0);
 
-  return (
-    CHART_MARGIN.left +
-    step * (leadingSlotCount + itemIndex) +
-    step / 2
-  );
+  return CHART_MARGIN.left + step * (leadingSlotCount + itemIndex) + step / 2;
 }
 
-function buildLineSegments(
+function renderChartSeriesLine(
   items: DetailKlineRow[],
-  key: string,
+  series: DetailChartSeries,
+  seriesIndex: number,
   xAt: (index: number) => number,
   yAt: (value: number) => number,
+  variant: "main" | "indicator",
 ) {
-  const segments: Array<Array<{ x: number; y: number }>> = [];
-  let current: Array<{ x: number; y: number }> = [];
+  const commands: string[] = [];
+  let continuesLine = false;
 
   items.forEach((row, index) => {
-    const value = getNumericField(row, key);
+    const value = getNumericField(row, series.key);
     if (value === null) {
-      if (current.length > 0) {
-        segments.push(current);
-        current = [];
-      }
+      continuesLine = false;
       return;
     }
 
-    current.push({ x: xAt(index), y: yAt(value) });
+    commands.push(
+      `${continuesLine ? "L" : "M"} ${xAt(index).toFixed(2)} ${yAt(value).toFixed(2)}`,
+    );
+    continuesLine = true;
   });
 
-  if (current.length > 0) {
-    segments.push(current);
-  }
-
-  return segments;
+  return commands.length === 0 ? null : (
+    <path
+      key={series.key}
+      className={`details-chart-line-path details-chart-line-path-${variant}`}
+      d={commands.join(" ")}
+      stroke={getSeriesColor(seriesIndex, series)}
+      strokeWidth={getSeriesLineWidth(series)}
+      opacity={getSeriesOpacity(series)}
+    />
+  );
 }
 
-function buildLinePath(points: Array<{ x: number; y: number }>) {
-  return points
-    .map(
-      (point, index) =>
-        `${index === 0 ? "M" : "L"} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`,
-    )
-    .join(" ");
+function buildRoundedBarPath(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+) {
+  const rx = Math.min(radius, width / 2);
+  const ry = Math.min(radius, height / 2);
+  const right = x + width;
+  const bottom = y + height;
+  return [
+    `M ${x + rx} ${y} H ${right - rx}`,
+    `A ${rx} ${ry} 0 0 1 ${right} ${y + ry} V ${bottom - ry}`,
+    `A ${rx} ${ry} 0 0 1 ${right - rx} ${bottom} H ${x + rx}`,
+    `A ${rx} ${ry} 0 0 1 ${x} ${bottom - ry} V ${y + ry}`,
+    `A ${rx} ${ry} 0 0 1 ${x + rx} ${y} Z`,
+  ].join(" ");
+}
+
+function appendChartPath(
+  paths: Map<string, string[]>,
+  color: string,
+  path: string,
+) {
+  const colorPaths = paths.get(color);
+  if (colorPaths) {
+    colorPaths.push(path);
+  } else {
+    paths.set(color, [path]);
+  }
+}
+
+function renderChartPaths(
+  paths: Map<string, string[]>,
+  className: string,
+  paint: "wick" | "body" | "bar",
+) {
+  return Array.from(paths, ([color, commands]) => (
+    <path
+      key={`${paint}:${color}`}
+      className={className}
+      d={commands.join(" ")}
+      fill={paint === "wick" ? "none" : color}
+      stroke={paint === "bar" ? undefined : color}
+    />
+  ));
 }
 
 function clampNumber(value: number, min: number, max: number) {
@@ -2433,48 +2481,6 @@ function resolveVisibleIndexFromChartX(
   return visibleIndex;
 }
 
-function resolveChartAnchorFromClientX(
-  viewport: HTMLDivElement,
-  clientX: number,
-  itemCount: number,
-  layoutSlotCount = itemCount,
-  reserveCyqPanelWidth = false,
-): ChartAnchorSnapshot | null {
-  if (itemCount <= 0 || layoutSlotCount <= 0) {
-    return null;
-  }
-
-  const svgRect = getChartViewportContentRect(viewport);
-  if (svgRect.width <= 0) {
-    return null;
-  }
-
-  const chartXPercent = clampNumber(
-    ((clientX - svgRect.left) / svgRect.width) * 100,
-    0,
-    99.9999,
-  );
-  const plotStartPercent = (CHART_MARGIN.left / CHART_VIEWBOX_WIDTH) * 100;
-  const plotEndPercent =
-    (getChartKlinePlotRight(reserveCyqPanelWidth) / CHART_VIEWBOX_WIDTH) * 100;
-  const plotXPercent = clampNumber(
-    (chartXPercent - plotStartPercent) / (plotEndPercent - plotStartPercent),
-    0,
-    1,
-  );
-  const leadingSlotCount = Math.max(layoutSlotCount - itemCount, 0);
-  const visiblePosition = clampNumber(
-    plotXPercent * layoutSlotCount - leadingSlotCount,
-    0,
-    Math.max(itemCount - 1, 0),
-  );
-
-  return {
-    visiblePosition,
-    visibleRatio: itemCount <= 1 ? 1 : visiblePosition / (itemCount - 1),
-  };
-}
-
 function buildChartPointerSnapshot(
   viewport: HTMLDivElement,
   clientX: number,
@@ -2487,12 +2493,11 @@ function buildChartPointerSnapshot(
     return null;
   }
 
-  const viewportRect = viewport.getBoundingClientRect();
-  if (viewportRect.width <= 0 || viewportRect.height <= 0) {
+  const svgRect = getChartViewportContentRect(viewport);
+  if (svgRect.width <= 0 || svgRect.height <= 0) {
     return null;
   }
 
-  const svgRect = getChartViewportContentRect(viewport);
   const chartXPercent = clampNumber(
     ((clientX - svgRect.left) / svgRect.width) * 100,
     0,
@@ -2515,15 +2520,6 @@ function buildChartPointerSnapshot(
   }
 
   return {
-    cursorXPercent:
-      (getChartItemX(
-        visibleIndex,
-        itemCount,
-        layoutSlotCount,
-        reserveCyqPanelWidth,
-      ) /
-        CHART_VIEWBOX_WIDTH) *
-      100,
     cursorYPercent: chartYPercent,
     visibleIndex,
   };
@@ -2532,39 +2528,21 @@ function buildChartPointerSnapshot(
 function detectChartIntervalDragTarget(
   viewport: HTMLDivElement,
   clientX: number,
-  selection: ResolvedIntervalRestore | null,
-  effectiveVisibleStart: number,
+  startVisibleIndex: number | undefined,
+  endVisibleIndex: number | undefined,
   itemCount: number,
   layoutSlotCount: number,
   reserveCyqPanelWidth: boolean,
 ): ChartIntervalDragTarget | null {
-  if (!selection || itemCount <= 0 || layoutSlotCount <= 0) {
-    return null;
-  }
-
-  const startVisibleIndex =
-    selection.startAbsoluteIndex >= effectiveVisibleStart &&
-    selection.startAbsoluteIndex < effectiveVisibleStart + itemCount
-      ? selection.startAbsoluteIndex - effectiveVisibleStart
-      : null;
-  const endVisibleIndex =
-    selection.endAbsoluteIndex >= effectiveVisibleStart &&
-    selection.endAbsoluteIndex < effectiveVisibleStart + itemCount
-      ? selection.endAbsoluteIndex - effectiveVisibleStart
-      : null;
-  if (startVisibleIndex === null || endVisibleIndex === null) {
+  if (startVisibleIndex === undefined || endVisibleIndex === undefined) {
     return null;
   }
 
   const klinePlotWidth = getChartKlinePlotWidth(reserveCyqPanelWidth);
-  const step = layoutSlotCount > 0 ? klinePlotWidth / layoutSlotCount : klinePlotWidth;
+  const step =
+    layoutSlotCount > 0 ? klinePlotWidth / layoutSlotCount : klinePlotWidth;
   const xAt = (itemIndex: number) =>
-    getChartItemX(
-      itemIndex,
-      itemCount,
-      layoutSlotCount,
-      reserveCyqPanelWidth,
-    );
+    getChartItemX(itemIndex, itemCount, layoutSlotCount, reserveCyqPanelWidth);
   const bounds = buildIntervalSelectionBounds(
     startVisibleIndex,
     endVisibleIndex,
@@ -2588,7 +2566,7 @@ function detectChartIntervalDragTarget(
   const rightDistance = Math.abs(clientX - rightClientX);
   const edgeHitSlop =
     CHART_INTERVAL_EDGE_HIT_SLOP_PX *
-    (selection.startAbsoluteIndex === selection.endAbsoluteIndex ? 1.5 : 1);
+    (startVisibleIndex === endVisibleIndex ? 1.5 : 1);
 
   if (leftDistance <= edgeHitSlop && rightDistance <= edgeHitSlop) {
     return clientX <= (leftClientX + rightClientX) / 2 ? "start" : "end";
@@ -2610,22 +2588,27 @@ function detectChartIntervalDragTarget(
 }
 
 function isPointerNearChartFocus(
-  _panelKey: string,
   viewport: HTMLDivElement,
   clientX: number,
-  _clientY: number,
-  focus: ChartFocus | null,
+  visibleIndex: number | undefined,
+  itemCount: number,
+  layoutSlotCount: number,
+  reserveCyqPanelWidth: boolean,
 ) {
-  if (!focus) {
-    return false;
-  }
+  if (visibleIndex === undefined) return false;
 
   const rect = getChartViewportContentRect(viewport);
   if (rect.width <= 0 || rect.height <= 0) {
     return false;
   }
 
-  const focusClientX = rect.left + (rect.width * focus.cursorXPercent) / 100;
+  const focusX = getChartItemX(
+    visibleIndex,
+    itemCount,
+    layoutSlotCount,
+    reserveCyqPanelWidth,
+  );
+  const focusClientX = rect.left + (rect.width * focusX) / CHART_VIEWBOX_WIDTH;
   return Math.abs(clientX - focusClientX) <= CHART_TOUCH_FOCUS_HIT_SLOP;
 }
 
@@ -2677,8 +2660,11 @@ function buildChartExtremaOverlayPoints(
   xAt: (itemIndex: number) => number,
   yAt: (value: number) => number,
 ): ChartExtremaOverlayPoint[] {
-  let highPoint: { itemIndex: number; value: number; tradeDate: string } | null =
-    null;
+  let highPoint: {
+    itemIndex: number;
+    value: number;
+    tradeDate: string;
+  } | null = null;
   let lowPoint: { itemIndex: number; value: number; tradeDate: string } | null =
     null;
 
@@ -2747,136 +2733,782 @@ function renderChartExtremaOverlayPoint(point: ChartExtremaOverlayPoint) {
   );
 }
 
-function renderChartPanel(
-  panel: DetailKlinePanel,
-  items: DetailKlineRow[],
-  index: number,
-  panelCount: number,
-  watermarkName: string,
-  watermarkCode: string,
-  watermarkConcept: string,
-  chartFocus: ChartFocus | null,
-  effectiveVisibleStart: number,
-  allItems: DetailKlineRow[],
-  referenceTradeDate: string | null,
-  annotationLayers: readonly DetailAnnotationLayer[],
+const DetailChartStaticSvg = memo(function DetailChartStaticSvg({
+  panelKey,
+  domain,
+  gridValues,
+  plotHeight,
+  klinePlotRight,
+  dateTickIndices,
+  items,
+  xAt,
+  annotationLines,
+  referenceVisibleIndex,
+  zeroY,
+  svgContent,
+}: {
+  panelKey: string;
+  domain: { min: number; max: number };
+  gridValues: number[];
+  plotHeight: number;
+  klinePlotRight: number;
+  dateTickIndices: number[];
+  items: DetailKlineRow[];
+  xAt: (index: number) => number;
+  annotationLines: DetailAnnotationRenderData["lines"];
+  referenceVisibleIndex: number;
+  zeroY: number | null;
+  svgContent: ReactNode;
+}) {
+  return (
+    <g className="details-chart-static-layer">
+      {gridValues.map((value) => {
+        const y =
+          CHART_MARGIN.top +
+          ((domain.max - value) / (domain.max - domain.min)) * plotHeight;
+
+        return (
+          <g key={`${panelKey}-tick-${value}`}>
+            <line
+              className="details-chart-grid-line"
+              x1={CHART_MARGIN.left}
+              y1={y}
+              x2={klinePlotRight}
+              y2={y}
+            />
+          </g>
+        );
+      })}
+
+      {dateTickIndices.map((itemIndex) => (
+        <line
+          className="details-chart-vertical-line"
+          key={`${panelKey}-guide-${items[itemIndex]?.trade_date ?? itemIndex}`}
+          x1={xAt(itemIndex)}
+          y1={CHART_MARGIN.top}
+          x2={xAt(itemIndex)}
+          y2={CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom}
+        />
+      ))}
+
+      {renderDetailAnnotationSvgLines(
+        annotationLines,
+        CHART_MARGIN.top,
+        CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom,
+      )}
+
+      {referenceVisibleIndex >= 0 ? (
+        <line
+          className="details-chart-reference-line"
+          x1={xAt(referenceVisibleIndex)}
+          y1={CHART_MARGIN.top}
+          x2={xAt(referenceVisibleIndex)}
+          y2={CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom}
+        />
+      ) : null}
+
+      {zeroY !== null ? (
+        <line
+          className="details-chart-zero-line"
+          x1={CHART_MARGIN.left}
+          y1={zeroY}
+          x2={klinePlotRight}
+          y2={zeroY}
+        />
+      ) : null}
+
+      {svgContent}
+    </g>
+  );
+});
+
+const DetailChartFocusOverlay = memo(function DetailChartFocusOverlay({
+  focusXPercent,
+  cursorYPercent,
+  pinned,
+  dateLabel,
+  showDateOnly,
+  tooltipSections,
+}: {
+  focusXPercent: number | null;
+  cursorYPercent: number | null;
+  pinned: boolean;
+  dateLabel: string | undefined;
+  showDateOnly: boolean;
+  tooltipSections: TooltipSection[];
+}) {
+  const tooltipHorizontalClass =
+    (focusXPercent ?? 0) > CHART_TOOLTIP_LEFT_THRESHOLD
+      ? "details-chart-tooltip-left"
+      : "details-chart-tooltip-right";
+  return (
+    <div className="details-chart-overlay-layer" aria-hidden="true">
+      {focusXPercent !== null ? (
+        <div
+          className="details-chart-crosshair-vertical"
+          style={{ left: `${focusXPercent}%` }}
+        />
+      ) : null}
+
+      {cursorYPercent !== null ? (
+        <>
+          <div
+            className="details-chart-crosshair-horizontal"
+            style={{ top: `${cursorYPercent}%` }}
+          />
+          {dateLabel && (showDateOnly || tooltipSections.length > 0) ? (
+            <div
+              className={[
+                "details-chart-tooltip",
+                tooltipHorizontalClass,
+                pinned ? "details-chart-tooltip-pinned" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              style={{
+                left: `${focusXPercent}%`,
+                top: `${cursorYPercent}%`,
+              }}
+            >
+              <div className="details-chart-tooltip-head">
+                <strong>{dateLabel}</strong>
+              </div>
+              <div className="details-chart-tooltip-body">
+                {tooltipSections.map((section) => (
+                  <div
+                    className={[
+                      "details-chart-tooltip-grid",
+                      section.variant === "ohlc"
+                        ? "details-chart-tooltip-grid-ohlc"
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    key={section.key}
+                  >
+                    {section.rows.map((row) => (
+                      <div
+                        className="details-chart-tooltip-row"
+                        key={`${section.key}-${row.label}`}
+                      >
+                        <span>{row.label}</span>
+                        <strong>{row.value}</strong>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+});
+
+const DetailChartPanelHeader = memo(function DetailChartPanelHeader({
+  panel,
+  headerSeries,
+  seriesKeys,
+  headerRuntimeRow,
+}: {
+  panel: DetailKlinePanel;
+  headerSeries: DetailChartSeries[];
+  seriesKeys: string[];
+  headerRuntimeRow: DetailKlineRow | null;
+}) {
+  return (
+    <header className="details-chart-panel-head">
+      <div className="details-chart-panel-head-main">
+        <strong>{panel.label}</strong>
+        {headerSeries.length > 0 ? (
+          <div className="details-chart-panel-head-series">
+            {headerSeries.map((series, seriesIndex) => (
+              <span
+                className="details-chart-panel-head-series-tag"
+                key={`${panel.key}-${series.key}`}
+                style={{ color: getSeriesColor(seriesIndex, series) }}
+              >
+                <span className="details-chart-panel-head-series-label">
+                  {formatSeriesLabel(series.key, series)}
+                </span>
+                <strong className="details-chart-panel-head-series-value">
+                  {buildSeriesRuntimeValue(headerRuntimeRow, series)}
+                </strong>
+              </span>
+            ))}
+          </div>
+        ) : (
+          <small>{seriesKeys.length > 0 ? seriesKeys.join(" / ") : "--"}</small>
+        )}
+      </div>
+      <span>{resolveChartPanelRenderKind(panel)}</span>
+    </header>
+  );
+});
+
+function DetailChartPanel({
+  panel,
+  items,
+  priceContextExtrema,
+  index,
+  watermarkName,
+  watermarkCode,
+  watermarkConcept,
+  chartPeriodNotice,
+  chartFocus,
+  effectiveVisibleStart,
+  dailyItems,
+  dailyToBar,
+  barRanges,
+  aggregatedBarCloseDates,
+  previousRow,
+  layoutSlotCount,
+  chartPeriod,
+  referenceTradeDate,
+  annotationLayers,
+  onChartPointerDown,
+  onChartPointerMove,
+  onChartPointerUp,
+  onChartPointerLeave,
+  onChartPointerCancel,
+  onChartDoubleClick,
+  isCyqPanelVisible,
+  selectedCyqSnapshot,
+  cyqScaleMaxChip,
+  reserveCyqPanelWidthForAllPanels,
+  cyqHolderView,
+  cyqStatusText,
+  chipToggleButton,
+  chartIntervalSelection,
+  chartIntervalDraftSelection,
+  chartIntervalPanelOpen,
+  intervalStatsSections,
+  onCloseChartIntervalPanel,
+}: {
+  panel: DetailKlinePanel;
+  items: DetailKlineRow[];
+  priceContextExtrema: readonly number[];
+  index: number;
+  watermarkName: string;
+  watermarkCode: string;
+  watermarkConcept: string;
+  chartPeriodNotice: ChartPeriod | null;
+  chartFocus: ChartFocus | null;
+  effectiveVisibleStart: number;
+  dailyItems: DetailKlineRow[];
+  dailyToBar: number[];
+  barRanges: { start: number; end: number }[];
+  aggregatedBarCloseDates: ReadonlySet<string> | null;
+  previousRow: DetailKlineRow | undefined;
+  layoutSlotCount: number;
+  chartPeriod: ChartPeriod;
+  referenceTradeDate: string | null;
+  annotationLayers: readonly DetailAnnotationLayer[];
   onChartPointerDown: (
     panelKey: string,
     event: ReactPointerEvent<HTMLDivElement>,
-  ) => void,
+  ) => void;
   onChartPointerMove: (
     panelKey: string,
     event: ReactPointerEvent<HTMLDivElement>,
-  ) => void,
+  ) => void;
   onChartPointerUp: (
     panelKey: string,
     event: ReactPointerEvent<HTMLDivElement>,
-  ) => void,
+  ) => void;
   onChartPointerLeave: (
     panelKey: string,
     event: ReactPointerEvent<HTMLDivElement>,
-  ) => void,
+  ) => void;
   onChartPointerCancel: (
     panelKey: string,
     event: ReactPointerEvent<HTMLDivElement>,
-  ) => void,
+  ) => void;
   onChartDoubleClick: (
     panelKey: string,
     event: ReactMouseEvent<HTMLDivElement>,
-  ) => void,
-  isCyqPanelVisible: boolean,
-  selectedCyqSnapshot: DetailCyqSnapshot | null,
-  selectedCyqTradeDate: string | null,
-  cyqScaleMaxChip: number,
-  reserveCyqPanelWidthForAllPanels: boolean,
-  cyqHolderView: DetailCyqHolderView,
-  chipToggleButton: ReactNode,
-  watchObserveButton: ReactNode,
-  chartIntervalSelection: ResolvedIntervalRestore | null,
-  chartIntervalDraftSelection: ResolvedIntervalRestore | null,
-  chartIntervalPanelOpen: boolean,
-  intervalStatsSections: TooltipSection[],
-  onCloseChartIntervalPanel: () => void,
-) {
-  const kind = resolveChartPanelRenderKind(panel);
-  const isMainPanel = isMainChartPanel(panel);
-  const panelSeries = getPanelSeries(panel);
-  const showDateAxis = index === panelCount - 1;
-  const seriesKeys = panelSeries.map((series) => series.key);
-  const candleOverlaySeries = kind === "candles" ? panelSeries : [];
-  const candleOverlayKeys = candleOverlaySeries.map((series) => series.key);
-  const headerSeries = kind === "candles" ? candleOverlaySeries : panelSeries;
-  const reserveCyqPanelWidth = reserveCyqPanelWidthForAllPanels;
-  const showCyqPanel =
-    isInteractivePricePanel(panel) &&
-    isCyqPanelVisible &&
-    reserveCyqPanelWidthForAllPanels;
-  const klinePlotWidth = getChartKlinePlotWidth(reserveCyqPanelWidth);
-  const plotRight = CHART_VIEWBOX_WIDTH - CHART_MARGIN.right;
-  const klinePlotRight = getChartKlinePlotRight(reserveCyqPanelWidth);
-  const chipPanelLeft =
-    klinePlotRight + (reserveCyqPanelWidth ? CHART_CYQ_PANEL_GAP : 0);
-  const chipPanelRight = plotRight;
-  const plotHeight =
-    CHART_VIEWBOX_HEIGHT - CHART_MARGIN.top - CHART_MARGIN.bottom;
-  const layoutSlotCount = getChartLayoutSlotCount(items.length, allItems.length);
-  const step = layoutSlotCount > 0 ? klinePlotWidth / layoutSlotCount : klinePlotWidth;
-  const xAt = (itemIndex: number) =>
-    getChartItemX(
-      itemIndex,
-      items.length,
-      layoutSlotCount,
-      reserveCyqPanelWidth,
-    );
-  const buildAnnotationRenderData = (yAt: (value: number) => number) =>
-    buildDetailAnnotationRenderData({
-      layers: annotationLayers,
-      panelKey: panel.key,
-      items,
+  ) => void;
+  isCyqPanelVisible: boolean;
+  selectedCyqSnapshot: DetailCyqSnapshot | null;
+  cyqScaleMaxChip: number;
+  reserveCyqPanelWidthForAllPanels: boolean;
+  cyqHolderView: DetailCyqHolderView;
+  cyqStatusText: string;
+  chipToggleButton: ReactNode;
+  chartIntervalSelection: ResolvedIntervalRestore | null;
+  chartIntervalDraftSelection: ResolvedIntervalRestore | null;
+  chartIntervalPanelOpen: boolean;
+  intervalStatsSections: TooltipSection[];
+  onCloseChartIntervalPanel: () => void;
+}) {
+  const {
+    kind,
+    isMainPanel,
+    headerSeries,
+    seriesKeys,
+    showCyqPanel,
+    klinePlotRight,
+    chipPanelLeft,
+    chipPanelRight,
+    plotHeight,
+    step,
+    xAt,
+    domain,
+    zeroY,
+    svgContent,
+    annotationRenderData,
+    dateTickIndices,
+    gridValues,
+    staticOverlayContent,
+  } = useMemo(() => {
+    const kind = resolveChartPanelRenderKind(panel);
+    const isMainPanel = isMainChartPanel(panel);
+    const panelSeries = getPanelSeries(panel);
+    const seriesKeys = panelSeries.map((series) => series.key);
+    const candleOverlaySeries = kind === "candles" ? panelSeries : [];
+    const candleOverlayKeys = candleOverlaySeries.map((series) => series.key);
+    const headerSeries = kind === "candles" ? candleOverlaySeries : panelSeries;
+    const reserveCyqPanelWidth = reserveCyqPanelWidthForAllPanels;
+    const showCyqPanel =
+      isInteractivePricePanel(panel) &&
+      isCyqPanelVisible &&
+      reserveCyqPanelWidthForAllPanels;
+    const klinePlotWidth = getChartKlinePlotWidth(reserveCyqPanelWidth);
+    const plotRight = CHART_VIEWBOX_WIDTH - CHART_MARGIN.right;
+    const klinePlotRight = getChartKlinePlotRight(reserveCyqPanelWidth);
+    const chipPanelLeft =
+      klinePlotRight + (reserveCyqPanelWidth ? CHART_CYQ_PANEL_GAP : 0);
+    const chipPanelRight = plotRight;
+    const plotHeight =
+      CHART_VIEWBOX_HEIGHT - CHART_MARGIN.top - CHART_MARGIN.bottom;
+    const slotCount = Math.max(layoutSlotCount, items.length);
+    const step = slotCount > 0 ? klinePlotWidth / slotCount : klinePlotWidth;
+    const leadingSlotCount = slotCount - items.length;
+    const xAt = (itemIndex: number) =>
+      CHART_MARGIN.left + step * (leadingSlotCount + itemIndex) + step / 2;
+    const buildAnnotationRenderData = (yAt: (value: number) => number) =>
+      buildDetailAnnotationRenderData({
+        layers: annotationLayers,
+        panelKey: panel.key,
+        items: dailyItems,
+        xAt: (index) => xAt(dailyToBar[index]),
+        yAt,
+        getTradeDate: (row) => row.trade_date,
+        getNumericValue: getNumericField,
+        isConditionTrue: (row, key) =>
+          row[key] === true &&
+          (!aggregatedBarCloseDates ||
+            aggregatedBarCloseDates.has(row.trade_date)),
+        viewBoxWidth: CHART_VIEWBOX_WIDTH,
+        viewBoxHeight: CHART_VIEWBOX_HEIGHT,
+        marginTop: CHART_MARGIN.top,
+        marginBottom: CHART_MARGIN.bottom,
+      });
+    let domain: { min: number; max: number } | null = null;
+    let zeroY: number | null = null;
+    let svgContent: ReactNode = null;
+    let annotationRenderData: DetailAnnotationRenderData = {
+      lines: [],
+      overlayPoints: [],
+    };
+    let extremaOverlayPoints: ChartExtremaOverlayPoint[] = [];
+
+    if (kind === "candles") {
+      domain = buildSeriesDomain(
+        items,
+        ["open", "high", "low", "close", ...candleOverlayKeys],
+        priceContextExtrema,
+      );
+      if (domain) {
+        const currentDomain = domain;
+        const yAt = (value: number) =>
+          CHART_MARGIN.top +
+          ((currentDomain.max - value) /
+            (currentDomain.max - currentDomain.min)) *
+            plotHeight;
+        const bodyWidth = Math.max(Math.min(step * 0.58, 18), 3);
+
+        const wickPaths = new Map<string, string[]>();
+        const bodyPaths = new Map<string, string[]>();
+        items.forEach((row, itemIndex) => {
+          const open = getNumericField(row, "open");
+          const high = getNumericField(row, "high");
+          const low = getNumericField(row, "low");
+          const close = getNumericField(row, "close");
+
+          if (
+            open === null ||
+            high === null ||
+            low === null ||
+            close === null
+          ) {
+            return;
+          }
+
+          const x = xAt(itemIndex);
+          const openY = yAt(open);
+          const closeY = yAt(close);
+          const bodyTop = Math.min(openY, closeY);
+          const bodyHeight = Math.max(Math.abs(openY - closeY), 1.2);
+          const color =
+            close > open
+              ? CANDLE_UP_COLOR
+              : close < open
+                ? CANDLE_DOWN_COLOR
+                : CANDLE_FLAT_COLOR;
+          const resolvedColor = getRealtimeSeriesColor(row, color);
+
+          appendChartPath(
+            wickPaths,
+            resolvedColor,
+            `M ${x} ${yAt(high)} V ${yAt(low)}`,
+          );
+          appendChartPath(
+            bodyPaths,
+            resolvedColor,
+            buildRoundedBarPath(
+              x - bodyWidth / 2,
+              bodyTop,
+              bodyWidth,
+              bodyHeight,
+              1.2,
+            ),
+          );
+        });
+
+        const overlayNodes = candleOverlaySeries.map((series, index) =>
+          renderChartSeriesLine(items, series, index, xAt, yAt, "main"),
+        );
+
+        annotationRenderData = buildAnnotationRenderData(yAt);
+        extremaOverlayPoints = isInteractivePricePanel(panel)
+          ? buildChartExtremaOverlayPoints(items, xAt, yAt)
+          : [];
+        svgContent = [
+          ...renderChartPaths(wickPaths, "details-chart-candle-wick", "wick"),
+          ...renderChartPaths(bodyPaths, "details-chart-candle-body", "body"),
+          ...overlayNodes,
+        ];
+      }
+    } else if (kind === "line") {
+      domain = buildSeriesDomain(items, seriesKeys);
+      if (domain) {
+        const currentDomain = domain;
+        const yAt = (value: number) =>
+          CHART_MARGIN.top +
+          ((currentDomain.max - value) /
+            (currentDomain.max - currentDomain.min)) *
+            plotHeight;
+
+        const lineNodes = panelSeries.map((series, index) =>
+          renderChartSeriesLine(items, series, index, xAt, yAt, "indicator"),
+        );
+        annotationRenderData = buildAnnotationRenderData(yAt);
+        svgContent = lineNodes;
+      }
+    } else if (kind === "bar") {
+      const primaryBarSeries =
+        panelSeries.find((series) => series.kind === "bar") ?? null;
+      const primaryBarKey = primaryBarSeries?.key ?? null;
+      const overlayLineSeries = panelSeries.filter(
+        (series) => series.kind === "line",
+      );
+      const baseValue = getSeriesBaseValue(primaryBarSeries);
+      domain = buildSeriesDomain(items, seriesKeys, [baseValue]);
+      if (domain) {
+        const currentDomain = domain;
+        const yAt = (value: number) =>
+          CHART_MARGIN.top +
+          ((currentDomain.max - value) /
+            (currentDomain.max - currentDomain.min)) *
+            plotHeight;
+        zeroY = yAt(baseValue);
+        const zeroBaseline = zeroY;
+        const barWidth = Math.max(Math.min(step * 0.72, 18), 3);
+
+        const barPaths = new Map<string, string[]>();
+        items.forEach((row, itemIndex) => {
+          const value = primaryBarKey
+            ? getNumericField(row, primaryBarKey)
+            : null;
+          if (value === null) {
+            return;
+          }
+
+          const prevRow = itemIndex > 0 ? items[itemIndex - 1] : previousRow;
+          const prevClose = prevRow ? getNumericField(prevRow, "close") : null;
+          const close = getNumericField(row, "close");
+          const color =
+            close !== null && prevClose !== null
+              ? close > prevClose
+                ? CANDLE_UP_COLOR
+                : close < prevClose
+                  ? CANDLE_DOWN_COLOR
+                  : CANDLE_FLAT_COLOR
+              : CANDLE_FLAT_COLOR;
+          const protocolColor = primaryBarKey
+            ? getSeriesColorForRow(row, 0, primaryBarSeries, color)
+            : color;
+          const resolvedColor = getRealtimeSeriesColor(row, protocolColor);
+          const x = xAt(itemIndex);
+          const valueY = yAt(value);
+          const y = Math.min(valueY, zeroBaseline);
+          const height = Math.max(Math.abs(zeroBaseline - valueY), 1);
+
+          appendChartPath(
+            barPaths,
+            resolvedColor,
+            buildRoundedBarPath(x - barWidth / 2, y, barWidth, height, 1),
+          );
+        });
+        const overlayNodes = overlayLineSeries.map((series, index) =>
+          renderChartSeriesLine(items, series, index + 1, xAt, yAt, "indicator"),
+        );
+
+        annotationRenderData = buildAnnotationRenderData(yAt);
+        svgContent = [
+          ...renderChartPaths(barPaths, "details-chart-bar", "bar"),
+          ...overlayNodes,
+        ];
+      }
+    } else if (kind === "brick") {
+      const brickSeries =
+        panelSeries.find((series) => series.kind === "brick") ?? null;
+      const brickKey = brickSeries?.key ?? seriesKeys[0] ?? "brick";
+      const previousBrick = previousRow
+        ? getNumericField(previousRow, brickKey)
+        : null;
+      const visibleBrickValues = items.flatMap((row) => {
+        const value = getNumericField(row, brickKey);
+        return value === null ? [] : [value];
+      });
+      const bodies = buildBrickBodies(items, brickKey, previousBrick);
+      const values = [
+        ...visibleBrickValues,
+        ...(previousBrick === null ? [] : [previousBrick]),
+        ...bodies.flatMap((body) => [body.low, body.high]),
+      ];
+
+      domain = buildDomain(values);
+      if (domain) {
+        const currentDomain = domain;
+        const yAt = (value: number) =>
+          CHART_MARGIN.top +
+          ((currentDomain.max - value) /
+            (currentDomain.max - currentDomain.min)) *
+            plotHeight;
+        const bodyWidth = Math.max(Math.min(step * 0.72, 22), 4);
+
+        const wickPaths = new Map<string, string[]>();
+        const bodyPaths = new Map<string, string[]>();
+        bodies.forEach((body) => {
+          const x = xAt(body.item_index);
+          const openY = yAt(body.open);
+          const closeY = yAt(body.close);
+          const highY = yAt(body.high);
+          const lowY = yAt(body.low);
+          const bodyTop = Math.min(openY, closeY);
+          const bodyHeight = Math.max(Math.abs(openY - closeY), 1.6);
+          const direction =
+            body.close > body.open
+              ? "up"
+              : body.close < body.open
+                ? "down"
+                : "flat";
+          const fallbackColor =
+            direction === "up"
+              ? CANDLE_UP_COLOR
+              : direction === "down"
+                ? CANDLE_DOWN_COLOR
+                : CANDLE_FLAT_COLOR;
+          const sourceRow = items[body.item_index];
+          const color = getSeriesColorForRow(
+            sourceRow,
+            0,
+            brickSeries,
+            fallbackColor,
+          );
+          const resolvedColor = getRealtimeDirectionalColor(
+            sourceRow,
+            color,
+            direction,
+          );
+
+          appendChartPath(wickPaths, resolvedColor, `M ${x} ${highY} V ${lowY}`);
+          appendChartPath(
+            bodyPaths,
+            resolvedColor,
+            buildRoundedBarPath(
+              x - bodyWidth / 2,
+              bodyTop,
+              bodyWidth,
+              bodyHeight,
+              1.2,
+            ),
+          );
+        });
+        annotationRenderData = buildAnnotationRenderData(yAt);
+        svgContent = [
+          ...renderChartPaths(wickPaths, "details-chart-candle-wick", "wick"),
+          ...renderChartPaths(bodyPaths, "details-chart-brick-body", "body"),
+        ];
+      }
+    }
+
+    const dateTickIndices = buildDateTickIndices(items.length);
+    const tickValues = domain
+      ? kind === "brick"
+        ? buildNiceAxisGrid(domain.min, domain.max)
+        : buildCenteredPercentGrid(domain.min, domain.max)
+      : [];
+    const labelValues = buildAxisLabelValues(tickValues, kind);
+    const gridValues = kind === "candles" ? tickValues : labelValues;
+    const yAxisLabels = domain
+      ? labelValues.map((value) => ({
+          key: `${panel.key}-y-${value}`,
+          value: formatAxisValue(value),
+          topPercent:
+            ((CHART_MARGIN.top +
+              ((domain.max - value) / (domain.max - domain.min)) * plotHeight) /
+              CHART_VIEWBOX_HEIGHT) *
+            100,
+        }))
+      : [];
+    const xAxisLabels =
+      isMainPanel && items.length > 0
+        ? dateTickIndices.map((itemIndex) => ({
+            key: `${panel.key}-x-${items[itemIndex]?.trade_date ?? itemIndex}`,
+            value: formatTradeDateLabel(
+              items[itemIndex].trade_date,
+              chartPeriod === "日线" ? "auto" : "short",
+            ),
+            leftPercent: (xAt(itemIndex) / CHART_VIEWBOX_WIDTH) * 100,
+          }))
+        : [];
+    return {
+      kind,
+      isMainPanel,
+      headerSeries,
+      seriesKeys,
+      showCyqPanel,
+      klinePlotRight,
+      chipPanelLeft,
+      chipPanelRight,
+      plotHeight,
+      step,
       xAt,
-      yAt,
-      getTradeDate: (row) => row.trade_date,
-      getNumericValue: getNumericField,
-      isConditionTrue: (row, key) => row[key] === true,
-      viewBoxWidth: CHART_VIEWBOX_WIDTH,
-      viewBoxHeight: CHART_VIEWBOX_HEIGHT,
-      marginTop: CHART_MARGIN.top,
-      marginBottom: CHART_MARGIN.bottom,
-    });
-  const activeVisibleIndex =
-    chartFocus &&
-    chartFocus.absoluteIndex >= effectiveVisibleStart &&
-    chartFocus.absoluteIndex < effectiveVisibleStart + items.length
-      ? chartFocus.absoluteIndex - effectiveVisibleStart
-      : null;
+      domain,
+      zeroY,
+      svgContent,
+      annotationRenderData,
+      extremaOverlayPoints,
+      dateTickIndices,
+      gridValues,
+      staticOverlayContent: (
+        <>
+          {yAxisLabels.length > 0 ? (
+            <div className="details-chart-axis-layer details-chart-axis-layer-y">
+              {yAxisLabels.map((label) => (
+                <span
+                  className="details-chart-y-label"
+                  key={label.key}
+                  style={{ top: `${label.topPercent}%` }}
+                >
+                  {label.value}
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {xAxisLabels.length > 0 ? (
+            <div className="details-chart-axis-layer details-chart-axis-layer-x">
+              {xAxisLabels.map((label) => (
+                <span
+                  className="details-chart-x-label"
+                  key={label.key}
+                  style={{ left: `${label.leftPercent}%` }}
+                >
+                  {label.value}
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {annotationRenderData.overlayPoints.length > 0 ? (
+            <div className="details-chart-marker-layer">
+              {annotationRenderData.overlayPoints.map(
+                renderDetailAnnotationOverlayPoint,
+              )}
+            </div>
+          ) : null}
+
+          {extremaOverlayPoints.length > 0 ? (
+            <div className="details-chart-extrema-layer">
+              {extremaOverlayPoints.map(renderChartExtremaOverlayPoint)}
+            </div>
+          ) : null}
+        </>
+      ),
+    };
+  }, [
+    panel,
+    items,
+    priceContextExtrema,
+    dailyItems,
+    dailyToBar,
+    aggregatedBarCloseDates,
+    previousRow,
+    layoutSlotCount,
+    chartPeriod,
+    annotationLayers,
+    reserveCyqPanelWidthForAllPanels,
+    isCyqPanelVisible,
+  ]);
+  const activeVisibleIndex = chartFocus
+    ? (dailyToBar[chartFocus.absoluteIndex - effectiveVisibleStart] ?? null)
+    : null;
   const isActivePanel = chartFocus?.panelKey === panel.key;
   const focusXPercent =
     activeVisibleIndex !== null
       ? (xAt(activeVisibleIndex) / CHART_VIEWBOX_WIDTH) * 100
       : null;
-  const referenceVisibleIndex =
-    referenceTradeDate !== null
-      ? items.findIndex((item) => item.trade_date === referenceTradeDate)
-      : -1;
-  const tooltipHorizontalClass =
-    (focusXPercent ?? 0) > CHART_TOOLTIP_LEFT_THRESHOLD
-      ? "details-chart-tooltip-left"
-      : "details-chart-tooltip-right";
+  const focusedBar =
+    activeVisibleIndex === null ? undefined : items[activeVisibleIndex];
+  const focusedRange =
+    activeVisibleIndex === null ? undefined : barRanges[activeVisibleIndex];
+  const focusedStartRow = focusedRange
+    ? dailyItems[focusedRange.start - effectiveVisibleStart]
+    : undefined;
+  const focusedEndDate = focusedBar
+    ? formatTradeDateLabel(focusedBar.trade_date, "full")
+    : undefined;
+  const focusedDateLabel =
+    chartPeriod !== "日线" &&
+    focusedStartRow &&
+    focusedBar &&
+    focusedStartRow.trade_date !== focusedBar.trade_date
+      ? `${formatTradeDateLabel(focusedStartRow.trade_date, "full")} ~ ${focusedEndDate}`
+      : focusedEndDate;
+  const referenceVisibleIndex = useMemo(() => {
+    const dailyIndex = dailyItems.findIndex(
+      (item) => item.trade_date === referenceTradeDate,
+    );
+    return dailyToBar[dailyIndex] ?? -1;
+  }, [dailyItems, dailyToBar, referenceTradeDate]);
   const activeIntervalSelection = isInteractivePricePanel(panel)
-    ? chartIntervalDraftSelection ?? chartIntervalSelection
+    ? (chartIntervalDraftSelection ?? chartIntervalSelection)
     : null;
-  const intervalStartVisibleIndex =
-    activeIntervalSelection &&
-    activeIntervalSelection.startAbsoluteIndex >= effectiveVisibleStart &&
-    activeIntervalSelection.startAbsoluteIndex < effectiveVisibleStart + items.length
-      ? activeIntervalSelection.startAbsoluteIndex - effectiveVisibleStart
-      : null;
-  const intervalEndVisibleIndex =
-    activeIntervalSelection &&
-    activeIntervalSelection.endAbsoluteIndex >= effectiveVisibleStart &&
-    activeIntervalSelection.endAbsoluteIndex < effectiveVisibleStart + items.length
-      ? activeIntervalSelection.endAbsoluteIndex - effectiveVisibleStart
-      : null;
+  const intervalStartVisibleIndex = activeIntervalSelection
+    ? (dailyToBar[
+        activeIntervalSelection.startAbsoluteIndex - effectiveVisibleStart
+      ] ?? null)
+    : null;
+  const intervalEndVisibleIndex = activeIntervalSelection
+    ? (dailyToBar[
+        activeIntervalSelection.endAbsoluteIndex - effectiveVisibleStart
+      ] ?? null)
+    : null;
   const intervalSelectionBounds = isInteractivePricePanel(panel)
     ? buildIntervalSelectionBounds(
         intervalStartVisibleIndex,
@@ -2886,140 +3518,41 @@ function renderChartPanel(
         kind === "candles" && !chartIntervalDraftSelection,
       )
     : null;
-  const intervalSelectionLeftPercent = intervalSelectionBounds?.leftPercent ?? null;
-  const intervalSelectionWidthPercent = intervalSelectionBounds?.widthPercent ?? null;
+  const intervalSelectionLeftPercent =
+    intervalSelectionBounds?.leftPercent ?? null;
+  const intervalSelectionWidthPercent =
+    intervalSelectionBounds?.widthPercent ?? null;
   const intervalPanelXPercent = intervalSelectionBounds?.centerPercent ?? null;
   const intervalPanelHorizontalClass =
     (intervalPanelXPercent ?? 0) > CHART_TOOLTIP_LEFT_THRESHOLD
       ? "details-chart-tooltip-left"
       : "details-chart-tooltip-right";
-  const showDefaultTooltip =
-    !(
-      isInteractivePricePanel(panel) &&
-      chartIntervalPanelOpen &&
-      intervalStatsSections.length > 0
-    );
-  const tooltipSections =
-    showDefaultTooltip && isActivePanel && activeVisibleIndex !== null
-      ? buildDetailTooltipRows(
-          panel,
-          items[activeVisibleIndex] ?? null,
-        )
-      : [];
+  const showDefaultTooltip = !(
+    isInteractivePricePanel(panel) &&
+    chartIntervalPanelOpen &&
+    intervalStatsSections.length > 0
+  );
+  const tooltipSections = useMemo(
+    () =>
+      showDefaultTooltip && isActivePanel && activeVisibleIndex !== null
+        ? buildDetailTooltipRows(panel, items[activeVisibleIndex] ?? null)
+        : [],
+    [showDefaultTooltip, isActivePanel, activeVisibleIndex, panel, items],
+  );
   const headerRuntimeRow =
     isActivePanel && activeVisibleIndex !== null
-      ? items[activeVisibleIndex] ?? null
-      : items[items.length - 1] ?? null;
+      ? (items[activeVisibleIndex] ?? null)
+      : (items[items.length - 1] ?? null);
 
-  let domain: { min: number; max: number } | null = null;
-  let zeroY: number | null = null;
-  let svgContent: ReactNode = null;
-  let cyqSvgContent: ReactNode = null;
-  let annotationRenderData: DetailAnnotationRenderData = {
-    lines: [],
-    overlayPoints: [],
-  };
-  let extremaOverlayPoints: ChartExtremaOverlayPoint[] = [];
-
-  if (kind === "candles") {
-    const values = items.flatMap((row) => {
-      const out: number[] = [];
-      const open = getNumericField(row, "open");
-      const high = getNumericField(row, "high");
-      const low = getNumericField(row, "low");
-      const close = getNumericField(row, "close");
-
-      if (open !== null) out.push(open);
-      if (high !== null) out.push(high);
-      if (low !== null) out.push(low);
-      if (close !== null) out.push(close);
-      for (const key of candleOverlayKeys) {
-        const value = getNumericField(row, key);
-        if (value !== null) {
-          out.push(value);
-        }
-      }
-      return out;
-    });
-
-    domain = buildDomain(values);
-    if (domain) {
+  const cyqSvgContent = useMemo(() => {
+    let cyqSvgContent: ReactNode = null;
+    if (kind === "candles" && domain) {
       const currentDomain = domain;
       const yAt = (value: number) =>
         CHART_MARGIN.top +
         ((currentDomain.max - value) /
           (currentDomain.max - currentDomain.min)) *
           plotHeight;
-      const bodyWidth = Math.max(Math.min(step * 0.58, 18), 3);
-
-      const candleNodes = items.map((row, itemIndex) => {
-        const open = getNumericField(row, "open");
-        const high = getNumericField(row, "high");
-        const low = getNumericField(row, "low");
-        const close = getNumericField(row, "close");
-
-        if (open === null || high === null || low === null || close === null) {
-          return null;
-        }
-
-        const x = xAt(itemIndex);
-        const bodyTop = Math.min(yAt(open), yAt(close));
-        const bodyHeight = Math.max(Math.abs(yAt(open) - yAt(close)), 1.2);
-        const color =
-          close > open
-            ? CANDLE_UP_COLOR
-            : close < open
-              ? CANDLE_DOWN_COLOR
-              : CANDLE_FLAT_COLOR;
-        const resolvedColor = getRealtimeSeriesColor(row, color);
-
-        return (
-          <g key={`${panel.key}-${row.trade_date}`}>
-            <line
-              className="details-chart-candle-wick"
-              x1={x}
-              y1={yAt(high)}
-              x2={x}
-              y2={yAt(low)}
-              stroke={resolvedColor}
-            />
-            <rect
-              className="details-chart-candle-body"
-              x={x - bodyWidth / 2}
-              y={bodyTop}
-              width={bodyWidth}
-              height={bodyHeight}
-              fill={resolvedColor}
-              stroke={resolvedColor}
-              rx={1.2}
-            />
-          </g>
-        );
-      });
-
-      const overlayNodes = candleOverlayKeys.map((key, seriesIndex) => {
-        const series = findPanelSeries(panel, key);
-        const segments = buildLineSegments(items, key, xAt, yAt);
-        if (segments.length === 0) {
-          return null;
-        }
-
-        return (
-          <g key={`${panel.key}-${key}`}>
-            {segments.map((segment, segmentIndex) => (
-              <path
-                className="details-chart-line-path details-chart-line-path-main"
-                key={`${key}-${segmentIndex}`}
-                d={buildLinePath(segment)}
-                stroke={getSeriesColor(seriesIndex, series)}
-                strokeWidth={getSeriesLineWidth(series)}
-                opacity={getSeriesOpacity(series)}
-              />
-            ))}
-          </g>
-        );
-      });
-
       if (showCyqPanel && selectedCyqSnapshot) {
         const selectedCloseCandidate =
           items[activeVisibleIndex ?? Math.max(items.length - 1, 0)]?.close ??
@@ -3052,7 +3585,8 @@ function renderChartPanel(
 
         if (visibleCyqBins.length > 0 && maxChip > 0) {
           cyqSvgContent = (
-            <g key={`${panel.key}-cyq-${selectedCyqTradeDate ?? selectedCyqSnapshot.trade_date}`}>
+            // Bins are stateless drawing slots; reuse them when the selected date changes.
+            <g key={`${panel.key}-cyq`}>
               <line
                 className="details-chart-cyq-divider"
                 x1={chipPanelLeft}
@@ -3078,10 +3612,14 @@ function renderChartPanel(
                 const barHeight = Math.max(yBottom - yTop, 1);
                 const chipPct = getCyqBinChipPct(bin, cyqHolderView);
                 const chipValue = getCyqBinChipValue(bin, cyqHolderView);
-                const maxBarWidth = Math.max(chipPanelRight - chipPanelLeft - 4, 0);
+                const maxBarWidth = Math.max(
+                  chipPanelRight - chipPanelLeft - 4,
+                  0,
+                );
                 const barWidth = (chipValue / maxChip) * maxBarWidth;
                 const safeBarWidth = Math.max(barWidth, 1);
-                const representativePrice = (bin.price_low + bin.price_high) / 2;
+                const representativePrice =
+                  (bin.price_low + bin.price_high) / 2;
                 const fill = getCyqHolderColor(
                   cyqHolderView,
                   representativePrice,
@@ -3094,8 +3632,10 @@ function renderChartPanel(
                     : null;
 
                 if (mainRetailTotal) {
-                  const mainRatio = mainRetailTotal.main / mainRetailTotal.total;
-                  const retailRatio = mainRetailTotal.retail / mainRetailTotal.total;
+                  const mainRatio =
+                    mainRetailTotal.main / mainRetailTotal.total;
+                  const retailRatio =
+                    mainRetailTotal.retail / mainRetailTotal.total;
                   const mainWidth = safeBarWidth * mainRatio;
                   const retailWidth = safeBarWidth - mainWidth;
                   const barX = chipPanelRight - safeBarWidth;
@@ -3106,7 +3646,7 @@ function renderChartPanel(
                   const titleText = `混合 ${formatCyqRatio(chipPct)}；主力 ${formatCyqRatio(mainRatio)}，散户 ${formatCyqRatio(retailRatio)}`;
 
                   return (
-                    <g key={`${selectedCyqSnapshot.trade_date}-${binIndex}`}>
+                    <g key={binIndex}>
                       <title>{titleText}</title>
                       {retailWidth > 0 ? (
                         <rect
@@ -3154,7 +3694,7 @@ function renderChartPanel(
                         ? "details-chart-cyq-bar cyq-chen-chip-peak-bar"
                         : "details-chart-cyq-bar"
                     }
-                    key={`${selectedCyqSnapshot.trade_date}-${binIndex}`}
+                    key={binIndex}
                     x={chipPanelRight - safeBarWidth}
                     y={yTop}
                     width={safeBarWidth}
@@ -3173,295 +3713,44 @@ function renderChartPanel(
           );
         }
       }
-
-      annotationRenderData = buildAnnotationRenderData(yAt);
-      extremaOverlayPoints = isInteractivePricePanel(panel)
-        ? buildChartExtremaOverlayPoints(items, xAt, yAt)
-        : [];
-      svgContent = [...candleNodes, ...overlayNodes, cyqSvgContent];
     }
-  } else if (kind === "line") {
-    const values = items.flatMap((row) =>
-      seriesKeys.flatMap((key) => {
-        const value = getNumericField(row, key);
-        return value === null ? [] : [value];
-      }),
-    );
-
-    domain = buildDomain(values);
-    if (domain) {
-      const currentDomain = domain;
-      const yAt = (value: number) =>
-        CHART_MARGIN.top +
-        ((currentDomain.max - value) /
-          (currentDomain.max - currentDomain.min)) *
-          plotHeight;
-
-      const lineNodes = panelSeries.map((series, seriesIndex) => {
-        const key = series.key;
-        const segments = buildLineSegments(items, key, xAt, yAt);
-
-        return (
-          <g key={`${panel.key}-${key}`}>
-            {segments.map((segment, segmentIndex) => (
-              <path
-                className="details-chart-line-path details-chart-line-path-indicator"
-                key={`${key}-${segmentIndex}`}
-                d={buildLinePath(segment)}
-                stroke={getSeriesColor(seriesIndex, series)}
-                strokeWidth={getSeriesLineWidth(series)}
-                opacity={getSeriesOpacity(series)}
-              />
-            ))}
-          </g>
-        );
-      });
-      annotationRenderData = buildAnnotationRenderData(yAt);
-      svgContent = lineNodes;
-    }
-  } else if (kind === "bar") {
-    const primaryBarSeries = panelSeries.find((series) => series.kind === "bar") ?? null;
-    const primaryBarKey = primaryBarSeries?.key ?? null;
-    const overlayLineSeries = panelSeries.filter((series) => series.kind === "line");
-    const values = items.flatMap((row) =>
-      seriesKeys.flatMap((key) => {
-        const value = getNumericField(row, key);
-        return value === null ? [] : [value];
-      }),
-    );
-
-    const baseValue = getSeriesBaseValue(primaryBarSeries);
-    domain = buildDomain([...values, baseValue]);
-    if (domain) {
-      const currentDomain = domain;
-      const yAt = (value: number) =>
-        CHART_MARGIN.top +
-        ((currentDomain.max - value) /
-          (currentDomain.max - currentDomain.min)) *
-          plotHeight;
-      zeroY = yAt(baseValue);
-      const zeroBaseline = zeroY;
-      const barWidth = Math.max(Math.min(step * 0.72, 18), 3);
-
-      const barNodes = items.map((row, itemIndex) => {
-        const value = primaryBarKey ? getNumericField(row, primaryBarKey) : null;
-        if (value === null) {
-          return null;
-        }
-
-        const absoluteIndex = effectiveVisibleStart + itemIndex;
-        const prevClose =
-          absoluteIndex > 0
-            ? getNumericField(allItems[absoluteIndex - 1], "close")
-            : null;
-        const close = getNumericField(row, "close");
-        const color =
-          close !== null && prevClose !== null
-            ? close > prevClose
-              ? CANDLE_UP_COLOR
-              : close < prevClose
-                ? CANDLE_DOWN_COLOR
-                : CANDLE_FLAT_COLOR
-            : CANDLE_FLAT_COLOR;
-        const protocolColor = primaryBarKey
-          ? getSeriesColorForRow(row, 0, primaryBarSeries, color)
-          : color;
-        const resolvedColor = getRealtimeSeriesColor(row, protocolColor);
-        const x = xAt(itemIndex);
-        const y = Math.min(yAt(value), zeroBaseline);
-        const height = Math.max(Math.abs(zeroBaseline - yAt(value)), 1);
-
-        return (
-          <rect
-            className="details-chart-bar"
-            key={`${panel.key}-${row.trade_date}`}
-            x={x - barWidth / 2}
-            y={y}
-            width={barWidth}
-            height={height}
-            fill={resolvedColor}
-            rx={1}
-          />
-        );
-      });
-      const overlayNodes =
-        overlayLineSeries.flatMap((overlaySeries, overlayIndex) =>
-          buildLineSegments(
-            items,
-            overlaySeries.key,
-            xAt,
-            yAt,
-          ).map((segment, segmentIndex) => (
-            <path
-              className="details-chart-line-path details-chart-line-path-indicator"
-              key={`${panel.key}-${overlaySeries.key}-${segmentIndex}`}
-              d={buildLinePath(segment)}
-              stroke={getSeriesColor(overlayIndex + 1, overlaySeries)}
-              strokeWidth={getSeriesLineWidth(overlaySeries)}
-              opacity={getSeriesOpacity(overlaySeries)}
-            />
-          )),
-        );
-
-      annotationRenderData = buildAnnotationRenderData(yAt);
-      svgContent = [...barNodes, ...overlayNodes];
-    }
-  } else if (kind === "brick") {
-    const brickSeries = panelSeries.find((series) => series.kind === "brick") ?? null;
-    const brickKey = brickSeries?.key ?? seriesKeys[0] ?? "brick";
-    const previousRow =
-      effectiveVisibleStart > 0
-        ? allItems[effectiveVisibleStart - 1] ?? null
-        : null;
-    const previousBrick =
-      previousRow !== null ? getNumericField(previousRow, brickKey) : null;
-    const visibleBrickValues = items.flatMap((row) => {
-      const value = getNumericField(row, brickKey);
-      return value === null ? [] : [value];
-    });
-    const bodies = buildBrickBodies(items, brickKey, previousBrick);
-    const values = [
-      ...visibleBrickValues,
-      ...(previousBrick === null ? [] : [previousBrick]),
-      ...bodies.flatMap((body) => [body.low, body.high]),
-    ];
-
-    domain = buildDomain(values);
-    if (domain) {
-      const currentDomain = domain;
-      const yAt = (value: number) =>
-        CHART_MARGIN.top +
-        ((currentDomain.max - value) /
-          (currentDomain.max - currentDomain.min)) *
-          plotHeight;
-      const bodyWidth = Math.max(Math.min(step * 0.72, 22), 4);
-
-      const brickNodes = bodies.map((body) => {
-        const x = xAt(body.item_index);
-        const openY = yAt(body.open);
-        const closeY = yAt(body.close);
-        const highY = yAt(body.high);
-        const lowY = yAt(body.low);
-        const bodyTop = Math.min(openY, closeY);
-        const bodyHeight = Math.max(Math.abs(openY - closeY), 1.6);
-        const direction =
-          body.close > body.open
-            ? "up"
-            : body.close < body.open
-              ? "down"
-              : "flat";
-        const fallbackColor =
-          direction === "up"
-            ? CANDLE_UP_COLOR
-            : direction === "down"
-              ? CANDLE_DOWN_COLOR
-              : CANDLE_FLAT_COLOR;
-        const sourceRow = items[body.item_index];
-        const color = getSeriesColorForRow(
-          sourceRow,
-          0,
-          brickSeries,
-          fallbackColor,
-        );
-        const resolvedColor = getRealtimeDirectionalColor(
-          sourceRow,
-          color,
-          direction,
-        );
-
-        return (
-          <g key={`${panel.key}-${body.trade_date}`}>
-            <line
-              className="details-chart-candle-wick"
-              x1={x}
-              y1={highY}
-              x2={x}
-              y2={lowY}
-              stroke={resolvedColor}
-            />
-            <rect
-              className="details-chart-brick-body"
-              x={x - bodyWidth / 2}
-              y={bodyTop}
-              width={bodyWidth}
-              height={bodyHeight}
-              fill={resolvedColor}
-              stroke={resolvedColor}
-              rx={1.2}
-            />
-          </g>
-        );
-      });
-      annotationRenderData = buildAnnotationRenderData(yAt);
-      svgContent = brickNodes;
-    }
-  }
-
-  const dateTickIndices = buildDateTickIndices(items.length);
-  const tickValues = domain
-    ? kind === "brick"
-      ? buildNiceAxisGrid(domain.min, domain.max)
-      : buildCenteredPercentGrid(domain.min, domain.max)
-    : [];
-  const labelValues = buildAxisLabelValues(tickValues, kind);
-  const gridValues = kind === "candles" ? tickValues : labelValues;
-  const yAxisLabels = domain
-    ? labelValues.map((value) => ({
-        key: `${panel.key}-y-${value}`,
-        value: formatAxisValue(value),
-        topPercent:
-          ((CHART_MARGIN.top +
-            ((domain.max - value) / (domain.max - domain.min)) * plotHeight) /
-            CHART_VIEWBOX_HEIGHT) *
-          100,
-      }))
-    : [];
-  const xAxisLabels =
-    showDateAxis && items.length > 0
-      ? dateTickIndices.map((itemIndex) => ({
-          key: `${panel.key}-x-${items[itemIndex]?.trade_date ?? itemIndex}`,
-          value: formatTradeDateLabel(items[itemIndex]?.trade_date ?? ""),
-          leftPercent: (xAt(itemIndex) / CHART_VIEWBOX_WIDTH) * 100,
-        }))
-      : [];
+    return cyqSvgContent;
+  }, [
+    kind,
+    domain,
+    showCyqPanel,
+    selectedCyqSnapshot,
+    items,
+    activeVisibleIndex,
+    cyqScaleMaxChip,
+    cyqHolderView,
+    chipPanelLeft,
+    chipPanelRight,
+    plotHeight,
+    panel.key,
+  ]);
   return (
     <section className="details-chart-panel" key={panel.key}>
-      <header className="details-chart-panel-head">
-        <div className="details-chart-panel-head-main">
-          <strong>{panel.label}</strong>
-          {headerSeries.length > 0 ? (
-            <div className="details-chart-panel-head-series">
-              {headerSeries.map((series, seriesIndex) => (
-                <span
-                  className="details-chart-panel-head-series-tag"
-                  key={`${panel.key}-${series.key}`}
-                  style={{ color: getSeriesColor(seriesIndex, series) }}
-                >
-                  <span className="details-chart-panel-head-series-label">
-                    {formatSeriesLabel(series.key, series)}
-                  </span>
-                  <strong className="details-chart-panel-head-series-value">
-                    {buildSeriesRuntimeValue(headerRuntimeRow, series)}
-                  </strong>
-                </span>
-              ))}
-            </div>
-          ) : (
-            <small>
-              {seriesKeys.length > 0 ? seriesKeys.join(" / ") : "--"}
-            </small>
-          )}
-        </div>
-        <span>{resolveChartPanelRenderKind(panel)}</span>
-      </header>
+      <DetailChartPanelHeader
+        panel={panel}
+        headerSeries={headerSeries}
+        seriesKeys={seriesKeys}
+        headerRuntimeRow={headerRuntimeRow}
+      />
 
       <div
         className="details-chart-viewport"
+        data-reserve-cyq-width={reserveCyqPanelWidthForAllPanels}
         onPointerDown={(event) => onChartPointerDown(panel.key, event)}
         onPointerMove={(event) => onChartPointerMove(panel.key, event)}
         onPointerUp={(event) => onChartPointerUp(panel.key, event)}
         onPointerLeave={(event) => onChartPointerLeave(panel.key, event)}
         onPointerCancel={(event) => onChartPointerCancel(panel.key, event)}
+        onLostPointerCapture={(event) => {
+          if (event.target === event.currentTarget) {
+            onChartPointerCancel(panel.key, event);
+          }
+        }}
         onDoubleClick={(event) => onChartDoubleClick(panel.key, event)}
       >
         {index === 0 ? (
@@ -3469,11 +3758,13 @@ function renderChartPanel(
             <strong>{watermarkName}</strong>
             <span>{watermarkCode}</span>
             {watermarkConcept !== "" ? <small>{watermarkConcept}</small> : null}
+            <div className="details-chart-period-notice" role="status">
+              {chartPeriodNotice ? `已切换至${chartPeriodNotice}` : ""}
+            </div>
           </div>
         ) : null}
 
         {isInteractivePricePanel(panel) ? chipToggleButton : null}
-        {isInteractivePricePanel(panel) ? watchObserveButton : null}
 
         {domain && svgContent ? (
           <svg
@@ -3481,108 +3772,51 @@ function renderChartPanel(
             viewBox={`0 0 ${CHART_VIEWBOX_WIDTH} ${CHART_VIEWBOX_HEIGHT}`}
             preserveAspectRatio="none"
           >
-            {gridValues.map((value) => {
-              const y =
-                CHART_MARGIN.top +
-                ((domain.max - value) / (domain.max - domain.min)) * plotHeight;
-
-              return (
-                <g key={`${panel.key}-tick-${value}`}>
-                  <line
-                    className="details-chart-grid-line"
-                    x1={CHART_MARGIN.left}
-                    y1={y}
-                    x2={klinePlotRight}
-                    y2={y}
-                  />
-                </g>
-              );
-            })}
-
-            {dateTickIndices.map((itemIndex) => (
-              <line
-                className="details-chart-vertical-line"
-                key={`${panel.key}-guide-${items[itemIndex]?.trade_date ?? itemIndex}`}
-                x1={xAt(itemIndex)}
-                y1={CHART_MARGIN.top}
-                x2={xAt(itemIndex)}
-                y2={CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom}
-              />
-            ))}
-
-            {renderDetailAnnotationSvgLines(
-              annotationRenderData.lines,
-              CHART_MARGIN.top,
-              CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom,
-            )}
-
-            {referenceVisibleIndex >= 0 ? (
-              <line
-                className="details-chart-reference-line"
-                x1={xAt(referenceVisibleIndex)}
-                y1={CHART_MARGIN.top}
-                x2={xAt(referenceVisibleIndex)}
-                y2={CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom}
-              />
-            ) : null}
-
-            {zeroY !== null ? (
-              <line
-                className="details-chart-zero-line"
-                x1={CHART_MARGIN.left}
-                y1={zeroY}
-                x2={klinePlotRight}
-                y2={zeroY}
-              />
-            ) : null}
-
-            {svgContent}
+            <DetailChartStaticSvg
+              panelKey={panel.key}
+              domain={domain}
+              gridValues={gridValues}
+              plotHeight={plotHeight}
+              klinePlotRight={klinePlotRight}
+              dateTickIndices={dateTickIndices}
+              items={items}
+              xAt={xAt}
+              annotationLines={annotationRenderData.lines}
+              referenceVisibleIndex={referenceVisibleIndex}
+              zeroY={zeroY}
+              svgContent={svgContent}
+            />
+            {cyqSvgContent}
           </svg>
         ) : (
           <div className="details-chart-empty">暂无有效图表数据</div>
         )}
 
         <div className="details-chart-overlay-layer" aria-hidden="true">
-          {yAxisLabels.length > 0 ? (
-            <div className="details-chart-axis-layer details-chart-axis-layer-y">
-              {yAxisLabels.map((label) => (
-                <span
-                  className="details-chart-y-label"
-                  key={label.key}
-                  style={{ top: `${label.topPercent}%` }}
-                >
-                  {label.value}
-                </span>
-              ))}
-            </div>
+          {staticOverlayContent}
+
+          {isMainPanel && focusXPercent !== null && focusedEndDate ? (
+            <span
+              aria-hidden="true"
+              className="details-chart-x-label details-chart-x-label-focus"
+              style={{
+                left: `clamp(38px, ${focusXPercent}%, calc(100% - 38px))`,
+              }}
+            >
+              {focusedEndDate}
+            </span>
           ) : null}
 
-          {xAxisLabels.length > 0 ? (
-            <div className="details-chart-axis-layer details-chart-axis-layer-x">
-              {xAxisLabels.map((label) => (
-                <span
-                  className="details-chart-x-label"
-                  key={label.key}
-                  style={{ left: `${label.leftPercent}%` }}
-                >
-                  {label.value}
-                </span>
-              ))}
-            </div>
-          ) : null}
-
-          {annotationRenderData.overlayPoints.length > 0 ? (
-            <div className="details-chart-marker-layer">
-              {annotationRenderData.overlayPoints.map(
-                renderDetailAnnotationOverlayPoint,
-              )}
-            </div>
-          ) : null}
-
-          {extremaOverlayPoints.length > 0 ? (
-            <div className="details-chart-extrema-layer">
-              {extremaOverlayPoints.map(renderChartExtremaOverlayPoint)}
-            </div>
+          {domain && svgContent && showCyqPanel && !selectedCyqSnapshot ? (
+            <span
+              className="details-chart-cyq-status"
+              style={{
+                left: `${(chipPanelLeft / CHART_VIEWBOX_WIDTH) * 100}%`,
+                right: `${((CHART_VIEWBOX_WIDTH - chipPanelRight) / CHART_VIEWBOX_WIDTH) * 100}%`,
+              }}
+            >
+              {cyqStatusText}
+            </span>
           ) : null}
 
           {isMainPanel &&
@@ -3603,70 +3837,17 @@ function renderChartPanel(
               }}
             />
           ) : null}
-
-          {focusXPercent !== null ? (
-            <div
-              className="details-chart-crosshair-vertical"
-              style={{ left: `${focusXPercent}%` }}
-            />
-          ) : null}
-
-          {isActivePanel && chartFocus ? (
-            <>
-              <div
-                className="details-chart-crosshair-horizontal"
-                style={{ top: `${chartFocus.cursorYPercent}%` }}
-              />
-              {tooltipSections.length > 0 ? (
-                <div
-                  className={[
-                    "details-chart-tooltip",
-                    tooltipHorizontalClass,
-                    chartFocus.pinned ? "details-chart-tooltip-pinned" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  style={{
-                    left: `${focusXPercent ?? chartFocus.cursorXPercent}%`,
-                    top: `${chartFocus.cursorYPercent}%`,
-                  }}
-                >
-                  <div className="details-chart-tooltip-head">
-                    <strong>
-                      {items[activeVisibleIndex ?? 0]?.trade_date ?? "--"}
-                    </strong>
-                  </div>
-                  <div className="details-chart-tooltip-body">
-                    {tooltipSections.map((section) => (
-                      <div
-                        className={[
-                          "details-chart-tooltip-grid",
-                          section.variant === "ohlc"
-                            ? "details-chart-tooltip-grid-ohlc"
-                            : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" ")}
-                        key={section.key}
-                      >
-                        {section.rows.map((row) => (
-                          <div
-                            className="details-chart-tooltip-row"
-                            key={`${section.key}-${row.label}`}
-                          >
-                            <span>{row.label}</span>
-                            <strong>{row.value}</strong>
-                          </div>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </>
-          ) : null}
         </div>
-
+        <DetailChartFocusOverlay
+          focusXPercent={focusXPercent}
+          cursorYPercent={
+            isActivePanel && chartFocus ? chartFocus.cursorYPercent : null
+          }
+          pinned={isActivePanel && chartFocus ? chartFocus.pinned : false}
+          dateLabel={showDefaultTooltip ? focusedDateLabel : undefined}
+          showDateOnly={chartPeriod !== "日线"}
+          tooltipSections={tooltipSections}
+        />
         {isMainPanel &&
         isInteractivePricePanel(panel) &&
         chartIntervalSelection &&
@@ -3694,7 +3875,8 @@ function renderChartPanel(
           >
             <div className="details-chart-tooltip-head details-chart-interval-panel-head">
               <strong>
-                {chartIntervalSelection.startTradeDate} ~ {chartIntervalSelection.endTradeDate}
+                {chartIntervalSelection.startTradeDate} ~{" "}
+                {chartIntervalSelection.endTradeDate}
               </strong>
               <button
                 type="button"
@@ -3715,7 +3897,9 @@ function renderChartPanel(
                 <div
                   className={[
                     "details-chart-tooltip-grid",
-                    section.variant === "ohlc" ? "details-chart-tooltip-grid-ohlc" : "",
+                    section.variant === "ohlc"
+                      ? "details-chart-tooltip-grid-ohlc"
+                      : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
@@ -3784,7 +3968,13 @@ function StrategyTableSection({
     });
 
     return nextRows;
-  }, [compareRowMap, compareTradeDate, outReferenceTradeDate, rows, sectionKind]);
+  }, [
+    compareRowMap,
+    compareTradeDate,
+    outReferenceTradeDate,
+    rows,
+    sectionKind,
+  ]);
   const sortDefinitions = useMemo(
     () =>
       ({
@@ -3870,7 +4060,8 @@ function StrategyTableSection({
               {sortedRows.map((row) => {
                 const key = `${row.rule_name}-${row.hit_date ?? ""}-${row.tag ?? ""}`;
                 const currentScore = getStrategyRuleScore(row);
-                const normalizedCompareTradeDate = compareTradeDate?.trim() ?? "";
+                const normalizedCompareTradeDate =
+                  compareTradeDate?.trim() ?? "";
                 const normalizedOutReferenceTradeDate =
                   outReferenceTradeDate?.trim() ?? "";
                 const compareScore =
@@ -3903,7 +4094,11 @@ function StrategyTableSection({
                       ? `相对 ${normalizedCompareTradeDate} 由触发转为未触发`
                       : `相对 ${normalizedOutReferenceTradeDate} 由触发转为未触发`;
                 } else if (hasCompareScore) {
-                  if (sectionKind !== "untriggered" && isTriggered && !wasTriggered) {
+                  if (
+                    sectionKind !== "untriggered" &&
+                    isTriggered &&
+                    !wasTriggered
+                  ) {
                     changeType = "new";
                     badgeText = "NEW";
                     badgeTitle = `相对 ${normalizedCompareTradeDate} 为新触发`;
@@ -3993,7 +4188,9 @@ function SceneOverviewTableSection({
         contribution_pct: {
           value: (item: SceneOverviewItem) => item.contributionPctDisplay,
         },
-      }) satisfies Partial<Record<SceneOverviewSortKey, SortDefinition<SceneOverviewItem>>>,
+      }) satisfies Partial<
+        Record<SceneOverviewSortKey, SortDefinition<SceneOverviewItem>>
+      >,
     [],
   );
   const { sortKey, sortDirection, sortedRows, toggleSort } = useTableSort<
@@ -4021,7 +4218,9 @@ function SceneOverviewTableSection({
         </colgroup>
         <thead>
           <tr>
-            <th aria-sort={getAriaSort(sortKey === "scene_name", sortDirection)}>
+            <th
+              aria-sort={getAriaSort(sortKey === "scene_name", sortDirection)}
+            >
               <TableSortButton
                 label="场景"
                 isActive={sortKey === "scene_name"}
@@ -4031,7 +4230,9 @@ function SceneOverviewTableSection({
               />
             </th>
             <th>状态</th>
-            <th aria-sort={getAriaSort(sortKey === "scene_rank", sortDirection)}>
+            <th
+              aria-sort={getAriaSort(sortKey === "scene_rank", sortDirection)}
+            >
               <TableSortButton
                 label="全市场截面排名"
                 isActive={sortKey === "scene_rank"}
@@ -4040,7 +4241,9 @@ function SceneOverviewTableSection({
                 title="按全市场截面排名排序"
               />
             </th>
-            <th aria-sort={getAriaSort(sortKey === "stage_score", sortDirection)}>
+            <th
+              aria-sort={getAriaSort(sortKey === "stage_score", sortDirection)}
+            >
               <TableSortButton
                 label="阶段分"
                 isActive={sortKey === "stage_score"}
@@ -4049,7 +4252,9 @@ function SceneOverviewTableSection({
                 title="按阶段分排序"
               />
             </th>
-            <th aria-sort={getAriaSort(sortKey === "risk_score", sortDirection)}>
+            <th
+              aria-sort={getAriaSort(sortKey === "risk_score", sortDirection)}
+            >
               <TableSortButton
                 label="风险分"
                 isActive={sortKey === "risk_score"}
@@ -4076,7 +4281,12 @@ function SceneOverviewTableSection({
                 title="按距今排序"
               />
             </th>
-            <th aria-sort={getAriaSort(sortKey === "scene_rule_score", sortDirection)}>
+            <th
+              aria-sort={getAriaSort(
+                sortKey === "scene_rule_score",
+                sortDirection,
+              )}
+            >
               <TableSortButton
                 label="scene得分"
                 isActive={sortKey === "scene_rule_score"}
@@ -4085,7 +4295,12 @@ function SceneOverviewTableSection({
                 title="按 scene 得分排序"
               />
             </th>
-            <th aria-sort={getAriaSort(sortKey === "contribution_pct", sortDirection)}>
+            <th
+              aria-sort={getAriaSort(
+                sortKey === "contribution_pct",
+                sortDirection,
+              )}
+            >
               <TableSortButton
                 label="scene贡献占比"
                 isActive={sortKey === "contribution_pct"}
@@ -4236,7 +4451,9 @@ function OverviewSummarySection({
         <div className="details-concept-block">
           <div className="details-concept-head">
             <strong>概念</strong>
-            <span>{conceptCount > 0 ? `${conceptCount} 项` : "暂无概念信息"}</span>
+            <span>
+              {conceptCount > 0 ? `${conceptCount} 项` : "暂无概念信息"}
+            </span>
           </div>
           <div className="details-concept-panel">
             {conceptCount > 0 ? (
@@ -4244,7 +4461,9 @@ function OverviewSummarySection({
                 {conceptText}
               </div>
             ) : (
-              <div className="details-empty details-empty-soft">暂无概念信息</div>
+              <div className="details-empty details-empty-soft">
+                暂无概念信息
+              </div>
             )}
           </div>
         </div>
@@ -4285,13 +4504,9 @@ function SimilaritySection({
             相似股票加载中...
           </div>
         ) : error ? (
-          <div className="details-empty details-empty-soft">
-            {error}
-          </div>
+          <div className="details-empty details-empty-soft">{error}</div>
         ) : items.length === 0 ? (
-          <div className="details-empty details-empty-soft">
-            暂无相似股票
-          </div>
+          <div className="details-empty details-empty-soft">暂无相似股票</div>
         ) : (
           <div className="details-table-wrap details-similarity-table-wrap">
             <table className="details-table details-similarity-table">
@@ -4310,23 +4525,36 @@ function SimilaritySection({
                         className="details-similarity-stock-btn"
                         tsCode={row.tsCode}
                         tradeDate={tradeDate}
-                        intervalStartTradeDate={intervalRestore?.startTradeDate ?? null}
-                        intervalEndTradeDate={intervalRestore?.endTradeDate ?? null}
+                        intervalStartTradeDate={
+                          intervalRestore?.startTradeDate ?? null
+                        }
+                        intervalEndTradeDate={
+                          intervalRestore?.endTradeDate ?? null
+                        }
                         sourcePath={sourcePath}
                         navigationItems={navigationItems}
                         title={`查看 ${row.name?.trim() || splitTsCode(row.tsCode)} 详情`}
                       >
-                        <strong>{row.name?.trim() || splitTsCode(row.tsCode)}</strong>
+                        <strong>
+                          {row.name?.trim() || splitTsCode(row.tsCode)}
+                        </strong>
                         <span className="details-similarity-stock-code">
                           {row.tsCode}
                         </span>
                       </DetailsLink>
-                      <div className="details-similarity-meta" title={buildSimilarityReasonText(row)}>
+                      <div
+                        className="details-similarity-meta"
+                        title={buildSimilarityReasonText(row)}
+                      >
                         {buildSimilarityReasonText(row)}
                       </div>
                     </td>
                     <td>{formatNumber(row.similarityScore, 1)}</td>
-                    <td>{row.rank === null || row.rank === undefined ? "--" : `#${row.rank}`}</td>
+                    <td>
+                      {row.rank === null || row.rank === undefined
+                        ? "--"
+                        : `#${row.rank}`}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -4338,9 +4566,2205 @@ function SimilaritySection({
   );
 }
 
+type DetailChartHandle = {
+  resetInterval: (selecting: boolean) => void;
+};
+
+function DetailChart({
+  ref,
+  kline,
+  sourcePathTrimmed,
+  resolvedTsCode,
+  resolvedTradeDate,
+  quoteTradeDate,
+  overviewName,
+  watermarkConcept,
+  detailLoading,
+  detailIndicatorsLoading,
+  detailIndicatorsNotice,
+  pendingIntervalRestore,
+  setPendingIntervalRestore,
+  setActiveIntervalContext,
+  chartCardRef,
+  pendingPageScrollRef,
+  watchActions,
+  watchNotes,
+}: {
+  ref: Ref<DetailChartHandle>;
+  kline: DetailKlinePayload | null | undefined;
+  sourcePathTrimmed: string;
+  resolvedTsCode: string;
+  resolvedTradeDate: string;
+  quoteTradeDate: string | null | undefined;
+  overviewName: string | undefined;
+  watermarkConcept: string;
+  detailLoading: boolean;
+  detailIndicatorsLoading: boolean;
+  detailIndicatorsNotice: string;
+  pendingIntervalRestore: IntervalRestoreRequest | null;
+  setPendingIntervalRestore: Dispatch<
+    SetStateAction<IntervalRestoreRequest | null>
+  >;
+  setActiveIntervalContext: Dispatch<
+    SetStateAction<IntervalRestoreRequest | null>
+  >;
+  chartCardRef: RefObject<HTMLElement | null>;
+  pendingPageScrollRef: RefObject<ScrollSnapshot | null>;
+  watchActions: ReactNode;
+  watchNotes: ReactNode;
+}) {
+  const [defaultVisibleBars] = useState(() =>
+    readStoredChartDefaultVisibleBars(),
+  );
+  const [visibleBarCount, setVisibleBarCount] = useState(defaultVisibleBars);
+  const [visibleStartIndex, setVisibleStartIndex] = useState(0);
+  const initializedChartKeyRef = useRef("");
+  const [chartFocus, setChartFocusImmediate] = useState<ChartFocus | null>(
+    null,
+  );
+  const chartFocusRef = useRef<ChartFocus | null>(null);
+  const setChartFocus = useCallback((focus: ChartFocus | null) => {
+    chartFocusRef.current = focus;
+    setChartFocusImmediate((current) => {
+      if (!current || !focus) return current === focus ? current : focus;
+      return current.absoluteIndex === focus.absoluteIndex &&
+        current.panelKey === focus.panelKey &&
+        current.cursorYPercent === focus.cursorYPercent &&
+        current.pinned === focus.pinned
+        ? current
+        : focus;
+    });
+  }, []);
+
+  const [detailCyqWindows, setDetailCyqWindows] = useState<
+    StockDetailCyqData[]
+  >([]);
+  const [detailCyqModel, setDetailCyqModel] = useState<DetailCyqModel>(() =>
+    readStoredDetailCyqModel(),
+  );
+  const [detailCyqHolderView, setDetailCyqHolderView] =
+    useState<DetailCyqHolderView>("mixed");
+  const [detailCyqVisible, setDetailCyqVisible] = useState(false);
+  const [detailCyqLoading, setDetailCyqLoading] = useState(false);
+  const [detailCyqError, setDetailCyqError] = useState("");
+
+  const [chartLayoutWidth, setChartLayoutWidth] = useState(() =>
+    typeof window === "undefined" ? CHART_VIEWBOX_WIDTH : window.innerWidth,
+  );
+  const [chartLandscape, setChartLandscape] = useState(
+    () =>
+      typeof window !== "undefined" && window.innerWidth > window.innerHeight,
+  );
+  const [chartMainWidthRatio, setChartMainWidthRatio] = useState(() =>
+    readStoredChartMainWidthRatio(),
+  );
+  const [chartIndicatorWidthRatio, setChartIndicatorWidthRatio] = useState(() =>
+    readStoredChartIndicatorWidthRatio(),
+  );
+
+  const [chartIntervalNotice, setChartIntervalNotice] = useState("");
+  const [chartIntervalMode, setChartIntervalMode] = useState(false);
+  const [chartIntervalSelection, setChartIntervalSelection] =
+    useState<ResolvedIntervalRestore | null>(null);
+  const [chartIntervalDraftSelection, setChartIntervalDraftSelection] =
+    useState<ResolvedIntervalRestore | null>(null);
+  const [chartIntervalPanelOpen, setChartIntervalPanelOpen] = useState(false);
+  const chartDragRef = useRef<ChartDragState | null>(null);
+  const chartPointerFrameRef = useRef<number | null>(null);
+  const pendingChartPointerRef = useRef<{
+    panelKey: string;
+    event: ChartPointerInput;
+  } | null>(null);
+  const cancelChartPointerMove = useCallback(() => {
+    if (chartPointerFrameRef.current !== null) {
+      window.cancelAnimationFrame(chartPointerFrameRef.current);
+      chartPointerFrameRef.current = null;
+    }
+    pendingChartPointerRef.current = null;
+  }, []);
+  useEffect(() => cancelChartPointerMove, [cancelChartPointerMove]);
+  const chartTouchPointersRef = useRef<Map<number, ChartTouchPointer>>(
+    new Map(),
+  );
+  const chartPinchRef = useRef<ChartPinchState | null>(null);
+
+  const detailCyqRequestKeyRef = useRef("");
+  const detailCyqRequestIdRef = useRef(0);
+  const detailCyqFailedRequestKeyRef = useRef("");
+
+  useEffect(() => {
+    function refreshDetailCyqModel() {
+      setDetailCyqModel(readStoredDetailCyqModel());
+    }
+
+    window.addEventListener("focus", refreshDetailCyqModel);
+    window.addEventListener("storage", refreshDetailCyqModel);
+    return () => {
+      window.removeEventListener("focus", refreshDetailCyqModel);
+      window.removeEventListener("storage", refreshDetailCyqModel);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (detailCyqModel === "legacy") {
+      setDetailCyqHolderView("mixed");
+    }
+  }, [detailCyqModel]);
+
+  const loadDetailCyq = useCallback(
+    async (
+      nextSourcePath: string,
+      nextTsCode: string,
+      nextModel: DetailCyqModel,
+      nextTradeDate: string,
+    ) => {
+      const normalizedSourcePath = nextSourcePath.trim();
+      const normalizedTsCode = nextTsCode.trim();
+      if (normalizedSourcePath === "" || normalizedTsCode === "") {
+        setDetailCyqWindows([]);
+        setDetailCyqError("");
+        return null;
+      }
+
+      const requestKey = `${normalizedSourcePath}|${normalizedTsCode}|${nextModel}|${nextTradeDate}`;
+      if (
+        detailCyqRequestKeyRef.current !== "" ||
+        detailCyqFailedRequestKeyRef.current === requestKey
+      ) {
+        return null;
+      }
+
+      const requestId = ++detailCyqRequestIdRef.current;
+      detailCyqRequestKeyRef.current = requestKey;
+      setDetailCyqLoading(true);
+      setDetailCyqError("");
+      detailCyqFailedRequestKeyRef.current = "";
+
+      try {
+        const budget = await invoke<{ frontendCacheBytes: number }>("get_resource_budget");
+        const cyq = await getStockDetailCyq({
+          sourcePath: normalizedSourcePath,
+          tsCode: normalizedTsCode,
+          chipModel: nextModel,
+          tradeDate: nextTradeDate,
+        });
+        if (detailCyqRequestIdRef.current !== requestId) {
+          return null;
+        }
+        setDetailCyqWindows((current) => {
+          let bytes = 0;
+          return [cyq, ...current].filter((window, index) => {
+            bytes += window.snapshots.reduce(
+              (total, snapshot) => total + 512 + snapshot.bins.length * 256, 0,
+            );
+            return index === 0 || bytes <= budget.frontendCacheBytes;
+          });
+        });
+        return cyq;
+      } catch (error) {
+        if (detailCyqRequestIdRef.current === requestId) {
+          detailCyqFailedRequestKeyRef.current = requestKey;
+          setDetailCyqError(`读取筹码分布失败: ${String(error)}`);
+        }
+        return null;
+      } finally {
+        if (detailCyqRequestIdRef.current === requestId) {
+          detailCyqRequestKeyRef.current = "";
+          setDetailCyqLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    detailCyqRequestIdRef.current += 1;
+    detailCyqRequestKeyRef.current = "";
+    detailCyqFailedRequestKeyRef.current = "";
+    setDetailCyqWindows([]);
+    setDetailCyqError("");
+    setDetailCyqLoading(false);
+  }, [detailCyqModel, resolvedTsCode, sourcePathTrimmed]);
+
+  const allChartItems = kline?.items ?? EMPTY_KLINE_ROWS;
+  const totalChartItems = allChartItems.length;
+  const minVisibleBars =
+    totalChartItems === 0 ? 0 : Math.min(CHART_VISIBLE_BARS_MIN, totalChartItems);
+  const effectiveVisibleBarCount =
+    totalChartItems === 0
+      ? 0
+      : clampNumber(visibleBarCount, minVisibleBars, totalChartItems);
+  const maxVisibleStart = Math.max(
+    totalChartItems - effectiveVisibleBarCount,
+    0,
+  );
+  const effectiveVisibleStart = clampNumber(
+    visibleStartIndex,
+    0,
+    maxVisibleStart,
+  );
+  const priceContextExtrema = useMemo(() => {
+    const margin = Math.ceil(effectiveVisibleBarCount / 2);
+    const visibleEnd = effectiveVisibleStart + effectiveVisibleBarCount;
+    const extraRanges = [
+      [Math.max(0, effectiveVisibleStart - margin), effectiveVisibleStart],
+      [visibleEnd, Math.min(allChartItems.length, visibleEnd + margin)],
+    ];
+    let low = Infinity;
+    let high = -Infinity;
+    for (const [start, end] of extraRanges) {
+      for (let index = start; index < end; index += 1) {
+        const row = allChartItems[index];
+        low = Math.min(low, getNumericField(row, "low") ?? Infinity);
+        high = Math.max(high, getNumericField(row, "high") ?? -Infinity);
+      }
+    }
+    return [low, high].filter(Number.isFinite);
+  }, [allChartItems, effectiveVisibleStart, effectiveVisibleBarCount]);
+  const chartPeriod: ChartPeriod =
+    effectiveVisibleBarCount > 1800
+      ? "季线"
+      : effectiveVisibleBarCount > 1000
+        ? "月线"
+        : effectiveVisibleBarCount > 240
+          ? "周线"
+          : "日线";
+  const displayedChartPeriod =
+    !detailLoading && totalChartItems > 0 ? chartPeriod : null;
+  const [previousChartPeriod, setPreviousChartPeriod] = useState(
+    displayedChartPeriod,
+  );
+  const [chartPeriodNotice, setChartPeriodNotice] = useState<ChartPeriod | null>(
+    null,
+  );
+  if (previousChartPeriod !== displayedChartPeriod) {
+    setPreviousChartPeriod(displayedChartPeriod);
+    setChartPeriodNotice(previousChartPeriod ? displayedChartPeriod : null);
+  }
+  useEffect(() => {
+    if (!chartPeriodNotice) return;
+
+    const timer = window.setTimeout(() => setChartPeriodNotice(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [chartPeriodNotice]);
+  const periodKeys = useMemo(() => {
+    if (chartPeriod === "日线") return null;
+
+    return allChartItems.map((row) => {
+      const date = row.trade_date.replaceAll("-", "");
+      const year = Number(date.slice(0, 4));
+      const month = Number(date.slice(4, 6)) - 1;
+      if (chartPeriod === "周线") {
+        const day = Date.UTC(year, month, Number(date.slice(6, 8))) / 86400000;
+        // The Unix epoch was a Thursday. Adding three days starts buckets on Monday.
+        return Math.floor((day + 3) / 7);
+      }
+      return chartPeriod === "月线"
+        ? year * 12 + month
+        : year * 4 + Math.floor(month / 3);
+    });
+  }, [allChartItems, chartPeriod]);
+  const {
+    dailyItems,
+    chartItems,
+    barRanges,
+    dailyToBar,
+    aggregatedBarCloseDates,
+  } = useMemo(() => {
+    const dailyItems = allChartItems.slice(
+      effectiveVisibleStart,
+      effectiveVisibleStart + effectiveVisibleBarCount,
+    );
+    const barRanges: { start: number; end: number }[] = [];
+    const dailyToBar: number[] = [];
+    let previousPeriodKey: number | null = null;
+    dailyItems.forEach((_, index) => {
+      const dailyIndex = effectiveVisibleStart + index;
+      const periodKey = periodKeys?.[dailyIndex] ?? dailyIndex;
+      if (periodKey === previousPeriodKey) {
+        barRanges[barRanges.length - 1].end = dailyIndex;
+      } else {
+        barRanges.push({ start: dailyIndex, end: dailyIndex });
+        previousPeriodKey = periodKey;
+      }
+      dailyToBar.push(barRanges.length - 1);
+    });
+    if (!periodKeys) {
+      return {
+        dailyItems,
+        chartItems: dailyItems,
+        barRanges,
+        dailyToBar,
+        aggregatedBarCloseDates: null,
+      };
+    }
+
+    const aggregatedBarCloseDates = new Set<string>();
+    const chartItems = barRanges.map(({ start, end }): DetailKlineRow => {
+      const first = allChartItems[start];
+      const last = allChartItems[end];
+      aggregatedBarCloseDates.add(last.trade_date);
+      const row: DetailKlineRow = {
+        ...last,
+        open: first.open,
+        high: null,
+        low: null,
+        vol: null,
+        amount: null,
+        tor: null,
+        realtime_color_hint: null,
+      };
+      for (let index = start; index <= end; index += 1) {
+        const daily = allChartItems[index];
+        const high = getNumericField(daily, "high");
+        const low = getNumericField(daily, "low");
+        if (high !== null) row.high = Math.max(row.high ?? high, high);
+        if (low !== null) row.low = Math.min(row.low ?? low, low);
+        for (const key of ["vol", "amount", "tor"] as const) {
+          const value = getNumericField(daily, key);
+          if (value !== null) row[key] = (row[key] ?? 0) + value;
+        }
+      }
+      const previousClose =
+        start > 0 ? getNumericField(allChartItems[start - 1], "close") : null;
+      const close = getNumericField(last, "close");
+      row.__tooltip_price_change_pct =
+        previousClose && close !== null
+          ? (close / previousClose - 1) * 100
+          : null;
+      row.__tooltip_price_open = row.open;
+      row.__tooltip_price_high = row.high;
+      row.__tooltip_price_low = row.low;
+      row.__tooltip_price_close = row.close;
+      row.__tooltip_price_turnover = row.tor;
+      return row;
+    });
+    return {
+      dailyItems,
+      chartItems,
+      barRanges,
+      dailyToBar,
+      aggregatedBarCloseDates,
+    };
+  }, [
+    allChartItems,
+    periodKeys,
+    effectiveVisibleStart,
+    effectiveVisibleBarCount,
+  ]);
+  const focusedBarIndex = chartFocus
+    ? dailyToBar[chartFocus.absoluteIndex - effectiveVisibleStart]
+    : undefined;
+  const selectedCyqTradeDate =
+    chartItems[focusedBarIndex ?? chartItems.length - 1]?.trade_date ??
+    (resolvedTradeDate !== "--" ? resolvedTradeDate : null);
+  const detailCyqData = useMemo(() => {
+    const windows = detailCyqWindows.filter(
+      (data) =>
+        data.resolved_ts_code === resolvedTsCode &&
+        data.model === detailCyqModel,
+    );
+    return (
+      windows.find(
+        (data) =>
+          selectedCyqTradeDate &&
+          isCyqWindowCovered(data, selectedCyqTradeDate),
+      ) ??
+      windows[0] ??
+      null
+    );
+  }, [detailCyqWindows, resolvedTsCode, detailCyqModel, selectedCyqTradeDate]);
+  const detailCyqSnapshots =
+    detailCyqData?.resolved_ts_code === resolvedTsCode &&
+    detailCyqData.model === detailCyqModel
+      ? detailCyqData.snapshots
+      : EMPTY_CYQ_SNAPSHOTS;
+  useEffect(() => {
+    if (
+      !detailCyqVisible ||
+      !selectedCyqTradeDate ||
+      resolvedTsCode === "--" ||
+      !sourcePathTrimmed
+    ) {
+      return;
+    }
+    if (
+      detailCyqData?.resolved_ts_code === resolvedTsCode &&
+      detailCyqData.model === detailCyqModel &&
+      isCyqWindowCovered(detailCyqData, selectedCyqTradeDate)
+    ) {
+      return;
+    }
+    if (detailCyqLoading) return;
+    // Debounce before starting, then let the single in-flight batch finish and cache it.
+    const timer = window.setTimeout(() => {
+      void loadDetailCyq(
+        sourcePathTrimmed,
+        resolvedTsCode,
+        detailCyqModel,
+        selectedCyqTradeDate,
+      );
+    }, 120);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    detailCyqData,
+    detailCyqLoading,
+    detailCyqSnapshots,
+    detailCyqVisible,
+    detailCyqModel,
+    loadDetailCyq,
+    resolvedTsCode,
+    selectedCyqTradeDate,
+    sourcePathTrimmed,
+  ]);
+  const selectedCyqSnapshot = useMemo(() => {
+    const index = findCyqSnapshotIndexForTradeDate(
+      detailCyqSnapshots,
+      selectedCyqTradeDate,
+    );
+    if (
+      (detailCyqData?.has_earlier_snapshots &&
+        index < DETAIL_CYQ_SCALE_WINDOW_DAYS - 1) ||
+      (detailCyqData?.has_later_snapshots &&
+        selectedCyqTradeDate &&
+        selectedCyqTradeDate >
+          detailCyqSnapshots[detailCyqSnapshots.length - 1]?.trade_date)
+    ) {
+      return null;
+    }
+    return findCyqSnapshotForTradeDate(
+      detailCyqSnapshots,
+      selectedCyqTradeDate,
+    );
+  }, [
+    detailCyqData?.has_earlier_snapshots,
+    detailCyqData?.has_later_snapshots,
+    detailCyqSnapshots,
+    selectedCyqTradeDate,
+  ]);
+  const cyqScaleMaxChips = useMemo(() => {
+    const mixedMaxima = detailCyqSnapshots.map((snapshot) =>
+      getCyqSnapshotMaxChip(snapshot, "mixed"),
+    );
+    const holderMaxima =
+      detailCyqHolderView === "mixed"
+        ? mixedMaxima
+        : detailCyqSnapshots.map((snapshot) =>
+            getCyqSnapshotMaxChip(snapshot, detailCyqHolderView),
+          );
+    return mixedMaxima.map((_, index) => {
+      const start = Math.max(0, index - DETAIL_CYQ_SCALE_WINDOW_DAYS + 1);
+      const mixedMax = Math.max(...mixedMaxima.slice(start, index + 1));
+      return mixedMax > 0
+        ? mixedMax
+        : Math.max(...holderMaxima.slice(start, index + 1));
+    });
+  }, [detailCyqHolderView, detailCyqSnapshots]);
+  const cyqScaleMaxChip =
+    cyqScaleMaxChips[
+      findCyqSnapshotIndexForTradeDate(detailCyqSnapshots, selectedCyqTradeDate)
+    ] ?? 0;
+  const chartLayoutSlotCount =
+    chartPeriod === "日线" &&
+    effectiveVisibleBarCount === totalChartItems &&
+    totalChartItems > 0
+      ? Math.max(chartItems.length, CHART_MIN_RIGHT_ALIGNED_SLOTS)
+      : chartItems.length;
+  const panels = useMemo(
+    () => (kline?.panels?.length ? kline.panels : buildDefaultPanels()),
+    [kline?.panels],
+  );
+  const mainChartPanel = panels.find(isMainChartPanel) ?? panels[0];
+  const indicatorPanels = panels.filter((panel) => panel !== mainChartPanel);
+  const volumePanel =
+    indicatorPanels.find((panel) => panel.key === "volume") ??
+    indicatorPanels.find((panel) =>
+      panel.series?.some(
+        (series) => series.key === "vol" && series.kind === "bar",
+      ),
+    );
+  const sideIndicators = indicatorPanels
+    .filter((panel) => panel !== volumePanel)
+    .slice(0, 4);
+  const useSideIndicator = chartLandscape && chartLayoutWidth >= 760;
+  const leftPanelCount = volumePanel ? 2 : 1;
+  const visiblePanels = useSideIndicator
+    ? [mainChartPanel, ...(volumePanel ? [volumePanel] : []), ...sideIndicators]
+    : panels;
+  const annotationProviderContext = useMemo(
+    () => ({
+      sourcePath: sourcePathTrimmed,
+      tsCode: resolvedTsCode !== "--" ? resolvedTsCode : undefined,
+      startTradeDate: allChartItems[0]?.trade_date,
+      endTradeDate: allChartItems[allChartItems.length - 1]?.trade_date,
+      indicator: {
+        panels,
+        rows: allChartItems,
+      },
+    }),
+    [allChartItems, panels, resolvedTsCode, sourcePathTrimmed],
+  );
+  const { layers: annotationLayers } = useDetailAnnotationProviders(
+    DETAIL_ANNOTATION_PROVIDERS,
+    annotationProviderContext,
+  );
+  const {
+    shouldReserveCyqPanelWidth,
+    shouldUseCyqSummaryIndicatorSlot,
+    chartShellHeight,
+    chartTemplateRows,
+    cyqSummaryOverlayStyle,
+  } = useMemo(() => {
+    const shouldReserveCyqPanelWidth =
+      detailCyqVisible &&
+      panels.some((panel) => isInteractivePricePanel(panel));
+    const shouldUseCyqSummaryIndicatorSlot =
+      shouldReserveCyqPanelWidth &&
+      (useSideIndicator || !panels.some((panel) => !isMainChartPanel(panel)));
+    const chartMainPanelHeight = chartLayoutWidth * chartMainWidthRatio;
+    const chartIndicatorPanelBaseHeight =
+      (chartLayoutWidth * chartIndicatorWidthRatio) /
+      DEFAULT_INDICATOR_PANEL_COUNT;
+    const chartPanelHeights = useSideIndicator
+      ? [
+          chartMainPanelHeight,
+          ...(volumePanel ? [chartIndicatorPanelBaseHeight] : []),
+        ]
+      : buildChartPanelHeights(
+          panels,
+          chartMainPanelHeight,
+          chartIndicatorPanelBaseHeight,
+        );
+    const cyqSummaryIndicatorSlotHeight = shouldUseCyqSummaryIndicatorSlot
+      ? chartIndicatorPanelBaseHeight
+      : 0;
+    const chartPanelsHeight =
+      chartPanelHeights.reduce((sum, panelHeight) => sum + panelHeight, 0) +
+      Math.max(0, chartPanelHeights.length - 1) * CHART_PANEL_GAP_PX;
+    const chartShellHeight = shouldUseCyqSummaryIndicatorSlot
+      ? chartPanelsHeight + CHART_PANEL_GAP_PX + cyqSummaryIndicatorSlotHeight
+      : chartPanelsHeight;
+    const chartTemplateRows = [
+      ...chartPanelHeights.map((height) => `${height.toFixed(2)}px`),
+      shouldUseCyqSummaryIndicatorSlot
+        ? `${cyqSummaryIndicatorSlotHeight.toFixed(2)}px`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const cyqSummaryPlotWidth =
+      CHART_VIEWBOX_WIDTH - CHART_MARGIN.left - CHART_MARGIN.right;
+    const cyqSummaryPanelWidth =
+      cyqSummaryPlotWidth * CHART_CYQ_PANEL_WIDTH_RATIO;
+    const cyqSummaryPanelLeft =
+      CHART_VIEWBOX_WIDTH - CHART_MARGIN.right - cyqSummaryPanelWidth;
+    const cyqSummaryTop =
+      (useSideIndicator ? chartPanelsHeight : chartMainPanelHeight) +
+      CHART_PANEL_GAP_PX;
+    const cyqSummaryOverlayStyle = {
+      "--details-cyq-summary-top": `${cyqSummaryTop}px`,
+      "--details-cyq-summary-left": shouldUseCyqSummaryIndicatorSlot
+        ? "0px"
+        : `${(cyqSummaryPanelLeft / CHART_VIEWBOX_WIDTH) * 100}%`,
+      "--details-cyq-summary-right": shouldUseCyqSummaryIndicatorSlot
+        ? "0px"
+        : `${(CHART_MARGIN.right / CHART_VIEWBOX_WIDTH) * 100}%`,
+      "--details-cyq-summary-height": `${cyqSummaryIndicatorSlotHeight.toFixed(2)}px`,
+    } as CSSProperties;
+    return {
+      shouldReserveCyqPanelWidth,
+      shouldUseCyqSummaryIndicatorSlot,
+      chartShellHeight,
+      chartTemplateRows,
+      cyqSummaryOverlayStyle,
+    };
+  }, [
+    panels,
+    useSideIndicator,
+    volumePanel,
+    detailCyqVisible,
+    chartLayoutWidth,
+    chartMainWidthRatio,
+    chartIndicatorWidthRatio,
+  ]);
+  const shouldShowCyqSummary =
+    detailCyqVisible &&
+    shouldReserveCyqPanelWidth &&
+    selectedCyqSnapshot !== null;
+  const watermarkName = kline?.watermark_name ?? overviewName ?? "个股详情";
+  const watermarkCode = kline?.watermark_code ?? splitTsCode(resolvedTsCode);
+
+  const chartAnchorTradeDate = quoteTradeDate?.trim() || resolvedTradeDate;
+
+  const chartRangeText =
+    dailyItems.length > 0
+      ? `${dailyItems[0].trade_date} -> ${dailyItems[dailyItems.length - 1].trade_date}`
+      : "--";
+  const cyqToggleTitle = detailCyqLoading
+    ? "筹码分布加载中..."
+    : detailCyqError
+      ? detailCyqError
+      : detailCyqVisible
+        ? `隐藏${detailCyqModel === "chen" ? "新" : "旧"}筹码分布${selectedCyqTradeDate ? `（${selectedCyqTradeDate}）` : ""}`
+        : `显示${detailCyqModel === "chen" ? "新" : "旧"}筹码分布`;
+
+  const intervalStatsSections = useMemo(
+    () => buildIntervalStatsSections(allChartItems, chartIntervalSelection),
+    [allChartItems, chartIntervalSelection],
+  );
+  const chartIntervalSelecting =
+    chartIntervalMode && chartIntervalSelection === null;
+  const chartIntervalButtonLabel = chartIntervalSelection
+    ? "关闭区间"
+    : chartIntervalSelecting
+      ? "选择区间中..."
+      : "区间统计";
+
+  const closeChartIntervalPanel = useCallback(() => {
+    setChartIntervalMode(false);
+    setChartIntervalSelection(null);
+    setChartIntervalDraftSelection(null);
+    setChartIntervalPanelOpen(false);
+    setActiveIntervalContext(null);
+    setPendingIntervalRestore(null);
+    setChartIntervalNotice("");
+  }, [setActiveIntervalContext, setPendingIntervalRestore]);
+
+  const openChartIntervalMode = useCallback(() => {
+    if (totalChartItems === 0) {
+      return;
+    }
+
+    setChartIntervalMode(true);
+    setChartFocus(null);
+    setChartIntervalDraftSelection(null);
+    setChartIntervalNotice("");
+    if (chartIntervalSelection) {
+      setChartIntervalPanelOpen(true);
+      return;
+    }
+
+    setChartIntervalPanelOpen(false);
+    setChartIntervalNotice("请在主K图上拖拽选择区间");
+  }, [chartIntervalSelection, totalChartItems, setChartFocus]);
+
+  const toggleChartIntervalMode = useCallback(() => {
+    if (
+      chartIntervalMode ||
+      chartIntervalSelection ||
+      chartIntervalDraftSelection
+    ) {
+      closeChartIntervalPanel();
+      return;
+    }
+
+    setChartIntervalMode(true);
+    setChartFocus(null);
+    setChartIntervalPanelOpen(false);
+    setChartIntervalNotice("请在主K图上拖拽选择区间");
+  }, [
+    chartIntervalDraftSelection,
+    chartIntervalMode,
+    chartIntervalSelection,
+    closeChartIntervalPanel,
+    setChartFocus,
+  ]);
+
+  useEffect(() => {
+    if (detailLoading) return;
+
+    const chartKey = [
+      sourcePathTrimmed,
+      resolvedTsCode,
+      resolvedTradeDate,
+      chartAnchorTradeDate,
+      allChartItems[0]?.trade_date,
+    ].join("|");
+    if (initializedChartKeyRef.current === chartKey && !pendingIntervalRestore)
+      return;
+
+    initializedChartKeyRef.current = chartKey;
+    cancelChartPointerMove();
+    if (totalChartItems === 0) {
+      chartDragRef.current = null;
+      setVisibleBarCount(defaultVisibleBars);
+      setVisibleStartIndex(0);
+      setChartFocus(null);
+      setChartIntervalSelection(null);
+      setChartIntervalDraftSelection(null);
+      setChartIntervalPanelOpen(false);
+      if (pendingIntervalRestore) {
+        setChartIntervalNotice("区间超出当前图表窗口，已回退为单参考日。");
+        setActiveIntervalContext(null);
+        setChartIntervalMode(false);
+        setPendingIntervalRestore(null);
+      }
+      return;
+    }
+
+    const nextVisibleBarCount = clampNumber(
+      defaultVisibleBars,
+      Math.min(CHART_VISIBLE_BARS_MIN, totalChartItems),
+      totalChartItems,
+    );
+    const referenceIndex = allChartItems.findIndex(
+      (item) => item.trade_date === chartAnchorTradeDate,
+    );
+    const nextVisibleStart =
+      referenceIndex >= 0
+        ? clampNumber(
+            referenceIndex - Math.floor(nextVisibleBarCount / 2),
+            0,
+            totalChartItems - nextVisibleBarCount,
+          )
+        : Math.max(totalChartItems - nextVisibleBarCount, 0);
+
+    if (pendingIntervalRestore) {
+      const resolvedIntervalRestore = resolveIntervalRestore(
+        allChartItems,
+        pendingIntervalRestore,
+      );
+      if (resolvedIntervalRestore) {
+        const intervalBarCount =
+          resolvedIntervalRestore.endAbsoluteIndex -
+          resolvedIntervalRestore.startAbsoluteIndex +
+          1;
+        const restoredVisibleBarCount = clampNumber(
+          Math.max(defaultVisibleBars, intervalBarCount + 20),
+          Math.min(CHART_VISIBLE_BARS_MIN, totalChartItems),
+          totalChartItems,
+        );
+        const intervalMidpoint = Math.floor(
+          (resolvedIntervalRestore.startAbsoluteIndex +
+            resolvedIntervalRestore.endAbsoluteIndex) /
+            2,
+        );
+        const restoredVisibleStart = clampNumber(
+          intervalMidpoint - Math.floor(restoredVisibleBarCount / 2),
+          0,
+          totalChartItems - restoredVisibleBarCount,
+        );
+
+        chartDragRef.current = null;
+        setVisibleBarCount(restoredVisibleBarCount);
+        setVisibleStartIndex(restoredVisibleStart);
+        setChartFocus(null);
+        setActiveIntervalContext({
+          startTradeDate: resolvedIntervalRestore.startTradeDate,
+          endTradeDate: resolvedIntervalRestore.endTradeDate,
+        });
+        setChartIntervalMode(true);
+        setChartIntervalSelection(resolvedIntervalRestore);
+        setChartIntervalDraftSelection(null);
+        setChartIntervalPanelOpen(true);
+        setChartIntervalNotice(
+          buildIntervalRestoreNotice(
+            pendingIntervalRestore,
+            resolvedIntervalRestore,
+          ),
+        );
+        setPendingIntervalRestore(null);
+        return;
+      }
+
+      setChartIntervalNotice("区间超出当前图表窗口，已回退为单参考日。");
+      setActiveIntervalContext(null);
+      setChartIntervalMode(false);
+      setChartIntervalSelection(null);
+      setChartIntervalDraftSelection(null);
+      setChartIntervalPanelOpen(false);
+      setPendingIntervalRestore(null);
+    }
+
+    chartDragRef.current = null;
+    setVisibleBarCount(nextVisibleBarCount);
+    setVisibleStartIndex(nextVisibleStart);
+    setChartFocus(null);
+  }, [
+    cancelChartPointerMove,
+    setChartFocus,
+    allChartItems,
+    resolvedTradeDate,
+    resolvedTsCode,
+    detailLoading,
+    sourcePathTrimmed,
+    pendingIntervalRestore,
+    setPendingIntervalRestore,
+    setActiveIntervalContext,
+    chartAnchorTradeDate,
+    defaultVisibleBars,
+    totalChartItems,
+  ]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    const updateChartLayoutWidth = () => {
+      const cardWidth = chartCardRef.current?.getBoundingClientRect().width;
+      const nextWidth =
+        typeof cardWidth === "number" && cardWidth > 0
+          ? cardWidth
+          : window.innerWidth;
+      setChartLayoutWidth(nextWidth);
+      setChartLandscape(window.innerWidth > window.innerHeight);
+    };
+
+    updateChartLayoutWidth();
+    window.addEventListener("resize", updateChartLayoutWidth);
+
+    const card = chartCardRef.current;
+    const observer =
+      typeof ResizeObserver === "undefined" || !card
+        ? null
+        : new ResizeObserver(() => {
+            updateChartLayoutWidth();
+          });
+    if (observer && card) {
+      observer.observe(card);
+    }
+
+    return () => {
+      window.removeEventListener("resize", updateChartLayoutWidth);
+      observer?.disconnect();
+    };
+  }, [chartCardRef]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    const onStorage = (event: StorageEvent) => {
+      if (
+        event.key === null ||
+        event.key === "lh_chart_main_width_ratio_v1" ||
+        event.key === "lh_chart_indicator_width_ratio_v1"
+      ) {
+        setChartMainWidthRatio(readStoredChartMainWidthRatio());
+        setChartIndicatorWidthRatio(readStoredChartIndicatorWidthRatio());
+      }
+    };
+
+    setChartMainWidthRatio(readStoredChartMainWidthRatio());
+    setChartIndicatorWidthRatio(readStoredChartIndicatorWidthRatio());
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (detailLoading) {
+      return;
+    }
+
+    const pendingScroll = pendingPageScrollRef.current;
+    if (!pendingScroll) {
+      return;
+    }
+
+    const contentElement = getContentScrollElement();
+    const chartRect = chartCardRef.current?.getBoundingClientRect();
+    const currentChartEdgeOffset =
+      pendingScroll.chartEdge === "bottom"
+        ? chartRect?.bottom
+        : pendingScroll.chartEdge === "top"
+          ? chartRect?.top
+          : undefined;
+    const scrollDelta =
+      currentChartEdgeOffset !== undefined &&
+      pendingScroll.chartEdgeViewportOffset !== null
+        ? currentChartEdgeOffset - pendingScroll.chartEdgeViewportOffset
+        : null;
+    if (contentElement) {
+      contentElement.scrollTo({
+        left: pendingScroll.left,
+        top:
+          scrollDelta === null
+            ? pendingScroll.top
+            : contentElement.scrollTop + scrollDelta,
+      });
+    } else {
+      window.scrollTo(
+        pendingScroll.left,
+        scrollDelta === null ? pendingScroll.top : window.scrollY + scrollDelta,
+      );
+    }
+    if (!detailIndicatorsLoading) {
+      pendingPageScrollRef.current = null;
+    }
+  }, [
+    chartCardRef,
+    pendingPageScrollRef,
+    chartShellHeight,
+    detailIndicatorsLoading,
+    detailLoading,
+    resolvedTradeDate,
+    resolvedTsCode,
+  ]);
+
+  function setChartZoom(nextCount: number) {
+    if (totalChartItems === 0) {
+      return;
+    }
+
+    const resolvedCount = clampNumber(
+      nextCount,
+      minVisibleBars,
+      totalChartItems,
+    );
+    const currentEnd = effectiveVisibleStart + effectiveVisibleBarCount;
+    setVisibleBarCount(resolvedCount);
+    setVisibleStartIndex(
+      clampNumber(
+        currentEnd - resolvedCount,
+        0,
+        totalChartItems - resolvedCount,
+      ),
+    );
+  }
+
+  function setChartZoomAnchored(
+    nextCount: number,
+    anchorAbsoluteIndex: number,
+    anchorRatio: number,
+  ) {
+    if (totalChartItems === 0) {
+      return;
+    }
+
+    const resolvedCount = clampNumber(
+      Math.round(nextCount),
+      minVisibleBars,
+      totalChartItems,
+    );
+    const nextMaxVisibleStart = Math.max(totalChartItems - resolvedCount, 0);
+    const resolvedAnchorRatio = clampNumber(anchorRatio, 0, 1);
+    const nextVisibleStart = clampNumber(
+      Math.round(
+        anchorAbsoluteIndex -
+          resolvedAnchorRatio * Math.max(resolvedCount - 1, 0),
+      ),
+      0,
+      nextMaxVisibleStart,
+    );
+
+    setVisibleBarCount(resolvedCount);
+    setVisibleStartIndex(nextVisibleStart);
+  }
+
+  function getChartTouchPointers(panelKey: string) {
+    return [...chartTouchPointersRef.current.values()].filter(
+      (pointer) => pointer.panelKey === panelKey,
+    );
+  }
+
+  function getChartPointerDistance(
+    firstPointer: ChartTouchPointer,
+    secondPointer: ChartTouchPointer,
+  ) {
+    return Math.hypot(
+      secondPointer.clientX - firstPointer.clientX,
+      secondPointer.clientY - firstPointer.clientY,
+    );
+  }
+
+  function resolveZoomAnchor(viewport: HTMLDivElement, clientX: number) {
+    if (chartItems.length === 0) return null;
+
+    const rect = getChartViewportContentRect(viewport);
+    if (rect.width <= 0) return null;
+
+    const chartX = ((clientX - rect.left) / rect.width) * CHART_VIEWBOX_WIDTH;
+    const plotWidth = getChartKlinePlotWidth(
+      viewport.dataset.reserveCyqWidth === "true",
+    );
+    const leadingSlotCount = chartLayoutSlotCount - chartItems.length;
+    const visiblePosition = clampNumber(
+      ((chartX - CHART_MARGIN.left) / plotWidth) * chartLayoutSlotCount -
+        leadingSlotCount,
+      0,
+      chartItems.length,
+    );
+    const barIndex = Math.min(
+      Math.floor(visiblePosition),
+      barRanges.length - 1,
+    );
+    const range = barRanges[barIndex];
+    const dailyPosition = clampNumber(
+      range.start +
+        (visiblePosition - barIndex) * (range.end - range.start + 1),
+      effectiveVisibleStart,
+      effectiveVisibleStart + effectiveVisibleBarCount - 1,
+    );
+    return {
+      absoluteIndex: dailyPosition,
+      ratio:
+        effectiveVisibleBarCount <= 1
+          ? 1
+          : (dailyPosition - effectiveVisibleStart) /
+            (effectiveVisibleBarCount - 1),
+    };
+  }
+
+  function startChartPinch(
+    panelKey: string,
+    viewport: HTMLDivElement,
+    pointers: ChartTouchPointer[],
+  ) {
+    if (totalChartItems === 0 || pointers.length < 2) {
+      return false;
+    }
+
+    const [firstPointer, secondPointer] = pointers;
+    const midpointX = (firstPointer.clientX + secondPointer.clientX) / 2;
+    const anchor = resolveZoomAnchor(viewport, midpointX);
+    if (!anchor) {
+      return false;
+    }
+
+    chartPinchRef.current = {
+      panelKey,
+      pointerIds: [firstPointer.pointerId, secondPointer.pointerId],
+      startDistance: Math.max(
+        getChartPointerDistance(firstPointer, secondPointer),
+        CHART_PINCH_MIN_DISTANCE,
+      ),
+      startVisibleBarCount: effectiveVisibleBarCount,
+      startAnchorAbsoluteIndex: anchor.absoluteIndex,
+      startAnchorRatio: anchor.ratio,
+    };
+    chartDragRef.current = null;
+    setChartFocus(null);
+    setChartIntervalDraftSelection(null);
+    setChartIntervalPanelOpen(false);
+    return true;
+  }
+
+  function updateChartPinchZoom(pointerId: number) {
+    const pinchState = chartPinchRef.current;
+    if (!pinchState || !pinchState.pointerIds.includes(pointerId)) {
+      return false;
+    }
+
+    const [firstPointerId, secondPointerId] = pinchState.pointerIds;
+    const firstPointer = chartTouchPointersRef.current.get(firstPointerId);
+    const secondPointer = chartTouchPointersRef.current.get(secondPointerId);
+    if (!firstPointer || !secondPointer) {
+      chartPinchRef.current = null;
+      return true;
+    }
+
+    const distance = Math.max(
+      getChartPointerDistance(firstPointer, secondPointer),
+      CHART_PINCH_MIN_DISTANCE,
+    );
+    const scale = distance / pinchState.startDistance;
+    if (!Number.isFinite(scale) || scale <= 0) {
+      return true;
+    }
+
+    setChartZoomAnchored(
+      pinchState.startVisibleBarCount / scale,
+      pinchState.startAnchorAbsoluteIndex,
+      pinchState.startAnchorRatio,
+    );
+    return true;
+  }
+
+  function zoomChartFromWheel(
+    viewport: HTMLDivElement,
+    clientX: number,
+    deltaY: number,
+  ) {
+    const anchor = resolveZoomAnchor(viewport, clientX);
+    if (!anchor) {
+      return false;
+    }
+
+    setChartZoomAnchored(
+      effectiveVisibleBarCount * Math.exp(deltaY * CHART_WHEEL_ZOOM_FACTOR),
+      anchor.absoluteIndex,
+      anchor.ratio,
+    );
+    return true;
+  }
+
+  const handleNativeChartWheel = useEffectEvent((event: WheelEvent) => {
+    if (!event.ctrlKey && !event.metaKey) return;
+
+    const targetElement = event.target instanceof Element ? event.target : null;
+    const viewport =
+      targetElement?.closest<HTMLDivElement>(".details-chart-viewport") ?? null;
+    if (!viewport || !chartCardRef.current?.contains(viewport)) return;
+
+    event.preventDefault();
+    if (totalChartItems === 0) return;
+    zoomChartFromWheel(viewport, event.clientX, event.deltaY);
+  });
+
+  useEffect(() => {
+    const chartCard = chartCardRef.current;
+    if (!chartCard) return;
+
+    chartCard.addEventListener("wheel", handleNativeChartWheel, {
+      passive: false,
+    });
+    return () => {
+      chartCard.removeEventListener("wheel", handleNativeChartWheel);
+    };
+  }, [chartCardRef]);
+
+  function buildChartFocus(
+    panelKey: string,
+    viewport: HTMLDivElement,
+    clientX: number,
+    clientY: number,
+    pinned: boolean,
+  ) {
+    const pointer = buildChartPointerSnapshot(
+      viewport,
+      clientX,
+      clientY,
+      chartItems.length,
+      chartLayoutSlotCount,
+      viewport.dataset.reserveCyqWidth === "true",
+    );
+    if (!pointer) {
+      return null;
+    }
+
+    return {
+      absoluteIndex: barRanges[pointer.visibleIndex].end,
+      panelKey,
+      cursorYPercent: pointer.cursorYPercent,
+      pinned,
+    };
+  }
+
+  function buildChartIntervalSelection(
+    viewport: HTMLDivElement,
+    clientX: number,
+    clientY: number,
+    anchorAbsoluteIndex: number,
+  ) {
+    const pointer = buildChartPointerSnapshot(
+      viewport,
+      clientX,
+      clientY,
+      chartItems.length,
+      chartLayoutSlotCount,
+      shouldReserveCyqPanelWidth,
+    );
+    if (!pointer) {
+      return null;
+    }
+
+    const anchorRange =
+      barRanges[dailyToBar[anchorAbsoluteIndex - effectiveVisibleStart]];
+    const pointerRange = barRanges[pointer.visibleIndex];
+    if (!anchorRange) return null;
+    return buildIntervalSelectionFromAbsoluteIndices(
+      allChartItems,
+      Math.min(anchorRange.start, pointerRange.start),
+      Math.max(anchorRange.end, pointerRange.end),
+    );
+  }
+
+  function buildAdjustedChartIntervalSelection(
+    viewport: HTMLDivElement,
+    clientX: number,
+    clientY: number,
+    fixedAbsoluteIndex: number,
+    side: ChartIntervalAdjustSide,
+  ) {
+    const pointer = buildChartPointerSnapshot(
+      viewport,
+      clientX,
+      clientY,
+      chartItems.length,
+      chartLayoutSlotCount,
+      shouldReserveCyqPanelWidth,
+    );
+    if (!pointer) {
+      return null;
+    }
+
+    const pointerRange = barRanges[pointer.visibleIndex];
+    const nextStartAbsoluteIndex =
+      side === "start"
+        ? Math.min(pointerRange.start, fixedAbsoluteIndex)
+        : fixedAbsoluteIndex;
+    const nextEndAbsoluteIndex =
+      side === "end"
+        ? Math.max(pointerRange.end, fixedAbsoluteIndex)
+        : fixedAbsoluteIndex;
+
+    return buildIntervalSelectionFromAbsoluteIndices(
+      allChartItems,
+      nextStartAbsoluteIndex,
+      nextEndAbsoluteIndex,
+    );
+  }
+
+  function buildMovedChartIntervalSelection(
+    viewport: HTMLDivElement,
+    clientX: number,
+    clientY: number,
+    anchorAbsoluteIndex: number,
+    moveSelectionStartAbsoluteIndex: number,
+    moveSelectionEndAbsoluteIndex: number,
+  ) {
+    const pointer = buildChartPointerSnapshot(
+      viewport,
+      clientX,
+      clientY,
+      chartItems.length,
+      chartLayoutSlotCount,
+      shouldReserveCyqPanelWidth,
+    );
+    if (!pointer || allChartItems.length === 0) {
+      return null;
+    }
+
+    const pointerAbsoluteIndex = barRanges[pointer.visibleIndex].end;
+    const delta = pointerAbsoluteIndex - anchorAbsoluteIndex;
+    const span = Math.max(
+      0,
+      moveSelectionEndAbsoluteIndex - moveSelectionStartAbsoluteIndex,
+    );
+    const maxStartAbsoluteIndex = Math.max(0, allChartItems.length - 1 - span);
+    const nextStartAbsoluteIndex = clampNumber(
+      moveSelectionStartAbsoluteIndex + delta,
+      0,
+      maxStartAbsoluteIndex,
+    );
+    const nextEndAbsoluteIndex = nextStartAbsoluteIndex + span;
+
+    return buildIntervalSelectionFromAbsoluteIndices(
+      allChartItems,
+      nextStartAbsoluteIndex,
+      nextEndAbsoluteIndex,
+    );
+  }
+
+  function onChartPointerDown(
+    panelKey: string,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
+    flushChartPointerMove();
+    if (event.pointerType === "mouse" && event.button !== 0) {
+      return;
+    }
+
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) {
+      return;
+    }
+
+    if (event.pointerType === "touch") {
+      chartTouchPointersRef.current.set(event.pointerId, {
+        pointerId: event.pointerId,
+        panelKey,
+        clientX: event.clientX,
+        clientY: event.clientY,
+      });
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore browsers that do not support pointer capture for this target.
+      }
+
+      const touchPointers = getChartTouchPointers(panelKey);
+      if (touchPointers.length >= 2) {
+        event.preventDefault();
+        startChartPinch(
+          panelKey,
+          event.currentTarget,
+          touchPointers.slice(0, 2),
+        );
+        return;
+      }
+    }
+
+    const isTouchPointer = event.pointerType !== "mouse";
+    let anchorAbsoluteIndex: number | undefined;
+    let moveSelectionStartAbsoluteIndex: number | undefined;
+    let moveSelectionEndAbsoluteIndex: number | undefined;
+    let intervalStartedOutsideSelection = false;
+    const panOrTap = maxVisibleStart > 0 ? "pan" : "tap";
+    const mode =
+      panelKey === "price" && chartIntervalMode
+        ? (() => {
+            const dragTarget = detectChartIntervalDragTarget(
+              event.currentTarget,
+              event.clientX,
+              chartIntervalSelection
+                ? dailyToBar[
+                    chartIntervalSelection.startAbsoluteIndex -
+                      effectiveVisibleStart
+                  ]
+                : undefined,
+              chartIntervalSelection
+                ? dailyToBar[
+                    chartIntervalSelection.endAbsoluteIndex -
+                      effectiveVisibleStart
+                  ]
+                : undefined,
+              chartItems.length,
+              chartLayoutSlotCount,
+              shouldReserveCyqPanelWidth,
+            );
+            if (dragTarget && chartIntervalSelection && dragTarget !== "move") {
+              anchorAbsoluteIndex =
+                dragTarget === "start"
+                  ? chartIntervalSelection.endAbsoluteIndex
+                  : chartIntervalSelection.startAbsoluteIndex;
+              setChartIntervalDraftSelection(chartIntervalSelection);
+              setChartIntervalPanelOpen(false);
+              setChartFocus(null);
+              return dragTarget === "start"
+                ? "interval-adjust-start"
+                : "interval-adjust-end";
+            }
+
+            if (dragTarget === "move" && chartIntervalSelection) {
+              const pointer = buildChartPointerSnapshot(
+                event.currentTarget,
+                event.clientX,
+                event.clientY,
+                chartItems.length,
+                chartLayoutSlotCount,
+                shouldReserveCyqPanelWidth,
+              );
+              if (!pointer) {
+                return "interval-select" as const;
+              }
+
+              anchorAbsoluteIndex = barRanges[pointer.visibleIndex].end;
+              moveSelectionStartAbsoluteIndex =
+                chartIntervalSelection.startAbsoluteIndex;
+              moveSelectionEndAbsoluteIndex =
+                chartIntervalSelection.endAbsoluteIndex;
+              setChartIntervalDraftSelection(chartIntervalSelection);
+              setChartIntervalPanelOpen(false);
+              setChartFocus(null);
+              return "interval-move" as const;
+            }
+
+            const pointer = buildChartPointerSnapshot(
+              event.currentTarget,
+              event.clientX,
+              event.clientY,
+              chartItems.length,
+              chartLayoutSlotCount,
+              shouldReserveCyqPanelWidth,
+            );
+            if (!pointer) {
+              return "interval-select" as const;
+            }
+
+            const range = barRanges[pointer.visibleIndex];
+            anchorAbsoluteIndex = range.end;
+            const intervalSelection = buildIntervalSelectionFromAbsoluteIndices(
+              allChartItems,
+              range.start,
+              range.end,
+            );
+            intervalStartedOutsideSelection = chartIntervalSelection !== null;
+            if (intervalSelection && !intervalStartedOutsideSelection) {
+              setChartIntervalDraftSelection(intervalSelection);
+              setChartIntervalPanelOpen(false);
+              setChartFocus(null);
+            }
+            return "interval-select" as const;
+          })()
+        : chartFocus?.pinned
+          ? isTouchPointer &&
+            !isPointerNearChartFocus(
+              event.currentTarget,
+              event.clientX,
+              dailyToBar[chartFocus.absoluteIndex - effectiveVisibleStart],
+              chartItems.length,
+              chartLayoutSlotCount,
+              event.currentTarget.dataset.reserveCyqWidth === "true",
+            )
+            ? useSideIndicator && maxVisibleStart > 0
+              ? "pan-dismiss"
+              : "dismiss"
+            : "focus"
+          : panOrTap;
+
+    if (mode === "interval-select" && anchorAbsoluteIndex === undefined) {
+      setChartIntervalDraftSelection(null);
+      return;
+    }
+    if (
+      (mode === "interval-adjust-start" || mode === "interval-adjust-end") &&
+      anchorAbsoluteIndex === undefined
+    ) {
+      setChartIntervalDraftSelection(null);
+      return;
+    }
+    if (
+      mode === "interval-move" &&
+      (anchorAbsoluteIndex === undefined ||
+        moveSelectionStartAbsoluteIndex === undefined ||
+        moveSelectionEndAbsoluteIndex === undefined)
+    ) {
+      setChartIntervalDraftSelection(null);
+      return;
+    }
+
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore browsers that do not support pointer capture for this target.
+    }
+
+    chartDragRef.current = {
+      pointerId: event.pointerId,
+      panelKey,
+      mode,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startVisibleStart: effectiveVisibleStart,
+      barsPerPixel: effectiveVisibleBarCount / rect.width,
+      maxVisibleStart,
+      moved: false,
+      anchorAbsoluteIndex,
+      moveSelectionStartAbsoluteIndex,
+      moveSelectionEndAbsoluteIndex,
+      intervalStartedOutsideSelection,
+    };
+  }
+
+  function onChartPointerMove(
+    panelKey: string,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
+    if (event.pointerType === "touch") {
+      const trackedPointer = chartTouchPointersRef.current.get(event.pointerId);
+      if (trackedPointer) {
+        chartTouchPointersRef.current.set(event.pointerId, {
+          ...trackedPointer,
+          clientX: event.clientX,
+          clientY: event.clientY,
+        });
+      }
+    }
+
+    if (chartPinchRef.current?.pointerIds.includes(event.pointerId)) {
+      event.preventDefault();
+    } else {
+      const dragState = chartDragRef.current;
+      if (!dragState) {
+        if (event.pointerType !== "mouse" || !chartFocusRef.current?.pinned) {
+          return;
+        }
+      } else {
+        if (
+          dragState.pointerId !== event.pointerId ||
+          dragState.panelKey !== panelKey
+        ) {
+          return;
+        }
+        const moveX = event.clientX - dragState.startClientX;
+        const moveY = event.clientY - dragState.startClientY;
+        const absMoveX = Math.abs(moveX);
+        const absMoveY = Math.abs(moveY);
+        if (
+          event.pointerType === "touch" &&
+          !dragState.moved &&
+          absMoveY >= CHART_POINTER_DRAG_THRESHOLD &&
+          absMoveY > absMoveX * CHART_TOUCH_VERTICAL_SCROLL_RATIO
+        ) {
+          if (
+            dragState.mode === "interval-select" ||
+            dragState.mode === "interval-adjust-start" ||
+            dragState.mode === "interval-adjust-end"
+          ) {
+            setChartIntervalDraftSelection(null);
+          }
+          clearChartPointerState(event);
+          return;
+        }
+
+        const moveDistance = Math.hypot(moveX, moveY);
+        if (!dragState.moved && moveDistance >= CHART_POINTER_DRAG_THRESHOLD) {
+          dragState.moved = true;
+        }
+      }
+    }
+
+    pendingChartPointerRef.current = {
+      panelKey,
+      event: {
+        currentTarget: event.currentTarget,
+        pointerId: event.pointerId,
+        pointerType: event.pointerType,
+        clientX: event.clientX,
+        clientY: event.clientY,
+      },
+    };
+    if (chartPointerFrameRef.current === null) {
+      chartPointerFrameRef.current = window.requestAnimationFrame(
+        flushChartPointerMove,
+      );
+    }
+  }
+
+  function flushChartPointerMove() {
+    const pending = pendingChartPointerRef.current;
+    cancelChartPointerMove();
+    if (!pending) return;
+    const { panelKey, event } = pending;
+    if (event.pointerType === "touch" && updateChartPinchZoom(event.pointerId))
+      return;
+
+    const dragState = chartDragRef.current;
+    if (!dragState) {
+      if (event.pointerType !== "mouse" || !chartFocusRef.current?.pinned) {
+        return;
+      }
+
+      const nextFocus = buildChartFocus(
+        panelKey,
+        event.currentTarget,
+        event.clientX,
+        event.clientY,
+        true,
+      );
+      if (!nextFocus) {
+        return;
+      }
+
+      setChartFocus(nextFocus);
+      return;
+    }
+
+    if (
+      dragState.pointerId !== event.pointerId ||
+      dragState.panelKey !== panelKey
+    ) {
+      return;
+    }
+
+    if (dragState.mode === "pan" || dragState.mode === "pan-dismiss") {
+      if (!dragState.moved) {
+        return;
+      }
+
+      const deltaBars = Math.round(
+        (event.clientX - dragState.startClientX) * dragState.barsPerPixel,
+      );
+      const nextVisibleStart = clampNumber(
+        dragState.startVisibleStart - deltaBars,
+        0,
+        dragState.maxVisibleStart,
+      );
+
+      if (
+        useSideIndicator &&
+        nextVisibleStart !== effectiveVisibleStart &&
+        chartFocusRef.current?.pinned
+      ) {
+        setChartFocus(null);
+      }
+      setVisibleStartIndex(nextVisibleStart);
+      return;
+    }
+
+    if (
+      !dragState.moved &&
+      (dragState.mode === "interval-adjust-start" ||
+        dragState.mode === "interval-adjust-end" ||
+        dragState.mode === "interval-move")
+    ) {
+      return;
+    }
+
+    if (dragState.mode === "interval-select") {
+      if (dragState.intervalStartedOutsideSelection && !dragState.moved) {
+        return;
+      }
+
+      const nextIntervalSelection = buildChartIntervalSelection(
+        event.currentTarget,
+        event.clientX,
+        event.clientY,
+        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
+      );
+      if (!nextIntervalSelection) {
+        return;
+      }
+
+      if (dragState.intervalStartedOutsideSelection) {
+        setChartIntervalPanelOpen(false);
+        setChartFocus(null);
+      }
+      setChartIntervalDraftSelection(nextIntervalSelection);
+      return;
+    }
+
+    if (
+      dragState.mode === "interval-adjust-start" ||
+      dragState.mode === "interval-adjust-end"
+    ) {
+      const nextIntervalSelection = buildAdjustedChartIntervalSelection(
+        event.currentTarget,
+        event.clientX,
+        event.clientY,
+        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
+        dragState.mode === "interval-adjust-start" ? "start" : "end",
+      );
+      if (!nextIntervalSelection) {
+        return;
+      }
+
+      setChartIntervalDraftSelection(nextIntervalSelection);
+      return;
+    }
+
+    if (dragState.mode === "interval-move") {
+      const moveSelectionStartAbsoluteIndex =
+        dragState.moveSelectionStartAbsoluteIndex;
+      const moveSelectionEndAbsoluteIndex =
+        dragState.moveSelectionEndAbsoluteIndex;
+      if (
+        moveSelectionStartAbsoluteIndex === undefined ||
+        moveSelectionEndAbsoluteIndex === undefined
+      ) {
+        return;
+      }
+
+      const nextIntervalSelection = buildMovedChartIntervalSelection(
+        event.currentTarget,
+        event.clientX,
+        event.clientY,
+        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
+        moveSelectionStartAbsoluteIndex,
+        moveSelectionEndAbsoluteIndex,
+      );
+      if (!nextIntervalSelection) {
+        return;
+      }
+
+      setChartIntervalDraftSelection(nextIntervalSelection);
+      return;
+    }
+
+    if (dragState.mode === "dismiss") {
+      return;
+    }
+
+    if (dragState.mode !== "focus" || !dragState.moved) {
+      return;
+    }
+
+    const nextFocus = buildChartFocus(
+      panelKey,
+      event.currentTarget,
+      event.clientX,
+      event.clientY,
+      true,
+    );
+    if (!nextFocus) {
+      return;
+    }
+
+    setChartFocus(nextFocus);
+  }
+
+  function clearChartPointerState(
+    event: Pick<ChartPointerInput, "currentTarget" | "pointerId">,
+  ) {
+    cancelChartPointerMove();
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore stale pointer capture state during cleanup.
+    }
+    chartTouchPointersRef.current.delete(event.pointerId);
+    chartDragRef.current = null;
+  }
+
+  function onChartPointerUp(
+    panelKey: string,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
+    // Commit the release coordinates even when the next animation frame has not run.
+    if (
+      chartDragRef.current?.pointerId === event.pointerId ||
+      chartPinchRef.current?.pointerIds.includes(event.pointerId)
+    ) {
+      onChartPointerMove(panelKey, event);
+    }
+    flushChartPointerMove();
+    const pinchState = chartPinchRef.current;
+    if (pinchState?.pointerIds.includes(event.pointerId)) {
+      event.preventDefault();
+      chartPinchRef.current = null;
+      clearChartPointerState(event);
+      return;
+    }
+
+    const dragState = chartDragRef.current;
+    clearChartPointerState(event);
+
+    if (
+      !dragState ||
+      dragState.pointerId !== event.pointerId ||
+      dragState.panelKey !== panelKey
+    ) {
+      return;
+    }
+
+    if (dragState.mode === "dismiss" || dragState.mode === "pan-dismiss") {
+      if (!dragState.moved) {
+        setChartFocus(null);
+      }
+      return;
+    }
+
+    if (
+      !dragState.moved &&
+      (dragState.mode === "interval-adjust-start" ||
+        dragState.mode === "interval-adjust-end" ||
+        dragState.mode === "interval-move")
+    ) {
+      setChartIntervalDraftSelection(null);
+      setChartIntervalPanelOpen(true);
+      return;
+    }
+
+    if (dragState.mode === "interval-select") {
+      if (dragState.intervalStartedOutsideSelection && !dragState.moved) {
+        closeChartIntervalPanel();
+        return;
+      }
+
+      const nextIntervalSelection = buildChartIntervalSelection(
+        event.currentTarget,
+        event.clientX,
+        event.clientY,
+        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
+      );
+      if (nextIntervalSelection) {
+        setChartIntervalDraftSelection(null);
+        setChartIntervalSelection(nextIntervalSelection);
+        setActiveIntervalContext({
+          startTradeDate: nextIntervalSelection.startTradeDate,
+          endTradeDate: nextIntervalSelection.endTradeDate,
+        });
+        setChartIntervalMode(true);
+        setChartIntervalPanelOpen(true);
+        setChartIntervalNotice("");
+      }
+      return;
+    }
+
+    if (
+      dragState.mode === "interval-adjust-start" ||
+      dragState.mode === "interval-adjust-end"
+    ) {
+      const nextIntervalSelection = buildAdjustedChartIntervalSelection(
+        event.currentTarget,
+        event.clientX,
+        event.clientY,
+        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
+        dragState.mode === "interval-adjust-start" ? "start" : "end",
+      );
+      if (nextIntervalSelection) {
+        setChartIntervalDraftSelection(null);
+        setChartIntervalSelection(nextIntervalSelection);
+        setActiveIntervalContext({
+          startTradeDate: nextIntervalSelection.startTradeDate,
+          endTradeDate: nextIntervalSelection.endTradeDate,
+        });
+        setChartIntervalMode(true);
+        setChartIntervalPanelOpen(true);
+        setChartIntervalNotice("");
+      }
+      return;
+    }
+
+    if (dragState.mode === "interval-move") {
+      const moveSelectionStartAbsoluteIndex =
+        dragState.moveSelectionStartAbsoluteIndex;
+      const moveSelectionEndAbsoluteIndex =
+        dragState.moveSelectionEndAbsoluteIndex;
+      if (
+        moveSelectionStartAbsoluteIndex === undefined ||
+        moveSelectionEndAbsoluteIndex === undefined
+      ) {
+        return;
+      }
+
+      const nextIntervalSelection = buildMovedChartIntervalSelection(
+        event.currentTarget,
+        event.clientX,
+        event.clientY,
+        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
+        moveSelectionStartAbsoluteIndex,
+        moveSelectionEndAbsoluteIndex,
+      );
+      if (nextIntervalSelection) {
+        setChartIntervalDraftSelection(null);
+        setChartIntervalSelection(nextIntervalSelection);
+        setActiveIntervalContext({
+          startTradeDate: nextIntervalSelection.startTradeDate,
+          endTradeDate: nextIntervalSelection.endTradeDate,
+        });
+        setChartIntervalMode(true);
+        setChartIntervalPanelOpen(true);
+        setChartIntervalNotice("");
+      }
+      return;
+    }
+
+    if (dragState.moved) {
+      return;
+    }
+
+    const nextFocus = buildChartFocus(
+      panelKey,
+      event.currentTarget,
+      event.clientX,
+      event.clientY,
+      true,
+    );
+    if (!nextFocus) {
+      if (chartFocus?.pinned) {
+        setChartFocus(null);
+      }
+      return;
+    }
+
+    if (
+      chartFocus?.pinned &&
+      chartFocus.panelKey === nextFocus.panelKey &&
+      chartFocus.absoluteIndex === nextFocus.absoluteIndex
+    ) {
+      setChartFocus(null);
+      return;
+    }
+
+    setChartFocus(nextFocus);
+  }
+
+  function onChartPointerLeave(
+    panelKey: string,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
+    const dragState = chartDragRef.current;
+    if (
+      dragState?.pointerId === event.pointerId &&
+      dragState.panelKey === panelKey
+    ) {
+      return;
+    }
+
+    if (!chartFocusRef.current?.pinned) {
+      setChartFocus(null);
+    }
+  }
+
+  function onChartPointerCancel(
+    _panelKey: string,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
+    if (chartPinchRef.current?.pointerIds.includes(event.pointerId)) {
+      chartPinchRef.current = null;
+    } else if (chartDragRef.current?.pointerId !== event.pointerId) {
+      chartTouchPointersRef.current.delete(event.pointerId);
+      return;
+    }
+    if (
+      chartDragRef.current?.mode === "interval-select" ||
+      chartDragRef.current?.mode === "interval-adjust-start" ||
+      chartDragRef.current?.mode === "interval-adjust-end"
+    ) {
+      setChartIntervalDraftSelection(null);
+    }
+    clearChartPointerState(event);
+  }
+
+  function onChartDoubleClick(
+    _panelKey: string,
+    event: ReactMouseEvent<HTMLDivElement>,
+  ) {
+    const targetElement = event.target instanceof Element ? event.target : null;
+    if (
+      targetElement?.closest("button,input,select,textarea,a,[role='button']")
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+    openChartIntervalMode();
+  }
+
+  const onToggleCyqPanel = useCallback(() => {
+    detailCyqFailedRequestKeyRef.current = "";
+    setDetailCyqVisible((visible) => !visible);
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      resetInterval(selecting) {
+        cancelChartPointerMove();
+        chartDragRef.current = null;
+        chartPinchRef.current = null;
+        chartTouchPointersRef.current.clear();
+        setChartFocus(null);
+        setChartIntervalMode(selecting);
+        setChartIntervalSelection(null);
+        setChartIntervalDraftSelection(null);
+        setChartIntervalPanelOpen(false);
+        setChartIntervalNotice("");
+      },
+    }),
+    [cancelChartPointerMove, setChartFocus],
+  );
+
+  const chartPanelElements = visiblePanels.map((panel, index) => (
+    <DetailChartPanel
+      key={panel.key}
+      panel={panel}
+      items={chartItems}
+      priceContextExtrema={priceContextExtrema}
+      index={index}
+      watermarkName={watermarkName}
+      watermarkCode={watermarkCode}
+      watermarkConcept={watermarkConcept}
+      chartPeriodNotice={index === 0 ? chartPeriodNotice : null}
+      chartFocus={chartFocus}
+      effectiveVisibleStart={effectiveVisibleStart}
+      dailyItems={dailyItems}
+      dailyToBar={dailyToBar}
+      barRanges={barRanges}
+      aggregatedBarCloseDates={aggregatedBarCloseDates}
+      previousRow={allChartItems[effectiveVisibleStart - 1]}
+      layoutSlotCount={chartLayoutSlotCount}
+      chartPeriod={chartPeriod}
+      referenceTradeDate={
+        resolvedTradeDate !== "--" ? resolvedTradeDate : null
+      }
+      annotationLayers={annotationLayers}
+      onChartPointerDown={onChartPointerDown}
+      onChartPointerMove={onChartPointerMove}
+      onChartPointerUp={onChartPointerUp}
+      onChartPointerLeave={onChartPointerLeave}
+      onChartPointerCancel={onChartPointerCancel}
+      onChartDoubleClick={onChartDoubleClick}
+      isCyqPanelVisible={detailCyqVisible}
+      selectedCyqSnapshot={selectedCyqSnapshot}
+      cyqScaleMaxChip={cyqScaleMaxChip}
+      reserveCyqPanelWidthForAllPanels={
+        shouldReserveCyqPanelWidth &&
+        (!useSideIndicator || index < leftPanelCount)
+      }
+      cyqHolderView={detailCyqHolderView}
+      cyqStatusText={
+        detailCyqError
+          ? "筹码读取失败"
+          : detailCyqLoading
+            ? "筹码加载中…"
+            : "该日暂无筹码"
+      }
+      chipToggleButton={
+        detailCyqModel === "chen" &&
+        detailCyqVisible &&
+        shouldReserveCyqPanelWidth ? (
+          <div
+            className="details-chart-cyq-holder-switch"
+            onPointerDown={(event) => {
+              event.stopPropagation();
+            }}
+          >
+            {DETAIL_CYQ_HOLDER_OPTIONS.map((option) => (
+              <button
+                className={
+                  detailCyqHolderView === option.value ? "is-active" : ""
+                }
+                key={option.value}
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setDetailCyqHolderView(option.value);
+                }}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        ) : null
+      }
+      chartIntervalSelection={chartIntervalSelection}
+      chartIntervalDraftSelection={chartIntervalDraftSelection}
+      chartIntervalPanelOpen={chartIntervalPanelOpen}
+      intervalStatsSections={intervalStatsSections}
+      onCloseChartIntervalPanel={closeChartIntervalPanel}
+    />
+  ));
+
+  return (
+    <section className="details-card details-chart-card" ref={chartCardRef}>
+      <h3 className="details-subtitle">
+        K线图{chartItems.length > 0 ? ` · ${chartPeriod}` : ""}
+        {detailIndicatorsLoading ? " · 指标异步加载中" : ""}
+        {!detailIndicatorsLoading && detailIndicatorsNotice
+          ? ` · ${detailIndicatorsNotice}`
+          : ""}
+      </h3>
+
+      <div
+        className={`details-chart-toolbar${useSideIndicator ? " is-side-by-side" : ""}`}
+      >
+        <label className="details-chart-slider-field">
+          <span>缩放</span>
+          <input
+            type="range"
+            min={minVisibleBars || 1}
+            max={Math.max(totalChartItems, 1)}
+            step={1}
+            value={Math.max(effectiveVisibleBarCount, 1)}
+            aria-valuetext={`${chartPeriod} ${chartItems.length} 根，覆盖 ${effectiveVisibleBarCount} 个交易日`}
+            onChange={(event) => setChartZoom(Number(event.target.value))}
+            disabled={totalChartItems === 0}
+          />
+          <strong>{chartItems.length} 根</strong>
+        </label>
+
+        <label className="details-chart-slider-field details-chart-slider-field-wide">
+          <span>平移</span>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(maxVisibleStart, 1)}
+            step={1}
+            value={effectiveVisibleStart}
+            onChange={(event) =>
+              setVisibleStartIndex(Number(event.target.value))
+            }
+            disabled={totalChartItems === 0 || maxVisibleStart === 0}
+          />
+          <strong>{chartRangeText}</strong>
+        </label>
+        {panels.some(isInteractivePricePanel) ? (
+          <div className="details-chart-watch-action">
+            <div className="details-chart-watch-row">
+              <button
+                className={[
+                  "details-chart-watch-btn",
+                  "details-chart-watch-btn-interval",
+                  chartIntervalSelecting ? "is-selecting" : "",
+                  chartIntervalMode || chartIntervalSelection
+                    ? "is-active"
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                type="button"
+                data-testid="details-interval-toggle"
+                onPointerDown={(event) => {
+                  event.stopPropagation();
+                }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  toggleChartIntervalMode();
+                }}
+                aria-busy={chartIntervalSelecting}
+              >
+                {chartIntervalButtonLabel}
+              </button>
+              <button
+                className={[
+                  "details-chart-cyq-toggle",
+                  "details-chart-cyq-toggle-inline",
+                  detailCyqVisible ? "is-active" : "",
+                  detailCyqLoading ? "is-loading" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                type="button"
+                onPointerDown={(event) => {
+                  event.stopPropagation();
+                }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void onToggleCyqPanel();
+                }}
+                title={cyqToggleTitle}
+              >
+                筹
+              </button>
+              {watchActions}
+            </div>
+            {watchNotes}
+            {chartIntervalNotice ? (
+              <span className="details-chart-watch-note">
+                {chartIntervalNotice}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <div
+        className={`details-chart-shell${useSideIndicator ? " is-side-by-side" : ""}${useSideIndicator && volumePanel ? " has-volume" : ""}`}
+        style={{
+          height: `${chartShellHeight}px`,
+          gridTemplateRows: chartTemplateRows,
+        }}
+      >
+        {useSideIndicator ? (
+          <>
+            {chartPanelElements.slice(0, leftPanelCount)}
+            <section className="details-chart-side-panels" aria-label="右侧指标">
+              {chartPanelElements.slice(leftPanelCount)}
+            </section>
+          </>
+        ) : chartPanelElements}
+        {shouldShowCyqSummary ? (
+          <div
+            className={[
+              "details-chart-cyq-summary-overlay",
+              shouldUseCyqSummaryIndicatorSlot ? "is-indicator-slot" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            style={cyqSummaryOverlayStyle}
+            onPointerDown={stopEventPropagation}
+            onPointerMove={stopEventPropagation}
+            onPointerUp={stopEventPropagation}
+            onPointerCancel={stopEventPropagation}
+            onClick={stopEventPropagation}
+          >
+            <DetailCyqSummaryPanel
+              snapshot={selectedCyqSnapshot}
+              holderView={detailCyqHolderView}
+              isIndicatorSlot={shouldUseCyqSummaryIndicatorSlot}
+            />
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export default function DetailsPage({
   variant = "default",
   navigationItems,
+  evidenceSelection,
   evidenceNavigationItems,
   strategyCompareSnapshot: externalStrategyCompareSnapshot = null,
 }: DetailsPageProps) {
@@ -4350,7 +6774,6 @@ export default function DetailsPage({
   const [tradeDateInput, setTradeDateInput] = useState("");
   const [lookupInput, setLookupInput] = useState("");
   const [topLimitInput, setTopLimitInput] = useState(DEFAULT_TOP_LIMIT);
-  const [defaultVisibleBars] = useState(() => readStoredChartDefaultVisibleBars());
 
   const [topRows, setTopRows] = useState<OverviewRow[]>([]);
   const [stockLookupRows, setStockLookupRows] = useState<StockLookupRow[]>([]);
@@ -4374,9 +6797,6 @@ export default function DetailsPage({
   const [dateOptionsLoading, setDateOptionsLoading] = useState(false);
   const [topError, setTopError] = useState("");
   const [detailError, setDetailError] = useState("");
-  const [visibleBarCount, setVisibleBarCount] = useState(defaultVisibleBars);
-  const [visibleStartIndex, setVisibleStartIndex] = useState(0);
-  const [chartFocus, setChartFocus] = useState<ChartFocus | null>(null);
   const [strategySplitRatio, setStrategySplitRatio] = useState(
     STRATEGY_SPLIT_DEFAULT,
   );
@@ -4402,17 +6822,6 @@ export default function DetailsPage({
       searchParams.get("autoIntraday") === "1" ||
       searchParams.get("autoRealtime") === "1",
   );
-  const [detailCyqData, setDetailCyqData] = useState<StockDetailCyqData | null>(
-    null,
-  );
-  const [detailCyqModel, setDetailCyqModel] = useState<DetailCyqModel>(() =>
-    readStoredDetailCyqModel(),
-  );
-  const [detailCyqHolderView, setDetailCyqHolderView] =
-    useState<DetailCyqHolderView>("mixed");
-  const [detailCyqVisible, setDetailCyqVisible] = useState(false);
-  const [detailCyqLoading, setDetailCyqLoading] = useState(false);
-  const [detailCyqError, setDetailCyqError] = useState("");
   const [detailRealtimeLoading, setDetailRealtimeLoading] = useState(false);
   const [detailRealtimeNotice, setDetailRealtimeNotice] = useState("");
   const [stockSimilarityLoading, setStockSimilarityLoading] = useState(false);
@@ -4424,30 +6833,10 @@ export default function DetailsPage({
   const [detailRealtimePinned, setDetailRealtimePinned] = useState(false);
   const [detailsNavAutoDirection, setDetailsNavAutoDirection] =
     useState<DetailsAutoNavDirection | null>(null);
-  const [detailsNavLongPressIntervalSeconds, setDetailsNavLongPressIntervalSeconds] =
-    useState(() => readStoredDetailsNavLongPressIntervalSeconds());
-  const [detailsSimilarityNavMode, setDetailsSimilarityNavMode] =
-    useState<DetailsSimilarityNavMode>(() => readStoredDetailsSimilarityNavMode());
-  const [chartLayoutWidth, setChartLayoutWidth] = useState(() =>
-    typeof window === "undefined" ? CHART_VIEWBOX_WIDTH : window.innerWidth,
-  );
-  const [chartMainWidthRatio, setChartMainWidthRatio] = useState(() =>
-    readStoredChartMainWidthRatio(),
-  );
-  const [chartMainHeightMode, setChartMainHeightMode] =
-    useState<ChartMainHeightMode>(() => readStoredChartMainHeightMode());
-  const [chartMainPercentPixels, setChartMainPercentPixels] = useState(() =>
-    readStoredChartMainPercentPixels(),
-  );
-  const [chartMainPercentMinHeight, setChartMainPercentMinHeight] = useState(
-    () => readStoredChartMainPercentMinHeight(),
-  );
-  const [chartMainPercentMaxHeight, setChartMainPercentMaxHeight] = useState(
-    () => readStoredChartMainPercentMaxHeight(),
-  );
-  const [chartIndicatorWidthRatio, setChartIndicatorWidthRatio] = useState(() =>
-    readStoredChartIndicatorWidthRatio(),
-  );
+  const [
+    detailsNavLongPressIntervalSeconds,
+    setDetailsNavLongPressIntervalSeconds,
+  ] = useState(() => readStoredDetailsNavLongPressIntervalSeconds());
   const [strategyCompareSnapshot, setStrategyCompareSnapshot] =
     useState<StrategyCompareSnapshot | null>(
       externalStrategyCompareSnapshot ?? null,
@@ -4459,18 +6848,7 @@ export default function DetailsPage({
     useState<IntervalRestoreRequest | null>(null);
   const [pendingIntervalRestore, setPendingIntervalRestore] =
     useState<IntervalRestoreRequest | null>(null);
-  const [chartIntervalNotice, setChartIntervalNotice] = useState("");
-  const [chartIntervalMode, setChartIntervalMode] = useState(false);
-  const [chartIntervalSelection, setChartIntervalSelection] =
-    useState<ResolvedIntervalRestore | null>(null);
-  const [chartIntervalDraftSelection, setChartIntervalDraftSelection] =
-    useState<ResolvedIntervalRestore | null>(null);
-  const [chartIntervalPanelOpen, setChartIntervalPanelOpen] = useState(false);
-  const chartDragRef = useRef<ChartDragState | null>(null);
-  const chartTouchPointersRef = useRef<Map<number, ChartTouchPointer>>(
-    new Map(),
-  );
-  const chartPinchRef = useRef<ChartPinchState | null>(null);
+  const detailChartRef = useRef<DetailChartHandle | null>(null);
   const chartCardRef = useRef<HTMLElement | null>(null);
   const overviewCardRef = useRef<HTMLElement | null>(null);
   const strategyGridRef = useRef<HTMLDivElement | null>(null);
@@ -4488,13 +6866,14 @@ export default function DetailsPage({
   const detailIntradayRequestIdRef = useRef(0);
   const detailIntradayRequestKeyRef = useRef("");
   const detailIntradayLoadedKeyRef = useRef("");
-  const detailCyqRequestKeyRef = useRef("");
+  const detailIntradayPendingRef = useRef<Promise<TencentIntradayData> | null>(
+    null,
+  );
   const stockSimilarityRequestKeyRef = useRef("");
   const detailStrategyRequestKeyRef = useRef("");
   const prevRanksRequestKeyRef = useRef("");
   const detailsNavLongPressTimerRef = useRef<number | null>(null);
   const detailsNavLongPressHandledRef = useRef(false);
-  const strategyCompareRequestKeyRef = useRef("");
 
   const sourcePathTrimmed = sourcePath.trim();
   const isLinkedOverlay = variant === "linked-overlay";
@@ -4516,8 +6895,7 @@ export default function DetailsPage({
       ),
     [routeIntervalEndTradeDate, routeIntervalStartTradeDate],
   );
-  const routeEffectiveTradeDate =
-    routeIntervalEndTradeDate || routeTradeDate;
+  const routeEffectiveTradeDate = routeIntervalEndTradeDate || routeTradeDate;
   const inputCodeDigits = sanitizeCodeInput(lookupInput);
   const normalizedCode =
     inputCodeDigits.length === 6 ? stdTsCode(inputCodeDigits) : "";
@@ -4556,6 +6934,13 @@ export default function DetailsPage({
     () => normalizeNavigationItems(evidenceNavigationItems),
     [evidenceNavigationItems],
   );
+  const evidenceSelfItems = useMemo(
+    () =>
+      normalizedEvidenceNavigationItems.filter((item) => item.role === "self"),
+    [normalizedEvidenceNavigationItems],
+  );
+  const [selectedEvidenceItem, setSelectedEvidenceItem] =
+    useState<DetailsNavigationItem | null>(null);
 
   useEffect(() => {
     setStrategyCompareSnapshot(externalStrategyCompareSnapshot ?? null);
@@ -4574,25 +6959,6 @@ export default function DetailsPage({
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    function refreshDetailCyqModel() {
-      setDetailCyqModel(readStoredDetailCyqModel());
-    }
-
-    window.addEventListener("focus", refreshDetailCyqModel);
-    window.addEventListener("storage", refreshDetailCyqModel);
-    return () => {
-      window.removeEventListener("focus", refreshDetailCyqModel);
-      window.removeEventListener("storage", refreshDetailCyqModel);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (detailCyqModel === "legacy") {
-      setDetailCyqHolderView("mixed");
-    }
-  }, [detailCyqModel]);
 
   const loadDetailIntraday = useCallback(
     async (
@@ -4615,15 +6981,19 @@ export default function DetailsPage({
         setDetailIntradayError("数据目录为空，无法生成实时日K");
         return null;
       }
-      const intradayLoadKey = [normalizedSourcePath, normalizedTsCode].join("|");
+      const intradayLoadKey = [normalizedSourcePath, normalizedTsCode].join(
+        "|",
+      );
 
-      if (
-        !force &&
-        (detailIntradayRequestKeyRef.current === intradayLoadKey ||
-          detailIntradayLoadedKeyRef.current === intradayLoadKey)
-      ) {
-        return null;
+      if (!force && detailIntradayRequestKeyRef.current === intradayLoadKey) {
+        try {
+          return await detailIntradayPendingRef.current;
+        } catch {
+          return null;
+        }
       }
+      if (!force && detailIntradayLoadedKeyRef.current === intradayLoadKey)
+        return null;
 
       const requestId = detailIntradayRequestIdRef.current + 1;
       detailIntradayRequestIdRef.current = requestId;
@@ -4633,33 +7003,45 @@ export default function DetailsPage({
       if (detailIntradayLoadedKeyRef.current !== intradayLoadKey) {
         detailIntradayLoadedKeyRef.current = "";
         setDetailIntradayData(null);
+        setDetailRealtimeData(null);
       }
       setDetailIntradayLoading(true);
       setDetailIntradayError("");
       setDetailRealtimeLoading(true);
       setDetailRealtimeNotice("");
       try {
-        const snapshot = await getStockDetailIntradaySnapshot({
+        const pending = getStockDetailIntraday({
           sourcePath: normalizedSourcePath,
           tsCode: normalizedTsCode,
-          chartWindowDays: DETAIL_CHART_WINDOW_DAYS,
         });
-        if (detailIntradayRequestIdRef.current !== requestId) {
-          return null;
-        }
+        detailIntradayPendingRef.current = pending;
+        const intraday = await pending;
+        if (detailIntradayRequestIdRef.current !== requestId) return null;
         detailIntradayLoadedKeyRef.current = intradayLoadKey;
-        setDetailIntradayData(snapshot.intraday);
-        if (snapshot.realtime) {
-          setDetailRealtimeData(snapshot.realtime);
-          setDetailRealtimeNotice("");
-        } else {
-          setDetailRealtimeNotice(
-            snapshot.realtimeError
-              ? `刷新实时日K失败: ${snapshot.realtimeError}`
-              : "刷新实时日K失败",
-          );
-        }
-        return snapshot.intraday;
+        setDetailIntradayData(intraday);
+        void (async () => {
+          await waitForNextPaint();
+          if (detailIntradayRequestIdRef.current !== requestId) return;
+          setDetailRealtimeLoading(true);
+          try {
+            const realtime = await getStockDetailRealtime({
+              sourcePath: normalizedSourcePath,
+              tsCode: normalizedTsCode,
+              chartWindowDays: DETAIL_CHART_WINDOW_DAYS,
+              realtimeProvider: readStoredRealtimeQuoteProvider(),
+            });
+            if (detailIntradayRequestIdRef.current !== requestId) return;
+            setDetailRealtimeData(realtime);
+            setDetailRealtimeNotice("");
+          } catch (error) {
+            if (detailIntradayRequestIdRef.current === requestId)
+              setDetailRealtimeNotice(`刷新实时日K失败: ${String(error)}`);
+          } finally {
+            if (detailIntradayRequestIdRef.current === requestId)
+              setDetailRealtimeLoading(false);
+          }
+        })();
+        return intraday;
       } catch (error) {
         if (detailIntradayRequestIdRef.current !== requestId) {
           return null;
@@ -4670,6 +7052,7 @@ export default function DetailsPage({
       } finally {
         if (detailIntradayRequestIdRef.current === requestId) {
           detailIntradayRequestKeyRef.current = "";
+          detailIntradayPendingRef.current = null;
           setDetailIntradayLoading(false);
           if (detailRealtimeRequestKeyRef.current === realtimeRequestKey) {
             setDetailRealtimeLoading(false);
@@ -4708,6 +7091,13 @@ export default function DetailsPage({
       setDetailStrategyError("");
       setPrevRanksError("");
       try {
+        if (routeAutoIntraday) {
+          setDetailData(null);
+          await loadDetailIntraday(nextNormalizedCode, false, nextSourcePath);
+          await waitForNextPaint();
+          await waitForNextPaint();
+          if (detailRequestIdRef.current !== requestId) return null;
+        }
         const detail = await getStockDetailPage({
           sourcePath: nextSourcePath,
           tradeDate: nextTradeDate.trim() || undefined,
@@ -4720,22 +7110,22 @@ export default function DetailsPage({
         }
 
         setDetailData(detail);
-        setDetailRealtimeData(null);
-        setDetailRealtimeNotice("");
+        if (!routeAutoIntraday) {
+          setDetailRealtimeData(null);
+          setDetailRealtimeNotice("");
+        }
         setLookupInput(
           detail.overview?.name?.trim() ??
             getLookupDigits(detail.resolved_ts_code ?? nextNormalizedCode),
         );
 
-        const resolvedCode = detail.resolved_ts_code?.trim() || nextNormalizedCode;
+        const resolvedCode =
+          detail.resolved_ts_code?.trim() || nextNormalizedCode;
         const resolvedDate =
           detail.resolved_trade_date?.trim() || nextTradeDate.trim();
         void (async () => {
           await waitForNextPaint();
-          if (
-            detailRequestIdRef.current !== requestId ||
-            resolvedDate === ""
-          ) {
+          if (detailRequestIdRef.current !== requestId || resolvedDate === "") {
             return;
           }
           try {
@@ -4767,8 +7157,6 @@ export default function DetailsPage({
         })();
         setDetailIndicatorsLoading(true);
         void (async () => {
-          // Let React commit and paint the base candles before starting indicator
-          // configuration reads and expression execution.
           await waitForNextPaint();
           if (detailRequestIdRef.current !== requestId) {
             return;
@@ -4815,57 +7203,7 @@ export default function DetailsPage({
         }
       }
     },
-    [],
-  );
-
-  const loadDetailCyq = useCallback(
-    async (
-      nextSourcePath: string,
-      nextTsCode: string,
-      nextModel: DetailCyqModel,
-    ) => {
-      const normalizedSourcePath = nextSourcePath.trim();
-      const normalizedTsCode = nextTsCode.trim();
-      if (normalizedSourcePath === "" || normalizedTsCode === "") {
-        setDetailCyqData(null);
-        setDetailCyqError("");
-        return null;
-      }
-
-      const requestKey = `${normalizedSourcePath}|${normalizedTsCode}|${nextModel}`;
-      if (detailCyqRequestKeyRef.current === requestKey) {
-        return null;
-      }
-
-      detailCyqRequestKeyRef.current = requestKey;
-      setDetailCyqLoading(true);
-      setDetailCyqError("");
-
-      try {
-        const cyq = await getStockDetailCyq({
-          sourcePath: normalizedSourcePath,
-          tsCode: normalizedTsCode,
-          chipModel: nextModel,
-        });
-        if (detailCyqRequestKeyRef.current !== requestKey) {
-          return null;
-        }
-        setDetailCyqData(cyq);
-        return cyq;
-      } catch (error) {
-        if (detailCyqRequestKeyRef.current === requestKey) {
-          setDetailCyqData(null);
-          setDetailCyqError(`读取筹码分布失败: ${String(error)}`);
-        }
-        return null;
-      } finally {
-        if (detailCyqRequestKeyRef.current === requestKey) {
-          detailCyqRequestKeyRef.current = "";
-          setDetailCyqLoading(false);
-        }
-      }
-    },
-    [],
+    [routeAutoIntraday, loadDetailIntraday],
   );
 
   useEffect(() => {
@@ -5029,11 +7367,7 @@ export default function DetailsPage({
     setDetailError("");
     setActiveIntervalContext(null);
     setPendingIntervalRestore(null);
-    setChartIntervalNotice("");
-    setChartIntervalMode(false);
-    setChartIntervalSelection(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalPanelOpen(false);
+    detailChartRef.current?.resetInterval(false);
     setStrategyCompareSnapshot(null);
     void readDetail(sourcePathTrimmed, nextTradeDate, stdTsCode(nextCode));
   }, [lookupInput, readDetail, sourcePathTrimmed, topRows, tradeDateInput]);
@@ -5052,11 +7386,7 @@ export default function DetailsPage({
     setInlineNavigationItems(null);
     setActiveIntervalContext(null);
     setPendingIntervalRestore(null);
-    setChartIntervalNotice("");
-    setChartIntervalMode(false);
-    setChartIntervalSelection(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalPanelOpen(false);
+    detailChartRef.current?.resetInterval(false);
     if (normalizedCode === "" && exactStockLookupMatch) {
       setLookupInput(exactStockLookupMatch.name);
     }
@@ -5081,11 +7411,7 @@ export default function DetailsPage({
     }
     setActiveIntervalContext(intervalRestore ?? null);
     setPendingIntervalRestore(intervalRestore ?? null);
-    setChartIntervalNotice("");
-    setChartIntervalMode(Boolean(intervalRestore));
-    setChartIntervalSelection(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalPanelOpen(false);
+    detailChartRef.current?.resetInterval(Boolean(intervalRestore));
     setDetailError("");
     setStrategyCompareSnapshot(null);
     void readDetail(
@@ -5104,11 +7430,7 @@ export default function DetailsPage({
 
     setLookupFocused(false);
     setInlineNavigationItems(null);
-    onAutoReadDetail(
-      tradeDateInput,
-      stdTsCode(nextCode),
-      row.name || nextCode,
-    );
+    onAutoReadDetail(tradeDateInput, stdTsCode(nextCode), row.name || nextCode);
   }
 
   function onSelectTopRow(value: string) {
@@ -5202,7 +7524,8 @@ export default function DetailsPage({
       stockSimilarity?.items.map((item) => ({
         tsCode: item.tsCode,
         tradeDate: similarityTradeDate,
-        intervalStartTradeDate: similarityIntervalRestore?.startTradeDate ?? null,
+        intervalStartTradeDate:
+          similarityIntervalRestore?.startTradeDate ?? null,
         intervalEndTradeDate: similarityIntervalRestore?.endTradeDate ?? null,
         sourcePath: sourcePathTrimmed || null,
         name: item.name?.trim() || splitTsCode(item.tsCode),
@@ -5430,32 +7753,6 @@ export default function DetailsPage({
     sourcePathTrimmed,
   ]);
 
-  useEffect(() => {
-    setDetailCyqData(null);
-    setDetailCyqError("");
-    detailCyqRequestKeyRef.current = "";
-  }, [detailCyqModel, resolvedTsCode, sourcePathTrimmed]);
-
-  useEffect(() => {
-    if (!detailCyqVisible || resolvedTsCode === "--" || sourcePathTrimmed === "") {
-      return;
-    }
-    if (
-      detailCyqData?.resolved_ts_code === resolvedTsCode &&
-      detailCyqData.model === detailCyqModel
-    ) {
-      return;
-    }
-    void loadDetailCyq(sourcePathTrimmed, resolvedTsCode, detailCyqModel);
-  }, [
-    detailCyqData?.model,
-    detailCyqData?.resolved_ts_code,
-    detailCyqVisible,
-    detailCyqModel,
-    loadDetailCyq,
-    resolvedTsCode,
-    sourcePathTrimmed,
-  ]);
   const overviewGridStyle = useMemo(() => {
     if (overviewCardHeight === null) {
       return undefined;
@@ -5526,7 +7823,10 @@ export default function DetailsPage({
     ],
   );
   const strategyActiveRows = useMemo(
-    () => [...strategyOutRows, ...(strategyTriggeredRows ?? EMPTY_STRATEGY_ROWS)],
+    () => [
+      ...strategyOutRows,
+      ...(strategyTriggeredRows ?? EMPTY_STRATEGY_ROWS),
+    ],
     [strategyOutRows, strategyTriggeredRows],
   );
   const strategyIdleRows = useMemo(
@@ -5573,38 +7873,18 @@ export default function DetailsPage({
   useEffect(() => {
     if (
       sourcePathTrimmed === "" ||
-      !detailData ||
+      !detailData?.resolved_ts_code ||
       resolvedTsCode === "--" ||
       resolvedTradeDate === "--" ||
       !previousStrategyTradeDate ||
-      externalStrategyCompareSnapshot
+      externalStrategyCompareSnapshot ||
+      (strategyCompareSnapshot?.tsCode === resolvedTsCode &&
+        strategyCompareSnapshot.relativeTradeDate.trim() !== "")
     ) {
-      strategyCompareRequestKeyRef.current = "";
       return;
     }
 
-    if (
-      strategyCompareSnapshot &&
-      strategyCompareSnapshot.tsCode === resolvedTsCode &&
-      strategyCompareSnapshot.relativeTradeDate.trim() !== ""
-    ) {
-      strategyCompareRequestKeyRef.current = "";
-      return;
-    }
-
-    const requestKey = [
-      sourcePathTrimmed,
-      resolvedTsCode,
-      resolvedTradeDate,
-      previousStrategyTradeDate,
-    ].join("|");
-    if (strategyCompareRequestKeyRef.current === requestKey) {
-      return;
-    }
-
-    strategyCompareRequestKeyRef.current = requestKey;
     let cancelled = false;
-
     const loadStrategyCompareSnapshot = async () => {
       try {
         const compareDetail = await getStockDetailStrategySnapshot({
@@ -5612,28 +7892,20 @@ export default function DetailsPage({
           tradeDate: previousStrategyTradeDate,
           tsCode: resolvedTsCode,
         });
-        if (cancelled || strategyCompareRequestKeyRef.current !== requestKey) {
-          return;
-        }
+        if (cancelled) return;
 
         setStrategyCompareSnapshot({
           tsCode: resolvedTsCode,
           relativeTradeDate:
-            compareDetail.resolved_trade_date?.trim() || previousStrategyTradeDate,
+            compareDetail.resolved_trade_date?.trim() ||
+            previousStrategyTradeDate,
           rows: [
             ...(compareDetail.strategy_triggers?.triggered ?? []),
             ...(compareDetail.strategy_triggers?.untriggered ?? []),
           ],
         });
       } catch {
-        if (cancelled || strategyCompareRequestKeyRef.current !== requestKey) {
-          return;
-        }
-        setStrategyCompareSnapshot(null);
-      } finally {
-        if (strategyCompareRequestKeyRef.current === requestKey) {
-          strategyCompareRequestKeyRef.current = "";
-        }
+        if (!cancelled) setStrategyCompareSnapshot(null);
       }
     };
 
@@ -5642,7 +7914,7 @@ export default function DetailsPage({
       cancelled = true;
     };
   }, [
-    detailData,
+    detailData?.resolved_ts_code,
     previousStrategyTradeDate,
     resolvedTradeDate,
     resolvedTsCode,
@@ -5651,13 +7923,19 @@ export default function DetailsPage({
     strategyCompareSnapshot,
   ]);
 
-  const sceneRows = useMemo(() => buildSceneStatusRows(detailData), [detailData]);
+  const sceneRows = useMemo(
+    () => buildSceneStatusRows(detailData),
+    [detailData],
+  );
   const sceneStatusStats = useMemo(
     () => buildSceneStatusStats(sceneRows),
     [sceneRows],
   );
   const sceneTotalCount = sceneRows.length;
-  const sceneRuleScoreBundle = useMemo(() => buildSceneRuleScoreMap(detailData), [detailData]);
+  const sceneRuleScoreBundle = useMemo(
+    () => buildSceneRuleScoreMap(detailData),
+    [detailData],
+  );
   const compareSceneRuleScoreBundle = useMemo(() => {
     if (
       !strategyCompareSnapshot ||
@@ -5701,179 +7979,49 @@ export default function DetailsPage({
     prevRanks,
     prevRankSortDefinitions,
   );
-  const kline = detailRealtimeData?.kline ?? detailData?.kline;
-  const allChartItems = kline?.items ?? EMPTY_KLINE_ROWS;
-  const detailCyqSnapshots = detailCyqData?.snapshots ?? EMPTY_CYQ_SNAPSHOTS;
-  const totalChartItems = allChartItems.length;
-  const minVisibleBars =
-    totalChartItems === 0 ? 0 : Math.min(MIN_VISIBLE_BARS, totalChartItems);
-  const effectiveVisibleBarCount =
-    totalChartItems === 0
-      ? 0
-      : clampNumber(visibleBarCount, minVisibleBars, totalChartItems);
-  const maxVisibleStart = Math.max(
-    totalChartItems - effectiveVisibleBarCount,
-    0,
-  );
-  const effectiveVisibleStart = clampNumber(
-    visibleStartIndex,
-    0,
-    maxVisibleStart,
-  );
-  const chartItems = allChartItems.slice(
-    effectiveVisibleStart,
-    effectiveVisibleStart + effectiveVisibleBarCount,
-  );
-  const selectedCyqTradeDate =
-    chartFocus && chartFocus.absoluteIndex >= 0 && chartFocus.absoluteIndex < allChartItems.length
-      ? allChartItems[chartFocus.absoluteIndex]?.trade_date ?? null
-      : allChartItems[allChartItems.length - 1]?.trade_date ??
-        (resolvedTradeDate !== "--" ? resolvedTradeDate : null);
-  const selectedCyqSnapshot = useMemo(
-    () => findCyqSnapshotForTradeDate(detailCyqSnapshots, selectedCyqTradeDate),
-    [detailCyqSnapshots, selectedCyqTradeDate],
-  );
-  const cyqScaleMaxChip = useMemo(
-    () =>
-      getCyqScaleMaxChipInWindow(
-        detailCyqSnapshots,
-        selectedCyqTradeDate,
-        detailCyqHolderView,
-      ),
-    [detailCyqHolderView, detailCyqSnapshots, selectedCyqTradeDate],
-  );
-  const chartLayoutSlotCount = getChartLayoutSlotCount(
-    chartItems.length,
-    totalChartItems,
-  );
-  const panels = useMemo(
-    () => (kline?.panels?.length ? kline.panels : buildDefaultPanels()),
-    [kline?.panels],
-  );
-  const annotationProviderContext = useMemo(
-    () => ({
-      sourcePath: sourcePathTrimmed,
-      tsCode: resolvedTsCode !== "--" ? resolvedTsCode : undefined,
-      startTradeDate: allChartItems[0]?.trade_date,
-      endTradeDate: allChartItems[allChartItems.length - 1]?.trade_date,
-      indicator: {
-        panels,
-        rows: allChartItems,
-      },
-    }),
-    [allChartItems, panels, resolvedTsCode, sourcePathTrimmed],
-  );
-  const { layers: annotationLayers } = useDetailAnnotationProviders(
-    DETAIL_ANNOTATION_PROVIDERS,
-    annotationProviderContext,
-  );
-  const indicatorPanelCount = panels.filter((panel) => !isMainChartPanel(panel)).length;
-  const shouldReserveCyqPanelWidth =
-    detailCyqVisible &&
-    (selectedCyqSnapshot?.bins.length ?? 0) > 0 &&
-    panels.some((panel) => isInteractivePricePanel(panel));
-  const shouldShowCyqSummary =
-    detailCyqVisible && shouldReserveCyqPanelWidth && selectedCyqSnapshot !== null;
-  const shouldUseCyqSummaryIndicatorSlot =
-    shouldShowCyqSummary && indicatorPanelCount === 0;
-  const fixedChartMainPanelHeight = chartLayoutWidth * chartMainWidthRatio;
-  const mainChartPanel =
-    panels.find((panel) => isMainChartPanel(panel)) ?? panels[0] ?? null;
-  const chartMainPanelHeight =
-    chartMainHeightMode === "percent"
-      ? buildPercentScaledMainPanelHeight(
-          mainChartPanel,
-          chartItems,
-          chartMainPercentPixels,
-          chartMainPercentMinHeight,
-          chartMainPercentMaxHeight,
-          fixedChartMainPanelHeight,
-        )
-      : fixedChartMainPanelHeight;
-  const chartIndicatorPanelBaseHeight =
-    (chartLayoutWidth * chartIndicatorWidthRatio) /
-    DEFAULT_INDICATOR_PANEL_COUNT;
-  const chartPanelHeights = buildChartPanelHeights(
-    kline,
-    panels,
-    chartMainPanelHeight,
-    chartIndicatorPanelBaseHeight,
-  );
-  const cyqSummaryIndicatorSlotHeight = shouldUseCyqSummaryIndicatorSlot
-    ? chartIndicatorPanelBaseHeight
-    : 0;
-  const chartPanelGapTotal =
-    Math.max(0, panels.length - 1 + (shouldUseCyqSummaryIndicatorSlot ? 1 : 0)) *
-    CHART_PANEL_GAP_PX;
-  const chartShellHeight =
-    chartPanelHeights.reduce((sum, panelHeight) => sum + panelHeight, 0) +
-    cyqSummaryIndicatorSlotHeight +
-    chartPanelGapTotal;
-  const chartTemplateRows = [
-    buildChartTemplateRows(
-      kline,
-      panels,
-      chartMainPanelHeight,
-      chartIndicatorPanelBaseHeight,
-    ),
-    shouldUseCyqSummaryIndicatorSlot
-      ? `${cyqSummaryIndicatorSlotHeight.toFixed(2)}px`
-      : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-  const cyqSummaryPlotWidth =
-    CHART_VIEWBOX_WIDTH - CHART_MARGIN.left - CHART_MARGIN.right;
-  const cyqSummaryPanelWidth =
-    cyqSummaryPlotWidth * CHART_CYQ_PANEL_WIDTH_RATIO;
-  const cyqSummaryPanelLeft =
-    CHART_VIEWBOX_WIDTH - CHART_MARGIN.right - cyqSummaryPanelWidth;
-  const cyqSummaryOverlayStyle = {
-    "--details-cyq-summary-top": `${chartMainPanelHeight + CHART_PANEL_GAP_PX}px`,
-    "--details-cyq-summary-left": shouldUseCyqSummaryIndicatorSlot
-      ? "0px"
-      : `${(cyqSummaryPanelLeft / CHART_VIEWBOX_WIDTH) * 100}%`,
-    "--details-cyq-summary-right": shouldUseCyqSummaryIndicatorSlot
-      ? "0px"
-      : `${(CHART_MARGIN.right / CHART_VIEWBOX_WIDTH) * 100}%`,
-    "--details-cyq-summary-height": `${cyqSummaryIndicatorSlotHeight.toFixed(2)}px`,
-  } as CSSProperties;
-  const watermarkName =
-    kline?.watermark_name ?? detailData?.overview?.name ?? "个股详情";
-  const watermarkCode = kline?.watermark_code ?? splitTsCode(resolvedTsCode);
   const matchedTopDate = topResolvedDate || "--";
-  const chartAnchorTradeDate =
-    detailRealtimeData?.quoteTradeDate?.trim() || resolvedTradeDate;
   const defaultNavigationItems = useMemo(
     () =>
       topRows.map((row) =>
-        buildNavigationItemFromOverviewRow(row, tradeDateInput, sourcePathTrimmed),
+        buildNavigationItemFromOverviewRow(
+          row,
+          tradeDateInput,
+          sourcePathTrimmed,
+        ),
       ),
     [sourcePathTrimmed, topRows, tradeDateInput],
   );
   const hasEvidenceNavigation = normalizedEvidenceNavigationItems.length > 0;
-  const isEvidenceNavActive =
-    hasEvidenceNavigation && detailsSimilarityNavMode === "evidence";
-  const activeNavigationItems = isEvidenceNavActive
-    ? normalizedEvidenceNavigationItems
+  const currentEvidenceGroup =
+    selectedEvidenceItem?.groupId ?? evidenceSelection?.groupId;
+  const evidenceGroupItems = useMemo(
+    () =>
+      currentEvidenceGroup
+        ? normalizedEvidenceNavigationItems.filter(
+            (item) => item.groupId === currentEvidenceGroup,
+          )
+        : [],
+    [currentEvidenceGroup, normalizedEvidenceNavigationItems],
+  );
+  const currentEvidenceRole =
+    selectedEvidenceItem?.role ?? evidenceSelection?.role;
+  const evidenceSelf = evidenceGroupItems.find((item) => item.role === "self");
+  const activeNavigationItems = hasEvidenceNavigation
+    ? evidenceSelfItems
     : linkedNavigationItems.length > 0
       ? linkedNavigationItems
       : inlineNavigationItems && inlineNavigationItems.length > 0
         ? inlineNavigationItems
         : defaultNavigationItems;
-  const currentNavigationIndex = findNavigationIndex(
-    activeNavigationItems,
-    resolvedTsCode,
-    resolvedTradeDate,
-    activeIntervalContext?.startTradeDate ?? "",
-    activeIntervalContext?.endTradeDate ?? "",
-  );
-  const currentNavigationItem =
-    currentNavigationIndex >= 0
-      ? activeNavigationItems[currentNavigationIndex]
-      : null;
-  const currentNavigationRole = currentNavigationItem?.role ?? null;
-  const currentNavigationGroupId = currentNavigationItem?.groupId ?? null;
+  const currentNavigationIndex = evidenceSelf
+    ? activeNavigationItems.indexOf(evidenceSelf)
+    : findNavigationIndex(
+        activeNavigationItems,
+        resolvedTsCode,
+        resolvedTradeDate,
+        activeIntervalContext?.startTradeDate ?? "",
+        activeIntervalContext?.endTradeDate ?? "",
+      );
   const prevNavigationItem =
     currentNavigationIndex > 0
       ? activeNavigationItems[currentNavigationIndex - 1]
@@ -5883,101 +8031,22 @@ export default function DetailsPage({
     currentNavigationIndex < activeNavigationItems.length - 1
       ? activeNavigationItems[currentNavigationIndex + 1]
       : null;
-  const navigationRoleLabel = (role: DetailsNavigationRole | null | undefined) =>
-    role === "self" ? "本体" : role === "success" ? "成功历史" : role === "failure" ? "失败历史" : null;
-  const navigationButtonLabel = (
-    direction: DetailsAutoNavDirection,
-    target: DetailsNavigationItem | null,
-  ) => {
-    if (!isEvidenceNavActive || !target) {
-      return direction === "prev" ? "上一条" : "下一条";
-    }
-    if (target.groupId && currentNavigationGroupId && target.groupId !== currentNavigationGroupId) {
-      return direction === "prev" ? "上一条" : "下一条";
-    }
-    return navigationRoleLabel(target.role) ?? (direction === "prev" ? "上一条" : "下一条");
+  const navigationRoleLabels: Record<DetailsNavigationRole, string> = {
+    self: "本体",
+    success: "成功历史",
+    failure: "失败历史",
   };
-  const prevNavigationLabel = navigationButtonLabel("prev", prevNavigationItem);
-  const nextNavigationLabel = navigationButtonLabel("next", nextNavigationItem);
-  const currentNavigationRoleLabel = navigationRoleLabel(currentNavigationRole);
   const isPrevAutoLocked = detailsNavAutoDirection === "prev";
   const isNextAutoLocked = detailsNavAutoDirection === "next";
-  const chartRangeText =
-    chartItems.length > 0
-      ? `${chartItems[0].trade_date} -> ${chartItems[chartItems.length - 1].trade_date}`
-      : "--";
-  const cyqToggleTitle = detailCyqLoading
-    ? "筹码分布加载中..."
-    : detailCyqError
-      ? detailCyqError
-      : detailCyqVisible
-        ? `隐藏${detailCyqModel === "chen" ? "新" : "旧"}筹码分布${selectedCyqTradeDate ? `（${selectedCyqTradeDate}）` : ""}`
-        : `显示${detailCyqModel === "chen" ? "新" : "旧"}筹码分布`;
   const strategyGridStyle = useMemo(
     () =>
       isStrategyStacked
         ? undefined
-          : {
-              gridTemplateColumns: `minmax(0, ${strategySplitRatio}fr) 14px minmax(0, ${1 - strategySplitRatio}fr)`,
-            },
+        : {
+            gridTemplateColumns: `minmax(0, ${strategySplitRatio}fr) 14px minmax(0, ${1 - strategySplitRatio}fr)`,
+          },
     [isStrategyStacked, strategySplitRatio],
   );
-  const intervalStatsSections = useMemo(
-    () => buildIntervalStatsSections(allChartItems, chartIntervalSelection),
-    [allChartItems, chartIntervalSelection],
-  );
-  const chartIntervalSelecting = chartIntervalMode && chartIntervalSelection === null;
-  const chartIntervalButtonLabel = chartIntervalSelection
-    ? "关闭区间"
-    : chartIntervalSelecting
-      ? "选择区间中..."
-      : "区间统计";
-
-  const closeChartIntervalPanel = useCallback(() => {
-    setChartIntervalMode(false);
-    setChartIntervalSelection(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalPanelOpen(false);
-    setActiveIntervalContext(null);
-    setPendingIntervalRestore(null);
-    setChartIntervalNotice("");
-  }, []);
-
-  const openChartIntervalMode = useCallback(() => {
-    if (totalChartItems === 0) {
-      return;
-    }
-
-    setChartIntervalMode(true);
-    setChartFocus(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalNotice("");
-    if (chartIntervalSelection) {
-      setChartIntervalPanelOpen(true);
-      return;
-    }
-
-    setChartIntervalPanelOpen(false);
-    setChartIntervalNotice("请在主K图上拖拽选择区间");
-  }, [chartIntervalSelection, totalChartItems]);
-
-  const toggleChartIntervalMode = useCallback(() => {
-    if (chartIntervalMode || chartIntervalSelection || chartIntervalDraftSelection) {
-      closeChartIntervalPanel();
-      return;
-    }
-
-    setChartIntervalMode(true);
-    setChartFocus(null);
-    setChartIntervalPanelOpen(false);
-    setChartIntervalNotice("请在主K图上拖拽选择区间");
-  }, [
-    chartIntervalDraftSelection,
-    chartIntervalMode,
-    chartIntervalSelection,
-    closeChartIntervalPanel,
-  ]);
-
   useLayoutEffect(() => {
     const element = overviewCardRef.current;
     if (!element) {
@@ -6005,190 +8074,14 @@ export default function DetailsPage({
   }, [conceptText, conceptItems.length, overviewRows.length]);
 
   useEffect(() => {
-    if (pendingIntervalRestore && detailLoading) {
-      return;
-    }
-
-    if (totalChartItems === 0) {
-      chartDragRef.current = null;
-      setVisibleBarCount(defaultVisibleBars);
-      setVisibleStartIndex(0);
-      setChartFocus(null);
-      setChartIntervalSelection(null);
-      setChartIntervalDraftSelection(null);
-      setChartIntervalPanelOpen(false);
-      if (pendingIntervalRestore) {
-        setChartIntervalNotice("区间超出当前图表窗口，已回退为单参考日。");
-        setActiveIntervalContext(null);
-        setChartIntervalMode(false);
-        setPendingIntervalRestore(null);
-      }
-      return;
-    }
-
-    const nextVisibleBarCount = clampNumber(
-      defaultVisibleBars,
-      Math.min(MIN_VISIBLE_BARS, totalChartItems),
-      totalChartItems,
-    );
-    const referenceIndex = allChartItems.findIndex(
-      (item) => item.trade_date === chartAnchorTradeDate,
-    );
-    const nextVisibleStart =
-      referenceIndex >= 0
-        ? clampNumber(
-            referenceIndex - Math.floor(nextVisibleBarCount / 2),
-            0,
-            totalChartItems - nextVisibleBarCount,
-          )
-        : Math.max(totalChartItems - nextVisibleBarCount, 0);
-
-    if (pendingIntervalRestore) {
-      const resolvedIntervalRestore = resolveIntervalRestore(
-        allChartItems,
-        pendingIntervalRestore,
+    const syncNavInterval = () => {
+      setDetailsNavLongPressIntervalSeconds(
+        readStoredDetailsNavLongPressIntervalSeconds(),
       );
-      if (resolvedIntervalRestore) {
-        const intervalBarCount =
-          resolvedIntervalRestore.endAbsoluteIndex -
-            resolvedIntervalRestore.startAbsoluteIndex +
-          1;
-        const restoredVisibleBarCount = clampNumber(
-          Math.max(defaultVisibleBars, intervalBarCount + 20),
-          Math.min(MIN_VISIBLE_BARS, totalChartItems),
-          totalChartItems,
-        );
-        const intervalMidpoint = Math.floor(
-          (resolvedIntervalRestore.startAbsoluteIndex +
-            resolvedIntervalRestore.endAbsoluteIndex) /
-            2,
-        );
-        const restoredVisibleStart = clampNumber(
-          intervalMidpoint - Math.floor(restoredVisibleBarCount / 2),
-          0,
-          totalChartItems - restoredVisibleBarCount,
-        );
-
-        chartDragRef.current = null;
-        setVisibleBarCount(restoredVisibleBarCount);
-        setVisibleStartIndex(restoredVisibleStart);
-        setChartFocus(null);
-        setActiveIntervalContext({
-          startTradeDate: resolvedIntervalRestore.startTradeDate,
-          endTradeDate: resolvedIntervalRestore.endTradeDate,
-        });
-        setChartIntervalMode(true);
-        setChartIntervalSelection(resolvedIntervalRestore);
-        setChartIntervalDraftSelection(null);
-        setChartIntervalPanelOpen(true);
-        setChartIntervalNotice(buildIntervalRestoreNotice(
-          pendingIntervalRestore,
-          resolvedIntervalRestore,
-        ));
-        setPendingIntervalRestore(null);
-        return;
-      }
-
-      setChartIntervalNotice("区间超出当前图表窗口，已回退为单参考日。");
-      setActiveIntervalContext(null);
-      setChartIntervalMode(false);
-      setChartIntervalSelection(null);
-      setChartIntervalDraftSelection(null);
-      setChartIntervalPanelOpen(false);
-      setPendingIntervalRestore(null);
-    }
-
-    chartDragRef.current = null;
-    setVisibleBarCount(nextVisibleBarCount);
-    setVisibleStartIndex(nextVisibleStart);
-    setChartFocus(null);
-  }, [
-    allChartItems,
-    detailData?.resolved_trade_date,
-    detailData?.resolved_ts_code,
-    detailLoading,
-    detailRealtimeData?.quoteTradeDate,
-    pendingIntervalRestore,
-    chartAnchorTradeDate,
-    defaultVisibleBars,
-    totalChartItems,
-  ]);
-
-  useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-
-    const updateChartLayoutWidth = () => {
-      const cardWidth = chartCardRef.current?.getBoundingClientRect().width;
-      const nextWidth =
-        typeof cardWidth === "number" && cardWidth > 0
-          ? cardWidth
-          : window.innerWidth;
-      setChartLayoutWidth(nextWidth);
     };
-
-    updateChartLayoutWidth();
-    window.addEventListener("resize", updateChartLayoutWidth);
-
-    const card = chartCardRef.current;
-    const observer =
-      typeof ResizeObserver === "undefined" || !card
-        ? null
-        : new ResizeObserver(() => {
-            updateChartLayoutWidth();
-          });
-    if (observer && card) {
-      observer.observe(card);
-    }
-
-    return () => {
-      window.removeEventListener("resize", updateChartLayoutWidth);
-      observer?.disconnect();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-
-    const onStorage = (event: StorageEvent) => {
-      if (
-        event.key === null ||
-        event.key === "lh_chart_main_width_ratio_v1" ||
-        event.key === "lh_chart_indicator_width_ratio_v1" ||
-        event.key === "lh_chart_main_height_mode_v1" ||
-        event.key === "lh_chart_main_percent_pixels_v1" ||
-        event.key === "lh_chart_main_percent_min_height_v1" ||
-        event.key === "lh_chart_main_percent_max_height_v1" ||
-        event.key === "lh_details_nav_long_press_interval_seconds_v1"
-      ) {
-        setChartMainWidthRatio(readStoredChartMainWidthRatio());
-        setChartIndicatorWidthRatio(readStoredChartIndicatorWidthRatio());
-        setChartMainHeightMode(readStoredChartMainHeightMode());
-        setChartMainPercentPixels(readStoredChartMainPercentPixels());
-        setChartMainPercentMinHeight(readStoredChartMainPercentMinHeight());
-        setChartMainPercentMaxHeight(readStoredChartMainPercentMaxHeight());
-        setDetailsNavLongPressIntervalSeconds(
-          readStoredDetailsNavLongPressIntervalSeconds(),
-        );
-      }
-    };
-
-    setChartMainWidthRatio(readStoredChartMainWidthRatio());
-    setChartIndicatorWidthRatio(readStoredChartIndicatorWidthRatio());
-    setChartMainHeightMode(readStoredChartMainHeightMode());
-    setChartMainPercentPixels(readStoredChartMainPercentPixels());
-    setChartMainPercentMinHeight(readStoredChartMainPercentMinHeight());
-    setChartMainPercentMaxHeight(readStoredChartMainPercentMaxHeight());
-    setDetailsNavLongPressIntervalSeconds(
-      readStoredDetailsNavLongPressIntervalSeconds(),
-    );
-    window.addEventListener("storage", onStorage);
-    return () => {
-      window.removeEventListener("storage", onStorage);
-    };
+    syncNavInterval();
+    window.addEventListener("storage", syncNavInterval);
+    return () => window.removeEventListener("storage", syncNavInterval);
   }, []);
 
   useEffect(() => {
@@ -6198,7 +8091,8 @@ export default function DetailsPage({
 
     const updateStrategyLayoutMode = () => {
       const grid = strategyGridRef.current;
-      const gridWidth = grid?.getBoundingClientRect().width ?? window.innerWidth;
+      const gridWidth =
+        grid?.getBoundingClientRect().width ?? window.innerWidth;
       const isPortraitViewport = window.innerHeight > window.innerWidth;
       setIsStrategyStacked(
         gridWidth <= STRATEGY_STACK_BREAKPOINT ||
@@ -6332,54 +8226,6 @@ export default function DetailsPage({
     container.scrollTo({ top: nextScrollTop });
   }, [resolvedTradeDate, sortedPrevRanks]);
 
-  useLayoutEffect(() => {
-    if (detailLoading) {
-      return;
-    }
-
-    const pendingScroll = pendingPageScrollRef.current;
-    if (!pendingScroll) {
-      return;
-    }
-
-    const contentElement = getContentScrollElement();
-    const chartRect = chartCardRef.current?.getBoundingClientRect();
-    const currentChartEdgeOffset =
-      pendingScroll.chartEdge === "bottom"
-        ? chartRect?.bottom
-        : pendingScroll.chartEdge === "top"
-          ? chartRect?.top
-          : undefined;
-    const scrollDelta =
-      currentChartEdgeOffset !== undefined &&
-      pendingScroll.chartEdgeViewportOffset !== null
-        ? currentChartEdgeOffset - pendingScroll.chartEdgeViewportOffset
-        : null;
-    if (contentElement) {
-      contentElement.scrollTo({
-        left: pendingScroll.left,
-        top:
-          scrollDelta === null
-            ? pendingScroll.top
-            : contentElement.scrollTop + scrollDelta,
-      });
-    } else {
-      window.scrollTo(
-        pendingScroll.left,
-        scrollDelta === null ? pendingScroll.top : window.scrollY + scrollDelta,
-      );
-    }
-    if (!detailIndicatorsLoading) {
-      pendingPageScrollRef.current = null;
-    }
-  }, [
-    chartShellHeight,
-    detailIndicatorsLoading,
-    detailLoading,
-    detailData?.resolved_trade_date,
-    detailData?.resolved_ts_code,
-  ]);
-
   useEffect(() => {
     let cancelled = false;
 
@@ -6424,11 +8270,16 @@ export default function DetailsPage({
   }, [detailRealtimeLoading]);
 
   useEffect(() => {
+    if (routeAutoIntraday) return;
     setDetailRealtimeData(null);
     setDetailRealtimeLoading(false);
     setDetailRealtimeNotice("");
     detailRealtimeRequestKeyRef.current = "";
-  }, [detailData?.resolved_trade_date, detailData?.resolved_ts_code]);
+  }, [
+    detailData?.resolved_trade_date,
+    detailData?.resolved_ts_code,
+    routeAutoIntraday,
+  ]);
 
   useEffect(() => {
     setDetailIntradayVisible(routeAutoIntraday);
@@ -6464,16 +8315,13 @@ export default function DetailsPage({
       return;
     }
 
+    setSelectedEvidenceItem(null);
     autoFillTopRef.current = false;
     setSourcePath(nextSourcePath);
     setTradeDateInput(routeEffectiveTradeDate);
     setActiveIntervalContext(routeIntervalRestore);
     setPendingIntervalRestore(routeIntervalRestore);
-    setChartIntervalNotice("");
-    setChartIntervalMode(Boolean(routeIntervalRestore));
-    setChartIntervalSelection(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalPanelOpen(false);
+    detailChartRef.current?.resetInterval(Boolean(routeIntervalRestore));
     setLookupInput(routeTsCode);
     setTopError("");
     setDetailError("");
@@ -6486,6 +8334,7 @@ export default function DetailsPage({
     );
   }, [
     readDetail,
+    evidenceSelection,
     routeEffectiveTradeDate,
     routeIntervalRestore,
     routeSourcePath,
@@ -6493,895 +8342,6 @@ export default function DetailsPage({
     routeTsCode,
     sourcePathTrimmed,
   ]);
-
-  function setChartZoom(nextCount: number) {
-    if (totalChartItems === 0) {
-      return;
-    }
-
-    const resolvedCount = clampNumber(
-      nextCount,
-      minVisibleBars,
-      totalChartItems,
-    );
-    const currentEnd = effectiveVisibleStart + effectiveVisibleBarCount;
-    setVisibleBarCount(resolvedCount);
-    setVisibleStartIndex(
-      clampNumber(
-        currentEnd - resolvedCount,
-        0,
-        totalChartItems - resolvedCount,
-      ),
-    );
-  }
-
-  function setChartZoomAnchored(
-    nextCount: number,
-    anchorAbsoluteIndex: number,
-    anchorRatio: number,
-  ) {
-    if (totalChartItems === 0) {
-      return;
-    }
-
-    const resolvedCount = clampNumber(
-      Math.round(nextCount),
-      minVisibleBars,
-      totalChartItems,
-    );
-    const nextMaxVisibleStart = Math.max(totalChartItems - resolvedCount, 0);
-    const resolvedAnchorRatio = clampNumber(anchorRatio, 0, 1);
-    const nextVisibleStart = clampNumber(
-      Math.round(
-        anchorAbsoluteIndex - resolvedAnchorRatio * Math.max(resolvedCount - 1, 0),
-      ),
-      0,
-      nextMaxVisibleStart,
-    );
-
-    setVisibleBarCount(resolvedCount);
-    setVisibleStartIndex(nextVisibleStart);
-  }
-
-  function getChartTouchPointers(panelKey: string) {
-    return [...chartTouchPointersRef.current.values()].filter(
-      (pointer) => pointer.panelKey === panelKey,
-    );
-  }
-
-  function getChartPointerDistance(
-    firstPointer: ChartTouchPointer,
-    secondPointer: ChartTouchPointer,
-  ) {
-    return Math.hypot(
-      secondPointer.clientX - firstPointer.clientX,
-      secondPointer.clientY - firstPointer.clientY,
-    );
-  }
-
-  function startChartPinch(
-    panelKey: string,
-    viewport: HTMLDivElement,
-    pointers: ChartTouchPointer[],
-  ) {
-    if (totalChartItems === 0 || pointers.length < 2) {
-      return false;
-    }
-
-    const [firstPointer, secondPointer] = pointers;
-    const midpointX = (firstPointer.clientX + secondPointer.clientX) / 2;
-    const anchor = resolveChartAnchorFromClientX(
-      viewport,
-      midpointX,
-      chartItems.length,
-      chartLayoutSlotCount,
-      shouldReserveCyqPanelWidth,
-    );
-    if (!anchor) {
-      return false;
-    }
-
-    chartPinchRef.current = {
-      panelKey,
-      pointerIds: [firstPointer.pointerId, secondPointer.pointerId],
-      startDistance: Math.max(
-        getChartPointerDistance(firstPointer, secondPointer),
-        CHART_PINCH_MIN_DISTANCE,
-      ),
-      startVisibleBarCount: effectiveVisibleBarCount,
-      startAnchorAbsoluteIndex: effectiveVisibleStart + anchor.visiblePosition,
-      startAnchorRatio: anchor.visibleRatio,
-    };
-    chartDragRef.current = null;
-    setChartFocus(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalPanelOpen(false);
-    return true;
-  }
-
-  function updateChartPinchZoom(event: ReactPointerEvent<HTMLDivElement>) {
-    const pinchState = chartPinchRef.current;
-    if (!pinchState || !pinchState.pointerIds.includes(event.pointerId)) {
-      return false;
-    }
-
-    const [firstPointerId, secondPointerId] = pinchState.pointerIds;
-    const firstPointer = chartTouchPointersRef.current.get(firstPointerId);
-    const secondPointer = chartTouchPointersRef.current.get(secondPointerId);
-    if (!firstPointer || !secondPointer) {
-      chartPinchRef.current = null;
-      return true;
-    }
-
-    const distance = Math.max(
-      getChartPointerDistance(firstPointer, secondPointer),
-      CHART_PINCH_MIN_DISTANCE,
-    );
-    const scale = distance / pinchState.startDistance;
-    if (!Number.isFinite(scale) || scale <= 0) {
-      return true;
-    }
-
-    setChartZoomAnchored(
-      pinchState.startVisibleBarCount / scale,
-      pinchState.startAnchorAbsoluteIndex,
-      pinchState.startAnchorRatio,
-    );
-    return true;
-  }
-
-  function zoomChartFromWheel(
-    viewport: HTMLDivElement,
-    clientX: number,
-    deltaY: number,
-  ) {
-    const anchor = resolveChartAnchorFromClientX(
-      viewport,
-      clientX,
-      chartItems.length,
-      chartLayoutSlotCount,
-      shouldReserveCyqPanelWidth,
-    );
-    if (!anchor) {
-      return false;
-    }
-
-    setChartZoomAnchored(
-      effectiveVisibleBarCount * Math.exp(deltaY * CHART_WHEEL_ZOOM_FACTOR),
-      effectiveVisibleStart + anchor.visiblePosition,
-      anchor.visibleRatio,
-    );
-    return true;
-  }
-
-  useEffect(() => {
-    const chartCard = chartCardRef.current;
-    if (!chartCard) {
-      return;
-    }
-    const activeChartCard = chartCard;
-
-    function handleNativeChartWheel(event: WheelEvent) {
-      if (!event.ctrlKey && !event.metaKey) {
-        return;
-      }
-
-      const targetElement =
-        event.target instanceof Element ? event.target : null;
-      const viewport =
-        targetElement?.closest<HTMLDivElement>(".details-chart-viewport") ??
-        null;
-      if (!viewport || !activeChartCard.contains(viewport)) {
-        return;
-      }
-
-      event.preventDefault();
-      if (totalChartItems === 0) {
-        return;
-      }
-
-      zoomChartFromWheel(viewport, event.clientX, event.deltaY);
-    }
-
-    activeChartCard.addEventListener("wheel", handleNativeChartWheel, {
-      passive: false,
-    });
-    return () => {
-      activeChartCard.removeEventListener("wheel", handleNativeChartWheel);
-    };
-  });
-
-  function buildChartFocus(
-    panelKey: string,
-    viewport: HTMLDivElement,
-    clientX: number,
-    clientY: number,
-    pinned: boolean,
-  ) {
-    const pointer = buildChartPointerSnapshot(
-      viewport,
-      clientX,
-      clientY,
-      chartItems.length,
-      chartLayoutSlotCount,
-      shouldReserveCyqPanelWidth,
-    );
-    if (!pointer) {
-      return null;
-    }
-
-    return {
-      absoluteIndex: effectiveVisibleStart + pointer.visibleIndex,
-      panelKey,
-      cursorXPercent: pointer.cursorXPercent,
-      cursorYPercent: pointer.cursorYPercent,
-      pinned,
-    };
-  }
-
-  function buildChartIntervalSelection(
-    viewport: HTMLDivElement,
-    clientX: number,
-    clientY: number,
-    anchorAbsoluteIndex: number,
-  ) {
-    const pointer = buildChartPointerSnapshot(
-      viewport,
-      clientX,
-      clientY,
-      chartItems.length,
-      chartLayoutSlotCount,
-      shouldReserveCyqPanelWidth,
-    );
-    if (!pointer) {
-      return null;
-    }
-
-    return buildIntervalSelectionFromAbsoluteIndices(
-      allChartItems,
-      anchorAbsoluteIndex,
-      effectiveVisibleStart + pointer.visibleIndex,
-    );
-  }
-
-  function buildAdjustedChartIntervalSelection(
-    viewport: HTMLDivElement,
-    clientX: number,
-    clientY: number,
-    fixedAbsoluteIndex: number,
-    side: ChartIntervalAdjustSide,
-  ) {
-    const pointer = buildChartPointerSnapshot(
-      viewport,
-      clientX,
-      clientY,
-      chartItems.length,
-      chartLayoutSlotCount,
-      shouldReserveCyqPanelWidth,
-    );
-    if (!pointer) {
-      return null;
-    }
-
-    const pointerAbsoluteIndex = effectiveVisibleStart + pointer.visibleIndex;
-    const nextStartAbsoluteIndex =
-      side === "start"
-        ? Math.min(pointerAbsoluteIndex, fixedAbsoluteIndex)
-        : fixedAbsoluteIndex;
-    const nextEndAbsoluteIndex =
-      side === "end"
-        ? Math.max(pointerAbsoluteIndex, fixedAbsoluteIndex)
-        : fixedAbsoluteIndex;
-
-    return buildIntervalSelectionFromAbsoluteIndices(
-      allChartItems,
-      nextStartAbsoluteIndex,
-      nextEndAbsoluteIndex,
-    );
-  }
-
-  function buildMovedChartIntervalSelection(
-    viewport: HTMLDivElement,
-    clientX: number,
-    clientY: number,
-    anchorAbsoluteIndex: number,
-    moveSelectionStartAbsoluteIndex: number,
-    moveSelectionEndAbsoluteIndex: number,
-  ) {
-    const pointer = buildChartPointerSnapshot(
-      viewport,
-      clientX,
-      clientY,
-      chartItems.length,
-      chartLayoutSlotCount,
-      shouldReserveCyqPanelWidth,
-    );
-    if (!pointer || allChartItems.length === 0) {
-      return null;
-    }
-
-    const pointerAbsoluteIndex = effectiveVisibleStart + pointer.visibleIndex;
-    const delta = pointerAbsoluteIndex - anchorAbsoluteIndex;
-    const span = Math.max(
-      0,
-      moveSelectionEndAbsoluteIndex - moveSelectionStartAbsoluteIndex,
-    );
-    const maxStartAbsoluteIndex = Math.max(0, allChartItems.length - 1 - span);
-    const nextStartAbsoluteIndex = clampNumber(
-      moveSelectionStartAbsoluteIndex + delta,
-      0,
-      maxStartAbsoluteIndex,
-    );
-    const nextEndAbsoluteIndex = nextStartAbsoluteIndex + span;
-
-    return buildIntervalSelectionFromAbsoluteIndices(
-      allChartItems,
-      nextStartAbsoluteIndex,
-      nextEndAbsoluteIndex,
-    );
-  }
-
-  function onChartPointerDown(
-    panelKey: string,
-    event: ReactPointerEvent<HTMLDivElement>,
-  ) {
-    if (event.pointerType === "mouse" && event.button !== 0) {
-      return;
-    }
-
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0) {
-      return;
-    }
-
-    if (event.pointerType === "touch") {
-      chartTouchPointersRef.current.set(event.pointerId, {
-        pointerId: event.pointerId,
-        panelKey,
-        clientX: event.clientX,
-        clientY: event.clientY,
-      });
-      try {
-        event.currentTarget.setPointerCapture(event.pointerId);
-      } catch {
-        // Ignore browsers that do not support pointer capture for this target.
-      }
-
-      const touchPointers = getChartTouchPointers(panelKey);
-      if (touchPointers.length >= 2) {
-        event.preventDefault();
-        startChartPinch(panelKey, event.currentTarget, touchPointers.slice(0, 2));
-        return;
-      }
-    }
-
-    const isTouchPointer = event.pointerType !== "mouse";
-    let anchorAbsoluteIndex: number | undefined;
-    let moveSelectionStartAbsoluteIndex: number | undefined;
-    let moveSelectionEndAbsoluteIndex: number | undefined;
-    let intervalStartedOutsideSelection = false;
-    const mode =
-      panelKey === "price" && chartIntervalMode
-        ? (() => {
-            const dragTarget = detectChartIntervalDragTarget(
-              event.currentTarget,
-              event.clientX,
-              chartIntervalSelection,
-              effectiveVisibleStart,
-              chartItems.length,
-              chartLayoutSlotCount,
-              shouldReserveCyqPanelWidth,
-            );
-            if (dragTarget && chartIntervalSelection && dragTarget !== "move") {
-              anchorAbsoluteIndex =
-                dragTarget === "start"
-                  ? chartIntervalSelection.endAbsoluteIndex
-                  : chartIntervalSelection.startAbsoluteIndex;
-              setChartIntervalDraftSelection(chartIntervalSelection);
-              setChartIntervalPanelOpen(false);
-              setChartFocus(null);
-              return dragTarget === "start"
-                ? "interval-adjust-start"
-                : "interval-adjust-end";
-            }
-
-            if (dragTarget === "move" && chartIntervalSelection) {
-              const pointer = buildChartPointerSnapshot(
-                event.currentTarget,
-                event.clientX,
-                event.clientY,
-                chartItems.length,
-                chartLayoutSlotCount,
-                shouldReserveCyqPanelWidth,
-              );
-              if (!pointer) {
-                return "interval-select" as const;
-              }
-
-              anchorAbsoluteIndex = effectiveVisibleStart + pointer.visibleIndex;
-              moveSelectionStartAbsoluteIndex =
-                chartIntervalSelection.startAbsoluteIndex;
-              moveSelectionEndAbsoluteIndex = chartIntervalSelection.endAbsoluteIndex;
-              setChartIntervalDraftSelection(chartIntervalSelection);
-              setChartIntervalPanelOpen(false);
-              setChartFocus(null);
-              return "interval-move" as const;
-            }
-
-            const pointer = buildChartPointerSnapshot(
-              event.currentTarget,
-              event.clientX,
-              event.clientY,
-              chartItems.length,
-              chartLayoutSlotCount,
-              shouldReserveCyqPanelWidth,
-            );
-            if (!pointer) {
-              return "interval-select" as const;
-            }
-
-            anchorAbsoluteIndex = effectiveVisibleStart + pointer.visibleIndex;
-            const intervalSelection = buildIntervalSelectionFromAbsoluteIndices(
-              allChartItems,
-              anchorAbsoluteIndex,
-              anchorAbsoluteIndex,
-            );
-            intervalStartedOutsideSelection = chartIntervalSelection !== null;
-            if (intervalSelection && !intervalStartedOutsideSelection) {
-              setChartIntervalDraftSelection(intervalSelection);
-              setChartIntervalPanelOpen(false);
-              setChartFocus(null);
-            }
-            return "interval-select" as const;
-          })()
-        : chartFocus?.pinned
-          ? isTouchPointer &&
-            !isPointerNearChartFocus(
-              panelKey,
-              event.currentTarget,
-              event.clientX,
-              event.clientY,
-              chartFocus,
-            )
-            ? "dismiss"
-            : "focus"
-          : maxVisibleStart > 0
-            ? "pan"
-            : "tap";
-
-    if (mode === "interval-select" && anchorAbsoluteIndex === undefined) {
-      setChartIntervalDraftSelection(null);
-      return;
-    }
-    if (
-      (mode === "interval-adjust-start" || mode === "interval-adjust-end") &&
-      anchorAbsoluteIndex === undefined
-    ) {
-      setChartIntervalDraftSelection(null);
-      return;
-    }
-    if (
-      mode === "interval-move" &&
-      (anchorAbsoluteIndex === undefined ||
-        moveSelectionStartAbsoluteIndex === undefined ||
-        moveSelectionEndAbsoluteIndex === undefined)
-    ) {
-      setChartIntervalDraftSelection(null);
-      return;
-    }
-
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Ignore browsers that do not support pointer capture for this target.
-    }
-
-    chartDragRef.current = {
-      pointerId: event.pointerId,
-      panelKey,
-      mode,
-      startClientX: event.clientX,
-      startClientY: event.clientY,
-      startVisibleStart: effectiveVisibleStart,
-      barsPerPixel: effectiveVisibleBarCount / rect.width,
-      maxVisibleStart,
-      moved: false,
-      anchorAbsoluteIndex,
-      moveSelectionStartAbsoluteIndex,
-      moveSelectionEndAbsoluteIndex,
-      intervalStartedOutsideSelection,
-    };
-  }
-
-  function onChartPointerMove(
-    panelKey: string,
-    event: ReactPointerEvent<HTMLDivElement>,
-  ) {
-    if (event.pointerType === "touch") {
-      const trackedPointer = chartTouchPointersRef.current.get(event.pointerId);
-      if (trackedPointer) {
-        chartTouchPointersRef.current.set(event.pointerId, {
-          ...trackedPointer,
-          clientX: event.clientX,
-          clientY: event.clientY,
-        });
-      }
-
-      if (updateChartPinchZoom(event)) {
-        event.preventDefault();
-        return;
-      }
-    }
-
-    const dragState = chartDragRef.current;
-    if (!dragState) {
-      if (event.pointerType !== "mouse" || !chartFocus?.pinned) {
-        return;
-      }
-
-      const nextFocus = buildChartFocus(
-        panelKey,
-        event.currentTarget,
-        event.clientX,
-        event.clientY,
-        true,
-      );
-      if (!nextFocus) {
-        return;
-      }
-
-      setChartFocus(nextFocus);
-      return;
-    }
-
-    if (
-      dragState.pointerId !== event.pointerId ||
-      dragState.panelKey !== panelKey
-    ) {
-      return;
-    }
-
-    const moveX = event.clientX - dragState.startClientX;
-    const moveY = event.clientY - dragState.startClientY;
-    const absMoveX = Math.abs(moveX);
-    const absMoveY = Math.abs(moveY);
-    if (
-      event.pointerType === "touch" &&
-      !dragState.moved &&
-      absMoveY >= CHART_POINTER_DRAG_THRESHOLD &&
-      absMoveY > absMoveX * CHART_TOUCH_VERTICAL_SCROLL_RATIO
-    ) {
-      if (
-        dragState.mode === "interval-select" ||
-        dragState.mode === "interval-adjust-start" ||
-        dragState.mode === "interval-adjust-end"
-      ) {
-        setChartIntervalDraftSelection(null);
-      }
-      clearChartPointerState(event);
-      return;
-    }
-
-    const moveDistance = Math.hypot(moveX, moveY);
-    if (!dragState.moved && moveDistance >= CHART_POINTER_DRAG_THRESHOLD) {
-      dragState.moved = true;
-    }
-
-    if (dragState.mode === "pan") {
-      if (!dragState.moved) {
-        return;
-      }
-
-      const deltaBars = Math.round(
-        moveX * dragState.barsPerPixel,
-      );
-      const nextVisibleStart = clampNumber(
-        dragState.startVisibleStart - deltaBars,
-        0,
-        dragState.maxVisibleStart,
-      );
-
-      setVisibleStartIndex(nextVisibleStart);
-      return;
-    }
-
-    if (dragState.mode === "interval-select") {
-      if (dragState.intervalStartedOutsideSelection && !dragState.moved) {
-        return;
-      }
-
-      const nextIntervalSelection = buildChartIntervalSelection(
-        event.currentTarget,
-        event.clientX,
-        event.clientY,
-        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
-      );
-      if (!nextIntervalSelection) {
-        return;
-      }
-
-      if (dragState.intervalStartedOutsideSelection) {
-        setChartIntervalPanelOpen(false);
-        setChartFocus(null);
-      }
-      setChartIntervalDraftSelection(nextIntervalSelection);
-      return;
-    }
-
-    if (
-      dragState.mode === "interval-adjust-start" ||
-      dragState.mode === "interval-adjust-end"
-    ) {
-      const nextIntervalSelection = buildAdjustedChartIntervalSelection(
-        event.currentTarget,
-        event.clientX,
-        event.clientY,
-        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
-        dragState.mode === "interval-adjust-start" ? "start" : "end",
-      );
-      if (!nextIntervalSelection) {
-        return;
-      }
-
-      setChartIntervalDraftSelection(nextIntervalSelection);
-      return;
-    }
-
-    if (dragState.mode === "interval-move") {
-      const moveSelectionStartAbsoluteIndex =
-        dragState.moveSelectionStartAbsoluteIndex;
-      const moveSelectionEndAbsoluteIndex = dragState.moveSelectionEndAbsoluteIndex;
-      if (
-        moveSelectionStartAbsoluteIndex === undefined ||
-        moveSelectionEndAbsoluteIndex === undefined
-      ) {
-        return;
-      }
-
-      const nextIntervalSelection = buildMovedChartIntervalSelection(
-        event.currentTarget,
-        event.clientX,
-        event.clientY,
-        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
-        moveSelectionStartAbsoluteIndex,
-        moveSelectionEndAbsoluteIndex,
-      );
-      if (!nextIntervalSelection) {
-        return;
-      }
-
-      setChartIntervalDraftSelection(nextIntervalSelection);
-      return;
-    }
-
-    if (dragState.mode === "dismiss") {
-      return;
-    }
-
-    if (dragState.mode !== "focus" || !dragState.moved) {
-      return;
-    }
-
-    const nextFocus = buildChartFocus(
-      panelKey,
-      event.currentTarget,
-      event.clientX,
-      event.clientY,
-      true,
-    );
-    if (!nextFocus) {
-      return;
-    }
-
-    setChartFocus(nextFocus);
-  }
-
-  function clearChartPointerState(event: ReactPointerEvent<HTMLDivElement>) {
-    try {
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-    } catch {
-      // Ignore stale pointer capture state during cleanup.
-    }
-    chartTouchPointersRef.current.delete(event.pointerId);
-    chartDragRef.current = null;
-  }
-
-  function onChartPointerUp(
-    panelKey: string,
-    event: ReactPointerEvent<HTMLDivElement>,
-  ) {
-    const pinchState = chartPinchRef.current;
-    if (pinchState?.pointerIds.includes(event.pointerId)) {
-      event.preventDefault();
-      chartPinchRef.current = null;
-      clearChartPointerState(event);
-      return;
-    }
-
-    const dragState = chartDragRef.current;
-    clearChartPointerState(event);
-
-    if (
-      !dragState ||
-      dragState.pointerId !== event.pointerId ||
-      dragState.panelKey !== panelKey
-    ) {
-      return;
-    }
-
-    if (dragState.mode === "dismiss") {
-      if (!dragState.moved) {
-        setChartFocus(null);
-      }
-      return;
-    }
-
-    if (dragState.mode === "interval-select") {
-      if (dragState.intervalStartedOutsideSelection && !dragState.moved) {
-        closeChartIntervalPanel();
-        return;
-      }
-
-      const nextIntervalSelection = buildChartIntervalSelection(
-        event.currentTarget,
-        event.clientX,
-        event.clientY,
-        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
-      );
-      if (nextIntervalSelection) {
-        setChartIntervalDraftSelection(null);
-        setChartIntervalSelection(nextIntervalSelection);
-        setActiveIntervalContext({
-          startTradeDate: nextIntervalSelection.startTradeDate,
-          endTradeDate: nextIntervalSelection.endTradeDate,
-        });
-        setChartIntervalMode(true);
-        setChartIntervalPanelOpen(true);
-        setChartIntervalNotice("");
-      }
-      return;
-    }
-
-    if (
-      dragState.mode === "interval-adjust-start" ||
-      dragState.mode === "interval-adjust-end"
-    ) {
-      const nextIntervalSelection = buildAdjustedChartIntervalSelection(
-        event.currentTarget,
-        event.clientX,
-        event.clientY,
-        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
-        dragState.mode === "interval-adjust-start" ? "start" : "end",
-      );
-      if (nextIntervalSelection) {
-        setChartIntervalDraftSelection(null);
-        setChartIntervalSelection(nextIntervalSelection);
-        setActiveIntervalContext({
-          startTradeDate: nextIntervalSelection.startTradeDate,
-          endTradeDate: nextIntervalSelection.endTradeDate,
-        });
-        setChartIntervalMode(true);
-        setChartIntervalPanelOpen(true);
-        setChartIntervalNotice("");
-      }
-      return;
-    }
-
-    if (dragState.mode === "interval-move") {
-      const moveSelectionStartAbsoluteIndex =
-        dragState.moveSelectionStartAbsoluteIndex;
-      const moveSelectionEndAbsoluteIndex = dragState.moveSelectionEndAbsoluteIndex;
-      if (
-        moveSelectionStartAbsoluteIndex === undefined ||
-        moveSelectionEndAbsoluteIndex === undefined
-      ) {
-        return;
-      }
-
-      const nextIntervalSelection = buildMovedChartIntervalSelection(
-        event.currentTarget,
-        event.clientX,
-        event.clientY,
-        dragState.anchorAbsoluteIndex ?? effectiveVisibleStart,
-        moveSelectionStartAbsoluteIndex,
-        moveSelectionEndAbsoluteIndex,
-      );
-      if (nextIntervalSelection) {
-        setChartIntervalDraftSelection(null);
-        setChartIntervalSelection(nextIntervalSelection);
-        setActiveIntervalContext({
-          startTradeDate: nextIntervalSelection.startTradeDate,
-          endTradeDate: nextIntervalSelection.endTradeDate,
-        });
-        setChartIntervalMode(true);
-        setChartIntervalPanelOpen(true);
-        setChartIntervalNotice("");
-      }
-      return;
-    }
-
-    if (dragState.moved) {
-      return;
-    }
-
-    const nextFocus = buildChartFocus(
-      panelKey,
-      event.currentTarget,
-      event.clientX,
-      event.clientY,
-      true,
-    );
-    if (!nextFocus) {
-      if (chartFocus?.pinned) {
-        setChartFocus(null);
-      }
-      return;
-    }
-
-    if (
-      chartFocus?.pinned &&
-      chartFocus.panelKey === nextFocus.panelKey &&
-      chartFocus.absoluteIndex === nextFocus.absoluteIndex
-    ) {
-      setChartFocus(null);
-      return;
-    }
-
-    setChartFocus(nextFocus);
-  }
-
-  function onChartPointerLeave(
-    panelKey: string,
-    event: ReactPointerEvent<HTMLDivElement>,
-  ) {
-    const dragState = chartDragRef.current;
-    if (
-      dragState?.pointerId === event.pointerId &&
-      dragState.panelKey === panelKey
-    ) {
-      return;
-    }
-
-    if (!chartFocus?.pinned) {
-      setChartFocus(null);
-    }
-  }
-
-  function onChartPointerCancel(
-    _panelKey: string,
-    event: ReactPointerEvent<HTMLDivElement>,
-  ) {
-    if (chartPinchRef.current?.pointerIds.includes(event.pointerId)) {
-      chartPinchRef.current = null;
-    }
-    if (
-      chartDragRef.current?.mode === "interval-select" ||
-      chartDragRef.current?.mode === "interval-adjust-start" ||
-      chartDragRef.current?.mode === "interval-adjust-end"
-    ) {
-      setChartIntervalDraftSelection(null);
-    }
-    clearChartPointerState(event);
-  }
-
-  function onChartDoubleClick(
-    _panelKey: string,
-    event: ReactMouseEvent<HTMLDivElement>,
-  ) {
-    const targetElement = event.target instanceof Element ? event.target : null;
-    if (
-      targetElement?.closest(
-        "button,input,select,textarea,a,[role='button']",
-      )
-    ) {
-      return;
-    }
-
-    event.preventDefault();
-    openChartIntervalMode();
-  }
 
   async function onAddWatchObserve() {
     if (
@@ -7445,9 +8405,7 @@ export default function DetailsPage({
       setWatchObserveNotice("");
     } catch {
       setWatchObserveItems(previousItems);
-      setWatchObserveNotice(
-        isRemoving ? "取消自选失败" : "加入自选失败",
-      );
+      setWatchObserveNotice(isRemoving ? "取消自选失败" : "加入自选失败");
     } finally {
       setWatchObserveSavingAction(null);
     }
@@ -7495,27 +8453,9 @@ export default function DetailsPage({
         setDetailRealtimeLoading(false);
       }
     }
-  }, [detailIntradayVisible, loadDetailIntraday, resolvedTsCode, sourcePathTrimmed]);
-
-  const onToggleCyqPanel = useCallback(async () => {
-    const nextVisible = !detailCyqVisible;
-    setDetailCyqVisible(nextVisible);
-    if (!nextVisible || resolvedTsCode === "--" || sourcePathTrimmed === "") {
-      return;
-    }
-    if (
-      detailCyqData?.resolved_ts_code === resolvedTsCode &&
-      detailCyqData.model === detailCyqModel
-    ) {
-      return;
-    }
-    await loadDetailCyq(sourcePathTrimmed, resolvedTsCode, detailCyqModel);
   }, [
-    detailCyqData?.model,
-    detailCyqData?.resolved_ts_code,
-    detailCyqVisible,
-    detailCyqModel,
-    loadDetailCyq,
+    detailIntradayVisible,
+    loadDetailIntraday,
     resolvedTsCode,
     sourcePathTrimmed,
   ]);
@@ -7639,14 +8579,12 @@ export default function DetailsPage({
         : null;
     autoFillTopRef.current = false;
     setTradeDateInput(nextTradeDate);
-    setLookupInput(detailData?.overview?.name?.trim() || splitTsCode(resolvedTsCode));
+    setLookupInput(
+      detailData?.overview?.name?.trim() || splitTsCode(resolvedTsCode),
+    );
     setActiveIntervalContext(null);
     setPendingIntervalRestore(null);
-    setChartIntervalMode(false);
-    setChartIntervalSelection(null);
-    setChartIntervalDraftSelection(null);
-    setChartIntervalPanelOpen(false);
-    setChartIntervalNotice("");
+    detailChartRef.current?.resetInterval(false);
     setDetailError("");
     void (async () => {
       const nextDetail = await readDetail(
@@ -7668,8 +8606,6 @@ export default function DetailsPage({
       }
 
       const nextCode = sanitizeCodeInput(splitTsCode(target.tsCode));
-      const nextTradeDate =
-        target.tradeDate?.trim() || tradeDateInput.trim();
       const explicitIntervalRestore = normalizeIntervalRestoreRequest(
         target.intervalStartTradeDate ?? "",
         target.intervalEndTradeDate ?? "",
@@ -7677,23 +8613,25 @@ export default function DetailsPage({
       const nextIntervalRestore =
         target.role === "self"
           ? null
-          : explicitIntervalRestore ?? activeIntervalContext;
+          : (explicitIntervalRestore ?? activeIntervalContext);
+
+      const nextTradeDate =
+        (target.groupId ? explicitIntervalRestore?.endTradeDate : null) ||
+        target.tradeDate?.trim() ||
+        tradeDateInput.trim();
 
       if (nextCode === "") {
         return;
       }
 
       pendingPageScrollRef.current = captureContentScroll(chartCardRef.current);
+      setSelectedEvidenceItem(target.groupId ? target : null);
       autoFillTopRef.current = false;
       setSourcePath(nextSourcePath);
       setLookupInput(target.name?.trim() || nextCode);
       setActiveIntervalContext(nextIntervalRestore);
       setPendingIntervalRestore(nextIntervalRestore);
-      setChartIntervalMode(Boolean(nextIntervalRestore));
-      setChartIntervalSelection(null);
-      setChartIntervalDraftSelection(null);
-      setChartIntervalPanelOpen(false);
-      setChartIntervalNotice("");
+      detailChartRef.current?.resetInterval(Boolean(nextIntervalRestore));
       if (nextTradeDate !== "") {
         setTradeDateInput(nextTradeDate);
       }
@@ -7726,15 +8664,6 @@ export default function DetailsPage({
     [],
   );
 
-  const onSelectSimilarityNavMode = useCallback(
-    (mode: DetailsSimilarityNavMode) => {
-      setDetailsNavAutoDirection(null);
-      setDetailsSimilarityNavMode(mode);
-      writeStoredDetailsSimilarityNavMode(mode);
-    },
-    [],
-  );
-
   const handleDetailsNavPointerDown = useCallback(
     (
       direction: DetailsAutoNavDirection,
@@ -7751,7 +8680,7 @@ export default function DetailsPage({
       detailsNavLongPressHandledRef.current = false;
       clearDetailsNavLongPressTimer();
       const longPressMs =
-        event.pointerType === 'touch'
+        event.pointerType === "touch"
           ? DETAIL_NAV_LONG_PRESS_TOUCH_MS
           : DETAIL_NAV_LONG_PRESS_MS;
       detailsNavLongPressTimerRef.current = window.setTimeout(() => {
@@ -7846,7 +8775,9 @@ export default function DetailsPage({
     prevNavigationItem,
   ]);
 
-  function onStrategyResizePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+  function onStrategyResizePointerDown(
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
     if (event.pointerType === "mouse" && event.button !== 0) {
       return;
     }
@@ -7925,7 +8856,10 @@ export default function DetailsPage({
                   onFocus={() => setLookupFocused(true)}
                   onBlur={() => setLookupFocused(false)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" && stockNameCandidates.length > 0) {
+                    if (
+                      event.key === "Enter" &&
+                      stockNameCandidates.length > 0
+                    ) {
                       event.preventDefault();
                       onSelectStockCandidate(stockNameCandidates[0]);
                     }
@@ -8026,291 +8960,132 @@ export default function DetailsPage({
         }}
       />
 
-      <section className="details-card details-chart-card" ref={chartCardRef}>
-        <h3 className="details-subtitle">
-          K线图
-          {detailIndicatorsLoading ? " · 指标异步加载中" : ""}
-          {!detailIndicatorsLoading && detailIndicatorsNotice
-            ? ` · ${detailIndicatorsNotice}`
-            : ""}
-        </h3>
-
-        <div className="details-chart-toolbar">
-          <label className="details-chart-slider-field">
-            <span>缩放</span>
-            <input
-              type="range"
-              min={minVisibleBars || 1}
-              max={Math.max(totalChartItems, 1)}
-              step={1}
-              value={Math.max(effectiveVisibleBarCount, 1)}
-              onChange={(event) => setChartZoom(Number(event.target.value))}
-              disabled={totalChartItems === 0}
-            />
-            <strong>{effectiveVisibleBarCount || 0} 根</strong>
-          </label>
-
-          <label className="details-chart-slider-field details-chart-slider-field-wide">
-            <span>平移</span>
-            <input
-              type="range"
-              min={0}
-              max={Math.max(maxVisibleStart, 1)}
-              step={1}
-              value={effectiveVisibleStart}
-              onChange={(event) =>
-                setVisibleStartIndex(Number(event.target.value))
-              }
-              disabled={totalChartItems === 0 || maxVisibleStart === 0}
-            />
-            <strong>{chartRangeText}</strong>
-          </label>
-        </div>
-
-        <div
-          className="details-chart-shell"
-          style={{
-            height: `${chartShellHeight}px`,
-            minHeight:
-              chartMainHeightMode === "percent"
-                ? `${chartShellHeight}px`
-                : undefined,
-            gridTemplateRows: chartTemplateRows,
-          }}
-        >
-          {panels.map((panel, index) =>
-            renderChartPanel(
-              panel,
-              chartItems,
-              index,
-              panels.length,
-              watermarkName,
-              watermarkCode,
-              watermarkConcept,
-              chartFocus,
-              effectiveVisibleStart,
-              allChartItems,
-              resolvedTradeDate !== "--" ? resolvedTradeDate : null,
-              annotationLayers,
-              onChartPointerDown,
-              onChartPointerMove,
-              onChartPointerUp,
-              onChartPointerLeave,
-              onChartPointerCancel,
-              onChartDoubleClick,
-              detailCyqVisible,
-              selectedCyqSnapshot,
-              selectedCyqTradeDate,
-              cyqScaleMaxChip,
-              shouldReserveCyqPanelWidth,
-              detailCyqHolderView,
-              detailCyqModel === "chen" &&
-                detailCyqVisible &&
-                shouldReserveCyqPanelWidth ? (
-                <div
-                  className="details-chart-cyq-holder-switch"
-                  onPointerDown={(event) => {
-                    event.stopPropagation();
-                  }}
-                >
-                  {DETAIL_CYQ_HOLDER_OPTIONS.map((option) => (
-                    <button
-                      className={
-                        detailCyqHolderView === option.value ? "is-active" : ""
-                      }
-                      key={option.value}
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setDetailCyqHolderView(option.value);
-                      }}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
-                </div>
-              ) : null,
-              <div className="details-chart-watch-action">
-                <div className="details-chart-watch-row">
-                  <button
-                    className={[
-                      "details-chart-watch-btn",
-                      "details-chart-watch-btn-interval",
-                      chartIntervalSelecting ? "is-selecting" : "",
-                      chartIntervalMode || chartIntervalSelection
-                        ? "is-active"
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    type="button"
-                    data-testid="details-interval-toggle"
-                    onPointerDown={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      toggleChartIntervalMode();
-                    }}
-                    aria-busy={chartIntervalSelecting}
-                  >
-                    {chartIntervalButtonLabel}
-                  </button>
-                  <button
-                    className={[
-                      "details-chart-cyq-toggle",
-                      "details-chart-cyq-toggle-inline",
-                      detailCyqVisible ? "is-active" : "",
-                      detailCyqLoading ? "is-loading" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    type="button"
-                    onPointerDown={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void onToggleCyqPanel();
-                    }}
-                    title={cyqToggleTitle}
-                  >
-                    筹
-                  </button>
-                  <span className="details-chart-watch-time">
-                    {detailRealtimeData?.refreshedAt ?? "未刷新"}
-                  </span>
-                  <button
-                    className={[
-                      "details-chart-watch-btn",
-                      "details-chart-watch-btn-refresh",
-                      detailRealtimePinned ? "is-fixed" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    type="button"
-                    disabled={resolvedTsCode === "--" || detailRealtimeLoading}
-                    title={
-                      detailRealtimePinned
-                        ? `固定自动刷新中（${formatAutoRefreshSeconds(DETAIL_REALTIME_AUTO_REFRESH_INTERVAL_MS)} / 次），长按取消`
-                        : `点击立即刷新，长按固定自动刷新（${formatAutoRefreshSeconds(DETAIL_REALTIME_AUTO_REFRESH_INTERVAL_MS)} / 次）`
-                    }
-                    onPointerDown={handleDetailRealtimeRefreshPointerDown}
-                    onPointerUp={handleDetailRealtimeRefreshPointerRelease}
-                    onPointerLeave={handleDetailRealtimeRefreshPointerRelease}
-                    onPointerCancel={handleDetailRealtimeRefreshPointerRelease}
-                    onMouseDown={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (detailRealtimeLongPressHandledRef.current) {
-                        detailRealtimeLongPressHandledRef.current = false;
-                        return;
-                      }
-                      void onRefreshRealtimeDetail();
-                    }}
-                  >
-                    {detailRealtimeLoading
-                      ? "刷新中..."
-                      : detailRealtimePinned
-                        ? "固定刷新中"
-                        : "刷新实时"}
-                  </button>
-                  <button
-                    className={[
-                      "details-chart-watch-btn",
-                      watchObserveSaving ? "is-pending" : "",
-                      isCurrentWatched ? "is-added" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    type="button"
-                    disabled={
-                      watchObserveSaving ||
-                      resolvedTsCode === "--" ||
-                      (!isCurrentWatched && resolvedTradeDate === "--")
-                    }
-                    title={
-                      isCurrentWatched
-                        ? `自选日期 ${currentWatchObserveItem?.watchDate ?? "--"}，标记日期 ${currentWatchObserveItem?.markedDate ?? "--"}`
-                        : `加入自选`
-                    }
-                    onPointerDown={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onPointerUp={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onMouseDown={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void onAddWatchObserve();
-                    }}
-                  >
-                    {watchObserveSavingAction
-                      ? watchObserveSavingAction === "remove"
-                        ? "取消中..."
-                        : "加入中..."
-                      : isCurrentWatched
-                        ? "取消自选"
-                        : "加自选"}
-                  </button>
-                </div>
-                {detailRealtimeNotice ? (
-                  <span className="details-chart-watch-note">
-                    {detailRealtimeNotice}
-                  </span>
-                ) : null}
-                {detailRealtimePinned ? (
-                  <span className="details-chart-watch-note">
-                    固定自动刷新中 {formatAutoRefreshSeconds(DETAIL_REALTIME_AUTO_REFRESH_INTERVAL_MS)} / 次，长按按钮取消
-                  </span>
-                ) : null}
-                {watchObserveNotice ? (
-                  <span className="details-chart-watch-note">
-                    {watchObserveNotice}
-                  </span>
-                ) : null}
-                {chartIntervalNotice ? (
-                  <span className="details-chart-watch-note">
-                    {chartIntervalNotice}
-                  </span>
-                ) : null}
-              </div>,
-              chartIntervalSelection,
-              chartIntervalDraftSelection,
-              chartIntervalPanelOpen,
-              intervalStatsSections,
-              closeChartIntervalPanel,
-            ),
-          )}
-          {shouldShowCyqSummary ? (
-            <div
+      <DetailChart
+        ref={detailChartRef}
+        kline={detailRealtimeData?.kline ?? detailData?.kline}
+        sourcePathTrimmed={sourcePathTrimmed}
+        resolvedTsCode={resolvedTsCode}
+        resolvedTradeDate={resolvedTradeDate}
+        quoteTradeDate={detailRealtimeData?.quoteTradeDate}
+        overviewName={detailData?.overview?.name}
+        watermarkConcept={watermarkConcept}
+        detailLoading={detailLoading}
+        detailIndicatorsLoading={detailIndicatorsLoading}
+        detailIndicatorsNotice={detailIndicatorsNotice}
+        pendingIntervalRestore={pendingIntervalRestore}
+        setPendingIntervalRestore={setPendingIntervalRestore}
+        setActiveIntervalContext={setActiveIntervalContext}
+        chartCardRef={chartCardRef}
+        pendingPageScrollRef={pendingPageScrollRef}
+        watchActions={
+          <>
+            <span className="details-chart-watch-time">
+              {detailRealtimeData?.refreshedAt ?? "未刷新"}
+            </span>
+            <button
               className={[
-                "details-chart-cyq-summary-overlay",
-                shouldUseCyqSummaryIndicatorSlot ? "is-indicator-slot" : "",
+                "details-chart-watch-btn",
+                "details-chart-watch-btn-refresh",
+                detailRealtimePinned ? "is-fixed" : "",
               ]
                 .filter(Boolean)
                 .join(" ")}
-              style={cyqSummaryOverlayStyle}
-              onPointerDown={stopEventPropagation}
-              onPointerMove={stopEventPropagation}
-              onPointerUp={stopEventPropagation}
-              onPointerCancel={stopEventPropagation}
-              onClick={stopEventPropagation}
+              type="button"
+              disabled={resolvedTsCode === "--" || detailRealtimeLoading}
+              title={
+                detailRealtimePinned
+                  ? `固定自动刷新中（${formatAutoRefreshSeconds(DETAIL_REALTIME_AUTO_REFRESH_INTERVAL_MS)} / 次），长按取消`
+                  : `点击立即刷新，长按固定自动刷新（${formatAutoRefreshSeconds(DETAIL_REALTIME_AUTO_REFRESH_INTERVAL_MS)} / 次）`
+              }
+              onPointerDown={handleDetailRealtimeRefreshPointerDown}
+              onPointerUp={handleDetailRealtimeRefreshPointerRelease}
+              onPointerLeave={handleDetailRealtimeRefreshPointerRelease}
+              onPointerCancel={handleDetailRealtimeRefreshPointerRelease}
+              onMouseDown={(event) => {
+                event.stopPropagation();
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (detailRealtimeLongPressHandledRef.current) {
+                  detailRealtimeLongPressHandledRef.current = false;
+                  return;
+                }
+                void onRefreshRealtimeDetail();
+              }}
             >
-              {renderCyqSummaryPanel(
-                selectedCyqSnapshot,
-                detailCyqHolderView,
-                shouldUseCyqSummaryIndicatorSlot,
-              )}
-            </div>
-          ) : null}
-        </div>
-      </section>
+              {detailRealtimeLoading
+                ? "刷新中..."
+                : detailRealtimePinned
+                  ? "固定刷新中"
+                  : "刷新实时"}
+            </button>
+            <button
+              className={[
+                "details-chart-watch-btn",
+                watchObserveSaving ? "is-pending" : "",
+                isCurrentWatched ? "is-added" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              type="button"
+              disabled={
+                watchObserveSaving ||
+                resolvedTsCode === "--" ||
+                (!isCurrentWatched && resolvedTradeDate === "--")
+              }
+              title={
+                isCurrentWatched
+                  ? `自选日期 ${currentWatchObserveItem?.watchDate ?? "--"}，标记日期 ${currentWatchObserveItem?.markedDate ?? "--"}`
+                  : `加入自选`
+              }
+              onPointerDown={(event) => {
+                event.stopPropagation();
+              }}
+              onPointerUp={(event) => {
+                event.stopPropagation();
+              }}
+              onMouseDown={(event) => {
+                event.stopPropagation();
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                void onAddWatchObserve();
+              }}
+            >
+              {watchObserveSavingAction
+                ? watchObserveSavingAction === "remove"
+                  ? "取消中..."
+                  : "加入中..."
+                : isCurrentWatched
+                  ? "取消自选"
+                  : "加自选"}
+            </button>
+          </>
+        }
+        watchNotes={
+          <>
+            {detailRealtimeNotice ? (
+              <span className="details-chart-watch-note">
+                {detailRealtimeNotice}
+              </span>
+            ) : null}
+            {detailRealtimePinned ? (
+              <span className="details-chart-watch-note">
+                固定自动刷新中{" "}
+                {formatAutoRefreshSeconds(
+                  DETAIL_REALTIME_AUTO_REFRESH_INTERVAL_MS,
+                )}{" "}
+                / 次，长按按钮取消
+              </span>
+            ) : null}
+            {watchObserveNotice ? (
+              <span className="details-chart-watch-note">
+                {watchObserveNotice}
+              </span>
+            ) : null}
+          </>
+        }
+      />
 
       <div className="details-overview-grid" style={overviewGridStyle}>
         <OverviewSummarySection
@@ -8341,7 +9116,10 @@ export default function DetailsPage({
                   暂无前日排名
                 </div>
               ) : (
-                <div className="details-table-wrap details-prev-rank-table-wrap" ref={rankTableWrapRef}>
+                <div
+                  className="details-table-wrap details-prev-rank-table-wrap"
+                  ref={rankTableWrapRef}
+                >
                   <table className="details-table details-prev-rank-table">
                     <thead>
                       <tr>
@@ -8377,11 +9155,14 @@ export default function DetailsPage({
                     </thead>
                     <tbody>
                       {sortedPrevRanks.map((row) => {
-                        const isReferenceDate = row.trade_date === resolvedTradeDate;
+                        const isReferenceDate =
+                          row.trade_date === resolvedTradeDate;
                         return (
                           <tr
                             className={[
-                              isReferenceDate ? "details-table-current-row" : "",
+                              isReferenceDate
+                                ? "details-table-current-row"
+                                : "",
                               "details-prev-rank-row",
                             ]
                               .filter(Boolean)
@@ -8390,7 +9171,9 @@ export default function DetailsPage({
                             ref={isReferenceDate ? currentRankRowRef : null}
                             role="button"
                             tabIndex={0}
-                            onClick={() => onSelectPrevRankTradeDate(row.trade_date)}
+                            onClick={() =>
+                              onSelectPrevRankTradeDate(row.trade_date)
+                            }
                             onKeyDown={(event) => {
                               if (event.key === "Enter" || event.key === " ") {
                                 event.preventDefault();
@@ -8420,7 +9203,9 @@ export default function DetailsPage({
           <SimilaritySection
             data={stockSimilarity}
             loading={stockSimilarityLoading}
-            error={stockSimilarityError || detailData?.stock_similarity_error || ""}
+            error={
+              stockSimilarityError || detailData?.stock_similarity_error || ""
+            }
             tradeDate={similarityTradeDate}
             sourcePath={sourcePathTrimmed || null}
             intervalRestore={similarityIntervalRestore}
@@ -8432,24 +9217,41 @@ export default function DetailsPage({
           <div className="details-section-head details-section-head-strategy details-scene-overview-head">
             <div>
               <h3 className="details-subtitle">Scene 状态总览</h3>
-              <p className="details-note">点击场景查看状态、得分和策略变化。</p>
             </div>
             <div className="details-strategy-nav">
               <button
                 className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
                 type="button"
-                disabled={!previousStrategyTradeDate || detailLoading || detailStrategyLoading}
-                onClick={() => onJumpStrategyTradeDate(previousStrategyTradeDate)}
-                title={previousStrategyTradeDate ? `切换到 ${previousStrategyTradeDate}` : "没有更早的参考日"}
+                disabled={
+                  !previousStrategyTradeDate ||
+                  detailLoading ||
+                  detailStrategyLoading
+                }
+                onClick={() =>
+                  onJumpStrategyTradeDate(previousStrategyTradeDate)
+                }
+                title={
+                  previousStrategyTradeDate
+                    ? `切换到 ${previousStrategyTradeDate}`
+                    : "没有更早的参考日"
+                }
               >
                 上一天
               </button>
               <button
                 className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
                 type="button"
-                disabled={!nextStrategyTradeDate || detailLoading || detailStrategyLoading}
+                disabled={
+                  !nextStrategyTradeDate ||
+                  detailLoading ||
+                  detailStrategyLoading
+                }
                 onClick={() => onJumpStrategyTradeDate(nextStrategyTradeDate)}
-                title={nextStrategyTradeDate ? `切换到 ${nextStrategyTradeDate}` : "没有更新的参考日"}
+                title={
+                  nextStrategyTradeDate
+                    ? `切换到 ${nextStrategyTradeDate}`
+                    : "没有更新的参考日"
+                }
               >
                 下一天
               </button>
@@ -8457,11 +9259,17 @@ export default function DetailsPage({
           </div>
           <div className="details-rank-card-body details-scene-overview-card-body">
             {detailStrategyLoading ? (
-              <div className="details-empty details-empty-soft">策略状态加载中...</div>
+              <div className="details-empty details-empty-soft">
+                策略状态加载中...
+              </div>
             ) : detailStrategyError ? (
-              <div className="details-empty details-empty-soft">{detailStrategyError}</div>
+              <div className="details-empty details-empty-soft">
+                {detailStrategyError}
+              </div>
             ) : sceneTotalCount === 0 ? (
-              <div className="details-empty details-empty-soft">暂无 scene 状态数据</div>
+              <div className="details-empty details-empty-soft">
+                暂无 scene 状态数据
+              </div>
             ) : (
               <>
                 <div className="details-scene-charts-row">
@@ -8474,7 +9282,14 @@ export default function DetailsPage({
                         role="img"
                         aria-label="scene 状态占比"
                       >
-                        <circle cx="60" cy="60" r="44" fill="none" stroke="#e7edf4" strokeWidth="16" />
+                        <circle
+                          cx="60"
+                          cy="60"
+                          r="44"
+                          fill="none"
+                          stroke="#e7edf4"
+                          strokeWidth="16"
+                        />
                         {(() => {
                           const radius = 44;
                           const strokeWidth = 16;
@@ -8506,17 +9321,30 @@ export default function DetailsPage({
                             });
                         })()}
                         <circle cx="60" cy="60" r="34" fill="#ffffff" />
-                        <text x="60" y="56" textAnchor="middle" className="details-scene-donut-total-label">
+                        <text
+                          x="60"
+                          y="56"
+                          textAnchor="middle"
+                          className="details-scene-donut-total-label"
+                        >
                           总场景
                         </text>
-                        <text x="60" y="73" textAnchor="middle" className="details-scene-donut-total-value">
+                        <text
+                          x="60"
+                          y="73"
+                          textAnchor="middle"
+                          className="details-scene-donut-total-value"
+                        >
                           {sceneTotalCount}
                         </text>
                       </svg>
 
                       <div className="details-scene-donut-legend">
                         {sceneStatusStats.map((item) => (
-                          <div className="details-scene-donut-legend-item" key={item.key}>
+                          <div
+                            className="details-scene-donut-legend-item"
+                            key={item.key}
+                          >
                             <span
                               className="details-scene-donut-legend-dot"
                               style={{ backgroundColor: item.color }}
@@ -8539,7 +9367,14 @@ export default function DetailsPage({
                         role="img"
                         aria-label="Scene贡献占比环图"
                       >
-                        <circle cx="60" cy="60" r="44" fill="none" stroke="#e7edf4" strokeWidth="16" />
+                        <circle
+                          cx="60"
+                          cy="60"
+                          r="44"
+                          fill="none"
+                          stroke="#e7edf4"
+                          strokeWidth="16"
+                        />
                         {(() => {
                           const radius = 44;
                           const strokeWidth = 16;
@@ -8548,9 +9383,13 @@ export default function DetailsPage({
                           let offset = 0;
 
                           return sceneOverviewItems
-                            .filter((item) => (item.contributionPctDisplay ?? 0) > 0)
+                            .filter(
+                              (item) => (item.contributionPctDisplay ?? 0) > 0,
+                            )
                             .map((item) => {
-                              const dash = ((item.contributionPctDisplay ?? 0) / 100) * circumference;
+                              const dash =
+                                ((item.contributionPctDisplay ?? 0) / 100) *
+                                circumference;
                               const node = (
                                 <circle
                                   key={`${item.sceneName}-contrib-ring`}
@@ -8571,10 +9410,20 @@ export default function DetailsPage({
                             });
                         })()}
                         <circle cx="60" cy="60" r="34" fill="#ffffff" />
-                        <text x="60" y="56" textAnchor="middle" className="details-scene-donut-total-label">
+                        <text
+                          x="60"
+                          y="56"
+                          textAnchor="middle"
+                          className="details-scene-donut-total-label"
+                        >
                           贡献场景
                         </text>
-                        <text x="60" y="73" textAnchor="middle" className="details-scene-donut-total-value">
+                        <text
+                          x="60"
+                          y="73"
+                          textAnchor="middle"
+                          className="details-scene-donut-total-value"
+                        >
                           {sceneOverviewItems.length}
                         </text>
                       </svg>
@@ -8589,10 +9438,12 @@ export default function DetailsPage({
                               className="details-scene-donut-legend-dot"
                               style={{ backgroundColor: item.color }}
                             />
-                            <strong title={item.sceneName}>{item.sceneName}</strong>
+                            <strong title={item.sceneName}>
+                              {item.sceneName}
+                            </strong>
                             <span>
                               {item.contributionPctDisplay === null
-                                ? '--'
+                                ? "--"
                                 : `${item.contributionPctDisplay.toFixed(1)}%`}
                             </span>
                           </div>
@@ -8607,7 +9458,9 @@ export default function DetailsPage({
                   emptyText="暂无 scene 状态数据"
                   selectedKey={selectedSceneRowKey}
                   compareRuleScoreMap={compareSceneRuleScoreBundle?.byScene}
-                  compareTriggeredSceneNames={compareSceneRuleScoreBundle?.triggeredScenes}
+                  compareTriggeredSceneNames={
+                    compareSceneRuleScoreBundle?.triggeredScenes
+                  }
                   compareTradeDate={strategySnapshotTradeDate}
                   onSelectRow={(row) => {
                     setSceneDetailTarget(row);
@@ -8620,6 +9473,10 @@ export default function DetailsPage({
         </section>
       </div>
 
+      {sourcePathTrimmed && detailData?.resolved_ts_code ? (
+        <DetailCompanySection key={`${sourcePathTrimmed}:${detailData.resolved_ts_code}`} sourcePath={sourcePathTrimmed} tsCode={detailData.resolved_ts_code} />
+      ) : null}
+
       {sceneDetailModalOpen ? (
         <div
           className="details-scene-modal-backdrop"
@@ -8631,35 +9488,71 @@ export default function DetailsPage({
           >
             <div className="details-section-head details-section-head-strategy">
               <div>
-                <h3 className="details-subtitle">策略变化明细（{formatFieldValue(sceneDetailTarget?.scene_name)}）</h3>
-                <p className="details-note">查看该场景的策略变化，并可快速切换其他场景。</p>
+                <h3 className="details-subtitle">
+                  策略变化明细（
+                  {formatFieldValue(sceneDetailTarget?.scene_name)}）
+                </h3>
+                <p className="details-note">
+                  查看该场景的策略变化，并可快速切换其他场景。
+                </p>
               </div>
               <div className="details-strategy-toolbar">
                 <div className="details-strategy-params">
-                  <span>名称：{formatFieldValue(detailData?.overview?.name)}</span>
+                  <span>
+                    名称：{formatFieldValue(detailData?.overview?.name)}
+                  </span>
                   <span>代码：{formatFieldValue(resolvedTsCode)}</span>
                   <span>当前参考日：{formatFieldValue(resolvedTradeDate)}</span>
-                  <span>相对日期：{formatFieldValue(strategyDisplayRelativeTradeDate)}</span>
-                  <span>状态：{toSceneStageLabel(sceneDetailTarget?.stage)}</span>
-                  <span>阶段分：{formatFieldValue(sceneDetailTarget?.stage_score)}</span>
-                  <span>风险分：{formatFieldValue(sceneDetailTarget?.risk_score)}</span>
+                  <span>
+                    相对日期：
+                    {formatFieldValue(strategyDisplayRelativeTradeDate)}
+                  </span>
+                  <span>
+                    状态：{toSceneStageLabel(sceneDetailTarget?.stage)}
+                  </span>
+                  <span>
+                    阶段分：{formatFieldValue(sceneDetailTarget?.stage_score)}
+                  </span>
+                  <span>
+                    风险分：{formatFieldValue(sceneDetailTarget?.risk_score)}
+                  </span>
                 </div>
                 <div className="details-strategy-nav">
                   <button
                     className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
                     type="button"
-                    disabled={!previousStrategyTradeDate || detailLoading || detailStrategyLoading}
-                    onClick={() => onJumpStrategyTradeDate(previousStrategyTradeDate)}
-                    title={previousStrategyTradeDate ? `切换到 ${previousStrategyTradeDate}` : "没有更早的参考日"}
+                    disabled={
+                      !previousStrategyTradeDate ||
+                      detailLoading ||
+                      detailStrategyLoading
+                    }
+                    onClick={() =>
+                      onJumpStrategyTradeDate(previousStrategyTradeDate)
+                    }
+                    title={
+                      previousStrategyTradeDate
+                        ? `切换到 ${previousStrategyTradeDate}`
+                        : "没有更早的参考日"
+                    }
                   >
                     上一天
                   </button>
                   <button
                     className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
                     type="button"
-                    disabled={!nextStrategyTradeDate || detailLoading || detailStrategyLoading}
-                    onClick={() => onJumpStrategyTradeDate(nextStrategyTradeDate)}
-                    title={nextStrategyTradeDate ? `切换到 ${nextStrategyTradeDate}` : "没有更新的参考日"}
+                    disabled={
+                      !nextStrategyTradeDate ||
+                      detailLoading ||
+                      detailStrategyLoading
+                    }
+                    onClick={() =>
+                      onJumpStrategyTradeDate(nextStrategyTradeDate)
+                    }
+                    title={
+                      nextStrategyTradeDate
+                        ? `切换到 ${nextStrategyTradeDate}`
+                        : "没有更新的参考日"
+                    }
                   >
                     下一天
                   </button>
@@ -8720,38 +9613,32 @@ export default function DetailsPage({
       ) : null}
 
       <div className="details-float-nav">
-        {hasEvidenceNavigation ? (
-          <div className="details-nav-mode-switch" role="group" aria-label="详情切换模式">
-            <button
-              className={[
-                "details-nav-mode-btn",
-                isEvidenceNavActive ? "is-active" : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
-              type="button"
-              onClick={() => onSelectSimilarityNavMode("evidence")}
-            >
-              证据链
-            </button>
-            <button
-              className={[
-                "details-nav-mode-btn",
-                !isEvidenceNavActive ? "is-active" : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
-              type="button"
-              onClick={() => onSelectSimilarityNavMode("list")}
-            >
-              名单
-            </button>
-          </div>
-        ) : null}
-        {isEvidenceNavActive && currentNavigationRoleLabel ? (
-          <div className="details-nav-role-chip">
-            当前：{currentNavigationRoleLabel}
-            {currentNavigationItem?.name ? ` · ${currentNavigationItem.name}` : ""}
+        {hasEvidenceNavigation && evidenceGroupItems.length > 1 ? (
+          <div
+            className="details-nav-mode-switch"
+            role="group"
+            aria-label="当前股票的证据"
+          >
+            {evidenceGroupItems.map((item) => {
+              if (!item.role) return null;
+              const isCurrent = item.role === currentEvidenceRole;
+              return (
+                <button
+                  key={item.role}
+                  className={`details-nav-mode-btn${isCurrent ? " is-active" : ""}`}
+                  type="button"
+                  aria-pressed={isCurrent}
+                  disabled={detailLoading}
+                  onClick={() => {
+                    if (isCurrent) return;
+                    setDetailsNavAutoDirection(null);
+                    onJumpNavigationTarget(item);
+                  }}
+                >
+                  {navigationRoleLabels[item.role]}
+                </button>
+              );
+            })}
           </div>
         ) : null}
         <button
@@ -8763,7 +9650,9 @@ export default function DetailsPage({
             .join(" ")}
           type="button"
           disabled={!prevNavigationItem || detailLoading}
-          title={isPrevAutoLocked ? "长按锁定中，再长按可取消" : "长按可锁定自动切换"}
+          title={
+            isPrevAutoLocked ? "长按锁定中，再长按可取消" : "长按可锁定自动切换"
+          }
           onPointerDown={(event) => handleDetailsNavPointerDown("prev", event)}
           onPointerUp={handleDetailsNavPointerRelease}
           onPointerCancel={handleDetailsNavPointerRelease}
@@ -8771,7 +9660,7 @@ export default function DetailsPage({
           onContextMenu={handleDetailsNavContextMenu}
           onClick={(event) => handleDetailsNavClick("prev", event)}
         >
-          {isPrevAutoLocked ? "自动中" : prevNavigationLabel}
+          {isPrevAutoLocked ? "自动中" : "上一条"}
         </button>
         <button
           className={[
@@ -8782,7 +9671,9 @@ export default function DetailsPage({
             .join(" ")}
           type="button"
           disabled={!nextNavigationItem || detailLoading}
-          title={isNextAutoLocked ? "长按锁定中，再长按可取消" : "长按可锁定自动切换"}
+          title={
+            isNextAutoLocked ? "长按锁定中，再长按可取消" : "长按可锁定自动切换"
+          }
           onPointerDown={(event) => handleDetailsNavPointerDown("next", event)}
           onPointerUp={handleDetailsNavPointerRelease}
           onPointerCancel={handleDetailsNavPointerRelease}
@@ -8790,7 +9681,7 @@ export default function DetailsPage({
           onContextMenu={handleDetailsNavContextMenu}
           onClick={(event) => handleDetailsNavClick("next", event)}
         >
-          {isNextAutoLocked ? "自动中" : nextNavigationLabel}
+          {isNextAutoLocked ? "自动中" : "下一条"}
         </button>
       </div>
     </div>

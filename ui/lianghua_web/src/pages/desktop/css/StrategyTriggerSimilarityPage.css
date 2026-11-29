@@ -303,9 +303,6 @@
   border-radius: 8px;
 }
 
-/* Keep wide ranking tables out of the page's horizontal scroll chain. This
-   class intentionally does not contain "table-wrap", which App.css reserves
-   for page-level scrolling. */
 .trigger-sim-ranking-scroll {
   max-width: 100%;
   overflow-x: auto;
@@ -340,6 +337,11 @@
   width: 1910px;
   min-width: 1910px;
   table-layout: fixed;
+}
+
+.trigger-sim-overview-page .trigger-sim-ranking-table {
+  width: 2430px;
+  min-width: 2430px;
 }
 
 .trigger-sim-table th,
@@ -391,15 +393,13 @@
   border-radius: 6px;
 }
 
-/* Pin identification columns while the large ranking/result tables slide.
-   Explicit colors are required for the pinned layers to stay opaque. */
 .trigger-sim-ranking-table th:nth-child(1),
 .trigger-sim-ranking-table td:nth-child(1) {
   position: sticky;
   left: 0;
   z-index: 2;
-  width: 50px;
-  min-width: 50px;
+  width: 56px;
+  min-width: 56px;
   background-color: #fff;
   box-shadow: 1px 0 0 #e6ebf2;
 }
@@ -407,7 +407,7 @@
 .trigger-sim-ranking-table th:nth-child(2),
 .trigger-sim-ranking-table td:nth-child(2) {
   position: sticky;
-  left: 50px;
+  left: 56px;
   z-index: 2;
   width: 120px;
   min-width: 120px;
@@ -455,6 +455,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.trigger-sim-overview-page .trigger-sim-concept-cell {
+  width: 780px;
+  min-width: 780px;
+  max-width: 780px;
 }
 
 .trigger-sim-rules-cell {

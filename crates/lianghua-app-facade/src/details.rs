@@ -1,7 +1,11 @@
+mod company;
+pub use company::{DetailCompanyDataset, get_stock_detail_company};
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -11,7 +15,11 @@ use serde::Serialize;
 use crate::{
     crawler::{
         SinaQuote,
-        intraday::{TencentIntradayData, fetch_tencent_intraday},
+        intraday::{
+            TencentIntradayData, fetch_tencent_intraday_text, normalize_eastmoney_intraday_text,
+            parse_tencent_intraday_text,
+        },
+        volume_ratio::parse_tencent_volume_ratio,
     },
     data::{RowData, ScoreConfig},
     data::{
@@ -19,9 +27,7 @@ use crate::{
         stock_list_path, ths_concepts_path,
     },
     download::ind_calc::{cache_ind_build, calc_inds_with_cache},
-    scoring::tools::{
-        SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list, load_total_share_map,
-    },
+    scoring::tools::{SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list},
     utils::utils::board_category,
 };
 use lianghua_app_chart::indicator::{
@@ -32,6 +38,7 @@ use lianghua_app_chart::indicator::{
 use lianghua_app_market::realtime::{
     RealtimeFetchMeta, fetch_realtime_quote_map_with_provider, normalize_quote_trade_date,
 };
+use lianghua_app_market::volume_ratio::load_volume_ratio_averages;
 use lianghua_app_shared::{canonical_ts_code, resolve_trade_date};
 use lianghua_app_strategy::stock_similarity::StockSimilarityPageData;
 
@@ -289,6 +296,8 @@ pub struct StockDetailCyqData {
     pub model: String,
     pub factor: Option<u32>,
     pub snapshots: Vec<DetailCyqSnapshot>,
+    pub has_earlier_snapshots: bool,
+    pub has_later_snapshots: bool,
 }
 
 #[derive(Debug)]
@@ -426,7 +435,7 @@ fn open_source_conn(source_path: &str) -> Result<Connection, String> {
     let source_db_str = source_db
         .to_str()
         .ok_or_else(|| "原始库路径不是有效UTF-8".to_string())?;
-    Connection::open(source_db_str).map_err(|e| format!("打开原始库失败: {e}"))
+    crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败: {e}"))
 }
 
 fn cyq_table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
@@ -748,93 +757,117 @@ fn inject_chart_indicator_extra_runtime_fields(
     row_data: &mut RowData,
     source_path: &str,
     ts_code: &str,
+    input_fields: &HashSet<String>,
 ) -> Result<(), String> {
-    let st_list = load_st_list(source_path).unwrap_or_default();
-    let fallback_total_share = load_total_share_map(source_path)
-        .ok()
-        .and_then(|map| map.get(ts_code).copied());
-    inject_stock_extra_fields(
-        row_data,
+    crate::data::panel::inject_fields(
+        &crate::data::open_db_readonly(source_db_path(source_path)).map_err(|e| e.to_string())?,
+        source_path,
         ts_code,
-        st_list.contains(ts_code),
-        fallback_total_share,
+        row_data,
+        input_fields,
     )?;
-    (|row_data: &mut RowData, source_path: &str, ts_code: &str| -> Result<(), String> {
-        let len = row_data.trade_dates.len();
-        let mut rank_series = vec![None; len];
-        let mut score_series = vec![None; len];
-        if len == 0 {
-            row_data.cols.insert("RANK".to_string(), rank_series);
-            row_data.cols.insert("SCORE".to_string(), score_series);
-            return row_data.validate();
+    if input_fields.contains("TOR_R") {
+        if let Ok(reader) =
+            crate::data::DataReader::new_with_optional_tor_r(source_path, None, true)
+        {
+            reader.inject_tor_r(ts_code, row_data);
+        } else {
+            row_data
+                .cols
+                .insert("TOR_R".into(), vec![None; row_data.trade_dates.len()]);
         }
-
-        let Some(start_date) = row_data.trade_dates.first() else {
-            row_data.cols.insert("RANK".to_string(), rank_series);
-            row_data.cols.insert("SCORE".to_string(), score_series);
-            return row_data.validate();
-        };
-        let Some(end_date) = row_data.trade_dates.last() else {
-            row_data.cols.insert("RANK".to_string(), rank_series);
-            row_data.cols.insert("SCORE".to_string(), score_series);
-            return row_data.validate();
-        };
-        let rank_map = (|source_path: &str,
-                         ts_code: &str,
-                         start_date: &str,
-                         end_date: &str|
-         -> HashMap<String, ChartIndicatorRankScoreValues> {
-            let result_db = result_db_path(source_path);
-            if !result_db.exists() {
-                return HashMap::new();
+    }
+    if input_fields.contains("ZHANG")
+        || input_fields.contains("BOARD_ID")
+        || input_fields.contains("TOTAL_MV_YI")
+    {
+        let is_st = input_fields.contains("ZHANG")
+            && load_st_list(source_path)
+                .unwrap_or_default()
+                .contains(ts_code);
+        inject_stock_extra_fields(row_data, ts_code, is_st, None)?;
+    }
+    if input_fields.contains("RANK") || input_fields.contains("SCORE") {
+        (|row_data: &mut RowData, source_path: &str, ts_code: &str| -> Result<(), String> {
+            let len = row_data.trade_dates.len();
+            let mut rank_series = vec![None; len];
+            let mut score_series = vec![None; len];
+            if len == 0 {
+                row_data.cols.insert("RANK".to_string(), rank_series);
+                row_data.cols.insert("SCORE".to_string(), score_series);
+                return row_data.validate();
             }
 
-            let Some(result_db_str) = result_db.to_str() else {
-                return HashMap::new();
+            let Some(start_date) = row_data.trade_dates.first() else {
+                row_data.cols.insert("RANK".to_string(), rank_series);
+                row_data.cols.insert("SCORE".to_string(), score_series);
+                return row_data.validate();
             };
-            let Ok(conn) = Connection::open(result_db_str) else {
-                return HashMap::new();
+            let Some(end_date) = row_data.trade_dates.last() else {
+                row_data.cols.insert("RANK".to_string(), rank_series);
+                row_data.cols.insert("SCORE".to_string(), score_series);
+                return row_data.validate();
             };
-            let Ok(mut stmt) = conn.prepare(
-                r#"
+            let rank_map = (|source_path: &str,
+                             ts_code: &str,
+                             start_date: &str,
+                             end_date: &str|
+             -> HashMap<String, ChartIndicatorRankScoreValues> {
+                let result_db = result_db_path(source_path);
+                if !result_db.exists() {
+                    return HashMap::new();
+                }
+
+                let Some(result_db_str) = result_db.to_str() else {
+                    return HashMap::new();
+                };
+                let Ok(conn) = Connection::open(result_db_str) else {
+                    return HashMap::new();
+                };
+                let Ok(mut stmt) = conn.prepare(
+                    r#"
         SELECT trade_date, rank, total_score
         FROM score_summary
         WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
         "#,
-            ) else {
-                return HashMap::new();
-            };
-            let Ok(mut rows) = stmt.query(params![ts_code, start_date, end_date]) else {
-                return HashMap::new();
-            };
-
-            let mut out = HashMap::new();
-            while let Ok(Some(row)) = rows.next() {
-                let Ok(trade_date) = row.get::<_, String>(0) else {
-                    continue;
+                ) else {
+                    return HashMap::new();
                 };
-                let rank = row
-                    .get::<_, Option<i64>>(1)
-                    .ok()
-                    .flatten()
-                    .map(|value| value as f64);
-                let score = row.get::<_, Option<f64>>(2).ok().flatten();
-                out.insert(trade_date, ChartIndicatorRankScoreValues { rank, score });
-            }
-            out
-        })(source_path, ts_code, start_date, end_date);
-        for (index, trade_date) in row_data.trade_dates.iter().enumerate() {
-            if let Some(values) = rank_map.get(trade_date) {
-                rank_series[index] = values.rank;
-                score_series[index] = values.score;
-            }
-        }
+                let Ok(mut rows) = stmt.query(params![ts_code, start_date, end_date]) else {
+                    return HashMap::new();
+                };
 
-        row_data.cols.insert("RANK".to_string(), rank_series);
-        row_data.cols.insert("SCORE".to_string(), score_series);
-        row_data.validate()
-    })(row_data, source_path, ts_code)?;
-    SimilarityRankFieldInjector::new(source_path, true).inject(row_data, ts_code)
+                let mut out = HashMap::new();
+                while let Ok(Some(row)) = rows.next() {
+                    let Ok(trade_date) = row.get::<_, String>(0) else {
+                        continue;
+                    };
+                    let rank = row
+                        .get::<_, Option<i64>>(1)
+                        .ok()
+                        .flatten()
+                        .map(|value| value as f64);
+                    let score = row.get::<_, Option<f64>>(2).ok().flatten();
+                    out.insert(trade_date, ChartIndicatorRankScoreValues { rank, score });
+                }
+                out
+            })(source_path, ts_code, start_date, end_date);
+            for (index, trade_date) in row_data.trade_dates.iter().enumerate() {
+                if let Some(values) = rank_map.get(trade_date) {
+                    rank_series[index] = values.rank;
+                    score_series[index] = values.score;
+                }
+            }
+
+            row_data.cols.insert("RANK".to_string(), rank_series);
+            row_data.cols.insert("SCORE".to_string(), score_series);
+            row_data.validate()
+        })(row_data, source_path, ts_code)?;
+    }
+    if input_fields.contains("S_RANK") {
+        SimilarityRankFieldInjector::new(source_path, true).inject(row_data, ts_code)?;
+    }
+    row_data.validate()
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -909,9 +942,14 @@ fn query_kline_with_compiled(
 
     let column_lookup = build_case_insensitive_column_lookup(&db_columns);
     let base_columns = resolve_kline_base_columns(&column_lookup)?;
+    let panel_fields = crate::data::panel::configured_fields(source_path)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<HashSet<_>>();
     let dependency_columns = compiled
         .database_indicator_columns
         .iter()
+        .filter(|db_col| !panel_fields.contains(&db_col.to_ascii_uppercase()))
         .filter(|db_col| {
             !base_columns
                 .iter()
@@ -923,7 +961,12 @@ fn query_kline_with_compiled(
         query_kline_rows(source_conn, ts_code, &db_columns, &dependency_columns)?;
 
     if execute_indicators {
-        inject_chart_indicator_extra_runtime_fields(&mut row_data, source_path, ts_code)?;
+        inject_chart_indicator_extra_runtime_fields(
+            &mut row_data,
+            source_path,
+            ts_code,
+            &compiled.runtime_input_fields,
+        )?;
         let execution = execute_chart_indicator_config(&compiled, row_data)?;
         apply_chart_indicator_execution(&mut items, execution.values);
     }
@@ -1070,6 +1113,32 @@ fn rerun_realtime_chart_indicators(
         return Ok(());
     }
 
+    let ind_cache = cache_ind_build(source_path)?;
+    let mut chart_fields = compiled.runtime_input_fields.clone();
+    let mut input_fields = HashSet::new();
+    let mut selected = vec![false; ind_cache.len()];
+    // Programs share a runtime: an earlier assignment can feed a later indicator,
+    // even when that earlier indicator's published name is not referenced.
+    for (index, ind) in ind_cache.iter().enumerate().rev() {
+        let mut outputs = ind.assigned_identifiers.clone();
+        outputs.insert(ind.name.clone());
+        let chart_uses_output = chart_fields.remove(&ind.name.to_ascii_uppercase());
+        if !chart_uses_output && outputs.is_disjoint(&input_fields) {
+            continue;
+        }
+        selected[index] = true;
+        input_fields.retain(|name| !outputs.contains(name));
+        input_fields.extend(ind.input_identifiers.iter().cloned());
+    }
+    // Only published outputs are copied back to the chart input. Assignments
+    // inside a custom indicator must not replace the chart's database fields.
+    input_fields.extend(chart_fields);
+    let ind_cache = ind_cache
+        .into_iter()
+        .zip(selected)
+        .filter_map(|(ind, selected)| selected.then_some(ind))
+        .collect::<Vec<_>>();
+
     let mut row_data = (|items: &[DetailKlineRow],
                          source_path: &str,
                          ts_code: &str,
@@ -1167,7 +1236,12 @@ fn rerun_realtime_chart_indicators(
         }
 
         let mut row_data = RowData { trade_dates, cols };
-        inject_chart_indicator_extra_runtime_fields(&mut row_data, source_path, ts_code)?;
+        inject_chart_indicator_extra_runtime_fields(
+            &mut row_data,
+            source_path,
+            ts_code,
+            &input_fields,
+        )?;
         Ok(row_data)
     })(
         items,
@@ -1176,7 +1250,6 @@ fn rerun_realtime_chart_indicators(
         Some(realtime_pre_close),
         compiled,
     )?;
-    let ind_cache = cache_ind_build(source_path)?;
     if !ind_cache.is_empty() {
         for (name, series) in calc_inds_with_cache(&ind_cache, row_data.clone())? {
             row_data.cols.insert(name, series);
@@ -1294,8 +1367,6 @@ pub fn get_stock_detail_page(
     } else {
         query_latest_kline_trade_date(&source_conn, &normalized_ts_code)?
     };
-    // The first response deliberately contains only OHLCV data. Overview metadata
-    // and chart indicators are loaded after the base candles have painted.
     let kline = query_kline_base(
         &source_conn,
         &normalized_ts_code,
@@ -1691,16 +1762,32 @@ pub fn get_stock_detail_strategy_snapshot(
             let config: ScoreConfig =
                 toml::from_str(&text).map_err(|e| format!("解析规则文件失败: {e}"))?;
 
-            Ok(config
+            let mut metadata = config
                 .rule
-                .into_iter()
+                .iter()
                 .map(|rule| RuleMeta {
-                    rule_name: rule.name,
-                    scene_name: rule.scene_name,
-                    explain: rule.explain,
-                    when: rule.when,
+                    rule_name: rule.name.clone(),
+                    scene_name: rule.scene_name.clone(),
+                    explain: rule.explain.clone(),
+                    when: rule.when.clone(),
                 })
-                .collect())
+                .collect::<Vec<_>>();
+            for track in config.track.iter().filter(|track| track.enabled) {
+                if let Some(source) = config.rule.iter().find(|rule| {
+                    track.source.is_some() && rule.id.as_ref() == track.source.as_ref()
+                }) {
+                    metadata.push(RuleMeta {
+                        rule_name: track.score_name(),
+                        scene_name: source.scene_name.clone(),
+                        explain: format!(
+                            "{}的独立后续跟踪分；已得分保留至策略失效或计分结束。",
+                            source.name
+                        ),
+                        when: track.signal.clone().unwrap_or_else(|| "1".into()),
+                    });
+                }
+            }
+            Ok(metadata)
         })(source_path)?;
 
         let mut triggered = Vec::new();
@@ -1925,6 +2012,7 @@ pub fn get_stock_detail_cyq(
     source_path: String,
     ts_code: String,
     chip_model: Option<String>,
+    trade_date: Option<String>,
 ) -> Result<StockDetailCyqData, String> {
     if source_path.trim().is_empty() {
         return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
@@ -1964,6 +2052,8 @@ pub fn get_stock_detail_cyq(
                     model: "chen".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    has_earlier_snapshots: false,
+                    has_later_snapshots: false,
                 });
             };
             if !cyq_table_exists(&conn, "cyq_chen_snapshot")?
@@ -1974,6 +2064,8 @@ pub fn get_stock_detail_cyq(
                     model: "chen".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    has_earlier_snapshots: false,
+                    has_later_snapshots: false,
                 });
             }
 
@@ -2069,8 +2161,29 @@ pub fn get_stock_detail_cyq(
                     model: "chen".to_string(),
                     factor: None,
                     snapshots,
+                    has_earlier_snapshots: false,
+                    has_later_snapshots: false,
                 });
             }
+
+            let selected_index = trade_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|date| !date.is_empty())
+                .map(|date| {
+                    snapshots
+                        .partition_point(|snapshot| snapshot.trade_date.as_str() <= date)
+                        .saturating_sub(1)
+                })
+                .unwrap_or(snapshots.len() - 1);
+            // Keep 60 days for scaling, plus 60 days in either direction for cursor movement.
+            let prefetch_days =
+                lianghua_model::resource::ResourcePlan::detect().batch(1 << 20, 180);
+            let window_start = selected_index.saturating_sub(59 + prefetch_days);
+            let window_end = (selected_index + 1 + prefetch_days).min(snapshots.len());
+            let has_earlier_snapshots = window_start > 0;
+            let has_later_snapshots = window_end < snapshots.len();
+            snapshots = snapshots.drain(window_start..window_end).collect();
 
             let mut snapshot_index_by_trade_date = HashMap::with_capacity(snapshots.len());
             for (index, snapshot) in snapshots.iter().enumerate() {
@@ -2080,21 +2193,22 @@ pub fn get_stock_detail_cyq(
             let mut bin_stmt = conn
                 .prepare(
                     r#"
-            SELECT bin.trade_date, bin.price, bin.price_low, bin.price_high,
-                   bin.main_chip, bin.retail_chip, bin.total_chip,
-                   snap.main_total, snap.retail_total, snap.total_chips
-            FROM cyq_chen_bin bin
-            JOIN cyq_chen_snapshot snap
-              ON snap.ts_code = bin.ts_code
-             AND snap.trade_date = bin.trade_date
-             AND snap.adj_type = bin.adj_type
-            WHERE bin.ts_code = ? AND bin.adj_type = ?
-            ORDER BY bin.trade_date ASC, bin.bin_index ASC
+            SELECT trade_date, price, price_low, price_high,
+                   main_chip, retail_chip, total_chip
+            FROM cyq_chen_bin
+            WHERE ts_code = ? AND adj_type = ?
+              AND trade_date BETWEEN ? AND ?
+            ORDER BY trade_date ASC, bin_index ASC
             "#,
                 )
                 .map_err(|e| format!("预编译新筹码分布查询失败: {e}"))?;
             let mut bin_rows = bin_stmt
-                .query(params![&normalized_ts_code, DEFAULT_ADJ_TYPE])
+                .query(params![
+                    &normalized_ts_code,
+                    DEFAULT_ADJ_TYPE,
+                    &snapshots[0].trade_date,
+                    &snapshots[snapshots.len() - 1].trade_date
+                ])
                 .map_err(|e| format!("查询新筹码分布失败: {e}"))?;
 
             while let Some(row) = bin_rows
@@ -2117,14 +2231,9 @@ pub fn get_stock_detail_cyq(
                 let total_chip: f64 = row
                     .get(6)
                     .map_err(|e| format!("读取新筹码混合值失败: {e}"))?;
-                let main_total: f64 = row
-                    .get(7)
-                    .map_err(|e| format!("读取新筹码主力总量失败: {e}"))?;
-                let retail_total: f64 = row
-                    .get(8)
-                    .map_err(|e| format!("读取新筹码散户总量失败: {e}"))?;
-                let total_chips: f64 =
-                    row.get(9).map_err(|e| format!("读取新筹码总量失败: {e}"))?;
+                let main_total = snapshots[snapshot_index].main_total.unwrap_or(0.0);
+                let retail_total = snapshots[snapshot_index].retail_total.unwrap_or(0.0);
+                let total_chips = snapshots[snapshot_index].total_chips.unwrap_or(0.0);
                 let pct = |value: f64, total: f64| {
                     if total.abs() <= f64::EPSILON {
                         0.0
@@ -2157,6 +2266,8 @@ pub fn get_stock_detail_cyq(
                 model: "chen".to_string(),
                 factor: None,
                 snapshots,
+                has_earlier_snapshots,
+                has_later_snapshots,
             })
         })(&source_path, &ts_code),
         _ => (|source_path: &str, ts_code: &str| -> Result<StockDetailCyqData, String> {
@@ -2179,6 +2290,8 @@ pub fn get_stock_detail_cyq(
                     model: "legacy".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    has_earlier_snapshots: false,
+                    has_later_snapshots: false,
                 });
             };
             if !cyq_table_exists(&conn, "cyq_snapshot")? || !cyq_table_exists(&conn, "cyq_bin")? {
@@ -2187,6 +2300,8 @@ pub fn get_stock_detail_cyq(
                     model: "legacy".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    has_earlier_snapshots: false,
+                    has_later_snapshots: false,
                 });
             }
 
@@ -2278,8 +2393,29 @@ pub fn get_stock_detail_cyq(
                     model: "legacy".to_string(),
                     factor,
                     snapshots,
+                    has_earlier_snapshots: false,
+                    has_later_snapshots: false,
                 });
             }
+
+            let selected_index = trade_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|date| !date.is_empty())
+                .map(|date| {
+                    snapshots
+                        .partition_point(|snapshot| snapshot.trade_date.as_str() <= date)
+                        .saturating_sub(1)
+                })
+                .unwrap_or(snapshots.len() - 1);
+            // Keep 60 days for scaling, plus 60 days in either direction for cursor movement.
+            let prefetch_days =
+                lianghua_model::resource::ResourcePlan::detect().batch(1 << 20, 180);
+            let window_start = selected_index.saturating_sub(59 + prefetch_days);
+            let window_end = (selected_index + 1 + prefetch_days).min(snapshots.len());
+            let has_earlier_snapshots = window_start > 0;
+            let has_later_snapshots = window_end < snapshots.len();
+            snapshots = snapshots.drain(window_start..window_end).collect();
 
             let mut snapshot_index_by_trade_date = HashMap::with_capacity(snapshots.len());
             for (index, snapshot) in snapshots.iter().enumerate() {
@@ -2292,12 +2428,18 @@ pub fn get_stock_detail_cyq(
             SELECT trade_date, price, price_low, price_high, chip, chip_pct
             FROM cyq_bin
             WHERE ts_code = ? AND adj_type = ?
+              AND trade_date BETWEEN ? AND ?
             ORDER BY trade_date ASC, bin_index ASC
             "#,
                 )
                 .map_err(|e| format!("预编译筹码分布查询失败: {e}"))?;
             let mut bin_rows = bin_stmt
-                .query(params![&normalized_ts_code, DEFAULT_ADJ_TYPE])
+                .query(params![
+                    &normalized_ts_code,
+                    DEFAULT_ADJ_TYPE,
+                    &snapshots[0].trade_date,
+                    &snapshots[snapshots.len() - 1].trade_date
+                ])
                 .map_err(|e| format!("查询筹码分布失败: {e}"))?;
 
             while let Some(row) = bin_rows
@@ -2335,6 +2477,8 @@ pub fn get_stock_detail_cyq(
                 model: "legacy".to_string(),
                 factor,
                 snapshots,
+                has_earlier_snapshots,
+                has_later_snapshots,
             })
         })(&source_path, &ts_code),
     }
@@ -2360,7 +2504,12 @@ pub fn get_stock_detail_realtime(
     )
 }
 
-pub fn get_stock_detail_intraday(ts_code: String) -> Result<TencentIntradayData, String> {
+static INTRADAY_SOURCE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn get_stock_detail_intraday(
+    source_path: String,
+    ts_code: String,
+) -> Result<TencentIntradayData, String> {
     let normalized_ts_code = canonical_ts_code(&ts_code);
     if normalized_ts_code.trim().is_empty() {
         return Err("股票代码不能为空".to_string());
@@ -2371,8 +2520,53 @@ pub fn get_stock_detail_intraday(ts_code: String) -> Result<TencentIntradayData,
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(|e| format!("创建腾讯分时行情客户端失败: {e}"))?;
-    fetch_tencent_intraday(&http, &normalized_ts_code)
+        .map_err(|e| format!("创建分时行情客户端失败: {e}"))?;
+    let eastmoney_first = INTRADAY_SOURCE_SEQUENCE.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+    let mut errors = Vec::new();
+    let mut selected = None;
+    for eastmoney in [eastmoney_first, !eastmoney_first] {
+        let fetched = if eastmoney {
+            lianghua_app_market::volume_ratio::fetch_eastmoney_intraday_text(
+                &http,
+                &normalized_ts_code,
+            )
+            .and_then(|raw| normalize_eastmoney_intraday_text(&raw, &normalized_ts_code))
+        } else {
+            fetch_tencent_intraday_text(&http, &normalized_ts_code)
+        };
+        match fetched.and_then(|raw| {
+            let mut intraday = parse_tencent_intraday_text(&raw, &normalized_ts_code)?;
+            intraday.source = if eastmoney { "eastmoney" } else { "tencent" };
+            if intraday.points.is_empty() {
+                return Err("分时响应为空".to_string());
+            }
+            Ok((raw, intraday))
+        }) {
+            Ok(data) => {
+                selected = Some(data);
+                break;
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    let (raw, mut intraday) = selected.ok_or_else(|| errors.join("；"))?;
+    let volume_ratio = load_volume_ratio_averages(
+        &source_path,
+        &intraday.trade_date,
+        Some(&normalized_ts_code),
+    )
+    .and_then(|averages| {
+        let average = averages
+            .get(&normalized_ts_code)
+            .copied()
+            .ok_or_else(|| "该股票缺少前五个交易日的完整成交量基准".to_string())?;
+        parse_tencent_volume_ratio(&raw, &normalized_ts_code, average)
+    });
+    match volume_ratio {
+        Ok(data) => intraday.volume_ratio_points = data.points,
+        Err(error) => intraday.volume_ratio_error = Some(error),
+    }
+    Ok(intraday)
 }
 
 pub fn get_stock_detail_intraday_snapshot(
@@ -2380,12 +2574,12 @@ pub fn get_stock_detail_intraday_snapshot(
     ts_code: String,
     chart_window_days: Option<u32>,
 ) -> Result<StockDetailIntradaySnapshotData, String> {
-    let intraday = get_stock_detail_intraday(ts_code)?;
+    let intraday = get_stock_detail_intraday(source_path.clone(), ts_code)?;
     let realtime_result = (|| {
         let summary = intraday
             .summary
             .as_ref()
-            .ok_or_else(|| "腾讯分时响应缺少汇总行情，无法生成实时日K".to_string())?;
+            .ok_or_else(|| "分时响应缺少汇总行情，无法生成实时日K".to_string())?;
         let quote_time = summary
             .refreshed_at
             .as_deref()
@@ -2454,9 +2648,6 @@ pub fn build_stock_detail_realtime_from_quote_map(
         .get(&normalized_ts_code)
         .ok_or_else(|| format!("未获取到 {} 的实时行情", normalized_ts_code))?;
     let watermark_name = Some(quote.name.clone()).filter(|value| !value.trim().is_empty());
-    // Load dependencies and panel metadata once, but defer expression execution
-    // until after the realtime row has been merged. This avoids calculating every
-    // indicator twice on each refresh.
     let (kline, compiled) = query_kline_with_compiled(
         &source_conn,
         &source_path,
@@ -2496,6 +2687,89 @@ mod tests {
     use duckdb::{Connection, params};
 
     use super::*;
+
+    #[test]
+    fn detail_cyq_loads_bounded_windows_for_both_models() {
+        let source_dir = unique_temp_dir("details_cyq_window");
+        fs::create_dir_all(&source_dir).unwrap();
+        let source_path = source_dir.to_str().unwrap();
+        crate::data::cyq_chen_data::init_cyq_chen_db(&cyq_chen_db_path(source_path)).unwrap();
+        let conn = Connection::open(cyq_chen_db_path(source_path)).unwrap();
+        conn.execute_batch(&format!(
+            r#"
+            INSERT INTO cyq_chen_snapshot
+                (ts_code, trade_date, adj_type, close, min_price, max_price,
+                 main_total, retail_total, total_chips)
+            SELECT '000001.SZ', strftime(DATE '2025-01-01' + i::INTEGER, '%Y%m%d'),
+                   'qfq', 10, 9, 11, 20, 10, 30 FROM range(400) t(i);
+            INSERT INTO cyq_chen_bin
+            SELECT ts_code, trade_date, adj_type, i::INTEGER, 9 + i, 8.5 + i, 9.5 + i,
+                   10, 5, 15 FROM cyq_chen_snapshot CROSS JOIN range(2) t(i);
+            ATTACH '{}' AS legacy;
+            CREATE TABLE legacy.cyq_snapshot AS
+            SELECT ts_code, trade_date, adj_type, 1::BIGINT AS factor, close,
+                   min_price, max_price, total_chips, total_profit_ratio AS benefit_part,
+                   percent_70_price_low, percent_70_price_high, percent_70_concentration,
+                   percent_90_price_low, percent_90_price_high, percent_90_concentration
+            FROM cyq_chen_snapshot;
+            CREATE TABLE legacy.cyq_bin AS
+            SELECT ts_code, trade_date, adj_type, bin_index, price, price_low, price_high,
+                   total_chip AS chip, 0.5::DOUBLE AS chip_pct FROM cyq_chen_bin;
+            DETACH legacy;
+            "#,
+            cyq_db_path(source_path)
+                .to_string_lossy()
+                .replace('\'', "''")
+        ))
+        .unwrap();
+        drop(conn);
+        for model in ["chen", "legacy"] {
+            for selected_day in [None, Some(200), Some(10)] {
+                let selected_date = selected_day.map(|day| {
+                    (chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+                        + chrono::Duration::days(day))
+                    .format("%Y%m%d")
+                    .to_string()
+                });
+                let data = get_stock_detail_cyq(
+                    source_path.to_string(),
+                    "000001".into(),
+                    Some(model.into()),
+                    selected_date,
+                )
+                .unwrap();
+                let selected = selected_day.unwrap_or(399) as usize;
+                let expected_start =
+                    chrono::NaiveDate::parse_from_str(&data.snapshots[0].trade_date, "%Y%m%d")
+                        .unwrap()
+                        .signed_duration_since(chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap())
+                        .num_days() as usize;
+                let expected_end = expected_start + data.snapshots.len();
+                assert!(expected_start <= selected.saturating_sub(59));
+                assert!(expected_end > selected);
+                assert!(data.snapshots.len() <= 420);
+                assert_eq!(data.has_earlier_snapshots, expected_start > 0);
+                assert_eq!(data.has_later_snapshots, expected_end < 400);
+                for (day, snapshot) in (expected_start..expected_end).zip(&data.snapshots) {
+                    assert_eq!(
+                        snapshot.trade_date,
+                        (chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+                            + chrono::Duration::days(day as i64))
+                        .format("%Y%m%d")
+                        .to_string()
+                    );
+                    assert_eq!(snapshot.bins.len(), 2);
+                    assert_eq!(snapshot.bins[0].chip, 15.0);
+                    assert_eq!(snapshot.bins[0].chip_pct, 0.5);
+                    if model == "chen" {
+                        assert_eq!(snapshot.bins[0].main_chip_pct, Some(0.5));
+                        assert_eq!(snapshot.bins[0].retail_chip_pct, Some(0.5));
+                    }
+                }
+            }
+        }
+        fs::remove_dir_all(source_dir).unwrap();
+    }
 
     #[test]
     fn default_kline_panels_only_contains_price_panel() {
@@ -2767,8 +3041,23 @@ kind = "line"
 version = 1
 
 [[ind]]
-name = "J"
+name = "BASE"
 expr = "MA(C, 2)"
+prec = 2
+
+[[ind]]
+name = "SIDE_EFFECT"
+expr = "HELPER := BASE; HELPER"
+prec = 2
+
+[[ind]]
+name = "J"
+expr = "HELPER"
+prec = 2
+
+[[ind]]
+name = "UNUSED"
+expr = "RANK := 1; MISSING_RUNTIME_INPUT"
 prec = 2
 "#,
             )
@@ -2791,6 +3080,10 @@ key = "j_line"
 label = "J"
 expr = "J"
 kind = "line"
+
+[[panel.tooltip]]
+key = "rank"
+expr = "RANK"
 "##,
             )
             .expect("config should be written");
@@ -2837,6 +3130,10 @@ kind = "line"
         assert_eq!(
             latest.indicators.get("j_line"),
             Some(&serde_json::json!(12.0))
+        );
+        assert_eq!(
+            latest.indicators.get("__tooltip_price_rank"),
+            Some(&serde_json::Value::Null)
         );
 
         fs::remove_dir_all(source_path).ok();

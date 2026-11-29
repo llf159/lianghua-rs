@@ -6,8 +6,10 @@ import {
   useLocation,
 } from "react-router-dom";
 import type { Location } from "react-router-dom";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import PageDesktop from "./PageDesktop.tsx";
+import { ensureManagedSourcePath } from "./apis/managedSource";
+import { checkWatchlistCloudAtStartup } from "./apis/cloudSync";
 import "./App.css";
 
 const pages = {
@@ -24,6 +26,9 @@ const pages = {
   DownloadCompute: lazy(() => import("./pages/desktop/DownloadComputePage")),
   ExpressionStockPick: lazy(
     () => import("./pages/desktop/ExpressionStockPickPage"),
+  ),
+  ExpressionBacktest: lazy(
+    () => import("./pages/desktop/ExpressionBacktestPage"),
   ),
   ExpressionValidationSamples: lazy(
     () => import("./pages/desktop/ExpressionValidationSamplesPage"),
@@ -71,6 +76,30 @@ function LegacyDetailsRedirect() {
 
 function AppRoutes() {
   const location = useLocation();
+  const [sourcePathReady, setSourcePathReady] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void ensureManagedSourcePath()
+      .then(() => {
+        void checkWatchlistCloudAtStartup();
+      })
+      .catch((error) => console.error("解析数据仓库路径失败", error))
+      .finally(() => {
+        if (!cancelled) {
+          setSourcePathReady(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!sourcePathReady) {
+    return <div>正在加载…</div>;
+  }
+
   const locationState =
     location.state && typeof location.state === "object"
       ? (location.state as BackgroundLocationState)
@@ -178,7 +207,9 @@ function AppRoutes() {
             <Route path="backtest" element={<pages.Backtest />}>
               <Route
                 index
-                element={<Navigate to="/backtest/strategy-trigger" replace />}
+                element={
+                  <Navigate to="/backtest/expression-backtest" replace />
+                }
               />
               <Route
                 path="strategy-trigger"
@@ -203,6 +234,10 @@ function AppRoutes() {
               <Route
                 path="scene-layer"
                 element={<Navigate to="/backtest/overall" replace />}
+              />
+              <Route
+                path="expression-backtest"
+                element={<pages.ExpressionBacktest />}
               />
               <Route
                 path="correlation-orthogonality"

@@ -1,23 +1,45 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  createChannel,
+  Importance,
+  isPermissionGranted,
+  removeActive,
+  requestPermission,
+} from "@tauri-apps/plugin-notification";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
   getAllMarketMonitorSnapshot,
+  setAllMarketVolumeRatioPaused,
+  type StockLookupRow,
+  type VolumeRatioSourceStatus,
   type AllMarketIndexRow,
   type AllMarketMonitorRow,
+  type AllMarketMonitorTimings,
   type IntradayMonitorTemplate,
 } from "../../apis/reader";
 import IntradayTemplateManagerModal from "./components/IntradayTemplateManagerModal";
+import DataSourceSessionMenu from "./components/DataSourceSessionMenu";
 import WatchlistModal from "./components/WatchlistModal";
+import IntradayMarketGroupTable from "./components/IntradayMarketGroupTable";
+import {
+  amount,
+  percent,
+  summarizeGroups,
+  type MarketGroup,
+} from "../../shared/intradayMarketGroups";
 import DetailsLink from "../../shared/DetailsLink";
+import GlobalStockSearch from "../../shared/GlobalStockSearch";
 import {
   formatConceptText,
+  filterConceptItems,
+  splitConceptText,
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
 import { readStoredRealtimeQuoteProvider } from "../../shared/realtimeSettings";
 import {
-  readStoredIntradayMonitorWatchlistEnabled,
+  INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY,
   readStoredIntradayMonitorWatchlist,
-  writeStoredIntradayMonitorWatchlistEnabled,
   writeStoredIntradayMonitorWatchlist,
 } from "../../shared/intradayMonitorWatchlist";
 import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
@@ -32,7 +54,6 @@ import { readJsonStorage, writeJsonStorage } from "../../shared/storage";
 import "./css/AllMarketMonitorPage.css";
 import "./css/DataImportPage.css";
 
-const POLL_INTERVAL_MS = 1000;
 const HISTORY_KEEP_MS = 90_000;
 const DEFAULT_SPEED_PERIOD = 10;
 const DEFAULT_SPEED_THRESHOLD = 2;
@@ -59,16 +80,14 @@ const LS_KEY_OTHER_SORT_EXPRESSION = "am_other_sort_expression";
 const LS_KEY_OTHER_SORT_DIRECTION = "am_other_sort_direction";
 const LS_KEY_COMPACT_MODE = "am_compact_mode";
 const LS_KEY_SIDE_LIST_VISIBLE = "am_side_list_visibility";
-const LS_KEY_SIDE_LIST_DEBUG_ROWS = "am_side_list_debug_rows";
 const LS_KEY_TEMPLATE_DISPLAY_MODE = "am_template_display_mode";
 const INTRADAY_MONITOR_TEMPLATE_STORAGE_KEY =
   "lh_intraday_monitor_realtime_templates_v1";
-const DEBUG_SIDE_LIST_LIMIT = 12;
 
 function readLocalStorageNumber<T extends number>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    if (raw != null) {
+    if (raw != null && raw.trim() !== "") {
       const parsed = Number(raw);
       if (isFiniteNumber(parsed)) return parsed as T;
     }
@@ -151,11 +170,12 @@ type PrimarySortKey =
   | "speed_pct"
   | "realtime_vol_ratio";
 type TemplateDisplayMode = "off" | "mark" | "hits_only";
-type HitPanelMode = "realtime_change_pct" | "realtime_vol_ratio" | "speed_pct";
+type HitPanelMode =
+  "all" | "realtime_change_pct" | "realtime_vol_ratio" | "speed_pct";
 type SpeedPeriod = (typeof SPEED_PERIOD_OPTIONS)[number];
-type BoardFilter = (typeof STOCK_PICK_BOARD_OPTIONS)[number];
+type BoardFilter = (typeof STOCK_PICK_BOARD_OPTIONS)[number] | "自选";
 type SortKey =
-  | "best_rank_3d"
+  | "best_rank_5d"
   | "similarity_rank"
   | "other_sort_value"
   | "realtime_change_pct"
@@ -175,8 +195,6 @@ type MonitorRefreshConfig = {
   sceneStageThreshold: SceneStageThreshold;
   templateEnabled: boolean;
   templates: IntradayMonitorTemplate[];
-  watchlistEnabled: boolean;
-  watchlistCodes: string[];
   otherSortExpression: string;
 };
 
@@ -192,8 +210,15 @@ type SpeedHitRecord = DisplayRow & {
 
 type SpeedHitRecordsByPeriod = Record<SpeedPeriod, SpeedHitRecord[]>;
 
-type RecordHighDisplayRow = DisplayRow & {
-  record_high_at: number;
+type MonitorEvent = {
+  key: string;
+  kind: Exclude<HitPanelMode, "all">;
+  period?: SpeedPeriod;
+  record: SpeedHitRecord;
+  value: number;
+  firstAt: number;
+  latestAt: number;
+  hits: number;
 };
 
 function isFiniteNumber(value: unknown): value is number {
@@ -202,7 +227,7 @@ function isFiniteNumber(value: unknown): value is number {
 
 function fingerprintMonitorRefreshConfig(
   config: MonitorRefreshConfig,
-  realtimeProvider: "sina" | "tencent",
+  realtimeProvider: "sina" | "tencent" | "mixed",
 ) {
   const enabledTemplates = config.templates.filter(
     (template) => template.enabled,
@@ -212,10 +237,6 @@ function fingerprintMonitorRefreshConfig(
     sceneStageThreshold: config.sceneStageThreshold,
     templateEnabled: config.templateEnabled,
     templates: config.templateEnabled ? enabledTemplates : [],
-    watchlistEnabled: config.watchlistEnabled,
-    watchlistCodes: config.watchlistEnabled
-      ? [...config.watchlistCodes].sort()
-      : [],
     otherSortExpression: config.otherSortExpression.trim(),
   });
 }
@@ -509,35 +530,17 @@ function createEmptyHitRecordsByPeriod(): SpeedHitRecordsByPeriod {
   };
 }
 
-function updateRecordHighs(
-  recordHighs: Map<string, number>,
-  rows: AllMarketMonitorRow[],
-  capturedAt: number,
-  getValue: (row: AllMarketMonitorRow) => number | null | undefined,
-) {
-  const newHighTimes = new Map<string, number>();
-
-  for (const row of rows) {
-    const value = getValue(row);
-    if (!isFiniteNumber(value)) {
-      continue;
-    }
-
-    const previous = recordHighs.get(row.ts_code);
-    if (!isFiniteNumber(previous)) {
-      recordHighs.set(row.ts_code, value);
-      continue;
-    }
-
-    if (value <= previous) {
-      continue;
-    }
-
-    recordHighs.set(row.ts_code, value);
-    newHighTimes.set(row.ts_code, capturedAt);
-  }
-
-  return newHighTimes;
+function MonitorClock() {
+  const [currentTime, setCurrentTime] = useState(() => new Date());
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setCurrentTime(new Date());
+    }, 1000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, []);
+  return <strong>{formatClock(currentTime)}</strong>;
 }
 
 export default function AllMarketMonitorPage() {
@@ -551,6 +554,62 @@ export default function AllMarketMonitorPage() {
   );
   const [rows, setRows] = useState<AllMarketMonitorRow[]>([]);
   const [indexRows, setIndexRows] = useState<AllMarketIndexRow[]>([]);
+  const marketBreadth = useMemo(() => {
+    const dateCounts = new Map<string, number>();
+    for (const row of rows) {
+      if (
+        row.realtime_trade_date &&
+        isFiniteNumber(row.realtime_price) &&
+        row.realtime_price > 0
+      ) {
+        dateCounts.set(
+          row.realtime_trade_date,
+          (dateCounts.get(row.realtime_trade_date) ?? 0) + 1,
+        );
+      }
+    }
+    const tradeDate = [...dateCounts].sort(
+      (a, b) => b[1] - a[1] || b[0].localeCompare(a[0]),
+    )[0]?.[0];
+    let rising = 0;
+    let falling = 0;
+    let flat = 0;
+    for (const row of rows) {
+      if (
+        !tradeDate ||
+        row.realtime_trade_date !== tradeDate ||
+        !isFiniteNumber(row.realtime_price) ||
+        row.realtime_price <= 0 ||
+        !isFiniteNumber(row.realtime_pre_close) ||
+        row.realtime_pre_close <= 0
+      ) {
+        continue;
+      }
+      if (row.realtime_price > row.realtime_pre_close) rising += 1;
+      else if (row.realtime_price < row.realtime_pre_close) falling += 1;
+      else flat += 1;
+    }
+    return { tradeDate, rising, falling, flat, total: rising + falling + flat };
+  }, [rows]);
+  const marketTurnover = useMemo(() => {
+    const shanghai = indexRows.find((row) => row.ts_code === "000001.SH");
+    const shenzhen = indexRows.find((row) => row.ts_code === "399001.SZ");
+    const total =
+      shanghai?.realtime_trade_date &&
+      shanghai.realtime_trade_date === shenzhen?.realtime_trade_date &&
+      isFiniteNumber(shanghai.realtime_amount) &&
+      isFiniteNumber(shenzhen.realtime_amount)
+        ? shanghai.realtime_amount + shenzhen.realtime_amount
+        : null;
+    return { total };
+  }, [indexRows]);
+  const [groupSelection, setGroupSelection] = useState<Pick<
+    MarketGroup,
+    "name" | "kind"
+  > | null>(null);
+  const [searchStock, setSearchStock] = useState<StockLookupRow | null>(null);
+  const [hitPanelMode, setHitPanelMode] = useState<HitPanelMode>("all");
+  const [monitorEvents, setMonitorEvents] = useState<MonitorEvent[]>([]);
   const [primarySortKey, setPrimarySortKey] = useState<PrimarySortKey>(
     "realtime_change_pct",
   );
@@ -586,7 +645,24 @@ export default function AllMarketMonitorPage() {
   );
   const [sceneStageThreshold, setSceneStageThreshold] =
     useState<SceneStageThreshold>(() => readLocalStorageSceneStageThreshold());
-  const [boardFilter, setBoardFilter] = useState<BoardFilter>("全部");
+  const [boardFilter, setBoardFilter] = useState<BoardFilter>(() => {
+    try {
+      const stored = localStorage.getItem(
+        INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY,
+      );
+      if (
+        stored === "自选" ||
+        STOCK_PICK_BOARD_OPTIONS.includes(
+          stored as (typeof STOCK_PICK_BOARD_OPTIONS)[number],
+        )
+      ) {
+        return stored as BoardFilter;
+      }
+    } catch {
+      // localStorage unavailable
+    }
+    return "全部";
+  });
   const [topLimitText, setTopLimitText] = useState(() =>
     String(readLocalStorageNumber(LS_KEY_TOP_LIMIT, DEFAULT_TOP_LIMIT)),
   );
@@ -602,19 +678,31 @@ export default function AllMarketMonitorPage() {
   const [sideListVisible, setSideListVisible] = useState(() =>
     readLocalStorageSideListVisible(),
   );
-  const [sideListDebugRowsEnabled] = useState(() =>
-    readLocalStorageBoolean(LS_KEY_SIDE_LIST_DEBUG_ROWS, false),
-  );
   const [sortKey, setSortKey] = useState<SortKey | null>(null);
   const [sortDirection, setSortDirection] = useState<SortDirection>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [templateWarning, setTemplateWarning] = useState("");
+  const [volumeRatioStatus, setVolumeRatioStatus] = useState("");
+  const [volumeRatioSources, setVolumeRatioSources] = useState<
+    VolumeRatioSourceStatus[]
+  >([]);
+  const [volumeRatioEnabled, setVolumeRatioEnabled] = useState(false);
+  const [marketStatus, setMarketStatus] = useState("");
+  const refreshTimingRef = useRef<{
+    backend: AllMarketMonitorTimings;
+    requestMs: number;
+    receivedAt: number;
+  } | null>(null);
+  const [refreshTiming, setRefreshTiming] = useState<{
+    backend: AllMarketMonitorTimings;
+    requestMs: number;
+    viewMs: number | null;
+  } | null>(null);
   const [refreshedAt, setRefreshedAt] = useState("");
   const [rankDate, setRankDate] = useState("");
   const [requestedCount, setRequestedCount] = useState(0);
   const [fetchedCount, setFetchedCount] = useState(0);
-  const [currentTime, setCurrentTime] = useState(() => new Date());
   const [hitRecordsByPeriod, setHitRecordsByPeriod] =
     useState<SpeedHitRecordsByPeriod>(() => createEmptyHitRecordsByPeriod());
   const [volumeRatioNewHighTimes, setVolumeRatioNewHighTimes] = useState<
@@ -632,19 +720,121 @@ export default function AllMarketMonitorPage() {
     null,
   );
   const [showParams, setShowParams] = useState(false);
-  const [templateModalOpen, setTemplateModalOpen] = useState(false);
-  const [watchlistEnabled, setWatchlistEnabled] = useState(() =>
-    readStoredIntradayMonitorWatchlistEnabled(),
+  const [mixedQuotes, setMixedQuotes] = useState(() =>
+    readLocalStorageBoolean("am_mixed_quotes", true),
   );
+  const mixedQuotesRef = useRef(mixedQuotes);
+  const [refreshSeconds, setRefreshSeconds] = useState(() =>
+    Math.min(30, Math.max(1, readLocalStorageNumber("am_refresh_seconds", 1))),
+  );
+  const [volumeBodyMin, setVolumeBodyMin] = useState(() =>
+    Math.max(0, readLocalStorageNumber("am_volume_body_min", 0)),
+  );
+  const [volumeBodyAbsolute, setVolumeBodyAbsolute] = useState(() =>
+    readLocalStorageBoolean("am_volume_body_absolute", false),
+  );
+  const [volumeAboveAverage, setVolumeAboveAverage] = useState(() =>
+    readLocalStorageBoolean("am_volume_above_average", false),
+  );
+  const [volumeRankMax, setVolumeRankMax] = useState(() =>
+    Math.max(0, readLocalStorageNumber("am_volume_rank_max", 0)),
+  );
+  const [refreshSecondsText, setRefreshSecondsText] = useState(() =>
+    String(refreshSeconds),
+  );
+  const [volumeBodyMinText, setVolumeBodyMinText] = useState(() =>
+    String(volumeBodyMin),
+  );
+  const [volumeRankMaxText, setVolumeRankMaxText] = useState(() =>
+    String(volumeRankMax),
+  );
+  const [volumeBoardFilter, setVolumeBoardFilter] = useState<BoardFilter>(
+    () => {
+      const stored = readLocalStorageText("am_volume_board_filter");
+      return stored === "自选" ||
+        STOCK_PICK_BOARD_OPTIONS.includes(
+          stored as (typeof STOCK_PICK_BOARD_OPTIONS)[number],
+        )
+        ? (stored as BoardFilter)
+        : "全部";
+    },
+  );
+  const volumeConditionsRef = useRef({
+    volumeBodyMin,
+    volumeBodyAbsolute,
+    volumeAboveAverage,
+    volumeRankMax,
+    volumeBoardFilter,
+    watchlistCodes: new Set<string>(),
+  });
+  useEffect(() => {
+    try {
+      for (const [key, value] of Object.entries({
+        am_refresh_seconds: refreshSeconds,
+        am_volume_body_min: volumeBodyMin,
+        am_volume_body_absolute: volumeBodyAbsolute,
+        am_volume_above_average: volumeAboveAverage,
+        am_volume_rank_max: volumeRankMax,
+        am_volume_board_filter: volumeBoardFilter,
+      }))
+        localStorage.setItem(key, String(value));
+    } catch {
+      /* 存储不可用时仍允许本次设置 */
+    }
+  }, [
+    refreshSeconds,
+    volumeBodyMin,
+    volumeBodyAbsolute,
+    volumeAboveAverage,
+    volumeRankMax,
+    volumeBoardFilter,
+  ]);
+  const [eventsHeld, setEventsHeld] = useState(false);
+  const [heldEvents, setHeldEvents] = useState<MonitorEvent[]>([]);
+  const eventListRef = useRef<HTMLDivElement>(null);
+  const [volumeRatioNotifications, setVolumeRatioNotifications] = useState(() =>
+    readLocalStorageBoolean("am_volume_ratio_notifications", false),
+  );
+  const [notificationBusy, setNotificationBusy] = useState(false);
+  const [notificationError, setNotificationError] = useState("");
+  const volumeRatioNotificationsRef = useRef(volumeRatioNotifications);
+  volumeRatioNotificationsRef.current = volumeRatioNotifications;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "am_volume_ratio_notifications",
+        String(volumeRatioNotifications),
+      );
+    } catch {
+      // localStorage unavailable
+    }
+  }, [volumeRatioNotifications]);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [watchlistCodes, setWatchlistCodes] = useState<string[]>(() =>
     readStoredIntradayMonitorWatchlist(),
   );
+  const watchlistCodeSet = useMemo(
+    () => new Set(watchlistCodes),
+    [watchlistCodes],
+  );
+  volumeConditionsRef.current = {
+    volumeBodyMin,
+    volumeBodyAbsolute,
+    volumeAboveAverage,
+    volumeRankMax,
+    volumeBoardFilter,
+    watchlistCodes: watchlistCodeSet,
+  };
+  const watchlistSelected = !searchStock && boardFilter === "自选";
   const [watchlistModalOpen, setWatchlistModalOpen] = useState(false);
   const templateEnabled = templateDisplayMode !== "off";
   const showTemplateHitsOnly = templateDisplayMode === "hits_only";
 
   const inFlightRef = useRef(false);
   const enabledRef = useRef(false);
+  const volumeRatioEnabledRef = useRef(false);
+  const pollTimerRef = useRef<number | undefined>(undefined);
   const lastProcessedDataVersionRef = useRef<string | null>(null);
   const lastProcessedConfigFingerprintRef = useRef<string | null>(null);
   const forceProcessLatestRef = useRef(false);
@@ -652,21 +842,20 @@ export default function AllMarketMonitorPage() {
     sceneStageThreshold,
     templateEnabled,
     templates,
-    watchlistEnabled,
-    watchlistCodes,
     otherSortExpression,
   });
   const historyRef = useRef<PriceSnapshot[]>([]);
-  const volumeRatioRecordHighsRef = useRef<Map<string, number>>(new Map());
-  const changePctRecordHighsRef = useRef<Map<string, number>>(new Map());
-  const debugSideListTimestampRef = useRef(Date.now());
+  const volumeRatioRecordHighsRef = useRef<
+    Map<string, { tradeDate: string; high: number; openingReady: boolean }>
+  >(new Map());
+  const changePctRecordHighsRef = useRef<
+    Map<string, { tradeDate: string; high: number; atHigh: boolean }>
+  >(new Map());
 
   refreshConfigRef.current = {
     sceneStageThreshold,
     templateEnabled,
     templates,
-    watchlistEnabled,
-    watchlistCodes,
     otherSortExpression,
   };
 
@@ -675,18 +864,18 @@ export default function AllMarketMonitorPage() {
     () => templates.filter((template) => template.enabled),
     [templates],
   );
-  const isVolumeRatioBoard = primarySortKey === "realtime_vol_ratio";
   const showOtherSortColumn = primarySortKey === "other_sort_value";
-  const hitPanelMode: HitPanelMode =
-    primarySortKey === "realtime_change_pct" ||
-    primarySortKey === "realtime_vol_ratio"
-      ? primarySortKey
-      : "speed_pct";
   const showHitPanel = sideListVisible;
   const topLimit = useMemo(
     () => parseNonNegativeIntegerInput(topLimitText, DEFAULT_TOP_LIMIT),
     [topLimitText],
   );
+
+  useEffect(() => {
+    if (!marketStatus) return;
+    const timer = window.setTimeout(() => setMarketStatus(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [marketStatus]);
 
   useEffect(() => {
     void ensureManagedSourcePath()
@@ -744,10 +933,12 @@ export default function AllMarketMonitorPage() {
 
   const closeParams = useCallback(() => {
     normalizeParamTexts();
+    setRefreshSecondsText(String(refreshSeconds));
+    setVolumeBodyMinText(String(volumeBodyMin));
+    setVolumeRankMaxText(String(volumeRankMax));
     setShowParams(false);
-  }, [normalizeParamTexts]);
+  }, [normalizeParamTexts, refreshSeconds, volumeBodyMin, volumeRankMax]);
 
-  // 浏览器缓存参数配置
   useEffect(() => {
     try {
       localStorage.setItem(LS_KEY_SPEED_PERIOD, String(speedPeriod));
@@ -851,17 +1042,15 @@ export default function AllMarketMonitorPage() {
   }, [sideListVisible]);
 
   useEffect(() => {
-    writeStoredIntradayMonitorWatchlistEnabled(watchlistEnabled);
-  }, [watchlistEnabled]);
-
-  useEffect(() => {
-    const intervalId = window.setInterval(() => {
-      setCurrentTime(new Date());
-    }, 1000);
-    return () => {
-      window.clearInterval(intervalId);
-    };
-  }, []);
+    try {
+      localStorage.setItem(
+        INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY,
+        boardFilter,
+      );
+    } catch {
+      // localStorage unavailable
+    }
+  }, [boardFilter]);
 
   useEffect(() => {
     if (!showParams) return;
@@ -876,7 +1065,6 @@ export default function AllMarketMonitorPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [closeParams, showParams]);
 
-  // 点击浮窗外部区域时关闭浮窗（模板触发浮窗 / 涨速命中浮窗）
   useEffect(() => {
     if (openTemplateTsCode === null && openHitTsCode === null) return;
 
@@ -908,36 +1096,66 @@ export default function AllMarketMonitorPage() {
     const wasEnabled = enabledRef.current;
     enabledRef.current = enabled;
     if (enabled && !wasEnabled) {
-      const config = refreshConfigRef.current;
-      const fingerprint = fingerprintMonitorRefreshConfig(
-        config,
-        readStoredRealtimeQuoteProvider(),
-      );
-      forceProcessLatestRef.current =
-        lastProcessedConfigFingerprintRef.current !== fingerprint;
+      forceProcessLatestRef.current = true;
+      setMarketStatus("");
     }
     if (!enabled) {
       setLoading(false);
     }
   }, [enabled]);
 
+  useEffect(() => {
+    volumeRatioEnabledRef.current = volumeRatioEnabled;
+    void setAllMarketVolumeRatioPaused(!volumeRatioEnabled).catch(() => {
+      setVolumeRatioStatus("量比拉取未启动");
+      setVolumeRatioSources([{ source: "local", state: "blocked" }]);
+      setVolumeRatioEnabled(false);
+    });
+  }, [volumeRatioEnabled]);
+
+  useEffect(
+    () => () => {
+      void setAllMarketVolumeRatioPaused(true).catch(() => {});
+    },
+    [],
+  );
+
+  useEffect(() => {
+    mixedQuotesRef.current = mixedQuotes;
+    try {
+      localStorage.setItem("am_mixed_quotes", String(mixedQuotes));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [mixedQuotes]);
+
   const refreshSnapshot = useCallback(async () => {
-    if (!sourcePathTrimmed || inFlightRef.current || !enabledRef.current) {
+    if (
+      !sourcePathTrimmed ||
+      inFlightRef.current ||
+      (!enabledRef.current && !volumeRatioEnabledRef.current)
+    ) {
       return;
     }
 
     inFlightRef.current = true;
-    setLoading(true);
+    if (enabledRef.current) setLoading(true);
     try {
       const config = refreshConfigRef.current;
-      const realtimeProvider = readStoredRealtimeQuoteProvider();
+      const realtimeProvider = mixedQuotesRef.current
+        ? "mixed"
+        : readStoredRealtimeQuoteProvider();
       const configFingerprint = fingerprintMonitorRefreshConfig(
         config,
         realtimeProvider,
       );
-      const lastDataVersion = forceProcessLatestRef.current
-        ? undefined
-        : (lastProcessedDataVersionRef.current ?? undefined);
+      const lastDataVersion =
+        forceProcessLatestRef.current ||
+        lastProcessedConfigFingerprintRef.current !== configFingerprint
+          ? undefined
+          : (lastProcessedDataVersionRef.current ?? undefined);
+      const requestStarted = performance.now();
+      const volumeRatioFetchEnabled = volumeRatioEnabledRef.current;
       const result = await getAllMarketMonitorSnapshot(
         sourcePathTrimmed,
         realtimeProvider,
@@ -946,13 +1164,60 @@ export default function AllMarketMonitorPage() {
         config.templateEnabled
           ? config.templates.filter((template) => template.enabled)
           : undefined,
-        config.watchlistEnabled ? config.watchlistCodes : undefined,
+        undefined,
         config.otherSortExpression.trim() || undefined,
         true,
         lastDataVersion,
+        volumeRatioFetchEnabled,
       );
-      if (!enabledRef.current) return;
-      if (result.has_new_data === false) return;
+      if (!enabledRef.current && !volumeRatioEnabledRef.current) return;
+      const receivedAt = performance.now();
+      refreshTimingRef.current = result.timings
+        ? {
+            backend: result.timings,
+            requestMs: receivedAt - requestStarted,
+            receivedAt,
+          }
+        : null;
+      if (enabledRef.current) {
+        setMarketStatus(result.market_status_message ?? "");
+      }
+      const sourceStatuses = result.volume_ratio_source_statuses ?? [];
+      // 暂停补齐的本地故障不停止行情轮询，也不清空原榜单。
+      setVolumeRatioSources(sourceStatuses);
+      if (
+        volumeRatioFetchEnabled &&
+        (result.volume_ratio_has_tasks === false ||
+          sourceStatuses.some(
+            (item) => item.source === "local" && item.state === "blocked",
+          ))
+      ) {
+        volumeRatioEnabledRef.current = false;
+        setVolumeRatioEnabled(false);
+      }
+      setVolumeRatioStatus(
+        result.volume_ratio_status_message ??
+          (sourceStatuses.some(
+            (item) => item.source === "local" && item.state === "blocked",
+          )
+            ? "本地检查未通过 · 拉取已暂停"
+            : volumeRatioEnabledRef.current
+              ? "等待分时数据"
+              : ""),
+      );
+      if (enabledRef.current && result.market_active === false) {
+        if (!volumeRatioEnabledRef.current) {
+          window.clearInterval(pollTimerRef.current);
+        }
+        setEnabled(false);
+      }
+      // 单独拉取量比只更新进度，保留已暂停监控的表格和异动记录。
+      if (!enabledRef.current || result.has_new_data === false) {
+        if (refreshTimingRef.current) {
+          setRefreshTiming({ ...refreshTimingRef.current, viewMs: null });
+        }
+        return;
+      }
 
       lastProcessedDataVersionRef.current =
         result.data_version ?? result.refreshed_at ?? null;
@@ -962,32 +1227,133 @@ export default function AllMarketMonitorPage() {
       const capturedAt = Date.now();
       const nextRows = result.rows ?? [];
       const nextIndexRows = result.index_rows ?? [];
-      const nextVolumeRatioNewHighTimes = updateRecordHighs(
-        volumeRatioRecordHighsRef.current,
-        nextRows,
-        capturedAt,
-        (row) => row.realtime_vol_ratio,
-      );
-      const nextChangePctNewHighTimes = updateRecordHighs(
-        changePctRecordHighsRef.current,
-        nextRows,
-        capturedAt,
-        (row) => row.realtime_change_pct,
-      );
+      const conditions = volumeConditionsRef.current;
+      const nextVolumeRatioNewHighTimes = new Map<string, number>();
+      const resetVolumeRatioCodes = new Set<string>();
+      for (const row of nextRows) {
+        const tradeDate = row.realtime_trade_date;
+        if (!tradeDate) continue;
+        const previous = volumeRatioRecordHighsRef.current.get(row.ts_code);
+        if (previous && tradeDate < previous.tradeDate) continue;
+        const newDay = !previous || tradeDate > previous.tradeDate;
+        if (newDay) {
+          volumeRatioRecordHighsRef.current.set(row.ts_code, {
+            tradeDate,
+            high: 0,
+            openingReady: false,
+          });
+          resetVolumeRatioCodes.add(row.ts_code);
+        }
+        const high = row.realtime_vol_ratio_high;
+        if (!isFiniteNumber(high)) continue;
+        const openingHigh = row.realtime_vol_ratio_opening_high;
+        const current = row.realtime_vol_ratio;
+        const openingReady = isFiniteNumber(openingHigh);
+        const dayHigh = newDay ? high : Math.max(high, previous.high);
+        // 首次补齐时仅当前正处于新高才提示，避免把中途启动前的历史突破补报。
+        if (
+          (conditions.volumeBoardFilter === "自选"
+            ? conditions.watchlistCodes.has(row.ts_code)
+            : conditions.volumeBoardFilter === "全部" ||
+              row.board === conditions.volumeBoardFilter) &&
+          (conditions.volumeBodyMin === 0 ||
+            (isFiniteNumber(row.realtime_change_open_pct) &&
+              (conditions.volumeBodyAbsolute
+                ? Math.abs(row.realtime_change_open_pct)
+                : row.realtime_change_open_pct) >= conditions.volumeBodyMin)) &&
+          (!conditions.volumeAboveAverage || isAboveAvgPrice(row)) &&
+          (conditions.volumeRankMax === 0 ||
+            isRankHighlight(row.best_rank_5d, conditions.volumeRankMax) ||
+            isRankHighlight(row.similarity_rank, conditions.volumeRankMax)) &&
+          openingReady &&
+          isFiniteNumber(current) &&
+          current > openingHigh &&
+          current >= dayHigh &&
+          (newDay || !previous.openingReady || high > previous.high)
+        ) {
+          nextVolumeRatioNewHighTimes.set(row.ts_code, capturedAt);
+        }
+        volumeRatioRecordHighsRef.current.set(row.ts_code, {
+          tradeDate,
+          high: dayHigh,
+          openingReady,
+        });
+      }
+      const nextChangePctNewHighTimes = new Map<string, number>();
+      const resetChangePctCodes = new Set<string>();
+      for (const row of nextRows) {
+        const tradeDate = row.realtime_trade_date;
+        const high = row.realtime_high;
+        const price = row.realtime_price;
+        if (
+          !tradeDate ||
+          !isFiniteNumber(high) ||
+          high <= 0 ||
+          !isFiniteNumber(price) ||
+          price <= 0 ||
+          !isFiniteNumber(row.realtime_pre_close) ||
+          row.realtime_pre_close <= 0
+        ) {
+          continue;
+        }
+
+        const previous = changePctRecordHighsRef.current.get(row.ts_code);
+        if (previous && tradeDate < previous.tradeDate) continue;
+        const dayHigh =
+          previous?.tradeDate === tradeDate
+            ? Math.max(high, previous.high)
+            : high;
+        // 距当日最高价不超过 0.1% 视为触及高点；持续在范围内不重复触发。
+        const atHigh = price >= dayHigh * 0.999 - 1e-8;
+        if (!previous || tradeDate > previous.tradeDate) {
+          resetChangePctCodes.add(row.ts_code);
+          if (atHigh) nextChangePctNewHighTimes.set(row.ts_code, capturedAt);
+        } else if (high > previous.high || (atHigh && !previous.atHigh)) {
+          nextChangePctNewHighTimes.set(row.ts_code, capturedAt);
+        }
+        changePctRecordHighsRef.current.set(row.ts_code, {
+          tradeDate,
+          high: dayHigh,
+          atHigh,
+        });
+      }
       setVolumeRatioNewHighTimes(nextVolumeRatioNewHighTimes);
       setChangePctNewHighTimes(nextChangePctNewHighTimes);
-      if (nextVolumeRatioNewHighTimes.size > 0) {
+      if (resetVolumeRatioCodes.size > 0) {
+        setMonitorEvents((prev) =>
+          prev.filter(
+            (event) =>
+              event.kind !== "realtime_vol_ratio" ||
+              !resetVolumeRatioCodes.has(event.record.ts_code),
+          ),
+        );
+      }
+      if (
+        resetVolumeRatioCodes.size > 0 ||
+        nextVolumeRatioNewHighTimes.size > 0
+      ) {
         setVolumeRatioRecordHighEventTimes((prev) => {
           const next = new Map(prev);
+          resetVolumeRatioCodes.forEach((tsCode) => next.delete(tsCode));
           nextVolumeRatioNewHighTimes.forEach((time, tsCode) => {
             next.set(tsCode, time);
           });
           return next;
         });
       }
-      if (nextChangePctNewHighTimes.size > 0) {
+      if (resetChangePctCodes.size > 0) {
+        setMonitorEvents((prev) =>
+          prev.filter(
+            (event) =>
+              event.kind !== "realtime_change_pct" ||
+              !resetChangePctCodes.has(event.record.ts_code),
+          ),
+        );
+      }
+      if (resetChangePctCodes.size > 0 || nextChangePctNewHighTimes.size > 0) {
         setChangePctRecordHighEventTimes((prev) => {
           const next = new Map(prev);
+          resetChangePctCodes.forEach((tsCode) => next.delete(tsCode));
           nextChangePctNewHighTimes.forEach((time, tsCode) => {
             next.set(tsCode, time);
           });
@@ -1007,38 +1373,116 @@ export default function AllMarketMonitorPage() {
       setFetchedCount(result.fetched_count ?? 0);
       setError("");
       setTemplateWarning(result.template_warning_message ?? "");
-    } catch (runError) {
-      if (enabledRef.current) {
-        setError(`实时刷新失败: ${String(runError)}`);
+      if (
+        volumeRatioNotificationsRef.current &&
+        nextVolumeRatioNewHighTimes.size > 0
+      ) {
+        const hits = nextRows.filter((row) =>
+          nextVolumeRatioNewHighTimes.has(row.ts_code),
+        );
+        try {
+          if (await isPermissionGranted()) {
+            if (volumeRatioNotificationsRef.current && enabledRef.current) {
+              const androidNotifications = /Android/i.test(navigator.userAgent);
+              if (androidNotifications) {
+                await createChannel({
+                  id: "volume-ratio-alerts",
+                  name: "量比异动",
+                  description: "实时监控量比新高提醒",
+                  importance: Importance.High,
+                });
+                // 插件对同 ID 更新设置 onlyAlertOnce，先移除才能再次提醒。
+                await removeActive([{ id: 3101 }]);
+              }
+              if (!volumeRatioNotificationsRef.current || !enabledRef.current)
+                return;
+              await invoke("plugin:notification|notify", {
+                options: {
+                  id: 3101,
+                  channelId: androidNotifications
+                    ? "volume-ratio-alerts"
+                    : undefined,
+                  title:
+                    hits.length === 1
+                      ? hits[0].name || hits[0].ts_code
+                      : `${hits[0].name || hits[0].ts_code} 等 ${hits.length} 只`,
+                  body:
+                    hits
+                      .slice(0, 5)
+                      .map(
+                        (row) =>
+                          `${row.name} ${row.ts_code} 量比 ${formatNumber(row.realtime_vol_ratio)} 五日优 ${formatNumber([row.best_rank_5d, row.similarity_rank].filter(isFiniteNumber).sort((a, b) => a - b)[0] ?? null, 0)}`,
+                      )
+                      .join("；") +
+                    (hits.length > 5
+                      ? `；另有 ${hits.length - 5} 只，详见异动记录`
+                      : ""),
+                },
+              });
+              setNotificationError("");
+            }
+          } else {
+            setNotificationError(
+              "系统通知权限已关闭，请在系统设置中允许本应用发送通知",
+            );
+          }
+        } catch (notifyError) {
+          setNotificationError(`量比异动通知失败: ${String(notifyError)}`);
+        }
+      }
+    } catch {
+      if (enabledRef.current || volumeRatioEnabledRef.current) {
+        setError("行情刷新异常，监控已暂停，请重新开启");
+        window.clearInterval(pollTimerRef.current);
+        setEnabled(false);
+        setVolumeRatioEnabled(false);
       }
     } finally {
       inFlightRef.current = false;
-      if (enabledRef.current) {
-        setLoading(false);
-      }
+      setLoading(false);
     }
   }, [sourcePathTrimmed]);
 
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!enabled && !volumeRatioEnabled) return undefined;
     if (!sourcePathTrimmed) {
       setError("请先到“数据管理”页完成数据准备");
       setEnabled(false);
+      setVolumeRatioEnabled(false);
       return undefined;
     }
 
-    enabledRef.current = true;
     void refreshSnapshot();
     const intervalId = window.setInterval(() => {
       if (!inFlightRef.current) {
         void refreshSnapshot();
       }
-    }, POLL_INTERVAL_MS);
+    }, refreshSeconds * 1000);
+    pollTimerRef.current = intervalId;
 
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [enabled, refreshSnapshot, sourcePathTrimmed]);
+  }, [
+    enabled,
+    volumeRatioEnabled,
+    refreshSnapshot,
+    sourcePathTrimmed,
+    refreshSeconds,
+  ]);
+
+  useEffect(() => {
+    const measurement = refreshTimingRef.current;
+    if (!measurement) return;
+    const frame = requestAnimationFrame(() => {
+      setRefreshTiming({
+        backend: measurement.backend,
+        requestMs: measurement.requestMs,
+        viewMs: performance.now() - measurement.receivedAt,
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [rows]);
 
   const speedMapsByPeriod = useMemo(() => {
     const now = Date.now();
@@ -1082,9 +1526,11 @@ export default function AllMarketMonitorPage() {
     setVolumeRatioRecordHighEventTimes(new Map());
     setChangePctRecordHighEventTimes(new Map());
     setTemplateWarning("");
+    setVolumeRatioStatus("");
   }, [sourcePathTrimmed]);
 
   useEffect(() => {
+    setMonitorEvents([]);
     setHitRecordsByPeriod(() => createEmptyHitRecordsByPeriod());
     setOpenHitTsCode(null);
     setOpenTemplateTsCode(null);
@@ -1101,30 +1547,17 @@ export default function AllMarketMonitorPage() {
   }, [showHitPanel]);
 
   useEffect(() => {
-    setHitRecordsByPeriod(() => createEmptyHitRecordsByPeriod());
-    setOpenHitTsCode(null);
-  }, [watchlistEnabled, watchlistCodes]);
-
-  useEffect(() => {
     if (!isFiniteNumber(speedThresholdPct)) return;
 
     const capturedAt = Date.now();
 
     setHitRecordsByPeriod((prevByPeriod) => {
       const nextByPeriod = createEmptyHitRecordsByPeriod();
+      const nextRowsByCode = new Map(rows.map((row) => [row.ts_code, row]));
 
       for (const period of SPEED_PERIOD_OPTIONS) {
         const periodSpeedMap =
           speedMapsByPeriod.get(period) ?? new Map<string, number>();
-        const nextRowsByCode = new Map(
-          rows.map((row) => [
-            row.ts_code,
-            {
-              ...row,
-              speed_pct: periodSpeedMap.get(row.ts_code) ?? null,
-            } satisfies DisplayRow,
-          ]),
-        );
         const nextRecords = new Map<string, SpeedHitRecord>();
 
         for (const record of prevByPeriod[period]) {
@@ -1132,14 +1565,15 @@ export default function AllMarketMonitorPage() {
           if (!latestRow) continue;
           nextRecords.set(record.ts_code, {
             ...latestRow,
+            speed_pct: periodSpeedMap.get(latestRow.ts_code) ?? null,
             hit_at: record.hit_at,
             hit_speed_pct: record.hit_speed_pct,
             hit_speed_threshold_pct: record.hit_speed_threshold_pct,
           });
         }
 
-        for (const row of nextRowsByCode.values()) {
-          const speedPct = row.speed_pct;
+        for (const row of rows) {
+          const speedPct = periodSpeedMap.get(row.ts_code);
           const effectiveThresholdPct = getEffectiveSpeedThresholdPct(
             row,
             speedThresholdPct,
@@ -1152,6 +1586,7 @@ export default function AllMarketMonitorPage() {
           ) {
             nextRecords.set(row.ts_code, {
               ...row,
+              speed_pct: speedPct,
               hit_at: capturedAt,
               hit_speed_pct: speedPct,
               hit_speed_threshold_pct: effectiveThresholdPct,
@@ -1168,9 +1603,76 @@ export default function AllMarketMonitorPage() {
     });
   }, [rows, speedMapsByPeriod, speedMinTicks, speedThresholdPct]);
 
+  const conceptNames = useMemo(
+    () => new Map<string, string[]>(),
+    [excludedConcepts, sourcePathTrimmed],
+  );
+
+  const selectMarketGroup = useCallback((group: MarketGroup) => {
+    setGroupSelection((previous) =>
+      previous?.name === group.name && previous.kind === group.kind
+        ? null
+        : { name: group.name, kind: group.kind },
+    );
+  }, []);
+
+  const marketGroups = useMemo(() => {
+    const latestDate = rows.reduce(
+      (latest, row) =>
+        row.realtime_price != null &&
+        row.realtime_price > 0 &&
+        row.realtime_trade_date &&
+        row.realtime_trade_date > latest
+          ? row.realtime_trade_date
+          : latest,
+      "",
+    );
+    const validRows = rows.filter(
+      (row) =>
+        row.realtime_price != null &&
+        row.realtime_price > 0 &&
+        row.realtime_trade_date === latestDate &&
+        isFiniteNumber(row.realtime_change_pct),
+    );
+    return {
+      concept: summarizeGroups(validRows, "concept", (row) => {
+        const text = row.concept ?? "";
+        let names = conceptNames.get(text);
+        if (!names) {
+          names = filterConceptItems(splitConceptText(text), excludedConcepts);
+          conceptNames.set(text, names);
+        }
+        return names;
+      }),
+      industry: summarizeGroups(validRows, "industry", (row) => [
+        row.industry?.trim() ?? "",
+      ]),
+    };
+  }, [rows, excludedConcepts, conceptNames]);
+  const selectedGroup = groupSelection
+    ? marketGroups[groupSelection.kind].find(
+        (group) => group.name === groupSelection.name,
+      )
+    : null;
+  const groupCodes = useMemo(
+    () =>
+      groupSelection
+        ? new Set(selectedGroup?.rows.map((row) => row.ts_code) ?? [])
+        : null,
+    [groupSelection, selectedGroup],
+  );
+
   const displayRows = useMemo<DisplayRow[]>(() => {
     const filteredRows = rows
-      .filter((row) => boardFilter === "全部" || row.board === boardFilter)
+      .filter((row) => !searchStock || row.ts_code === searchStock.ts_code)
+      .filter((row) => !groupCodes || groupCodes.has(row.ts_code))
+      .filter(
+        (row) =>
+          searchStock ||
+          (boardFilter === "自选"
+            ? watchlistCodeSet.has(row.ts_code)
+            : boardFilter === "全部" || row.board === boardFilter),
+      )
       .filter((row) => !showTemplateHitsOnly || getTemplateHits(row).length > 0)
       .map((row) => ({
         ...row,
@@ -1178,7 +1680,7 @@ export default function AllMarketMonitorPage() {
       }));
 
     const sortDefinitions = {
-      best_rank_3d: { value: (row: DisplayRow) => row.best_rank_3d },
+      best_rank_5d: { value: (row: DisplayRow) => row.best_rank_5d },
       similarity_rank: { value: (row: DisplayRow) => row.similarity_rank },
       other_sort_value: { value: (row: DisplayRow) => row.other_sort_value },
       realtime_change_pct: {
@@ -1250,6 +1752,9 @@ export default function AllMarketMonitorPage() {
     return [...templateHitRows, ...normalRows].slice(0, topLimit);
   }, [
     boardFilter,
+    watchlistCodeSet,
+    groupCodes,
+    searchStock,
     otherSortDirection,
     primarySortKey,
     rows,
@@ -1275,123 +1780,113 @@ export default function AllMarketMonitorPage() {
     [displayRows, rankDate, sourcePathTrimmed],
   );
 
-  const hitRecords = hitRecordsByPeriod[speedPeriod];
-  const filteredHitRecords = useMemo(
-    () =>
-      hitRecords.filter(
-        (record) =>
-          (boardFilter === "全部" || record.board === boardFilter) &&
-          (!showTemplateHitsOnly || getTemplateHits(record).length > 0),
-      ),
-    [boardFilter, hitRecords, showTemplateHitsOnly],
-  );
-  const recordHighRows = useMemo<RecordHighDisplayRow[]>(() => {
-    const eventTimes =
-      hitPanelMode === "realtime_change_pct"
-        ? changePctRecordHighEventTimes
-        : hitPanelMode === "realtime_vol_ratio"
-          ? volumeRatioRecordHighEventTimes
-          : null;
-    if (!eventTimes) {
-      return [];
+  useEffect(() => {
+    const detected: MonitorEvent[] = [];
+    for (const row of rows) {
+      for (const kind of [
+        "realtime_change_pct",
+        "realtime_vol_ratio",
+      ] as const) {
+        const at = (
+          kind === "realtime_change_pct"
+            ? changePctRecordHighEventTimes
+            : volumeRatioRecordHighEventTimes
+        ).get(row.ts_code);
+        const value =
+          kind === "realtime_change_pct"
+            ? isFiniteNumber(row.realtime_high) &&
+              isFiniteNumber(row.realtime_pre_close) &&
+              row.realtime_pre_close > 0
+              ? (row.realtime_high / row.realtime_pre_close - 1) * 100
+              : null
+            : row.realtime_vol_ratio_high;
+        if (at != null && isFiniteNumber(value))
+          detected.push({
+            key: `${kind}:${row.ts_code}`,
+            kind,
+            record: { ...row, hit_at: at },
+            value,
+            firstAt: at,
+            latestAt: at,
+            hits: 1,
+          });
+      }
     }
+    for (const period of SPEED_PERIOD_OPTIONS) {
+      for (const record of hitRecordsByPeriod[period]) {
+        if (isFiniteNumber(record.hit_speed_pct))
+          detected.push({
+            key: `speed_pct:${period}:${record.ts_code}`,
+            kind: "speed_pct",
+            period,
+            record,
+            value: record.hit_speed_pct,
+            firstAt: record.hit_at,
+            latestAt: record.hit_at,
+            hits: 1,
+          });
+      }
+    }
+    setMonitorEvents((current) => {
+      const next = new Map(current.map((event) => [event.key, event]));
+      let changed = false;
+      for (const event of detected) {
+        const previous = next.get(event.key);
+        if (previous && previous.latestAt >= event.latestAt) continue;
+        changed = true;
+        next.set(
+          event.key,
+          previous
+            ? { ...event, firstAt: previous.firstAt, hits: previous.hits + 1 }
+            : event,
+        );
+      }
+      return changed
+        ? [...next.values()]
+            .sort((a, b) => b.latestAt - a.latestAt)
+            .slice(0, 600)
+        : current;
+    });
+  }, [
+    rows,
+    changePctRecordHighEventTimes,
+    volumeRatioRecordHighEventTimes,
+    hitRecordsByPeriod,
+  ]);
 
-    return rows
-      .filter((row) => boardFilter === "全部" || row.board === boardFilter)
-      .filter((row) => !showTemplateHitsOnly || getTemplateHits(row).length > 0)
-      .filter((row) => {
-        if (hitPanelMode !== "realtime_vol_ratio") {
-          return true;
-        }
+  const visibleEvents = useMemo(() => {
+    const filtered = (eventsHeld ? heldEvents : monitorEvents)
+      .filter((event) => {
+        const row = event.record;
         return (
-          isFiniteNumber(volumeRatioThreshold) &&
-          isFiniteNumber(row.realtime_vol_ratio) &&
-          row.realtime_vol_ratio > volumeRatioThreshold
+          (!searchStock || row.ts_code === searchStock.ts_code) &&
+          (hitPanelMode === "all" || event.kind === hitPanelMode) &&
+          (event.kind !== "speed_pct" || event.period === speedPeriod) &&
+          (!groupCodes || groupCodes.has(row.ts_code)) &&
+          (searchStock ||
+            (boardFilter === "自选"
+              ? watchlistCodeSet.has(row.ts_code)
+              : boardFilter === "全部" || row.board === boardFilter)) &&
+          (!showTemplateHitsOnly || getTemplateHits(row).length > 0)
         );
       })
-      .map((row): RecordHighDisplayRow | null => {
-        const recordHighAt = eventTimes.get(row.ts_code);
-        return isFiniteNumber(recordHighAt)
-          ? {
-              ...row,
-              speed_pct: speedMap.get(row.ts_code) ?? null,
-              record_high_at: recordHighAt,
-            }
-          : null;
-      })
-      .filter((row): row is RecordHighDisplayRow => row !== null)
-      .sort((left, right) => right.record_high_at - left.record_high_at)
       .slice(0, 200);
+    return filtered;
   }, [
-    boardFilter,
-    changePctRecordHighEventTimes,
+    monitorEvents,
+    eventsHeld,
+    heldEvents,
+    searchStock,
     hitPanelMode,
-    rows,
+    speedPeriod,
+    groupCodes,
+    boardFilter,
+    watchlistCodeSet,
     showTemplateHitsOnly,
-    speedMap,
-    volumeRatioThreshold,
-    volumeRatioRecordHighEventTimes,
   ]);
-  const visibleRecordHighRows = useMemo<RecordHighDisplayRow[]>(() => {
-    if (!sideListDebugRowsEnabled || recordHighRows.length > 0) {
-      return recordHighRows;
-    }
-    return displayRows.slice(0, DEBUG_SIDE_LIST_LIMIT).map((row) => ({
-      ...row,
-      record_high_at: debugSideListTimestampRef.current,
-    }));
-  }, [displayRows, recordHighRows, sideListDebugRowsEnabled]);
-  const visibleHitRecords = useMemo<SpeedHitRecord[]>(() => {
-    if (!sideListDebugRowsEnabled || filteredHitRecords.length > 0) {
-      return filteredHitRecords;
-    }
-    return displayRows.slice(0, DEBUG_SIDE_LIST_LIMIT).map((row) => ({
-      ...row,
-      hit_at: debugSideListTimestampRef.current,
-      hit_speed_pct: row.speed_pct,
-      hit_speed_threshold_pct: getEffectiveSpeedThresholdPct(
-        row,
-        speedThresholdPct,
-        speedMinTicks,
-      ),
-    }));
-  }, [
-    displayRows,
-    filteredHitRecords,
-    sideListDebugRowsEnabled,
-    speedMinTicks,
-    speedThresholdPct,
-  ]);
-  const isDebugSideListFallback =
-    sideListDebugRowsEnabled &&
-    (hitPanelMode === "speed_pct"
-      ? filteredHitRecords.length === 0 && visibleHitRecords.length > 0
-      : recordHighRows.length === 0 && visibleRecordHighRows.length > 0);
-  const hitPanelTitle =
-    hitPanelMode === "realtime_change_pct"
-      ? "涨幅新高"
-      : hitPanelMode === "realtime_vol_ratio"
-        ? "量比新高"
-        : "涨速命中";
-  const hitPanelCount =
-    hitPanelMode === "speed_pct"
-      ? visibleHitRecords.length
-      : visibleRecordHighRows.length;
-  const hitPanelSubtitleBase =
-    hitPanelMode === "realtime_change_pct"
-      ? "最新在前"
-      : hitPanelMode === "realtime_vol_ratio"
-        ? "最新在前"
-        : isFiniteNumber(speedThresholdPct)
-          ? `${speedPeriod}秒 >= max(${speedThresholdPct.toFixed(2)}%, ${
-              isFiniteNumber(speedMinTicks) && speedMinTicks > 0
-                ? `${speedMinTicks}档`
-                : "低价校正关闭"
-            })`
-          : "阈值无效";
-  const hitPanelSubtitle = isDebugSideListFallback
-    ? `${hitPanelSubtitleBase} · 测试数据`
-    : hitPanelSubtitleBase;
+  const visibleHitRecords = visibleEvents
+    .filter((event) => event.kind === "speed_pct")
+    .map((event) => event.record);
 
   const hitNavigationItems = useMemo(
     () =>
@@ -1451,15 +1946,15 @@ export default function AllMarketMonitorPage() {
 
   function renderHitMeta(row: DisplayRow) {
     const rankParts = [
-      isFiniteNumber(row.best_rank_3d)
-        ? `3:${formatNumber(row.best_rank_3d, 0)}`
+      isFiniteNumber(row.best_rank_5d)
+        ? `5:${formatNumber(row.best_rank_5d, 0)}`
         : null,
       isFiniteNumber(row.similarity_rank)
         ? `相似:${formatNumber(row.similarity_rank, 0)}`
         : null,
     ].filter((item): item is string => item !== null);
     const rankHighlighted =
-      isRankHighlight(row.best_rank_3d, rankHighlightThreshold) ||
+      isRankHighlight(row.best_rank_5d, rankHighlightThreshold) ||
       isRankHighlight(row.similarity_rank, rankHighlightThreshold);
     const hasAvgPrice =
       isFiniteNumber(row.realtime_price) &&
@@ -1486,7 +1981,7 @@ export default function AllMarketMonitorPage() {
                 ? "all-market-hit-tag is-rank-highlight"
                 : "all-market-hit-tag"
             }
-            title="3日优 / 策略触发相似榜排名"
+            title="5日优 / 策略触发相似榜排名"
           >
             排 {rankParts.map((item) => item.split(":")[1] ?? item).join("/")}
           </span>
@@ -1541,10 +2036,353 @@ export default function AllMarketMonitorPage() {
     setSortDirection(null);
   }
 
+  const tableBody = useMemo(
+    () => (
+      <tbody>
+        {displayRows.map((row) => {
+          const conceptText = formatConceptText(
+            row.concept ?? "",
+            excludedConcepts,
+          );
+          const rank5dHighlighted = isRankHighlight(
+            row.best_rank_5d,
+            rankHighlightThreshold,
+          );
+          const rankSimHighlighted = isRankHighlight(
+            row.similarity_rank,
+            rankHighlightThreshold,
+          );
+          const volumeRatioAlert =
+            isFiniteNumber(volumeRatioThreshold) &&
+            isFiniteNumber(row.realtime_vol_ratio) &&
+            row.realtime_vol_ratio > volumeRatioThreshold;
+          const templateHit =
+            templateEnabled && getTemplateHits(row).length > 0;
+
+          return (
+            <tr
+              key={row.ts_code}
+              className={templateHit ? "is-template-hit" : undefined}
+            >
+              <td className="all-market-name-cell">
+                <div className="all-market-stock-id">
+                  <DetailsLink
+                    tsCode={row.ts_code}
+                    tradeDate={rankDate || row.realtime_trade_date || undefined}
+                    sourcePath={sourcePathTrimmed || undefined}
+                    autoIntraday
+                    className="all-market-stock-link"
+                    title={`查看 ${row.name || row.ts_code} 详情`}
+                    navigationItems={navigationItems}
+                  >
+                    {row.name || "--"}
+                  </DetailsLink>
+                  <span className="all-market-stock-code">{row.ts_code}</span>
+                </div>
+                {compactMode ? (
+                  <div className="all-market-compact-primary-list">
+                    <span
+                      className={
+                        rank5dHighlighted
+                          ? "all-market-compact-item is-highlight"
+                          : "all-market-compact-item"
+                      }
+                    >
+                      5日 {formatNumber(row.best_rank_5d, 0)}
+                    </span>
+                    <span
+                      className={
+                        rankSimHighlighted
+                          ? "all-market-compact-item is-highlight"
+                          : "all-market-compact-item"
+                      }
+                    >
+                      相似 {formatNumber(row.similarity_rank, 0)}
+                    </span>
+                    <span
+                      className={`all-market-compact-item ${getPercentClassName(
+                        row.return_5d_pct,
+                      )}`}
+                    >
+                      五日 {formatPercent(row.return_5d_pct)}
+                    </span>
+                    {showOtherSortColumn ? (
+                      <span className="all-market-compact-item">
+                        其他 {formatNumber(row.other_sort_value)}
+                      </span>
+                    ) : null}
+                    <span
+                      className={`all-market-compact-item all-market-compact-realtime-start ${getRealtimeChangeCellClassName(
+                        row.realtime_change_pct,
+                      )}`}
+                    >
+                      涨幅 {formatPercent(row.realtime_change_pct)}
+                      {changePctNewHighTimes.has(row.ts_code) ? (
+                        <span className="all-market-record-high-badge">
+                          新高
+                        </span>
+                      ) : null}
+                    </span>
+                    <span
+                      className={`all-market-compact-item ${getPercentClassName(
+                        row.speed_pct,
+                      )}`}
+                    >
+                      涨速 {formatPercent(row.speed_pct)}
+                    </span>
+                    <span
+                      className={
+                        volumeRatioAlert
+                          ? "all-market-compact-item is-volume-alert"
+                          : "all-market-compact-item"
+                      }
+                    >
+                      量比 {formatNumber(row.realtime_vol_ratio)}
+                      {volumeRatioNewHighTimes.has(row.ts_code) ? (
+                        <span className="all-market-record-high-badge">
+                          新高
+                        </span>
+                      ) : null}
+                    </span>
+                    <span
+                      className={
+                        isAboveAvgPrice(row)
+                          ? "all-market-compact-item is-yes"
+                          : "all-market-compact-item"
+                      }
+                    >
+                      均线 {formatAboveAvgPrice(row)}
+                    </span>
+                    <span
+                      className={`all-market-compact-item all-market-compact-open-change ${getPercentClassName(
+                        row.realtime_change_open_pct,
+                      )}`}
+                    >
+                      实体 {formatPercent(row.realtime_change_open_pct)}
+                    </span>
+                  </div>
+                ) : null}
+              </td>
+              {!compactMode ? (
+                <>
+                  <td
+                    className={
+                      rank5dHighlighted
+                        ? "all-market-rank-cell all-market-basic-col is-highlight"
+                        : "all-market-rank-cell all-market-basic-col"
+                    }
+                  >
+                    {formatNumber(row.best_rank_5d, 0)}
+                  </td>
+                  <td
+                    className={
+                      rankSimHighlighted
+                        ? "all-market-rank-cell all-market-basic-col is-highlight"
+                        : "all-market-rank-cell all-market-basic-col"
+                    }
+                  >
+                    {formatNumber(row.similarity_rank, 0)}
+                  </td>
+                  <td
+                    className={`all-market-basic-col ${getPercentClassName(
+                      row.return_5d_pct,
+                    )}`}
+                  >
+                    {formatPercent(row.return_5d_pct)}
+                  </td>
+                  {showOtherSortColumn ? (
+                    <td className="all-market-other-sort-col all-market-basic-col">
+                      {formatNumber(row.other_sort_value)}
+                    </td>
+                  ) : null}
+                  <td
+                    className={`all-market-realtime-change-col ${getRealtimeChangeCellClassName(
+                      row.realtime_change_pct,
+                    )}`}
+                  >
+                    <span>{formatPercent(row.realtime_change_pct)}</span>
+                    {changePctNewHighTimes.has(row.ts_code) ? (
+                      <span
+                        className="all-market-record-high-badge"
+                        title="当前涨幅高于监控记录"
+                      >
+                        新高
+                      </span>
+                    ) : null}
+                  </td>
+                  <td
+                    className={`all-market-speed-col ${getPercentClassName(
+                      row.speed_pct,
+                    )}`}
+                  >
+                    {formatPercent(row.speed_pct)}
+                  </td>
+                  <td
+                    className={
+                      volumeRatioAlert
+                        ? "all-market-volume-col all-market-volume-ratio-cell is-alert"
+                        : "all-market-volume-col all-market-volume-ratio-cell"
+                    }
+                  >
+                    <span>{formatNumber(row.realtime_vol_ratio)}</span>
+                    {volumeRatioNewHighTimes.has(row.ts_code) ? (
+                      <span
+                        className="all-market-record-high-badge"
+                        title="量比突破开盘五分钟基准及日内已记录高点"
+                      >
+                        新高
+                      </span>
+                    ) : null}
+                  </td>
+                  <td
+                    className={
+                      isAboveAvgPrice(row)
+                        ? "all-market-above-avg-cell all-market-basic-col is-yes"
+                        : "all-market-above-avg-cell all-market-basic-col"
+                    }
+                    title={
+                      isFiniteNumber(row.realtime_avg_price)
+                        ? `日内均价 ${formatNumber(row.realtime_avg_price)}`
+                        : "日内均价 --"
+                    }
+                  >
+                    {formatAboveAvgPrice(row)}
+                  </td>
+                  <td
+                    className={`all-market-basic-col ${getPercentClassName(
+                      row.realtime_change_open_pct,
+                    )}`}
+                  >
+                    {formatPercent(row.realtime_change_open_pct)}
+                  </td>
+                  <td
+                    className="all-market-scene-marker-cell all-market-info-group-start all-market-scene-col all-market-basic-col"
+                    title={row.scene_marker ?? "--"}
+                  >
+                    {row.scene_marker ?? "--"}
+                  </td>
+                  <td className="all-market-template-cell all-market-template-col all-market-basic-col">
+                    {getTemplateHits(row).length > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          className="all-market-template-trigger-btn"
+                          title={getTemplateHits(row)
+                            .map((hit) => hit.template_name)
+                            .join("、")}
+                          onClick={() =>
+                            setOpenTemplateTsCode((value) =>
+                              value === row.ts_code ? null : row.ts_code,
+                            )
+                          }
+                        >
+                          {formatTemplateHitText(row)}
+                        </button>
+                        {openTemplateTsCode === row.ts_code ? (
+                          <div
+                            className="all-market-template-popover"
+                            role="dialog"
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <div className="all-market-template-popover-head">
+                              <strong>{row.name || row.ts_code}</strong>
+                              <button
+                                type="button"
+                                aria-label="关闭"
+                                onClick={() => setOpenTemplateTsCode(null)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                            <ul>
+                              {getTemplateHits(row).map((hit) => (
+                                <li key={hit.template_id}>
+                                  {hit.template_name || "未命名模板"}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      "--"
+                    )}
+                  </td>
+                  <td className="all-market-mv-col all-market-basic-col">
+                    {formatNumber(row.total_mv_yi)}
+                  </td>
+                  <td
+                    className="all-market-concept-cell all-market-concept-col all-market-basic-col"
+                    title={conceptText}
+                  >
+                    {conceptText}
+                  </td>
+                </>
+              ) : null}
+              {compactMode ? (
+                <td className="all-market-compact-basic-cell">
+                  <div className="all-market-compact-basic-list">
+                    <span
+                      className="all-market-compact-item all-market-compact-group-start"
+                      title={row.scene_marker ?? "--"}
+                    >
+                      场景 {row.scene_marker ?? "--"}
+                    </span>
+                    <span
+                      className="all-market-compact-item all-market-compact-template-hits"
+                      title={
+                        getTemplateHits(row).length > 0
+                          ? getTemplateHits(row)
+                              .map((hit) => hit.template_name || "未命名模板")
+                              .join("、")
+                          : "--"
+                      }
+                    >
+                      模板{" "}
+                      {getTemplateHits(row).length > 0
+                        ? getTemplateHits(row)
+                            .map((hit) => hit.template_name || "未命名模板")
+                            .join("、")
+                        : "--"}
+                    </span>
+                    <span className="all-market-compact-item">
+                      市值 {formatNumber(row.total_mv_yi)}
+                    </span>
+                    <span
+                      className="all-market-compact-item all-market-compact-concept"
+                      title={conceptText}
+                    >
+                      概念 {conceptText || "--"}
+                    </span>
+                  </div>
+                </td>
+              ) : null}
+            </tr>
+          );
+        })}
+      </tbody>
+    ),
+    [
+      displayRows,
+      excludedConcepts,
+      rankHighlightThreshold,
+      volumeRatioThreshold,
+      templateEnabled,
+      rankDate,
+      sourcePathTrimmed,
+      navigationItems,
+      showOtherSortColumn,
+      changePctNewHighTimes,
+      volumeRatioNewHighTimes,
+      openTemplateTsCode,
+      compactMode,
+    ],
+  );
+
   const statusText = enabled
     ? loading
       ? "抓取中"
-      : "每秒刷新"
+      : `每${refreshSeconds}秒刷新`
     : rows.length > 0
       ? "已暂停，保留快照"
       : "已暂停";
@@ -1560,14 +2398,74 @@ export default function AllMarketMonitorPage() {
               <span>
                 行情 {fetchedCount}/{requestedCount}
               </span>
+              {refreshTiming ? (
+                <details className="all-market-refresh-timing">
+                  <summary>
+                    本轮{" "}
+                    {(
+                      (refreshTiming.requestMs + (refreshTiming.viewMs ?? 0)) /
+                      1000
+                    ).toFixed(2)}{" "}
+                    秒
+                  </summary>
+                  <div>
+                    <span>
+                      股票行情请求（含解析）：
+                      {refreshTiming.backend.quotes_ms.toFixed(0)} ms
+                    </span>
+                    <span>
+                      量比及交易状态：
+                      {refreshTiming.backend.volume_ratio_ms.toFixed(0)} ms
+                    </span>
+                    <span>
+                      本地资料及日线：
+                      {(
+                        refreshTiming.backend.metadata_ms +
+                        refreshTiming.backend.rows_ms
+                      ).toFixed(0)}{" "}
+                      ms
+                    </span>
+                    <span>
+                      模板及其他排序：
+                      {(
+                        refreshTiming.backend.templates_ms +
+                        refreshTiming.backend.other_sort_ms
+                      ).toFixed(0)}{" "}
+                      ms
+                    </span>
+                    <span title="股票与指数请求并行执行，不能将两项耗时相加">
+                      指数请求（含解析）：
+                      {refreshTiming.backend.indices_ms.toFixed(0)} ms
+                    </span>
+                    <span>
+                      后端合计：{refreshTiming.backend.total_ms.toFixed(0)} ms
+                    </span>
+                    <span title="包含任务排队、仓库锁等待、结果序列化和传输">
+                      调用额外等待：
+                      {Math.max(
+                        0,
+                        refreshTiming.requestMs -
+                          refreshTiming.backend.total_ms,
+                      ).toFixed(0)}{" "}
+                      ms
+                    </span>
+                    <span title="收到结果至提交界面后的下一动画帧，包含前端计算、React 更新与帧等待，并非纯 CPU 耗时">
+                      界面更新：
+                      {refreshTiming.viewMs == null
+                        ? "本轮未更新表格"
+                        : `${refreshTiming.viewMs.toFixed(0)} ms`}
+                    </span>
+                  </div>
+                </details>
+              ) : null}
               {rankDate ? <span>排名 {rankDate}</span> : null}
               {templateEnabled ? (
                 <span>
                   模板 {enabledTemplates.length}/{templates.length}
                 </span>
               ) : null}
-              {watchlistEnabled ? (
-                <span>名单模式 {watchlistCodes.length}只</span>
+              {watchlistSelected ? (
+                <span>自选 {watchlistCodes.length}只</span>
               ) : null}
             </div>
           </div>
@@ -1614,25 +2512,6 @@ export default function AllMarketMonitorPage() {
             <button
               type="button"
               className={
-                watchlistEnabled
-                  ? "all-market-toggle is-active"
-                  : "all-market-toggle"
-              }
-              role="switch"
-              aria-checked={watchlistEnabled}
-              onClick={() => setWatchlistEnabled((value) => !value)}
-            >
-              <span className="all-market-toggle-track" aria-hidden="true">
-                <span className="all-market-toggle-thumb" />
-              </span>
-              <span className="all-market-toggle-text">
-                {watchlistEnabled ? "名单模式" : "未限名单"}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className={
                 enabled ? "all-market-toggle is-active" : "all-market-toggle"
               }
               role="switch"
@@ -1650,51 +2529,77 @@ export default function AllMarketMonitorPage() {
         </div>
 
         <div className="all-market-toolbar">
-          <div className="all-market-sort-control">
-            <span className="all-market-control-label">排序</span>
-            <div
-              className="all-market-sort-switch"
-              role="group"
-              aria-label="排序方式"
-            >
+          <div className="all-market-toolbar-controls">
+            <div className="all-market-sort-control">
+              <span className="all-market-control-label">排序</span>
+              <div
+                className="all-market-sort-switch"
+                role="group"
+                aria-label="排序方式"
+              >
+                <button
+                  type="button"
+                  className={
+                    primarySortKey === "realtime_change_pct" ? "is-active" : ""
+                  }
+                  onClick={() => setPrimarySort("realtime_change_pct")}
+                >
+                  涨幅
+                </button>
+                <button
+                  type="button"
+                  className={primarySortKey === "speed_pct" ? "is-active" : ""}
+                  onClick={() => setPrimarySort("speed_pct")}
+                >
+                  涨速
+                </button>
+                <button
+                  type="button"
+                  className={
+                    primarySortKey === "realtime_vol_ratio" ? "is-active" : ""
+                  }
+                  onClick={() => setPrimarySort("realtime_vol_ratio")}
+                >
+                  量比
+                </button>
+                <button
+                  type="button"
+                  className={
+                    primarySortKey === "other_sort_value" ? "is-active" : ""
+                  }
+                  onClick={() => setPrimarySort("other_sort_value")}
+                >
+                  其他
+                </button>
+              </div>
+            </div>
+
+            <div className="all-market-config-controls">
               <button
                 type="button"
-                className={
-                  primarySortKey === "realtime_change_pct" ? "is-active" : ""
-                }
-                onClick={() => setPrimarySort("realtime_change_pct")}
+                className="all-market-params-btn"
+                onClick={() => setWatchlistModalOpen(true)}
               >
-                涨幅
+                自选管理
               </button>
               <button
                 type="button"
-                className={primarySortKey === "speed_pct" ? "is-active" : ""}
-                onClick={() => setPrimarySort("speed_pct")}
+                className="all-market-params-btn"
+                onClick={() => setTemplateModalOpen(true)}
               >
-                涨速
+                模板管理
               </button>
               <button
                 type="button"
-                className={
-                  primarySortKey === "realtime_vol_ratio" ? "is-active" : ""
-                }
-                onClick={() => setPrimarySort("realtime_vol_ratio")}
+                className="all-market-params-btn"
+                onClick={() => setShowParams(true)}
               >
-                量比
-              </button>
-              <button
-                type="button"
-                className={
-                  primarySortKey === "other_sort_value" ? "is-active" : ""
-                }
-                onClick={() => setPrimarySort("other_sort_value")}
-              >
-                其他
+                ⚙ 配置项
               </button>
             </div>
           </div>
 
-          <div className="all-market-index-strip" aria-label="指数表现">
+          <div className="all-market-index-strip" aria-label="指数与市场表现">
             <span className="all-market-control-label">指数表现</span>
             <div className="all-market-index-list">
               {indexRows.length > 0 ? (
@@ -1716,37 +2621,103 @@ export default function AllMarketMonitorPage() {
               )}
             </div>
           </div>
-
-          <div className="all-market-config-controls">
-            <button
-              type="button"
-              className="all-market-params-btn"
-              onClick={() => setWatchlistModalOpen(true)}
+          <div
+            className="all-market-summary"
+            aria-label="市场涨跌家数与沪深成交额"
+            title={`涨跌按全市场有效行情统计（含北交所），不受页面筛选影响，比例条只比较上涨与下跌家数。${marketBreadth.tradeDate ?? "等待行情"}：平盘 ${marketBreadth.flat} 家，有效 ${marketBreadth.total} 家。成交额来自沪深指数行情，单位亿元；日期不一致或数据缺失时合计留空。`}
+          >
+            <div className="all-market-breadth-counts">
+              <span className="all-market-value-up">
+                涨{" "}
+                <strong>
+                  {marketBreadth.total > 0 ? marketBreadth.rising : "--"}
+                </strong>
+              </span>
+              <span className="all-market-value-down">
+                跌{" "}
+                <strong>
+                  {marketBreadth.total > 0 ? marketBreadth.falling : "--"}
+                </strong>
+              </span>
+            </div>
+            <div
+              className="all-market-ratio-bar"
+              role="img"
+              aria-label={
+                marketBreadth.total > 0
+                  ? `上涨 ${marketBreadth.rising} 家，下跌 ${marketBreadth.falling} 家，平盘 ${marketBreadth.flat} 家`
+                  : "等待涨跌行情"
+              }
             >
-              名单管理
-            </button>
-            <button
-              type="button"
-              className="all-market-params-btn"
-              onClick={() => setTemplateModalOpen(true)}
-            >
-              模板管理
-            </button>
-            <button
-              type="button"
-              className="all-market-params-btn"
-              onClick={() => setShowParams(true)}
-            >
-              ⚙ 参数
-            </button>
+              <span
+                className="is-up"
+                style={{ flexGrow: marketBreadth.rising }}
+              />
+              <span
+                className="is-down"
+                style={{ flexGrow: marketBreadth.falling }}
+              />
+            </div>
+            <div className="all-market-turnover-total">
+              合计{" "}
+              <strong>
+                {isFiniteNumber(marketTurnover.total)
+                  ? (marketTurnover.total / 1e8).toFixed(0)
+                  : "--"}
+              </strong>{" "}
+              亿
+            </div>
           </div>
         </div>
 
         {error ? <div className="all-market-error">{error}</div> : null}
+        {marketStatus ? (
+          <div className="all-market-warning" role="status">
+            {marketStatus}
+          </div>
+        ) : null}
         {templateWarning ? (
           <div className="all-market-warning">{templateWarning}</div>
         ) : null}
       </section>
+
+      <div className="all-market-group-grid">
+        {(["concept", "industry"] as const).map((kind) => (
+          <section className="all-market-card all-market-group-card" key={kind}>
+            <div className="all-market-group-head">
+              <h3>
+                {kind === "concept" ? "当日板块组合" : "行业组合排序"}
+                <span>
+                  {marketGroups[kind].length}
+                  {kind === "concept" ? "个组合" : "个行业"}
+                </span>
+              </h3>
+              <p title="固定按全市场有效行情聚合，不跟随个股表板块筛选 · 加权涨幅按总市值加权">
+                全市场 · 等权 / 总市值加权
+              </p>
+            </div>
+            <IntradayMarketGroupTable
+              groups={marketGroups[kind]}
+              selection={groupSelection}
+              onSelect={selectMarketGroup}
+            />
+          </section>
+        ))}
+      </div>
+      {groupSelection ? (
+        <div className="all-market-group-selection">
+          <strong>{groupSelection.name}</strong>
+          <span>
+            {selectedGroup?.rows.length ?? 0}只 · 等权{" "}
+            {percent(selectedGroup?.change)} · 中位数{" "}
+            {percent(selectedGroup?.median)} · 成交额{" "}
+            {amount(selectedGroup?.amount)}
+          </span>
+          <button type="button" onClick={() => setGroupSelection(null)}>
+            清除筛选
+          </button>
+        </div>
+      ) : null}
 
       <div
         className={
@@ -1763,22 +2734,39 @@ export default function AllMarketMonitorPage() {
           }
         >
           <div className="all-market-table-head">
-            <h3>{isVolumeRatioBoard ? "量比榜" : "实时行情"}</h3>
             <div
               className="all-market-board-tabs"
               role="group"
-              aria-label="板块"
+              aria-label="板块与搜索"
             >
-              {STOCK_PICK_BOARD_OPTIONS.map((board) => (
+              {([...STOCK_PICK_BOARD_OPTIONS, "自选"] as const).map((board) => (
                 <button
                   key={board}
                   type="button"
-                  className={boardFilter === board ? "is-active" : ""}
-                  onClick={() => setBoardFilter(board)}
+                  className={
+                    !searchStock && boardFilter === board ? "is-active" : ""
+                  }
+                  aria-pressed={!searchStock && boardFilter === board}
+                  onClick={() => {
+                    setSearchStock(null);
+                    setBoardFilter(board);
+                  }}
                 >
-                  {board}
+                  {board === "科创板"
+                    ? "科创"
+                    : board === "创业板"
+                      ? "创业"
+                      : board === "北交所"
+                        ? "北交"
+                        : board}
                 </button>
               ))}
+              <GlobalStockSearch
+                inline
+                selectedStock={searchStock}
+                onSelect={setSearchStock}
+                onClear={() => setSearchStock(null)}
+              />
             </div>
             <div className="all-market-time-strip" aria-live="polite">
               <span className="all-market-time-pill">
@@ -1787,7 +2775,7 @@ export default function AllMarketMonitorPage() {
               </span>
               <span className="all-market-time-pill is-current">
                 <small>当前</small>
-                <strong>{formatClock(currentTime)}</strong>
+                <MonitorClock />
               </span>
             </div>
           </div>
@@ -1803,11 +2791,11 @@ export default function AllMarketMonitorPage() {
                     <th
                       className="all-market-basic-col"
                       aria-sort={getAriaSort(
-                        sortKey === "best_rank_3d",
+                        sortKey === "best_rank_5d",
                         sortDirection,
                       )}
                     >
-                      {renderSortHeader("3日优", "best_rank_3d")}
+                      {renderSortHeader("5日优", "best_rank_5d")}
                     </th>
                     <th
                       className="all-market-basic-col"
@@ -1912,333 +2900,7 @@ export default function AllMarketMonitorPage() {
                     </th>
                   </tr>
                 </thead>
-                <tbody>
-                  {displayRows.map((row) => {
-                    const conceptText = formatConceptText(
-                      row.concept ?? "",
-                      excludedConcepts,
-                    );
-                    const rank3dHighlighted = isRankHighlight(
-                      row.best_rank_3d,
-                      rankHighlightThreshold,
-                    );
-                    const rankSimHighlighted = isRankHighlight(
-                      row.similarity_rank,
-                      rankHighlightThreshold,
-                    );
-                    const volumeRatioAlert =
-                      isFiniteNumber(volumeRatioThreshold) &&
-                      isFiniteNumber(row.realtime_vol_ratio) &&
-                      row.realtime_vol_ratio > volumeRatioThreshold;
-                    const templateHit =
-                      templateEnabled && getTemplateHits(row).length > 0;
-
-                    return (
-                      <tr
-                        key={row.ts_code}
-                        className={templateHit ? "is-template-hit" : undefined}
-                      >
-                        <td className="all-market-name-cell">
-                          <div className="all-market-stock-id">
-                            <DetailsLink
-                              tsCode={row.ts_code}
-                              tradeDate={
-                                rankDate || row.realtime_trade_date || undefined
-                              }
-                              sourcePath={sourcePathTrimmed || undefined}
-                              autoIntraday
-                              className="all-market-stock-link"
-                              title={`查看 ${row.name || row.ts_code} 详情`}
-                              navigationItems={navigationItems}
-                            >
-                              {row.name || "--"}
-                            </DetailsLink>
-                            <span className="all-market-stock-code">
-                              {row.ts_code}
-                            </span>
-                          </div>
-                          <div className="all-market-compact-primary-list">
-                            <span
-                              className={
-                                rank3dHighlighted
-                                  ? "all-market-compact-item is-highlight"
-                                  : "all-market-compact-item"
-                              }
-                            >
-                              3日 {formatNumber(row.best_rank_3d, 0)}
-                            </span>
-                            <span
-                              className={
-                                rankSimHighlighted
-                                  ? "all-market-compact-item is-highlight"
-                                  : "all-market-compact-item"
-                              }
-                            >
-                              相似 {formatNumber(row.similarity_rank, 0)}
-                            </span>
-                            <span
-                              className={`all-market-compact-item ${getPercentClassName(
-                                row.return_5d_pct,
-                              )}`}
-                            >
-                              五日 {formatPercent(row.return_5d_pct)}
-                            </span>
-                            {showOtherSortColumn ? (
-                              <span className="all-market-compact-item">
-                                其他 {formatNumber(row.other_sort_value)}
-                              </span>
-                            ) : null}
-                            <span
-                              className={`all-market-compact-item all-market-compact-realtime-start ${getRealtimeChangeCellClassName(
-                                row.realtime_change_pct,
-                              )}`}
-                            >
-                              涨幅 {formatPercent(row.realtime_change_pct)}
-                              {changePctNewHighTimes.has(row.ts_code) ? (
-                                <span className="all-market-record-high-badge">
-                                  新高
-                                </span>
-                              ) : null}
-                            </span>
-                            <span
-                              className={`all-market-compact-item ${getPercentClassName(
-                                row.speed_pct,
-                              )}`}
-                            >
-                              涨速 {formatPercent(row.speed_pct)}
-                            </span>
-                            <span
-                              className={
-                                volumeRatioAlert
-                                  ? "all-market-compact-item is-volume-alert"
-                                  : "all-market-compact-item"
-                              }
-                            >
-                              量比 {formatNumber(row.realtime_vol_ratio)}
-                              {volumeRatioNewHighTimes.has(row.ts_code) ? (
-                                <span className="all-market-record-high-badge">
-                                  新高
-                                </span>
-                              ) : null}
-                            </span>
-                            <span
-                              className={
-                                isAboveAvgPrice(row)
-                                  ? "all-market-compact-item is-yes"
-                                  : "all-market-compact-item"
-                              }
-                            >
-                              均线 {formatAboveAvgPrice(row)}
-                            </span>
-                            <span
-                              className={`all-market-compact-item all-market-compact-open-change ${getPercentClassName(
-                                row.realtime_change_open_pct,
-                              )}`}
-                            >
-                              实体 {formatPercent(row.realtime_change_open_pct)}
-                            </span>
-                          </div>
-                        </td>
-                        <td
-                          className={
-                            rank3dHighlighted
-                              ? "all-market-rank-cell all-market-basic-col is-highlight"
-                              : "all-market-rank-cell all-market-basic-col"
-                          }
-                        >
-                          {formatNumber(row.best_rank_3d, 0)}
-                        </td>
-                        <td
-                          className={
-                            rankSimHighlighted
-                              ? "all-market-rank-cell all-market-basic-col is-highlight"
-                              : "all-market-rank-cell all-market-basic-col"
-                          }
-                        >
-                          {formatNumber(row.similarity_rank, 0)}
-                        </td>
-                        <td
-                          className={`all-market-basic-col ${getPercentClassName(
-                            row.return_5d_pct,
-                          )}`}
-                        >
-                          {formatPercent(row.return_5d_pct)}
-                        </td>
-                        {showOtherSortColumn ? (
-                          <td className="all-market-other-sort-col all-market-basic-col">
-                            {formatNumber(row.other_sort_value)}
-                          </td>
-                        ) : null}
-                        <td
-                          className={`all-market-realtime-change-col ${getRealtimeChangeCellClassName(
-                            row.realtime_change_pct,
-                          )}`}
-                        >
-                          <span>{formatPercent(row.realtime_change_pct)}</span>
-                          {changePctNewHighTimes.has(row.ts_code) ? (
-                            <span
-                              className="all-market-record-high-badge"
-                              title="当前涨幅高于监控记录"
-                            >
-                              新高
-                            </span>
-                          ) : null}
-                        </td>
-                        <td
-                          className={`all-market-speed-col ${getPercentClassName(
-                            row.speed_pct,
-                          )}`}
-                        >
-                          {formatPercent(row.speed_pct)}
-                        </td>
-                        <td
-                          className={
-                            volumeRatioAlert
-                              ? "all-market-volume-col all-market-volume-ratio-cell is-alert"
-                              : "all-market-volume-col all-market-volume-ratio-cell"
-                          }
-                        >
-                          <span>{formatNumber(row.realtime_vol_ratio)}</span>
-                          {volumeRatioNewHighTimes.has(row.ts_code) ? (
-                            <span
-                              className="all-market-record-high-badge"
-                              title="当前量比高于监控记录"
-                            >
-                              新高
-                            </span>
-                          ) : null}
-                        </td>
-                        <td
-                          className={
-                            isAboveAvgPrice(row)
-                              ? "all-market-above-avg-cell all-market-basic-col is-yes"
-                              : "all-market-above-avg-cell all-market-basic-col"
-                          }
-                          title={
-                            isFiniteNumber(row.realtime_avg_price)
-                              ? `日内均价 ${formatNumber(row.realtime_avg_price)}`
-                              : "日内均价 --"
-                          }
-                        >
-                          {formatAboveAvgPrice(row)}
-                        </td>
-                        <td
-                          className={`all-market-basic-col ${getPercentClassName(
-                            row.realtime_change_open_pct,
-                          )}`}
-                        >
-                          {formatPercent(row.realtime_change_open_pct)}
-                        </td>
-                        <td
-                          className="all-market-scene-marker-cell all-market-info-group-start all-market-scene-col all-market-basic-col"
-                          title={row.scene_marker ?? "--"}
-                        >
-                          {row.scene_marker ?? "--"}
-                        </td>
-                        <td className="all-market-template-cell all-market-template-col all-market-basic-col">
-                          {getTemplateHits(row).length > 0 ? (
-                            <>
-                              <button
-                                type="button"
-                                className="all-market-template-trigger-btn"
-                                title={getTemplateHits(row)
-                                  .map((hit) => hit.template_name)
-                                  .join("、")}
-                                onClick={() =>
-                                  setOpenTemplateTsCode((value) =>
-                                    value === row.ts_code ? null : row.ts_code,
-                                  )
-                                }
-                              >
-                                {formatTemplateHitText(row)}
-                              </button>
-                              {openTemplateTsCode === row.ts_code ? (
-                                <div
-                                  className="all-market-template-popover"
-                                  role="dialog"
-                                  onClick={(event) => event.stopPropagation()}
-                                >
-                                  <div className="all-market-template-popover-head">
-                                    <strong>{row.name || row.ts_code}</strong>
-                                    <button
-                                      type="button"
-                                      aria-label="关闭"
-                                      onClick={() =>
-                                        setOpenTemplateTsCode(null)
-                                      }
-                                    >
-                                      ×
-                                    </button>
-                                  </div>
-                                  <ul>
-                                    {getTemplateHits(row).map((hit) => (
-                                      <li key={hit.template_id}>
-                                        {hit.template_name || "未命名模板"}
-                                      </li>
-                                    ))}
-                                  </ul>
-                                </div>
-                              ) : null}
-                            </>
-                          ) : (
-                            "--"
-                          )}
-                        </td>
-                        <td className="all-market-mv-col all-market-basic-col">
-                          {formatNumber(row.total_mv_yi)}
-                        </td>
-                        <td
-                          className="all-market-concept-cell all-market-concept-col all-market-basic-col"
-                          title={conceptText}
-                        >
-                          {conceptText}
-                        </td>
-                        <td className="all-market-compact-basic-cell">
-                          <div className="all-market-compact-basic-list">
-                            <span
-                              className="all-market-compact-item all-market-compact-group-start"
-                              title={row.scene_marker ?? "--"}
-                            >
-                              场景 {row.scene_marker ?? "--"}
-                            </span>
-                            <span
-                              className="all-market-compact-item all-market-compact-template-hits"
-                              title={
-                                getTemplateHits(row).length > 0
-                                  ? getTemplateHits(row)
-                                      .map(
-                                        (hit) =>
-                                          hit.template_name || "未命名模板",
-                                      )
-                                      .join("、")
-                                  : "--"
-                              }
-                            >
-                              模板{" "}
-                              {getTemplateHits(row).length > 0
-                                ? getTemplateHits(row)
-                                    .map(
-                                      (hit) =>
-                                        hit.template_name || "未命名模板",
-                                    )
-                                    .join("、")
-                                : "--"}
-                            </span>
-                            <span className="all-market-compact-item">
-                              市值 {formatNumber(row.total_mv_yi)}
-                            </span>
-                            <span
-                              className="all-market-compact-item all-market-compact-concept"
-                              title={conceptText}
-                            >
-                              概念 {conceptText || "--"}
-                            </span>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
+                {tableBody}
               </table>
             ) : (
               <div className="all-market-empty-state">
@@ -2256,161 +2918,235 @@ export default function AllMarketMonitorPage() {
           <section className="all-market-card all-market-hit-card">
             <div className="all-market-hit-head">
               <div>
-                <h3>{hitPanelTitle}</h3>
-                <span>{hitPanelSubtitle}</span>
+                <h3>异动流水</h3>
               </div>
-              <strong>{hitPanelCount}</strong>
+              <strong title="最新在前，同股同类合并计次">
+                {visibleEvents.length}
+              </strong>
             </div>
-
-            <div className="all-market-hit-list">
-              {hitPanelMode === "realtime_change_pct" ? (
-                visibleRecordHighRows.length > 0 ? (
-                  visibleRecordHighRows.map((record) => (
-                    <div key={record.ts_code} className="all-market-hit-row">
-                      <div className="all-market-hit-main">
-                        <span className="all-market-hit-name">
-                          <DetailsLink
-                            tsCode={record.ts_code}
-                            tradeDate={
-                              rankDate ||
-                              record.realtime_trade_date ||
-                              undefined
-                            }
-                            sourcePath={sourcePathTrimmed || undefined}
-                            autoIntraday
-                            className="all-market-hit-name-link"
-                            title={`查看 ${record.name || record.ts_code} 详情`}
-                            navigationItems={navigationItems}
-                          >
-                            <strong>{record.name || "--"}</strong>
-                            <small>{record.ts_code}</small>
-                          </DetailsLink>
-                        </span>
-                        {renderHitMeta(record)}
-                      </div>
-                      <span
-                        className={`all-market-hit-change ${getPercentClassName(
-                          record.realtime_change_pct,
-                        )}`}
-                      >
-                        {formatPercent(record.realtime_change_pct)}
-                      </span>
-                      <span className="all-market-hit-time">
-                        {formatClockFromMs(record.record_high_at)}
-                      </span>
-                    </div>
-                  ))
-                ) : (
-                  <div className="all-market-hit-empty">暂无涨幅新高。</div>
-                )
-              ) : hitPanelMode === "realtime_vol_ratio" ? (
-                visibleRecordHighRows.length > 0 ? (
-                  visibleRecordHighRows.map((record) => (
-                    <div key={record.ts_code} className="all-market-hit-row">
-                      <div className="all-market-hit-main">
-                        <span className="all-market-hit-name">
-                          <DetailsLink
-                            tsCode={record.ts_code}
-                            tradeDate={
-                              rankDate ||
-                              record.realtime_trade_date ||
-                              undefined
-                            }
-                            sourcePath={sourcePathTrimmed || undefined}
-                            autoIntraday
-                            className="all-market-hit-name-link"
-                            title={`查看 ${record.name || record.ts_code} 详情`}
-                            navigationItems={navigationItems}
-                          >
-                            <strong>{record.name || "--"}</strong>
-                            <small>{record.ts_code}</small>
-                          </DetailsLink>
-                        </span>
-                        {renderHitMeta(record)}
-                      </div>
-                      <span className="all-market-hit-change">
-                        {formatNumber(record.realtime_vol_ratio)}
-                      </span>
-                      <span className="all-market-hit-time">
-                        {formatClockFromMs(record.record_high_at)}
-                      </span>
-                    </div>
-                  ))
-                ) : (
-                  <div className="all-market-hit-empty">暂无量比新高。</div>
-                )
-              ) : visibleHitRecords.length > 0 ? (
-                visibleHitRecords.map((record) => {
-                  const isOpen = openHitTsCode === record.ts_code;
-                  const toggleHitPopover = () => {
-                    setOpenHitTsCode((value) =>
-                      value === record.ts_code ? null : record.ts_code,
+            <div className="all-market-volume-ratio-row">
+              <div
+                className="all-market-volume-ratio-controls"
+                role="group"
+                aria-label="量比分时抓取"
+              >
+                <button
+                  type="button"
+                  className={`all-market-volume-switch${volumeRatioEnabled ? " is-active" : ""}`}
+                  role="switch"
+                  aria-checked={volumeRatioEnabled}
+                  title="每次开启先检查一次本地日线和股票列表，可在实时监控暂停时拉取"
+                  onClick={() => {
+                    setVolumeRatioStatus(
+                      volumeRatioEnabled ? "已暂停" : "检查本地数据…",
                     );
-                  };
-                  return (
-                    <div
-                      key={record.ts_code}
-                      role="button"
-                      tabIndex={0}
-                      className={
-                        isOpen
-                          ? "all-market-hit-row is-open"
-                          : "all-market-hit-row"
-                      }
-                      onClick={toggleHitPopover}
-                      onKeyDown={(event) => {
-                        if (event.key !== "Enter" && event.key !== " ") return;
-                        event.preventDefault();
-                        toggleHitPopover();
-                      }}
-                    >
-                      <div className="all-market-hit-main">
+                    setVolumeRatioSources([]);
+                    setVolumeRatioEnabled((value) => !value);
+                  }}
+                >
+                  <span>量比拉取</span>
+                  <span
+                    className="all-market-volume-switch-track"
+                    aria-hidden="true"
+                  />
+                </button>
+                <DataSourceSessionMenu />
+              </div>
+              <div
+                className="all-market-volume-ratio-status"
+                role="status"
+                aria-label="量比拉取状态"
+              >
+                <span className="all-market-volume-ratio-progress">
+                  {volumeRatioStatus ||
+                    (volumeRatioEnabled ? "准备拉取…" : "已暂停")}
+                </span>
+                {volumeRatioEnabled ? (
+                  <div className="all-market-volume-ratio-sources">
+                    {(
+                      [
+                        ["tencent", "腾讯"],
+                        ["eastmoney", "东财"],
+                        ["microsoft", "微软"],
+                        ["tonghuashun", "同花顺"],
+                        ["xueqiu", "雪球"],
+                        ["sse", "上交所"],
+                        ["szse", "深交所"],
+                        ["local", "本地"],
+                      ] as const
+                    ).map(([source, label]) => {
+                      const state =
+                        volumeRatioSources.find(
+                          (item) => item.source === source,
+                        )?.state ?? (volumeRatioEnabled ? "waiting" : "paused");
+                      const text: Record<
+                        VolumeRatioSourceStatus["state"],
+                        string
+                      > = {
+                        paused: "已暂停",
+                        not_ready: "待开放",
+                        cooling_down: "冷却中",
+                        available: "正常",
+                        retrying: "待重试",
+                        waiting: "等待中",
+                        data_unavailable: "数据不可用",
+                        cache_error: "缓存异常",
+                        incomplete: "数据不全",
+                        blocked: "检查未通过",
+                      };
+                      return (
                         <span
-                          className="all-market-hit-name"
-                          onClickCapture={(event) => event.stopPropagation()}
+                          key={source}
+                          className={`all-market-volume-source is-${state}`}
+                          title={
+                            source === "local" &&
+                            [
+                              "blocked",
+                              "data_unavailable",
+                              "incomplete",
+                            ].includes(state)
+                              ? "请更新日线、股票列表和交易日历后重新开启；缓存基准不一致时请清空量比缓存"
+                              : source === "microsoft"
+                                ? "沪深行情当日 09:50 后及后续休市日参与补齐"
+                                : source === "sse"
+                                  ? "仅参与沪市股票分时补齐"
+                                  : source === "szse"
+                                    ? "仅参与深市股票分时补齐"
+                                    : undefined
+                          }
                         >
-                          <DetailsLink
-                            tsCode={record.ts_code}
-                            tradeDate={
-                              rankDate ||
-                              record.realtime_trade_date ||
-                              undefined
-                            }
-                            sourcePath={sourcePathTrimmed || undefined}
-                            autoIntraday
-                            className="all-market-hit-name-link"
-                            title={`查看 ${record.name || record.ts_code} 详情`}
-                            navigationItems={hitNavigationItems}
-                          >
-                            <strong>{record.name || "--"}</strong>
-                            <small>{record.ts_code}</small>
-                          </DetailsLink>
+                          <span>{label}</span>
+                          <strong>{text[state]}</strong>
                         </span>
-                        {renderHitMeta(record)}
-                      </div>
-                      <span
-                        className={`all-market-hit-change ${getPercentClassName(
-                          record.realtime_change_pct,
-                        )}`}
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+            <div
+              className="all-market-event-tabs"
+              role="group"
+              aria-label="异动类型"
+            >
+              {(
+                [
+                  ["all", "全部"],
+                  ["realtime_change_pct", "涨幅"],
+                  ["realtime_vol_ratio", "量比"],
+                  ["speed_pct", "涨速"],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  type="button"
+                  key={kind}
+                  className={hitPanelMode === kind ? "is-active" : ""}
+                  aria-pressed={hitPanelMode === kind}
+                  onClick={() => {
+                    setEventsHeld(false);
+                    eventListRef.current?.scrollTo({ top: 0 });
+                    setHitPanelMode(kind);
+                    setOpenHitTsCode(null);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {eventsHeld ? (
+              <button
+                type="button"
+                className="all-market-params-btn"
+                onClick={() => {
+                  setEventsHeld(false);
+                  eventListRef.current?.scrollTo({ top: 0 });
+                }}
+              >
+                正在查看历史 · 回到最新
+              </button>
+            ) : null}
+            <div
+              className="all-market-hit-list"
+              ref={eventListRef}
+              onScroll={(event) => {
+                const away = event.currentTarget.scrollTop > 8;
+                if (away && !eventsHeld) {
+                  setHeldEvents(visibleEvents);
+                  setEventsHeld(true);
+                } else if (!away && eventsHeld) setEventsHeld(false);
+              }}
+            >
+              {visibleEvents.map((event) => {
+                const record = event.record;
+                return (
+                  <div
+                    key={event.key}
+                    className="all-market-hit-row all-market-event-row"
+                  >
+                    <div className="all-market-hit-main">
+                      <DetailsLink
+                        tsCode={record.ts_code}
+                        tradeDate={
+                          rankDate || record.realtime_trade_date || undefined
+                        }
+                        sourcePath={sourcePathTrimmed || undefined}
+                        autoIntraday
+                        className="all-market-hit-name-link"
+                        navigationItems={
+                          event.kind === "speed_pct"
+                            ? hitNavigationItems
+                            : navigationItems
+                        }
                       >
-                        {formatPercent(record.realtime_change_pct)}
-                      </span>
-                      <span className="all-market-hit-time">
-                        {formatClockFromMs(record.hit_at)}
-                      </span>
+                        <strong>{record.name || "--"}</strong>
+                        <small>{record.ts_code}</small>
+                      </DetailsLink>
+                      <div className="all-market-event-label">
+                        <span>
+                          {event.kind === "realtime_change_pct"
+                            ? "涨幅新高"
+                            : event.kind === "realtime_vol_ratio"
+                              ? "日内量比新高"
+                              : `${event.period ?? speedPeriod}秒涨速命中`}
+                        </span>
+                        <strong className={getPercentClassName(event.value)}>
+                          {event.kind === "realtime_vol_ratio"
+                            ? formatNumber(event.value)
+                            : formatPercent(event.value)}
+                        </strong>
+                      </div>
+                      {renderHitMeta(record)}
                     </div>
-                  );
-                })
-              ) : (
+                    <div className="all-market-event-time">
+                      <time>{formatClockFromMs(event.latestAt)}</time>
+                      <small title={`首次 ${formatClockFromMs(event.firstAt)}`}>
+                        {event.hits > 1 ? `${event.hits}次` : "首次"}
+                      </small>
+                      {event.kind === "speed_pct" ? (
+                        <button
+                          type="button"
+                          aria-label={`查看${record.name}涨速记录`}
+                          onClick={() =>
+                            setOpenHitTsCode((value) =>
+                              value === record.ts_code ? null : record.ts_code,
+                            )
+                          }
+                        >
+                          详情
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+              {!visibleEvents.length ? (
                 <div className="all-market-hit-empty">
-                  {isFiniteNumber(speedThresholdPct)
-                    ? "暂无涨速命中。"
-                    : "设置有效涨速阈值后开始记录。"}
+                  {rows.length === 0 ? "等待监控异动" : "当前筛选下暂无异动。"}
                 </div>
-              )}
+              ) : null}
             </div>
 
-            {hitPanelMode === "speed_pct" && openHitRecord ? (
+            {openHitRecord ? (
               <div
                 className="all-market-hit-popover"
                 role="dialog"
@@ -2443,8 +3179,8 @@ export default function AllMarketMonitorPage() {
                 </div>
                 <dl className="all-market-hit-detail-grid">
                   <div>
-                    <dt>3日优</dt>
-                    <dd>{formatNumber(openHitRecord.best_rank_3d, 0)}</dd>
+                    <dt>5日优</dt>
+                    <dd>{formatNumber(openHitRecord.best_rank_5d, 0)}</dd>
                   </div>
                   <div>
                     <dt>相似榜</dt>
@@ -2553,17 +3289,14 @@ export default function AllMarketMonitorPage() {
           }}
         >
           <section
-            className="settings-modal settings-modal-narrow"
+            className="settings-modal settings-modal-narrow all-market-config-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="实时监控参数"
+            aria-label="实时监控配置项"
           >
             <div className="settings-modal-head">
               <div>
-                <h3 className="settings-subtitle-head">监控参数</h3>
-                <p className="settings-section-note">
-                  调整实时监控的涨速计算与展示参数。
-                </p>
+                <h3 className="settings-subtitle-head">配置项</h3>
               </div>
               <div className="settings-actions">
                 <button
@@ -2577,153 +3310,338 @@ export default function AllMarketMonitorPage() {
             </div>
 
             <div className="all-market-params-form">
-              <label className="settings-field">
-                <span>涨速周期</span>
-                <select
-                  value={speedPeriod}
-                  onChange={(event) =>
-                    setSpeedPeriod(Number(event.target.value) as SpeedPeriod)
-                  }
+              <section className="all-market-config-section" aria-label="刷新">
+                <h4 className="all-market-config-heading">刷新</h4>
+                <label className="settings-field">
+                  <span>腾讯 + 新浪分批并发</span>
+                  <input
+                    type="checkbox"
+                    checked={mixedQuotes}
+                    onChange={(event) => setMixedQuotes(event.target.checked)}
+                  />
+                  <small>
+                    新浪量比按本地五日均量计算；关闭后使用全局行情源。
+                  </small>
+                </label>
+                <label className="settings-field">
+                  <span>刷新间隔（1–30 秒）</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="30"
+                    step="1"
+                    value={refreshSecondsText}
+                    onChange={(event) => {
+                      const text = event.target.value;
+                      setRefreshSecondsText(text);
+                      if (text !== "" && Number.isFinite(Number(text))) {
+                        setRefreshSeconds(
+                          Math.min(30, Math.max(1, Math.trunc(Number(text)))),
+                        );
+                      }
+                    }}
+                    onBlur={() => setRefreshSecondsText(String(refreshSeconds))}
+                  />
+                </label>
+              </section>
+              <section
+                className="all-market-config-section"
+                aria-label="涨速异动"
+              >
+                <h4 className="all-market-config-heading">涨速异动</h4>
+                <label className="settings-field">
+                  <span>涨速周期</span>
+                  <select
+                    value={speedPeriod}
+                    onChange={(event) =>
+                      setSpeedPeriod(Number(event.target.value) as SpeedPeriod)
+                    }
+                  >
+                    {SPEED_PERIOD_OPTIONS.map((value) => (
+                      <option key={value} value={value}>
+                        {value}秒
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="settings-field">
+                  <span>涨速命中阈值 %</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={speedThresholdText}
+                    onChange={(event) =>
+                      setSpeedThresholdText(event.target.value)
+                    }
+                  />
+                </label>
+
+                <label className="settings-field">
+                  <span>低价校正最低档位</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    inputMode="numeric"
+                    value={speedMinTicksText}
+                    onChange={(event) =>
+                      setSpeedMinTicksText(event.target.value)
+                    }
+                  />
+                </label>
+              </section>
+              <section
+                className="all-market-config-section"
+                aria-label="量比异动"
+              >
+                <h4 className="all-market-config-heading">量比异动</h4>
+                <label className="settings-field">
+                  <span>板块范围</span>
+                  <select
+                    value={volumeBoardFilter}
+                    onChange={(event) => {
+                      setVolumeBoardFilter(event.target.value as BoardFilter);
+                    }}
+                  >
+                    {([...STOCK_PICK_BOARD_OPTIONS, "自选"] as const).map(
+                      (board) => (
+                        <option key={board} value={board}>
+                          {board}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                  <small>仅筛选量比异动；主行情仍全市场刷新</small>
+                </label>
+                <label className="settings-field">
+                  <span>实体涨幅下限（%）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    title="最新价相对开盘价的涨幅；0 不限制"
+                    value={volumeBodyMinText}
+                    onChange={(event) => {
+                      const text = event.target.value;
+                      setVolumeBodyMinText(text);
+                      if (text !== "" && Number.isFinite(Number(text))) {
+                        setVolumeBodyMin(Math.max(0, Number(text)));
+                      }
+                    }}
+                    onBlur={() => setVolumeBodyMinText(String(volumeBodyMin))}
+                  />
+                  <small>相对开盘价；0 不限</small>
+                </label>
+                <label className="settings-field">
+                  <span>排名上限</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={volumeRankMaxText}
+                    onChange={(event) => {
+                      const text = event.target.value;
+                      setVolumeRankMaxText(text);
+                      if (text !== "" && Number.isFinite(Number(text))) {
+                        setVolumeRankMax(Math.max(0, Math.floor(Number(text))));
+                      }
+                    }}
+                    onBlur={() => setVolumeRankMaxText(String(volumeRankMax))}
+                  />
+                  <small title="缺失排名不通过">
+                    5日优 / 相似榜任一满足；0 不限
+                  </small>
+                </label>
+                <label className="settings-field">
+                  <span>排序 / 高亮阈值</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={volumeRatioThresholdText}
+                    onChange={(event) =>
+                      setVolumeRatioThresholdText(event.target.value)
+                    }
+                  />
+                </label>
+
+                <label className="all-market-setting-switch">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={volumeBodyAbsolute}
+                    onChange={(event) =>
+                      setVolumeBodyAbsolute(event.target.checked)
+                    }
+                  />
+                  <span>实体取绝对值</span>
+                </label>
+                <label className="all-market-setting-switch">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={volumeAboveAverage}
+                    onChange={(event) =>
+                      setVolumeAboveAverage(event.target.checked)
+                    }
+                  />
+                  <span>仅均价线上方</span>
+                </label>
+                <p className="settings-section-note all-market-param-expression">
+                  满足筛选条件，突破开盘 5 分钟量比高点并创日内新高时触发。
+                </p>
+                <div
+                  className="all-market-param-expression"
+                  title="监控运行时通知，同轮异动合并发送"
                 >
-                  {SPEED_PERIOD_OPTIONS.map((value) => (
-                    <option key={value} value={value}>
-                      {value}秒
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <label className="all-market-setting-switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      checked={volumeRatioNotifications}
+                      disabled={notificationBusy}
+                      onChange={async (event) => {
+                        if (!event.target.checked) {
+                          volumeRatioNotificationsRef.current = false;
+                          setVolumeRatioNotifications(false);
+                          setNotificationError("");
+                          return;
+                        }
+                        setNotificationBusy(true);
+                        try {
+                          const granted =
+                            (await isPermissionGranted()) ||
+                            (await requestPermission()) === "granted";
+                          volumeRatioNotificationsRef.current = granted;
+                          setVolumeRatioNotifications(granted);
+                          setNotificationError(
+                            granted
+                              ? ""
+                              : "系统未允许通知，请在系统设置中开启本应用通知权限",
+                          );
+                        } catch (permissionError) {
+                          setNotificationError(
+                            `申请系统通知权限失败: ${String(permissionError)}`,
+                          );
+                        } finally {
+                          setNotificationBusy(false);
+                        }
+                      }}
+                    />
+                    <span>系统通知</span>
+                  </label>
+                  <p className="settings-section-note">
+                    Android
+                    使用“量比异动”高重要性通知渠道；如未悬浮，请在系统通知设置中开启该渠道的悬浮通知，并检查勿扰模式。
+                  </p>
+                  {notificationError ? (
+                    <p role="alert">{notificationError}</p>
+                  ) : null}
+                </div>
+              </section>
+              <section
+                className="all-market-config-section"
+                aria-label="展示与排序"
+              >
+                <h4 className="all-market-config-heading">展示与排序</h4>
+                <label className="settings-field">
+                  <span>排名高亮阈值</span>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={rankHighlightThresholdText}
+                    onChange={(event) =>
+                      setRankHighlightThresholdText(event.target.value)
+                    }
+                  />
+                </label>
 
-              <label className="settings-field">
-                <span>涨速命中阈值 %</span>
-                <input
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={speedThresholdText}
-                  onChange={(event) =>
-                    setSpeedThresholdText(event.target.value)
-                  }
-                />
-              </label>
+                <label className="settings-field">
+                  <span>场景等级阈值</span>
+                  <select
+                    value={sceneStageThreshold}
+                    onChange={(event) =>
+                      setSceneStageThreshold(
+                        event.target.value as SceneStageThreshold,
+                      )
+                    }
+                  >
+                    {SCENE_STAGE_THRESHOLD_OPTIONS.map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-              <label className="settings-field">
-                <span>低价校正最低档位</span>
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  inputMode="numeric"
-                  value={speedMinTicksText}
-                  onChange={(event) => setSpeedMinTicksText(event.target.value)}
-                />
-              </label>
+                <label className="settings-field">
+                  <span>Top N</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    inputMode="numeric"
+                    value={topLimitText}
+                    onChange={(event) => setTopLimitText(event.target.value)}
+                  />
+                </label>
 
-              <label className="settings-field">
-                <span>量比阈值</span>
-                <input
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={volumeRatioThresholdText}
-                  onChange={(event) =>
-                    setVolumeRatioThresholdText(event.target.value)
-                  }
-                />
-              </label>
+                <label className="settings-field">
+                  <span>其他排序方向</span>
+                  <select
+                    value={otherSortDirection}
+                    onChange={(event) =>
+                      setOtherSortDirection(
+                        event.target.value === "asc" ? "asc" : "desc",
+                      )
+                    }
+                  >
+                    <option value="asc">小数/否在前</option>
+                    <option value="desc">大数/是在前</option>
+                  </select>
+                </label>
 
-              <label className="settings-field">
-                <span>排名高亮阈值</span>
-                <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={rankHighlightThresholdText}
-                  onChange={(event) =>
-                    setRankHighlightThresholdText(event.target.value)
-                  }
-                />
-              </label>
+                <label className="settings-checkbox-inline all-market-param-compact">
+                  <input
+                    type="checkbox"
+                    checked={compactMode}
+                    onChange={(event) => setCompactMode(event.target.checked)}
+                  />
+                  <span>开启紧凑模式</span>
+                </label>
 
-              <label className="settings-field">
-                <span>场景等级阈值</span>
-                <select
-                  value={sceneStageThreshold}
-                  onChange={(event) =>
-                    setSceneStageThreshold(
-                      event.target.value as SceneStageThreshold,
-                    )
-                  }
-                >
-                  {SCENE_STAGE_THRESHOLD_OPTIONS.map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                <label className="settings-checkbox-inline all-market-param-side-list">
+                  <input
+                    type="checkbox"
+                    checked={sideListVisible}
+                    onChange={(event) =>
+                      setSideListVisible(event.target.checked)
+                    }
+                  />
+                  <span>显示侧边名单</span>
+                </label>
 
-              <label className="settings-field">
-                <span>Top N</span>
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  inputMode="numeric"
-                  value={topLimitText}
-                  onChange={(event) => setTopLimitText(event.target.value)}
-                />
-              </label>
-
-              <label className="settings-field">
-                <span>其他排序方向</span>
-                <select
-                  value={otherSortDirection}
-                  onChange={(event) =>
-                    setOtherSortDirection(
-                      event.target.value === "asc" ? "asc" : "desc",
-                    )
-                  }
-                >
-                  <option value="asc">小数/否在前</option>
-                  <option value="desc">大数/是在前</option>
-                </select>
-              </label>
-
-              <label className="settings-checkbox-inline all-market-param-compact">
-                <input
-                  type="checkbox"
-                  checked={compactMode}
-                  onChange={(event) => setCompactMode(event.target.checked)}
-                />
-                <span>开启紧凑模式</span>
-              </label>
-
-              <label className="settings-checkbox-inline all-market-param-side-list">
-                <input
-                  type="checkbox"
-                  checked={sideListVisible}
-                  onChange={(event) => setSideListVisible(event.target.checked)}
-                />
-                <span>显示侧边名单</span>
-              </label>
-
-              <label className="settings-field all-market-param-expression">
-                <span>其他排序表达式</span>
-                <textarea
-                  className="settings-textarea all-market-param-expression-textarea"
-                  value={otherSortExpression}
-                  onChange={(event) =>
-                    setOtherSortExpression(event.target.value)
-                  }
-                  placeholder="示例：RT_OP；C > RT_AVG；TOTAL_MV_YI"
-                />
-                <small className="all-market-param-expression-hint">
-                  默认使用实时最新一根；表达式需要 REF、MA、RANK
-                  或指标预热时会自动补历史。RANK/SCORE
-                  最新实时一根为空，上一交易日排名用
-                  REF(RANK,1)。提示:可用IF语句二次排序
-                </small>
-              </label>
+                <label className="settings-field all-market-param-expression">
+                  <span>其他排序表达式</span>
+                  <textarea
+                    className="settings-textarea all-market-param-expression-textarea"
+                    value={otherSortExpression}
+                    onChange={(event) =>
+                      setOtherSortExpression(event.target.value)
+                    }
+                    placeholder="示例：RT_OP；C > RT_AVG；TOTAL_MV_YI"
+                  />
+                  <small className="all-market-param-expression-hint">
+                    默认使用实时最新一根；表达式需要 REF、MA、RANK
+                    或指标预热时会自动补历史。RANK/SCORE
+                    最新实时一根为空，上一交易日排名用
+                    REF(RANK,1)。提示:可用IF语句二次排序
+                  </small>
+                </label>
+              </section>
             </div>
           </section>
         </div>

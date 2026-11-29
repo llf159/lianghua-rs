@@ -12,6 +12,7 @@ import {
   getCyqChenStrategyPage,
   runCyqChenSingleStockTest,
   type CyqChenBin,
+  type IndependentBuyConfig,
   type CyqChenKlineRow,
   type CyqChenSingleStockData,
   type CyqChenSnapshot,
@@ -2452,6 +2453,9 @@ export default function CyqChenPage() {
   const [endDateInput, setEndDateInput] = useState(persistedDraft.endDateInput)
   const [warmupDaysInput, setWarmupDaysInput] = useState(persistedDraft.warmupDaysInput)
   const [bucketPctInput, setBucketPctInput] = useState(persistedDraft.bucketPctInput)
+  const [strategyVersion, setStrategyVersion] = useState(1)
+  const [independentBuy, setIndependentBuy] = useState<IndependentBuyConfig | null>(null)
+  const [negativeEvidenceScale, setNegativeEvidenceScale] = useState<number | null>(null)
   const [strategies, setStrategies] = useState<CyqChenStrategyDraft[]>(() => cloneDefaultStrategies())
   const [sourcePath, setSourcePath] = useState('')
   const [stockLookupRows, setStockLookupRows] = useState<StockLookupRow[]>([])
@@ -2460,7 +2464,13 @@ export default function CyqChenPage() {
   const [chartResultRevision, setChartResultRevision] = useState(0)
   const [savedRuns, setSavedRuns] = useState<SavedRun[]>([])
   const [selectedTradeDate, setSelectedTradeDate] = useState('')
+  const [resultView, setResultView] = useState('chart')
   const [chipPeakMode, setChipPeakMode] = useState<ChipPeakMode>('total')
+  const [retentionEnabled, setRetentionEnabled] = useState(false)
+  const [retentionAnchor, setRetentionAnchor] = useState('')
+  const [retentionEvaluation, setRetentionEvaluation] = useState('')
+  const [retentionLow, setRetentionLow] = useState('')
+  const [retentionHigh, setRetentionHigh] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -2473,6 +2483,13 @@ export default function CyqChenPage() {
     return selectedSnapshotByDate(result.snapshots, tradeDate)
   }, [result, selectedTradeDate])
 
+  const selectedBasisDay = result?.basis?.days.find((day) => day.tradeDate === selectedSnapshot?.tradeDate)
+  const availableResultViews = [
+    { key: 'chart', label: '图表' },
+    ...((selectedSnapshot?.ageSummary || selectedBasisDay) ? [{ key: 'data', label: '数据' }] : []),
+    ...(result?.retention ? [{ key: 'retention', label: '旧筹码留存' }] : []),
+  ]
+  const activeResultView = availableResultViews.some((view) => view.key === resultView) ? resultView : 'chart'
   const chartRows = useMemo(() => buildChartRows(result), [result])
   const chartPanels = result?.klinePayload?.panels ?? []
   const snapshotOptions = result?.snapshots ?? []
@@ -2544,8 +2561,11 @@ export default function CyqChenPage() {
           return
         }
         setSourcePath(nextSourcePath)
+        setStrategyVersion(page.version)
+        setNegativeEvidenceScale(page.negativeEvidenceScale ?? null)
+        setIndependentBuy(page.independentBuy ?? null)
         setStrategies(page.strategies.map((strategy) => ({ ...strategy })))
-        setNotice(page.exists ? '已读取 chip_change_rule.toml。' : '策略文件不存在，已载入默认测试配置。')
+        setNotice(page.exists ? `已读取 ${page.version === 3 ? '独立买入' : page.version === 2 ? '库存记忆' : '旧版'}筹码策略。` : '策略文件不存在，已载入默认测试配置。')
       } catch (loadError) {
         if (!canceled) {
           setError(`读取筹码策略失败: ${String(loadError)}`)
@@ -2648,6 +2668,15 @@ export default function CyqChenPage() {
       const nextSourcePath = sourcePath || await ensureManagedSourcePath()
       setSourcePath(nextSourcePath)
       const nextResult = await runCyqChenSingleStockTest({
+        version: strategyVersion,
+        negativeEvidenceScale,
+        independentBuy,
+        retention: retentionEnabled ? {
+          anchorDate: normalizeDateInput(retentionAnchor),
+          evaluationDate: normalizeDateInput(retentionEvaluation),
+          priceLow: Number(retentionLow),
+          priceHigh: Number(retentionHigh),
+        } : null,
         sourcePath: nextSourcePath,
         tsCode: resolvedTestTsCode,
         startDate: normalizeDateInput(startDateInput) || null,
@@ -2660,10 +2689,11 @@ export default function CyqChenPage() {
       setResult(nextResult)
       setChartResultRevision((value) => value + 1)
       setSelectedTradeDate(lastTradeDate)
+      setResultView('chart')
       setSavedRuns((items) => [
         {
           id: `${Date.now()}`,
-          label: `${nextResult.resolvedTsCode} ${nextResult.startDate}-${nextResult.endDate}`,
+          label: `${nextResult.version === 3 ? '独立买入' : nextResult.version === 2 ? `库存记忆·负向×${nextResult.negativeEvidenceScale ?? 3}` : '旧版'} ${nextResult.resolvedTsCode} ${nextResult.startDate}-${nextResult.endDate}`,
           data: nextResult,
         },
         ...items,
@@ -2748,6 +2778,41 @@ export default function CyqChenPage() {
             <input type="number" min={0.01} step={0.1} value={bucketPctInput} onChange={(event) => setBucketPctInput(event.target.value)} />
           </label>
         </div>
+        <details className={`cyq-chen-retention-form${retentionEnabled ? ' is-enabled' : ''}`}>
+          <summary>
+            <span>
+              <strong>旧筹码留存</strong>
+              <small>固定成本区 · 只读分析</small>
+            </span>
+            <em>{retentionEnabled ? '已启用' : '可选'}</em>
+          </summary>
+          <div className="cyq-chen-retention-body">
+            <label className="cyq-chen-retention-trigger">
+              <input type="checkbox" checked={retentionEnabled} onChange={(event) => setRetentionEnabled(event.target.checked)} disabled={loading} />
+              <span>
+                <strong>随本次计算查询</strong>
+                <small>仅生成临时分析，不写入正式筹码库</small>
+              </span>
+            </label>
+            <div className="cyq-chen-retention-group">
+              <span>观察区间</span>
+              <div className="cyq-chen-retention-inputs">
+                <label>锚点日<input inputMode="numeric" value={retentionAnchor} onChange={(event) => setRetentionAnchor(event.target.value)} placeholder="YYYYMMDD" disabled={loading} /></label>
+                <label>评价日<input inputMode="numeric" value={retentionEvaluation} onChange={(event) => setRetentionEvaluation(event.target.value)} placeholder="YYYYMMDD" disabled={loading} /></label>
+              </div>
+            </div>
+            <div className="cyq-chen-retention-group">
+              <span>前复权成本区间</span>
+              <div className="cyq-chen-retention-inputs">
+                <label>成本下界<input type="number" min="0.01" step="0.01" value={retentionLow} onChange={(event) => setRetentionLow(event.target.value)} placeholder="0.00" disabled={loading} /></label>
+                <label>成本上界<input type="number" min="0.01" step="0.01" value={retentionHigh} onChange={(event) => setRetentionHigh(event.target.value)} placeholder="0.00" disabled={loading} /></label>
+              </div>
+            </div>
+            <p className="cyq-chen-retention-help">
+              区间取与输入范围相交的锚点整桶，边界随后固定。日期须位于本次模拟历史内，最多间隔 120 次报价更新；质量按每 100 份模型库存计。
+            </p>
+          </div>
+        </details>
         <div className="cyq-chen-run-row">
           <button className="cyq-chen-primary-btn cyq-chen-run-btn" type="button" onClick={runTest} disabled={loading}>
             {loading ? '计算中...' : '计算'}
@@ -2770,6 +2835,7 @@ export default function CyqChenPage() {
                     setResult(item.data)
                     setChartResultRevision((value) => value + 1)
                     setSelectedTradeDate(item.data.snapshots[item.data.snapshots.length - 1]?.tradeDate ?? '')
+                    setResultView('chart')
                   }}
                 >
                   {item.label}
@@ -2799,7 +2865,7 @@ export default function CyqChenPage() {
             </div>
             <p>
               {result
-                ? `${result.startDate} 至 ${result.endDate} · 输出起点 ${result.outputStartDate ?? '--'}`
+                ? `${result.version === 3 ? '独立买入' : result.version === 2 ? '库存记忆' : '旧版筹码'} · ${result.startDate} 至 ${result.endDate} · 输出起点 ${result.outputStartDate ?? '--'}`
                 : '设置单票参数后运行计算'}
             </p>
           </div>
@@ -2820,64 +2886,159 @@ export default function CyqChenPage() {
           </label>
         </div>
 
-        <div className="cyq-chen-project-chart">
-          <div className="cyq-chen-chart-title">
-            <div>
-              <strong>K 线与筹码分布</strong>
-              <span>{chartRows.length} 根</span>
-            </div>
-            <div className="cyq-chen-chip-legend" aria-label="筹码颜色">
-              <span><i style={{ background: CHIP_COLOR_MAIN_PROFIT }} />主力盈利</span>
-              <span><i style={{ background: CHIP_COLOR_MAIN_TRAPPED }} />主力套牢</span>
-              <span><i style={{ background: CHIP_COLOR_RETAIL_PROFIT }} />散户盈利</span>
-              <span><i style={{ background: CHIP_COLOR_RETAIL_TRAPPED }} />散户套牢</span>
-            </div>
-          </div>
-          <CyqChenProjectChart
-            key={chartResultRevision}
-            kline={chartRows}
-            panels={chartPanels}
-            snapshots={snapshotOptions}
-            snapshot={selectedSnapshot}
-            selectedTradeDate={selectedSnapshot?.tradeDate ?? selectedTradeDate}
-            chipPeakMode={chipPeakMode}
-            watermarkName={watermarkName}
-            watermarkCode={watermarkCode}
-            onChipPeakModeChange={setChipPeakMode}
-            onSelectTradeDate={setSelectedTradeDate}
-          />
-        </div>
+        {result ? (
+          <nav className="cyq-chen-result-nav" aria-label="筹码测试结果">
+            {availableResultViews.map((view) => (
+              <button
+                key={view.key}
+                type="button"
+                aria-pressed={activeResultView === view.key}
+                onClick={() => setResultView(view.key)}
+              >
+                {view.label}
+              </button>
+            ))}
+          </nav>
+        ) : null}
 
-        <div className="cyq-chen-bin-table-wrap">
-          <table className="cyq-chen-bin-table">
-            <thead>
-              <tr>
-                <th>价位</th>
-                <th>区间</th>
-                <th>主力</th>
-                <th>散户</th>
-                <th>合计</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(selectedSnapshot?.bins ?? []).map((bin: CyqChenBin) => (
-                <tr key={bin.index}>
-                  <td>{formatNumber(bin.price)}</td>
-                  <td>
-                    {formatNumber(bin.priceLow)} - {formatNumber(bin.priceHigh)}
-                  </td>
-                  <td>{formatNumber(bin.mainChip, 4)}</td>
-                  <td>{formatNumber(bin.retailChip, 4)}</td>
-                  <td>{formatNumber(bin.totalChip, 4)}</td>
-                </tr>
-              ))}
-              {!selectedSnapshot ? (
-                <tr>
-                  <td colSpan={5}>没有可展示的筹码分桶。</td>
-                </tr>
-              ) : null}
-            </tbody>
-          </table>
+        {selectedSnapshot ? (
+          <div className="cyq-chen-snapshot-strip">
+            <div><span>主力获利</span><strong>{formatRatioPercent(selectedSnapshot.mainProfitRatio)}</strong></div>
+            <div><span>主力套牢</span><strong>{formatRatioPercent(selectedSnapshot.mainTrappedRatio)}</strong></div>
+            <div><span>主力成本</span><strong>{formatNumber(selectedSnapshot.mainAvgCost)}</strong></div>
+            <div><span>总筹码峰</span><strong>{formatNumber(selectedSnapshot.chipPeakPrice)}</strong></div>
+          </div>
+        ) : null}
+
+        {selectedSnapshot ? (
+          <div className="cyq-chen-comparison" hidden={activeResultView !== 'data'}>
+            <h4>模型持仓年龄（报价日） · {selectedSnapshot.tradeDate}</h4>
+            {selectedSnapshot.ageSummary ? <>
+              <p>混合库存按桶等比例出库；观察起点 {selectedSnapshot.ageSummary.observationStartDate ?? '旧检查点未记录'}，共 {selectedSnapshot.ageSummary.observedDays} 次报价。零换手报价推进年龄，停牌无报价不推进。</p>
+              <div className="cyq-chen-age-bar" aria-label="年龄分布，分母为全部模型库存">
+                {selectedSnapshot.ageSummary.masses.map((mass, index) => (
+                  <span key={index} style={{ flex: mass, background: ['#3b82f6', '#14b8a6', '#84cc16', '#eab308', '#f97316', '#94a3b8'][index] }}
+                    title={`${['0—4日', '5—19日', '20—59日', '60—119日', '120+日', '初始年龄未知'][index]}：${formatRatioPercent(mass / selectedSnapshot.ageSummary!.totalMass)}`} />
+                ))}
+              </div>
+              <dl className="cyq-chen-comparison-metrics">
+                {selectedSnapshot.ageSummary.masses.map((mass, index) => <div key={index}>
+                  <dt>{['0—4日', '5—19日', '20—59日', '60—119日', '120+日（开区间）', '初始年龄未知'][index]}</dt>
+                  <dd>{formatRatioPercent(mass / selectedSnapshot.ageSummary!.totalMass)}</dd>
+                </div>)}
+              </dl>
+              <details><summary>表达式读数与口径</summary>
+                <p>NEW5：{selectedSnapshot.ageSummary.new5Pct == null ? '观察不足5次' : `${formatNumber(selectedSnapshot.ageSummary.new5Pct)} 个百分点`}；KNOWN_GE20：{selectedSnapshot.ageSummary.knownGe20Pct == null ? '观察不足21次' : `${formatNumber(selectedSnapshot.ageSummary.knownGe20Pct)} 个百分点`}。</p>
+                <p>初始未知始终单列；120+合并所有更长年龄，不能计算精确平均年龄。这里不表示主力年龄，也不等同于基础成本K/U或主散来源。</p>
+              </details>
+            </> : <p>此结果没有兼容的年龄摘要，请重新计算单股临时结果；缺失不代表零。</p>}
+          </div>
+        ) : null}
+
+        {result?.retention ? <div className="cyq-chen-comparison" hidden={activeResultView !== 'retention'}>
+          <h4>固定区间旧筹码留存 · {result.retention.request.anchorDate} → {result.retention.request.evaluationDate}</h4>
+          <p>连续模拟起点 {result.retention.simulationStartDate ?? '--'}；前复权成本区 {formatNumber(result.retention.actualPriceLow)}—{formatNumber(result.retention.actualPriceHigh)}；间隔 {result.retention.quoteUpdates ?? '--'} 次报价更新。</p>
+          {result.retention.unavailableReason ? <p>{result.retention.unavailableReason}</p> : <dl className="cyq-chen-comparison-metrics">
+            <div><dt>锚点质量</dt><dd>{formatNumber(result.retention.anchorMass)}</dd></div>
+            <div><dt>旧批次剩余</dt><dd>{formatNumber(result.retention.oldRemaining)}</dd></div>
+            <div><dt>区间当前总量</dt><dd>{formatNumber(result.retention.currentMass)}</dd></div>
+            <div><dt>锚点后补入</dt><dd>{formatNumber(result.retention.addedMass)}</dd></div>
+            <div><dt>留存率</dt><dd>{result.retention.retentionRatio == null ? '无锚点库存' : formatRatioPercent(result.retention.retentionRatio)}</dd></div>
+            <div><dt>补入占比</dt><dd>{result.retention.addedRatio == null ? '无当前库存' : formatRatioPercent(result.retention.addedRatio)}</dd></div>
+          </dl>}
+          <p>初始年龄未知库存参与事件存活；这是混合出库模型的批次估计，质量不是跨日真实股数。</p>
+        </div> : null}
+
+        {selectedBasisDay ? (
+          <section className="cyq-chen-comparison" aria-label="基础成本与未知库存" hidden={activeResultView !== 'data'}>
+            <h4>基础成本 · {selectedBasisDay.tradeDate}</h4>
+            <p>身份中性估计，模拟起点 {result?.basis?.simulationStartDate}。成本采用统一前复权坐标；下方原模型图仍为身份情景。</p>
+            {selectedBasisDay.values ? <>
+              <p role="status">条件估计：股本变化按比例继承，股本变化本身不改变 K/U；尚未完整核实真实成本分布。</p>
+              {!selectedBasisDay.floatObservationAvailable ? <p>当日零成交，无法用VOL/TOR反推股本，沿用已知状态；不表示已核实无事件。</p> : null}
+              <dl className="cyq-chen-comparison-metrics">
+                <div><dt>成交形成的成本质量 K</dt><dd>{formatRatioPercent(selectedBasisDay.values.knownMass)}</dd></div>
+                <div><dt>未知成本质量 U</dt><dd>{formatRatioPercent(selectedBasisDay.values.unknownMass)}</dd></div>
+                <div><dt>成交来源条件均价</dt><dd>{formatNumber(selectedBasisDay.values.knownAvgCost)}</dd></div>
+                <div><dt>获利盘可行范围</dt><dd>{formatRatioPercent(selectedBasisDay.values.profitLower)}—{formatRatioPercent(selectedBasisDay.values.profitUpper)}</dd></div>
+              </dl>
+              <p>未知来源：{selectedBasisDay.values.unknownSources.map((u) => `${u.source === 'initial' ? '起点前库存' : u.source} ${formatRatioPercent(u.mass)}`).join('；')}。范围不是置信区间。</p>
+              {selectedBasisDay.issues.length > 0 ? <details><summary>数据质量提示（{selectedBasisDay.issues.length} 条，不阻断基础结果）</summary><ul>{selectedBasisDay.issues.map((issue, index) => <li key={index}>{issue.detectedDate}：{issue.reason}；疑似区间起点 {issue.possibleFrom}</li>)}</ul></details> : null}
+              <details><summary>基础成本分桶（占全部流通总体，未放大为100%）</summary>
+                <div className="cyq-chen-bin-table-wrap"><table className="cyq-chen-bin-table">
+                  <thead><tr><th>成本区间</th><th>成交质量</th><th>累计质量下界</th><th>累计质量上界</th></tr></thead>
+                  <tbody>{selectedBasisDay.values.bins.map((bin) => <tr key={bin.priceLow}><td>{formatNumber(bin.priceLow)}—{formatNumber(bin.priceHigh)}</td><td>{formatRatioPercent(bin.mass)}</td><td>{formatRatioPercent(bin.cdfLower)}</td><td>{formatRatioPercent(bin.cdfUpper)}</td></tr>)}</tbody>
+                </table></div>
+              </details>
+            </> : <>
+              <p className="cyq-chen-universe-status" role="status">基础成本未发布：本次计算未能形成有效的条件分布。</p>
+            </>}
+          </section>
+        ) : null}
+
+        <div className="cyq-chen-result-view" hidden={activeResultView !== 'chart'}>
+          <div className="cyq-chen-project-chart">
+            <div className="cyq-chen-chart-title">
+              <div>
+                <strong>K 线与筹码分布</strong>
+                <span>{chartRows.length} 根</span>
+              </div>
+              <div className="cyq-chen-chip-legend" aria-label="筹码颜色">
+                <span><i style={{ background: CHIP_COLOR_MAIN_PROFIT }} />主力盈利</span>
+                <span><i style={{ background: CHIP_COLOR_MAIN_TRAPPED }} />主力套牢</span>
+                <span><i style={{ background: CHIP_COLOR_RETAIL_PROFIT }} />散户盈利</span>
+                <span><i style={{ background: CHIP_COLOR_RETAIL_TRAPPED }} />散户套牢</span>
+              </div>
+            </div>
+            <CyqChenProjectChart
+              key={chartResultRevision}
+              kline={chartRows}
+              panels={chartPanels}
+              snapshots={snapshotOptions}
+              snapshot={selectedSnapshot}
+              selectedTradeDate={selectedSnapshot?.tradeDate ?? selectedTradeDate}
+              chipPeakMode={chipPeakMode}
+              watermarkName={watermarkName}
+              watermarkCode={watermarkCode}
+              onChipPeakModeChange={setChipPeakMode}
+              onSelectTradeDate={setSelectedTradeDate}
+            />
+          </div>
+
+          <details className="cyq-chen-bin-details">
+            <summary>筹码分桶明细{selectedSnapshot ? ` · ${selectedSnapshot.bins.length} 档` : ''}</summary>
+            <div className="cyq-chen-bin-table-wrap">
+              <table className="cyq-chen-bin-table">
+                <thead>
+                  <tr>
+                    <th>价位</th>
+                    <th>区间</th>
+                    <th>主力</th>
+                    <th>散户</th>
+                    <th>合计</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(selectedSnapshot?.bins ?? []).map((bin: CyqChenBin) => (
+                    <tr key={bin.index}>
+                      <td>{formatNumber(bin.price)}</td>
+                      <td>
+                        {formatNumber(bin.priceLow)} - {formatNumber(bin.priceHigh)}
+                      </td>
+                      <td>{formatNumber(bin.mainChip, 4)}</td>
+                      <td>{formatNumber(bin.retailChip, 4)}</td>
+                      <td>{formatNumber(bin.totalChip, 4)}</td>
+                    </tr>
+                  ))}
+                  {!selectedSnapshot ? (
+                    <tr>
+                      <td colSpan={5}>没有可展示的筹码分桶。</td>
+                    </tr>
+                  ) : null}
+                </tbody>
+              </table>
+            </div>
+          </details>
         </div>
       </section>
     </div>

@@ -1,10 +1,4 @@
-//! Shared static checks and metadata calculation for expression programs.
-//!
-//! Keep parsing error presentation at the caller (where labels such as
-//! "买点方程" are known), but keep AST traversal and warmup semantics here so
-//! every expression entry point accepts the same functions and assignments.
-
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     eval::is_supported_expression_function,
@@ -12,15 +6,51 @@ use super::{
 };
 use crate::utils::utils::{eval_binary_for_warmup, impl_expr_warmup};
 
-/// Parse a complete, possibly multi-statement, expression program.
 pub fn parse_expression_program(expression: &str) -> Result<Stmts, ParseErr> {
     Parser::new(lex_all(expression)).parse_main()
 }
 
-/// Reject function calls that the evaluator cannot execute.
-///
-/// The parser deliberately accepts arbitrary call names, so this check must be
-/// part of every compile/validation path rather than being deferred to runtime.
+/// Identifiers read before an assignment in this program supplies their value.
+pub fn expression_input_identifiers(stmts: &Stmts) -> HashSet<String> {
+    let mut locals = HashSet::new();
+    let mut identifiers = HashSet::new();
+    for stmt in &stmts.item {
+        match stmt {
+            Stmt::Assign { name, value } => {
+                collect_expr_identifiers(value, &locals, &mut identifiers);
+                locals.insert(name.clone());
+            }
+            Stmt::Expr(expr) => collect_expr_identifiers(expr, &locals, &mut identifiers),
+        }
+    }
+    identifiers
+}
+
+fn collect_expr_identifiers(
+    expr: &Expr,
+    locals: &HashSet<String>,
+    identifiers: &mut HashSet<String>,
+) {
+    match expr {
+        Expr::Number(_) => {}
+        Expr::Ident(name) => {
+            if !locals.contains(name) {
+                identifiers.insert(name.clone());
+            }
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_identifiers(arg, locals, identifiers);
+            }
+        }
+        Expr::Unary { rhs, .. } => collect_expr_identifiers(rhs, locals, identifiers),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_identifiers(lhs, locals, identifiers);
+            collect_expr_identifiers(rhs, locals, identifiers);
+        }
+    }
+}
+
 pub fn validate_expression_functions(stmts: &Stmts) -> Result<(), String> {
     if let Some(name) = first_unsupported_expression_function(stmts) {
         return Err(format!("表达式引用未知函数: {name}"));
@@ -28,7 +58,6 @@ pub fn validate_expression_functions(stmts: &Stmts) -> Result<(), String> {
     Ok(())
 }
 
-/// Return the first function call that the evaluator cannot execute.
 pub fn first_unsupported_expression_function(stmts: &Stmts) -> Option<&str> {
     for stmt in &stmts.item {
         let unsupported = match stmt {
@@ -63,7 +92,6 @@ fn first_unsupported_expr_function(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// Estimate how many rows before the output range an expression needs.
 pub fn estimate_expression_warmup(stmts: &Stmts) -> Result<usize, String> {
     let mut locals = HashMap::new();
     let mut consts: HashMap<String, usize> = HashMap::new();
@@ -103,6 +131,11 @@ pub fn estimate_expression_warmup(stmts: &Stmts) -> Result<usize, String> {
         }
     }
 
+    // eval_program also returns the value of a final assignment.
+    if let Some(Stmt::Assign { name, .. }) = stmts.item.last() {
+        expression_need = expression_need.max(locals.get(name).copied().unwrap_or(0));
+    }
+
     Ok(expression_need)
 }
 
@@ -120,6 +153,10 @@ mod tests {
         )
         .expect("expression should parse");
 
+        assert_eq!(estimate_expression_warmup(&program), Ok(5));
+
+        let program = parse_expression_program("N := 5; X := MA(C, N); X := REF(X, 1)")
+            .expect("assignment output should parse");
         assert_eq!(estimate_expression_warmup(&program), Ok(5));
     }
 

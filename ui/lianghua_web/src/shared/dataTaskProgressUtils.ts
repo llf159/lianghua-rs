@@ -5,7 +5,8 @@ export type ProgressWorkflowStep =
   | {
       key: string
       label?: string
-      phases?: string[]
+      // 同一数组内的事件共用计数，例如下载批次和该批次的事务写入。
+      phases?: Array<string | string[]>
     }
 
 type ProgressWorkflowResolver = (action: string | null | undefined) => ProgressWorkflowStep[] | null
@@ -19,6 +20,32 @@ type TaskProgress = {
   total: number
   currentLabel: string | null
   message: string
+}
+
+type ProgressTimingInput = {
+  action: string
+  phase: string
+  finished: number
+  total: number
+  elapsedMs: number
+}
+
+type ProgressTimingSample = {
+  taskPhase: string
+  phaseStartElapsedMs: number
+  phaseStartFinished: number
+  sampledElapsedMs: number
+  sampledAtMs: number
+  finished: number
+  total: number
+  samples: Array<{ elapsedMs: number; finished: number }>
+}
+
+export type ProgressTiming = {
+  elapsedMs: number
+  phaseElapsedMs: number
+  estimatedTotalMs: number | null
+  estimatedRemainingMs: number | null
 }
 
 export function normalizeProgressPhase(phase: string | null | undefined) {
@@ -39,7 +66,7 @@ function normalizeWorkflowStep(step: ProgressWorkflowStep) {
     return {
       key: step,
       label: null,
-      phases: [step],
+      phases: [[step]],
     }
   }
 
@@ -47,7 +74,7 @@ function normalizeWorkflowStep(step: ProgressWorkflowStep) {
   return {
     key: step.key,
     label: step.label ?? null,
-    phases,
+    phases: phases.map((phase) => typeof phase === 'string' ? [phase] : phase),
   }
 }
 
@@ -70,7 +97,7 @@ function findWorkflowStep(
   }
 
   for (let stepIndex = 0; stepIndex < workflow.length; stepIndex += 1) {
-    const phaseIndex = workflow[stepIndex].phases.indexOf(normalizedPhase)
+    const phaseIndex = workflow[stepIndex].phases.findIndex((phases) => phases.includes(normalizedPhase))
     if (phaseIndex >= 0) {
       return {
         workflow,
@@ -99,37 +126,26 @@ export function calcProgressPercent(
   const doneSet = new Set(donePhases)
   const isDone =
     doneSet.has(progress.phase) || (normalizedPhase ? doneSet.has(normalizedPhase) : false)
-  const localRatio =
-    isDone
-      ? 1
-      : progress.total > 0
-        ? Math.max(0, Math.min(1, progress.finished / progress.total))
-        : null
+  if (isDone) {
+    return 100
+  }
+  const localRatio = progress.total > 0
+    ? Math.max(0, Math.min(1, progress.finished / progress.total))
+    : null
 
   if (workflowMatch) {
-    if (localRatio !== null) {
-      const stepRatio = (workflowMatch.phaseIndex + localRatio) / workflowMatch.phaseTotal
-      return Math.max(
-        0,
-        Math.min(
-          100,
-          Math.round(((workflowMatch.stepIndex + stepRatio) / workflowMatch.workflow.length) * 100),
-        ),
-      )
-    }
-
-    if (isDone) {
-      return 100
-    }
-
-    return null
+    const stepRatio = (workflowMatch.phaseIndex + (localRatio ?? 0)) / workflowMatch.phaseTotal
+    return Math.max(
+      0,
+      Math.min(99.9, ((workflowMatch.stepIndex + stepRatio) / workflowMatch.workflow.length) * 100),
+    )
   }
 
   if (localRatio === null) {
     return null
   }
 
-  return Math.max(0, Math.min(100, Math.round(localRatio * 100)))
+  return Math.max(0, Math.min(99.9, localRatio * 100))
 }
 
 export function getPhaseStep(
@@ -199,7 +215,17 @@ export function getProgressCounterText(
 
   const phaseLabel = formatPhaseLabel(progress.phase)
   if (progress.total > 0) {
-    return `${phaseLabel} · ${progress.finished} / ${progress.total}`
+    if (progress.phase === 'score_scene_rank') {
+      return `${phaseLabel} · ${progress.finished} / ${progress.total} 个交易日`
+    }
+    if (progress.phase === 'score_summary_rank') {
+      return `${phaseLabel} · ${progress.finished === progress.total ? '已完成' : `数据库估算 ${(progress.finished / progress.total * 100).toFixed(1)}%`}`
+    }
+    const stockUnit = progress.action === 'download-company-fundamentals' ||
+      progress.action === 'download-shareholder-counts'
+      ? ' 只'
+      : ''
+    return `${phaseLabel} · ${progress.finished} / ${progress.total}${stockUnit}`
   }
 
   return phaseLabel
@@ -213,17 +239,140 @@ export function getCurrentObjectText(progress: TaskProgress | null) {
   return progress.currentLabel ?? progress.message ?? '等待后端分派任务'
 }
 
+export function formatProgressDuration(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return '估算中'
+  const seconds = Math.ceil(Math.max(0, value) / 1000)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  if (hours > 0) return `${hours}小时 ${minutes}分 ${seconds % 60}秒`
+  if (minutes > 0) return `${minutes}分 ${seconds % 60}秒`
+  return `${seconds}秒`
+}
+
+export function formatProgressEstimate(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return '估算中'
+  if (value < 60000) return `约${formatProgressDuration(value)}`
+  const minutes = Math.ceil(value / 60000)
+  return minutes >= 60
+    ? `约${Math.floor(minutes / 60)}小时${minutes % 60 ? ` ${minutes % 60}分` : ''}`
+    : `约${minutes}分钟`
+}
+
+export function useProgressTiming(
+  isRunning: boolean,
+  progress: ProgressTimingInput | null | undefined,
+  getProgressWorkflow?: ProgressWorkflowResolver,
+): ProgressTiming {
+  const [clockMs, setClockMs] = useState(0)
+  const [sample, setSample] = useState<ProgressTimingSample | null>(null)
+
+  useEffect(() => {
+    if (!isRunning) {
+      const frameId = window.requestAnimationFrame(() => setSample(null))
+      return () => window.cancelAnimationFrame(frameId)
+    }
+
+    const timer = window.setInterval(() => setClockMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [isRunning])
+
+  useEffect(() => {
+    if (!isRunning || !progress) {
+      return
+    }
+
+    const frameId = window.requestAnimationFrame(() => {
+      const sampledAtMs = Date.now()
+      setSample((current) => {
+        const workflowMatch = getProgressWorkflow
+          ? findWorkflowStep(getProgressWorkflow, progress.action, progress.phase)
+          : null
+        const taskPhase = workflowMatch
+          ? `${progress.action}::${workflowMatch.step.key}::${workflowMatch.phaseIndex}`
+          : `${progress.action}::${progress.phase}`
+        const phaseChanged = !current || current.taskPhase !== taskPhase
+          || current.total !== progress.total
+          || progress.elapsedMs < current.sampledElapsedMs
+        if (phaseChanged) {
+          return {
+            taskPhase,
+            phaseStartElapsedMs: progress.elapsedMs,
+            phaseStartFinished: progress.finished,
+            sampledElapsedMs: progress.elapsedMs,
+            sampledAtMs,
+            finished: progress.finished,
+            total: progress.total,
+            samples: [{ elapsedMs: progress.elapsedMs, finished: progress.finished }],
+          }
+        }
+        // 并行回调可能乱序送达，较小的计数不能清空本阶段已经积累的速度样本。
+        if (current.finished >= progress.finished) return current
+
+        // 按秒采样，短任务也能尽早估算；保留最近约一分钟。
+        let samples = current.samples
+        if (progress.elapsedMs - samples[samples.length - 1].elapsedMs >= 1000) {
+          samples = [...samples, { elapsedMs: progress.elapsedMs, finished: progress.finished }]
+          while (samples.length > 2 && samples[1].elapsedMs <= progress.elapsedMs - 60000) {
+            samples.shift()
+          }
+        }
+        return {
+          ...current,
+          sampledElapsedMs: progress.elapsedMs,
+          sampledAtMs,
+          finished: progress.finished,
+          samples,
+        }
+      })
+    })
+    return () => window.cancelAnimationFrame(frameId)
+  }, [isRunning, progress, getProgressWorkflow])
+
+  if (!isRunning || !progress || !sample) {
+    return {
+      elapsedMs: 0,
+      phaseElapsedMs: 0,
+      estimatedTotalMs: null,
+      estimatedRemainingMs: null,
+    }
+  }
+
+  const elapsedMs =
+    sample.sampledElapsedMs + Math.max(0, Math.max(clockMs, sample.sampledAtMs) - sample.sampledAtMs)
+  const phaseElapsedMs = Math.max(0, elapsedMs - sample.phaseStartElapsedMs)
+  let estimatedRemainingMs: number | null = null
+  // 新完成量到达时校准吞吐（包含此前等待），两次上报之间按该预计结束时间倒数。
+  // 预计时间耗尽或进入收尾后显示估算中，不用倒计时推断实际完成。
+  if (sample.finished < sample.total && sample.sampledElapsedMs - sample.phaseStartElapsedMs >= 1000
+    && sample.finished > sample.phaseStartFinished) {
+    const recentStart = sample.samples.findLast(
+      (point) => point.elapsedMs <= sample.sampledElapsedMs - 20000,
+    ) ?? sample.samples[0]
+    const msPerUnit = Math.max(
+      (sample.sampledElapsedMs - sample.phaseStartElapsedMs) / (sample.finished - sample.phaseStartFinished),
+      (sample.sampledElapsedMs - sample.samples[0].elapsedMs) / (sample.finished - sample.samples[0].finished),
+      (sample.sampledElapsedMs - recentStart.elapsedMs) / (sample.finished - recentStart.finished),
+    )
+    if (Number.isFinite(msPerUnit)) {
+      estimatedRemainingMs = (sample.total - sample.finished) * msPerUnit
+        - (elapsedMs - sample.sampledElapsedMs)
+      if (estimatedRemainingMs <= 0) estimatedRemainingMs = null
+    }
+  }
+  const estimatedTotalMs = estimatedRemainingMs === null
+    ? null
+    : phaseElapsedMs + estimatedRemainingMs
+
+  return { elapsedMs, phaseElapsedMs, estimatedTotalMs, estimatedRemainingMs }
+}
+
 export function useAnimatedProgressPercent(
   isRunning: boolean,
   progressPercent: number | null,
-  minPercent = 10,
+  minPercent = 0,
 ) {
   const [displayProgressPercent, setDisplayProgressPercent] = useState(0)
   const displayProgressPercentRef = useRef(0)
-
-  useEffect(() => {
-    displayProgressPercentRef.current = displayProgressPercent
-  }, [displayProgressPercent])
 
   useEffect(() => {
     if (!isRunning) {
@@ -247,7 +396,7 @@ export function useAnimatedProgressPercent(
 
     const from = displayProgressPercentRef.current
     const to = progressPercent
-    if (Math.abs(to - from) < 0.5) {
+    if (Math.abs(to - from) < 0.01) {
       displayProgressPercentRef.current = to
       frameId = window.requestAnimationFrame(() => {
         setDisplayProgressPercent(to)
@@ -283,5 +432,5 @@ export function useAnimatedProgressPercent(
     return Math.max(displayProgressPercent, minPercent)
   }
 
-  return Math.max(displayProgressPercent, Math.min(progressPercent, 100))
+  return Math.max(0, Math.min(100, displayProgressPercent))
 }

@@ -45,6 +45,7 @@ export type StrategyTriggerSimilarityRow = {
   matchedRuleNames: string[]
   forwardReturnPct: number
   forwardExcessReturnPct?: number | null
+  peakCloseReturnPct?: number | null
   mfePct: number
   maePct: number
   totalScore?: number | null
@@ -99,6 +100,7 @@ export type StrategyTriggerRankingMatch = {
   templateClass: number
   similarityScore: number
   forwardExcessReturnPct?: number | null
+  peakCloseReturnPct?: number | null
   mfePct: number
   maePct: number
 }
@@ -129,6 +131,13 @@ export type StrategyTriggerRankingRow = {
   bestSimilarity?: number | null
   triggerCount: number
   topMatches: StrategyTriggerRankingMatch[]
+  diagnostics: {
+    status: 'available' | 'insufficient_samples'
+    backgroundSimilarityP90?: number | null
+    similarityLift?: number | null
+    excessReturnStdPct?: number | null
+    outcomePeriodCount: number
+  }
 }
 
 export type StrategyTriggerRankingTiming = {
@@ -146,6 +155,7 @@ export type StrategyTriggerRankingProgress = {
 }
 
 export type StrategyTriggerRankingPageData = {
+  availableTradeDates: string[]
   resolvedTradeDate: string
   historicalCutoffDate: string
   windowTradeDays: number
@@ -156,6 +166,7 @@ export type StrategyTriggerRankingPageData = {
   dataSignature: string
   generatedAtEpochSeconds?: number | null
   isFresh: boolean
+  inputSignatureVerified: boolean
   staleReason?: string | null
   universeCount: number
   rankedCount: number
@@ -168,11 +179,14 @@ export type StrategyTriggerRankingPageData = {
 }
 
 export type StrategyTriggerRankingQuery = {
+  taskId?: string
+  taskGroup?: string
   sourcePath: string
   tradeDate?: string
   windowTradeDays?: number
   poolSegments?: number
   outcomeTradeDays?: number
+  sampleGapTradeDays?: number
   benchmarkIndexCode?: string
   limit?: number
   board?: string

@@ -12,15 +12,10 @@ use crate::{data::result_db_path, scoring_model::ScoreSummary};
 
 const EPS: f64 = 1e-12;
 const MAX_LAYER_COUNT: usize = 100;
-const DEFAULT_TOP_KS: [usize; 4] = [1, 5, 20, 100];
+const DEFAULT_TOP_KS: [usize; 6] = [1, 5, 20, 100, 500, 1000];
 
 pub const DEFAULT_CONVOLUTION_KERNEL_NAME: &str = "H30-L50";
 pub const DEFAULT_CONVOLUTION_WINDOW: usize = 30;
-/// 卷积分数在该精度内视为并列，再用股票代码稳定排序。
-///
-/// SQL 的滚动和与 Rust 的逐项乘加可能仅因浮点加法顺序产生约 1e-14
-/// 的差异。统一量化排序键可让即时计算与落盘计算得到相同名次，同时
-/// 保留完整精度的 `convolved_score` 用于展示和审计。
 pub const CONVOLUTION_RANK_SCORE_DECIMALS: u32 = 10;
 
 #[inline]
@@ -29,10 +24,6 @@ fn convolution_rank_sort_key(score: f64) -> f64 {
     (score * scale).round()
 }
 
-/// 回测后选定的双尺度默认卷积核。
-///
-/// 50% 权重分配给三日快核 `[1.0, 0.7, 0.49]`，另外 50% 分配给
-/// 三十日等权均值。返回顺序为“当前交易日 -> 更早交易日”。
 pub fn default_convolution_kernel() -> Vec<f64> {
     let short_weights = [1.0, 0.7, 0.49];
     let short_sum = short_weights.iter().sum::<f64>();
@@ -43,10 +34,6 @@ pub fn default_convolution_kernel() -> Vec<f64> {
     weights
 }
 
-/// 一只股票在目标交易日的原始分数与时间卷积分数排名对比。
-///
-/// `score_history` 按从旧到新的顺序保存；卷积核则约定 `kernel[0]`
-/// 作用于目标交易日，后续权重依次作用于更早的交易日。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvolutionRankRow {
     pub ts_code: String,
@@ -56,17 +43,10 @@ pub struct ConvolutionRankRow {
     pub convolved_score: f64,
     pub raw_rank: usize,
     pub convolution_rank: usize,
-    /// 正数表示卷积后名次上升，负数表示下降。
     pub rank_change: isize,
     pub score_history: Vec<f64>,
 }
 
-/// 对每只股票的 `total_score` 做因果加权卷积，然后在目标日重新排名。
-///
-/// - `kernel` 按“当前、前一日、前二日……”排列；
-/// - 权重会自动归一化，因此 `[5, 3, 2]` 与 `[0.5, 0.3, 0.2]` 等价；
-/// - 只保留窗口内每个交易日都有有效分数的股票；
-/// - 原始排名也在这批完整窗口股票中重算，保证名次变化可直接比较。
 pub fn calc_convolution_ranking(
     score_summary_rows: &[ScoreSummary],
     target_date: &str,
@@ -224,6 +204,7 @@ impl RankLayerMethod {
 
 #[derive(Debug, Clone)]
 pub struct RankLayerConfig {
+    pub target: crate::simulate::BacktestTargetConfig,
     pub min_samples_per_day: usize,
     pub backtest_period: usize,
     pub min_listed_trade_days: usize,
@@ -258,6 +239,7 @@ impl RankLayerConfig {
 
     fn as_rule_layer_config(&self) -> RuleLayerConfig {
         RuleLayerConfig {
+            target: self.target.clone(),
             min_samples_per_day: self.min_samples_per_day,
             backtest_period: self.backtest_period,
             min_listed_trade_days: self.min_listed_trade_days,
@@ -372,6 +354,22 @@ pub struct RankTopKPeriodSummary {
     pub hac_lag: usize,
 }
 
+/// 固定原始排名成员的可观察后验；缺标签不改变席位。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FixedRankTopKSummary {
+    pub period_label: String,
+    pub top_k: usize,
+    pub ranking_days: usize,
+    pub calendar_days: Option<usize>,
+    pub quarter_status: String,
+    pub observed_days: usize,
+    pub member_count: usize,
+    pub ineligible_count: usize,
+    pub unknown_eligibility_count: usize,
+    pub label_count: usize,
+    pub avg_daily_return: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankLayerMetrics {
     pub points: Vec<RankLayerPoint>,
@@ -387,6 +385,7 @@ pub struct RankLayerMetrics {
     pub layer_samples: Vec<RankLayerSamplePoint>,
     pub top_k_summaries: Vec<RankTopKSummary>,
     pub top_k_period_summaries: Vec<RankTopKPeriodSummary>,
+    pub fixed_top_k_summaries: Vec<FixedRankTopKSummary>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -496,7 +495,25 @@ pub fn calc_rank_layer_metrics_from_db(
         &rule_layer_config,
     )?;
 
-    calc_rank_layer_metrics_with_lookup(&all_samples, &input.layer_config, Some(&rank_lookup))
+    let eligibility = super::build_backtest_sample_eligibility(
+        source_dir,
+        input.layer_config.min_listed_trade_days,
+    )?;
+    let mut metrics = calc_rank_layer_metrics_with_lookup(
+        &all_samples,
+        &input.layer_config,
+        Some(&rank_lookup),
+        Some(&eligibility),
+    )?;
+    if let Ok(calendar) = crate::data::load_trade_date_list(source_dir) {
+        annotate_fixed_quarters(
+            &mut metrics.fixed_top_k_summaries,
+            &calendar,
+            &input.start_date,
+            &input.end_date,
+        );
+    }
+    Ok(metrics)
 }
 
 pub fn calc_rank_layer_metrics_from_score_rows(
@@ -529,14 +546,32 @@ pub fn calc_rank_layer_metrics_from_score_rows(
         &rule_layer_config,
     )?;
 
-    calc_rank_layer_metrics_with_lookup(&all_samples, &input.layer_config, Some(&rank_lookup))
+    let eligibility = super::build_backtest_sample_eligibility(
+        source_dir,
+        input.layer_config.min_listed_trade_days,
+    )?;
+    let mut metrics = calc_rank_layer_metrics_with_lookup(
+        &all_samples,
+        &input.layer_config,
+        Some(&rank_lookup),
+        Some(&eligibility),
+    )?;
+    if let Ok(calendar) = crate::data::load_trade_date_list(source_dir) {
+        annotate_fixed_quarters(
+            &mut metrics.fixed_top_k_summaries,
+            &calendar,
+            &input.start_date,
+            &input.end_date,
+        );
+    }
+    Ok(metrics)
 }
 
 pub fn calc_rank_layer_metrics(
     samples: &[RuleLayerSamplePoint],
     config: &RankLayerConfig,
 ) -> Result<RankLayerMetrics, String> {
-    calc_rank_layer_metrics_with_lookup(samples, config, None)
+    calc_rank_layer_metrics_with_lookup(samples, config, None, None)
 }
 
 pub fn calc_rank_layer_metrics_from_rank_samples(
@@ -567,13 +602,14 @@ pub fn calc_rank_layer_metrics_from_rank_samples(
             .max()
             .unwrap_or(""),
     );
-    calc_rank_layer_metrics_with_lookup(&samples, config, Some(&rank_lookup))
+    calc_rank_layer_metrics_with_lookup(&samples, config, Some(&rank_lookup), None)
 }
 
 fn calc_rank_layer_metrics_with_lookup(
     samples: &[RuleLayerSamplePoint],
     config: &RankLayerConfig,
     rank_lookup: Option<&RankLayerLookup>,
+    eligibility: Option<&super::BacktestSampleEligibility>,
 ) -> Result<RankLayerMetrics, String> {
     config.validate()?;
 
@@ -605,8 +641,6 @@ fn calc_rank_layer_metrics_with_lookup(
                     return None;
                 }
 
-                // Top-K 与分层指标共享同一份按日样本，并随每日分层任务一起并行计算。
-                // 两者的排序规则不同，因此仍各自排序，避免改变数据库排名优先的语义。
                 let top_k_daily_points = (|trade_date: &str,
                                            day_samples: &[&RuleLayerSamplePoint],
                                            rank_lookup: Option<&RankLayerLookup>|
@@ -643,8 +677,6 @@ fn calc_rank_layer_metrics_with_lookup(
                             }
                         };
 
-                    // 指标最多只读取 Top100。股票数更大时先线性选择前 100，再只排序
-                    // 这个小切片，避免为几千只股票执行不必要的完整 O(n log n) 排序。
                     let retained_count = DEFAULT_TOP_KS
                         .last()
                         .copied()
@@ -695,8 +727,6 @@ fn calc_rank_layer_metrics_with_lookup(
                             if config.layer_method != RankLayerMethod::SampleCount {
                                 return std::cmp::Ordering::Equal;
                             }
-                            // 数据库 rank=1 表示最高排名。总分从低到高分层时，同分股票按
-                            // 数据库排名从低到高排列，因此较大的 rank 先进入低层。
                             let left_rank =
                                 sample_database_rank(trade_date, day_samples[left.0], rank_lookup);
                             let right_rank =
@@ -987,6 +1017,110 @@ fn calc_rank_layer_metrics_with_lookup(
             (summaries, period_summaries)
         })(top_k_daily_points, config.backtest_period);
 
+    // 上市资格在选择席位之前判断；资格未知单列，标签缺失不改变席位。
+    let mut fixed_top_k_summaries = Vec::new();
+    if let Some(lookup) = rank_lookup
+        .filter(|_| config.target.total_mv_min.is_none() && config.target.total_mv_max.is_none())
+    {
+        let mut ranked_days: BTreeMap<&str, (Vec<(&str, i64)>, usize, usize)> = BTreeMap::new();
+        for (code, dates) in &lookup.sample_ranks {
+            for (date, rank) in dates {
+                let day = ranked_days.entry(date).or_default();
+                match eligibility
+                    .map(|item| item.sample_status(code, date))
+                    .unwrap_or(Some(true))
+                {
+                    Some(true) => day.0.push((code, *rank)),
+                    Some(false) => day.1 += 1,
+                    None => day.2 += 1,
+                }
+            }
+        }
+        let mut last_rank_by_day = HashMap::new();
+        for (date, (members, _, _)) in &mut ranked_days {
+            members.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+            members.truncate(DEFAULT_TOP_KS.last().copied().unwrap_or(0));
+            if let Some((_, rank)) = members.last() {
+                last_rank_by_day.insert(*date, *rank);
+            }
+        }
+        let labels = samples
+            .iter()
+            .filter(|sample| {
+                sample.residual_return.is_finite()
+                    && sample_database_rank(&sample.trade_date, sample, Some(lookup))
+                        .zip(last_rank_by_day.get(sample.trade_date.as_str()))
+                        .is_some_and(|(rank, last_rank)| rank <= *last_rank)
+            })
+            .map(|sample| {
+                (
+                    (sample.trade_date.as_str(), sample.ts_code.as_str()),
+                    sample.residual_return,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut grouped: BTreeMap<(usize, String), (usize, usize, usize, usize, usize, Vec<f64>)> =
+            BTreeMap::new();
+        for (date, (members, ineligible_count, unknown_count)) in ranked_days {
+            let quarter = date
+                .get(4..6)
+                .and_then(|month| month.parse::<u8>().ok())
+                .filter(|month| (1..=12).contains(month))
+                .and_then(|month| {
+                    date.get(..4)
+                        .map(|year| format!("{year} Q{}", (month - 1) / 3 + 1))
+                });
+            for top_k in DEFAULT_TOP_KS {
+                let selected = members.iter().take(top_k).collect::<Vec<_>>();
+                let values = selected
+                    .iter()
+                    .filter_map(|(code, _)| labels.get(&(date, *code)).copied())
+                    .collect::<Vec<_>>();
+                for period in std::iter::once("全部".to_string()).chain(quarter.iter().cloned()) {
+                    let entry = grouped.entry((top_k, period)).or_default();
+                    entry.0 += 1;
+                    entry.1 += selected.len();
+                    entry.2 += ineligible_count;
+                    entry.3 += unknown_count;
+                    entry.4 += values.len();
+                    if let Some(value) = mean(&values) {
+                        entry.5.push(value);
+                    }
+                }
+            }
+        }
+        fixed_top_k_summaries = grouped
+            .into_iter()
+            .map(
+                |(
+                    (top_k, period_label),
+                    (
+                        ranking_days,
+                        member_count,
+                        ineligible_count,
+                        unknown_eligibility_count,
+                        label_count,
+                        values,
+                    ),
+                )| {
+                    FixedRankTopKSummary {
+                        period_label,
+                        top_k,
+                        ranking_days,
+                        calendar_days: None,
+                        quarter_status: "unknown".to_string(),
+                        observed_days: values.len(),
+                        member_count,
+                        ineligible_count,
+                        unknown_eligibility_count,
+                        label_count,
+                        avg_daily_return: mean(&values),
+                    }
+                },
+            )
+            .collect();
+    }
+
     let ic_mean = mean(&ic_values);
     let ic_std = sample_std(&ic_values);
     let icir = match (ic_mean, ic_std) {
@@ -1047,7 +1181,79 @@ fn calc_rank_layer_metrics_with_lookup(
         layer_samples,
         top_k_summaries,
         top_k_period_summaries,
+        fixed_top_k_summaries,
     })
+}
+
+fn annotate_fixed_quarters(
+    summaries: &mut [FixedRankTopKSummary],
+    calendar: &[String],
+    start_date: &str,
+    end_date: &str,
+) {
+    let mut days = calendar
+        .iter()
+        .map(String::as_str)
+        .filter(|day| day.len() == 8 && day.bytes().all(|byte| byte.is_ascii_digit()))
+        .collect::<Vec<_>>();
+    days.sort_unstable();
+    days.dedup();
+    for summary in summaries {
+        let (calendar_days, status) = quarter_coverage(
+            &summary.period_label,
+            summary.ranking_days,
+            &days,
+            start_date,
+            end_date,
+        );
+        summary.calendar_days = calendar_days;
+        summary.quarter_status = status.to_string();
+    }
+}
+
+pub(super) fn quarter_coverage(
+    period: &str,
+    ranking_days: usize,
+    days: &[&str],
+    start_date: &str,
+    end_date: &str,
+) -> (Option<usize>, &'static str) {
+    let Some((year, quarter)) = period.split_once(" Q") else {
+        return (None, "unknown");
+    };
+    if year.len() != 4 || !year.bytes().all(|byte| byte.is_ascii_digit()) {
+        return (None, "unknown");
+    }
+    let (start_suffix, end_suffix) = match quarter {
+        "1" => ("0101", "0331"),
+        "2" => ("0401", "0630"),
+        "3" => ("0701", "0930"),
+        "4" => ("1001", "1231"),
+        _ => return (None, "unknown"),
+    };
+    let quarter_start = format!("{year}{start_suffix}");
+    let quarter_end = format!("{year}{end_suffix}");
+    if !days
+        .first()
+        .is_some_and(|day| *day < quarter_start.as_str())
+        || !days.last().is_some_and(|day| *day > quarter_end.as_str())
+    {
+        return (None, "unknown");
+    }
+    let first_index = days.partition_point(|day| *day < quarter_start.as_str());
+    let end_index = days.partition_point(|day| *day <= quarter_end.as_str());
+    if first_index == end_index {
+        return (None, "unknown");
+    }
+    let count = end_index - first_index;
+    let status = if start_date > days[first_index] || end_date < days[end_index - 1] {
+        "partial"
+    } else if ranking_days != count {
+        "missing_rank_days"
+    } else {
+        "range_covered"
+    };
+    (Some(count), status)
 }
 
 #[derive(Debug, Clone)]
@@ -1173,7 +1379,7 @@ fn mean(values: &[f64]) -> Option<f64> {
     Some(values.iter().sum::<f64>() / values.len() as f64)
 }
 
-fn sample_std(values: &[f64]) -> Option<f64> {
+pub(super) fn sample_std(values: &[f64]) -> Option<f64> {
     if values.len() < 2 {
         return None;
     }
@@ -1189,7 +1395,7 @@ fn sample_std(values: &[f64]) -> Option<f64> {
     Some(var.sqrt())
 }
 
-fn spearman_corr(x: &[f64], y: &[f64]) -> Option<f64> {
+pub(super) fn spearman_corr(x: &[f64], y: &[f64]) -> Option<f64> {
     if x.len() != y.len() || x.len() < 2 {
         return None;
     }
@@ -1287,7 +1493,6 @@ mod tests {
                 });
             }
         }
-        // 缺少第一天的股票不能进入完整窗口排行榜。
         for (trade_date, score) in [("20240103", 90.0), ("20240104", 90.0)] {
             rows.push(ScoreSummary {
                 ts_code: "000004.SZ".to_string(),
@@ -1413,6 +1618,7 @@ mod tests {
         let metrics = calc_rank_layer_metrics(
             &samples,
             &RankLayerConfig {
+                target: Default::default(),
                 min_samples_per_day: 5,
                 backtest_period: 1,
                 min_listed_trade_days: 0,
@@ -1472,6 +1678,7 @@ mod tests {
         let metrics = calc_rank_layer_metrics(
             &samples,
             &RankLayerConfig {
+                target: Default::default(),
                 min_samples_per_day: 1,
                 backtest_period: 1,
                 min_listed_trade_days: 0,
@@ -1526,6 +1733,7 @@ mod tests {
         let metrics = calc_rank_layer_metrics(
             &samples,
             &RankLayerConfig {
+                target: Default::default(),
                 min_samples_per_day: 1,
                 backtest_period: 1,
                 min_listed_trade_days: 0,
@@ -1579,6 +1787,7 @@ mod tests {
         let metrics = calc_rank_layer_metrics_with_lookup(
             &samples,
             &RankLayerConfig {
+                target: Default::default(),
                 min_samples_per_day: 1,
                 backtest_period: 1,
                 min_listed_trade_days: 0,
@@ -1586,6 +1795,7 @@ mod tests {
                 layer_method: RankLayerMethod::SampleCount,
             },
             Some(&rank_lookup),
+            None,
         )
         .expect("rank metrics should build");
 
@@ -1652,6 +1862,7 @@ mod tests {
         let metrics = calc_rank_layer_metrics_with_lookup(
             &samples,
             &RankLayerConfig {
+                target: Default::default(),
                 min_samples_per_day: 1,
                 backtest_period: 1,
                 min_listed_trade_days: 0,
@@ -1659,6 +1870,7 @@ mod tests {
                 layer_method: RankLayerMethod::Rank,
             },
             Some(&stale_lookup),
+            None,
         )
         .expect("rank metrics should build");
 
@@ -1713,6 +1925,7 @@ mod tests {
         let metrics = calc_rank_layer_metrics_with_lookup(
             &samples,
             &RankLayerConfig {
+                target: Default::default(),
                 min_samples_per_day: 1,
                 backtest_period: 3,
                 min_listed_trade_days: 0,
@@ -1720,6 +1933,7 @@ mod tests {
                 layer_method: RankLayerMethod::Rank,
             },
             Some(&rank_lookup),
+            None,
         )
         .expect("rank metrics should build");
 
@@ -1730,7 +1944,6 @@ mod tests {
             .expect("Top 1 summary");
         assert_eq!(top_one.point_count, 2);
         assert_eq!(top_one.sample_count, 2);
-        // Top-K 应遵循数据库排名，而不是再次按分数排序；这里最低分股票 rank=1。
         assert_opt_close(top_one.avg_daily_residual_return, Some(0.0));
         assert_opt_close(top_one.median_daily_residual_return, Some(0.0));
         assert_opt_close(top_one.positive_day_ratio, Some(0.5));
@@ -1742,7 +1955,16 @@ mod tests {
             .find(|item| item.top_k == 5)
             .expect("Top 5 summary");
         assert_eq!(top_five.sample_count, 6);
-        assert_eq!(metrics.top_k_period_summaries.len(), 8);
+        for top_k in [500, 1000] {
+            let summary = metrics
+                .top_k_summaries
+                .iter()
+                .find(|item| item.top_k == top_k)
+                .expect("Expanded Top-K summary");
+            assert_eq!(summary.sample_count, 6);
+            assert_opt_close(summary.avg_daily_residual_return, Some(1.0 / 3.0));
+        }
+        assert_eq!(metrics.top_k_period_summaries.len(), 12);
         assert!(
             metrics
                 .top_k_period_summaries
@@ -1758,14 +1980,127 @@ mod tests {
     }
 
     #[test]
-    fn rank_metrics_select_top_hundred_without_sorting_the_full_day() {
+    fn fixed_top_k_keeps_missing_labels_and_separate_quarters() {
+        let samples = vec![
+            RuleLayerSamplePoint {
+                ts_code: "B".into(),
+                trade_date: "20240102".into(),
+                rule_score: 1.0,
+                residual_return: 9.0,
+                er_change: 0.0,
+            },
+            RuleLayerSamplePoint {
+                ts_code: "A".into(),
+                trade_date: "20240401".into(),
+                rule_score: 2.0,
+                residual_return: 2.0,
+                er_change: 0.0,
+            },
+        ];
+        let lookup = RankLayerLookup {
+            sample_ranks: HashMap::from([
+                (
+                    "A".into(),
+                    HashMap::from([("20240102".into(), 1), ("20240401".into(), 1)]),
+                ),
+                (
+                    "B".into(),
+                    HashMap::from([("20240102".into(), 2), ("20240401".into(), 2)]),
+                ),
+            ]),
+            day_max_ranks: HashMap::from([("20240102".into(), 2), ("20240401".into(), 2)]),
+        };
+        let metrics = calc_rank_layer_metrics_with_lookup(
+            &samples,
+            &RankLayerConfig {
+                target: Default::default(),
+                min_samples_per_day: 1,
+                backtest_period: 1,
+                min_listed_trade_days: 0,
+                layer_count: 2,
+                layer_method: RankLayerMethod::Rank,
+            },
+            Some(&lookup),
+            None,
+        )
+        .unwrap();
+        let q1 = metrics
+            .fixed_top_k_summaries
+            .iter()
+            .find(|item| item.top_k == 1 && item.period_label == "2024 Q1")
+            .unwrap();
+        assert_eq!(
+            (
+                q1.ranking_days,
+                q1.observed_days,
+                q1.member_count,
+                q1.label_count
+            ),
+            (1, 0, 1, 0)
+        );
+        assert_eq!(q1.avg_daily_return, None);
+        let calendar = ["20231229", "20240102", "20240329", "20240401"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut quarter = vec![q1.clone()];
+        super::annotate_fixed_quarters(&mut quarter, &calendar, "20240103", "20240329");
+        assert_eq!(quarter[0].quarter_status, "partial");
+        assert_eq!(quarter[0].calendar_days, Some(2));
+        super::annotate_fixed_quarters(&mut quarter, &calendar, "20240102", "20240329");
+        assert_eq!(quarter[0].quarter_status, "missing_rank_days");
+        quarter[0].ranking_days = 2;
+        super::annotate_fixed_quarters(&mut quarter, &calendar, "20240102", "20240329");
+        assert_eq!(quarter[0].quarter_status, "range_covered");
+        let q2 = metrics
+            .fixed_top_k_summaries
+            .iter()
+            .find(|item| item.top_k == 1 && item.period_label == "2024 Q2")
+            .unwrap();
+        assert_eq!((q2.member_count, q2.label_count), (1, 1));
+        assert_eq!(q2.avg_daily_return, Some(2.0));
+
+        let mut with_unknown = lookup.clone();
+        with_unknown
+            .sample_ranks
+            .insert("C".into(), HashMap::from([("20240102".into(), 3)]));
+        let eligibility = super::super::BacktestSampleEligibility {
+            trade_date_to_index: HashMap::from([("20240102".into(), 1), ("20240401".into(), 2)]),
+            listed_trade_index_by_ts: HashMap::from([("A".into(), 1), ("B".into(), 0)]),
+            min_listed_trade_days: 2,
+        };
+        let qualified = calc_rank_layer_metrics_with_lookup(
+            &samples,
+            &RankLayerConfig {
+                target: Default::default(),
+                min_samples_per_day: 1,
+                backtest_period: 1,
+                min_listed_trade_days: 2,
+                layer_count: 2,
+                layer_method: RankLayerMethod::Rank,
+            },
+            Some(&with_unknown),
+            Some(&eligibility),
+        )
+        .unwrap();
+        let q1 = qualified
+            .fixed_top_k_summaries
+            .iter()
+            .find(|item| item.top_k == 1 && item.period_label == "2024 Q1")
+            .unwrap();
+        assert_eq!((q1.ineligible_count, q1.unknown_eligibility_count), (1, 1));
+        assert_eq!(q1.avg_daily_return, Some(9.0));
+    }
+
+    #[test]
+    fn rank_metrics_select_top_thousand_without_sorting_the_full_day() {
         let trade_date = "20240102";
-        let samples = (1..=150)
+        let samples = (1..=1500)
             .rev()
             .map(|rank| RuleLayerSamplePoint {
                 ts_code: format!("{rank:06}.SZ"),
                 trade_date: trade_date.to_string(),
-                rule_score: (151 - rank) as f64,
+                rule_score: (1501 - rank) as f64,
                 residual_return: rank as f64,
                 er_change: 0.0,
             })
@@ -1781,12 +2116,13 @@ mod tests {
                     )
                 })
                 .collect(),
-            day_max_ranks: HashMap::from([(trade_date.to_string(), 150)]),
+            day_max_ranks: HashMap::from([(trade_date.to_string(), 1500)]),
         };
 
         let metrics = calc_rank_layer_metrics_with_lookup(
             &samples,
             &RankLayerConfig {
+                target: Default::default(),
                 min_samples_per_day: 1,
                 backtest_period: 1,
                 min_listed_trade_days: 0,
@@ -1794,10 +2130,18 @@ mod tests {
                 layer_method: RankLayerMethod::SampleCount,
             },
             Some(&rank_lookup),
+            None,
         )
         .expect("rank metrics should build");
 
-        for (top_k, expected_avg) in [(1, 1.0), (5, 3.0), (20, 10.5), (100, 50.5)] {
+        for (top_k, expected_avg) in [
+            (1, 1.0),
+            (5, 3.0),
+            (20, 10.5),
+            (100, 50.5),
+            (500, 250.5),
+            (1000, 500.5),
+        ] {
             let summary = metrics
                 .top_k_summaries
                 .iter()

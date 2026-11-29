@@ -1,6 +1,6 @@
 [package]
 name = "lianghua-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [workspace]
@@ -10,6 +10,7 @@ members = [
     "crates/lianghua-core",
     "crates/lianghua-provider",
     "crates/lianghua-model",
+    "crates/lianghua-duckdb",
     "crates/lianghua-data",
     "crates/lianghua-download",
     "crates/lianghua-scoring",
@@ -28,6 +29,7 @@ default-members = [
     "crates/lianghua-core",
     "crates/lianghua-provider",
     "crates/lianghua-model",
+    "crates/lianghua-duckdb",
     "crates/lianghua-data",
     "crates/lianghua-download",
     "crates/lianghua-scoring",
@@ -46,24 +48,14 @@ lianghua-backtest = { path = "crates/lianghua-backtest" }
 lianghua-data = { path = "crates/lianghua-data" }
 lianghua-model = { path = "crates/lianghua-model" }
 lianghua-scoring = { path = "crates/lianghua-scoring" }
-duckdb = { version = "1.4.4", features = ["appender-arrow"] }
+duckdb = { package = "lianghua-duckdb", path = "crates/lianghua-duckdb", features = ["appender-arrow"] }
 serde_json = "1"
-toml = "0.9"
+toml = "1.1.8"
+
+[profile.dev]
+debug = 1
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-
-# Keep compute-heavy backend crates optimized during Tauri development builds.
-[profile.dev.package.lianghua-data]
-opt-level = 3
-
-[profile.dev.package.lianghua-download]
-opt-level = 3
-
-[profile.dev.package.lianghua-scoring]
-opt-level = 3
-
-[profile.dev.package.lianghua-backtest]
-opt-level = 3

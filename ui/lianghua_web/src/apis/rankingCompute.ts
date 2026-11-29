@@ -15,6 +15,7 @@ export type StrategySimilarityActiveConfig = {
   windowTradeDays: number
   poolSegments: number
   outcomeTradeDays: number
+  sampleGapTradeDays: number
   benchmarkIndexCode: string
 }
 
@@ -36,6 +37,11 @@ export type RankingComputeStatus = {
   strategyPath: string
   sourceDb: RankComputeDbRange
   resultDb: RankComputeDbRange
+  scoreResume: {
+    startDate: string
+    endDate: string
+    adjType: string
+  } | null
   similarityRankDb: RankComputeDbRange
   similarityActiveConfig?: StrategySimilarityActiveConfig | null
   conceptPerformanceDb: RankComputeDbRange
@@ -47,8 +53,18 @@ export type RankingComputeStatus = {
   cyqChenBinRowCount: number
   cyqChenWarmupDays: number | null
   cyqChenBucketPct: number | null
+  cyqChenRebuild: {
+    startDate: string
+    endDate: string
+    warmupDays: number
+    bucketPct: number
+    completedStocks: number
+    totalStocks: number
+  } | null
+  cyqChenRebuildErrors: Array<{ tsCode: string; error: string }>
   suggestedStartDate: string | null
   suggestedEndDate: string | null
+  pendingRankingRebuilds: Array<{ component: string; startDate: string; endDate: string }>
 }
 
 export type RankComputeTimingItem = {
@@ -130,12 +146,16 @@ export async function runRankingScoreCalculation(
   startDate: string,
   endDate: string,
   strategyPath?: string,
+  downloadId?: string,
+  taskGroup?: string,
 ) {
   return invoke<RankingComputeRunResult>('run_ranking_score_calculation', {
     sourcePath,
     strategyPath,
     startDate,
     endDate,
+    downloadId,
+    taskGroup,
   })
 }
 
@@ -161,6 +181,7 @@ export async function runCyqCompute(
   startDate?: string,
   endDate?: string,
   downloadId?: string,
+  taskGroup?: string,
 ) {
   return invoke<CyqComputeResult>('run_cyq_compute', {
     sourcePath,
@@ -168,6 +189,7 @@ export async function runCyqCompute(
     startDate,
     endDate,
     downloadId,
+    taskGroup,
   })
 }
 
@@ -178,6 +200,7 @@ export async function runCyqChenCompute(
   startDate?: string,
   endDate?: string,
   downloadId?: string,
+  taskGroup?: string,
 ) {
   return invoke<CyqChenComputeResult>('run_cyq_chen_compute', {
     sourcePath,
@@ -186,6 +209,7 @@ export async function runCyqChenCompute(
     startDate,
     endDate,
     downloadId,
+    taskGroup,
   })
 }
 

@@ -1,21 +1,31 @@
-import { forwardRef, useDeferredValue, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
-import { inspectManagedSourceStatus } from '../../apis/managedSource'
+import { useTaskControl } from '../../shared/taskControl'
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { getDownloadComputeOverview } from '../../apis/downloadCompute'
 import {
   DATA_DOWNLOAD_DRAFT_STORAGE_KEY,
+  checkDatabases,
+  repairDatabaseIssues,
+  type DatabaseCheckReport,
+  type DatabaseIssue,
   getDataDownloadStatus,
   listenDataDownloadProgress,
   runConceptMostRelatedRepair,
   runDataDownload,
   runDragonTigerDownload,
+  runCompanyFundamentalsDownload,
   runMissingStockRepair,
+  runShareholderCountDownload,
   runThsConceptDownload,
   type DataDownloadProgress,
   type DataDownloadRunResult,
   type DataDownloadStatus,
 } from '../../apis/dataDownload'
 import DataTaskProgress from '../../shared/DataTaskProgress'
+import DatabaseIntegrityPanel from './components/DatabaseIntegrityPanel'
+import { runRankingScoreCalculation } from '../../apis/rankingCompute'
 import {
   calcProgressPercent,
+  formatProgressEstimate,
   getCurrentObjectText,
   getPhaseStep,
   getProgressCounterText,
@@ -24,13 +34,14 @@ import {
   normalizeProgressPhase,
   type ProgressWorkflowStep,
   useAnimatedProgressPercent,
+  useProgressTiming,
 } from '../../shared/dataTaskProgressUtils'
 import ConfirmDialog from '../../shared/ConfirmDialog'
 import { readStoredDetailCyqModel } from '../../shared/chartSettings'
 import { readJsonStorage, writeJsonStorage } from '../../shared/storage'
 import './css/DataDownloadPage.css'
 
-type BusyAction = 'idle' | 'loading' | 'running'
+type BusyAction = 'idle' | 'loading' | 'running' | 'checking'
 type TaskSection = 'main' | 'dragonTiger' | 'concept'
 
 type DataDownloadDraft = {
@@ -42,7 +53,10 @@ type DataDownloadDraft = {
   retryTimes: number
   limitCallsPerMin: number
   includeTurnover: boolean
-  dragonTigerStartDate: string
+  fundamentalsRefreshQuarters: number
+  shareholderStartDate: string
+  shareholderEndDate: string
+  shareholderUseTodayEnd: boolean
   dragonTigerEndDate: string
   dragonTigerUseTodayEnd: boolean
   thsConceptRetryEnabled: boolean
@@ -78,21 +92,6 @@ function formatTradeDate(value: string | null | undefined) {
 
 function inputDateToCompact(value: string) {
   return value.replaceAll('-', '').trim()
-}
-
-function calcPhaseProgressPercent(progress: DataDownloadProgress | null) {
-  if (!progress || progress.total <= 0) {
-    return null
-  }
-
-  return Math.max(0, Math.min(100, Math.round((progress.finished / progress.total) * 100)))
-}
-
-function shouldSuppressFirstDownloadProgress(progress: DataDownloadProgress) {
-  return (
-    progress.action === 'first-download' &&
-    (progress.phase === 'write_db' || progress.phase === 'write_index_db')
-  )
 }
 
 function formatElapsedMs(value: number) {
@@ -144,6 +143,25 @@ function formatPhaseLabel(phase: string | null | undefined) {
       return '概念重试'
     case 'write_ths_concepts':
       return '写入概念文件'
+    case 'company_fundamentals': return '并发同步基本面'
+    case 'company_income': return '利润表'
+    case 'company_balancesheet': return '资产负债表'
+    case 'company_cashflow': return '现金流量表'
+    case 'company_fina_indicator': return '财务指标'
+    case 'company_fina_mainbz': return '主营业务构成'
+    case 'company_forecast': return '业绩预告'
+    case 'company_express': return '业绩快报'
+    case 'company_dividend': return '分红送股'
+    case 'company_top10_holders': return '十大股东'
+    case 'company_top10_floatholders': return '十大流通股东'
+    case 'company_stk_holdernumber': return '股东人数'
+    case 'company_stk_holdertrade': return '股东增减持'
+    case 'company_share_float': return '限售股解禁'
+    case 'company_daily_basic': return '每日股本'
+    case 'company_fundamentals_done':
+      return '基本面数据下载结束'
+    case 'shareholder_counts_done':
+      return '股东人数下载结束'
     case 'download_dragon_tiger':
       return '拉取龙虎榜'
     case 'write_dragon_tiger':
@@ -156,8 +174,14 @@ function formatPhaseLabel(phase: string | null | undefined) {
       return '维护概念表现'
     case 'stock_download_done':
       return '行情阶段完成'
+    case 'panel_indicators':
+      return '市场/横截面指标'
+    case 'rebuild_cyq_history':
+      return '重建筹码历史'
+    case 'repair_cyq_history':
+      return '修复筹码历史'
     case 'maintain_cyq_incremental':
-      return '维护筹码数据'
+      return '维护筹码增量'
     case 'repair_concept_most_related':
       return '补算最相关概念'
     case 'delete_stock_data_indicator_columns':
@@ -168,6 +192,26 @@ function formatPhaseLabel(phase: string | null | undefined) {
       return '概念下载完成'
     case 'done':
       return '下载完成'
+    case 'repair_stock_history': return '修复股票历史'
+    case 'repair_index_history': return '修复指数历史'
+    case 'audit_recheck': return '重新检查修复计划'
+    case 'score_prepare': return '准备评分'
+    case 'score_compute': return '计算评分'
+    case 'score_write': return '完成批次写入'
+    case 'score_scene_rank': return '计算场景排名'
+    case 'score_summary_rank': return '计算总榜排名'
+    case 'score_keys': return '校验结果键'
+    case 'score_publish': return '发布评分及排名'
+    case 'score_checkpoint': return '结果库落盘'
+    case 'prepare': return '准备相似度数据'
+    case 'select-templates': return '筛选历史模板'
+    case 'candidate-fingerprints': return '构建历史模板指纹'
+    case 'target-fingerprints': return '构建当日股票指纹'
+    case 'candidate-index': return '构建候选索引'
+    case 'ranking': return '计算相似度排名'
+    case 'validate': return '校验相似度结果'
+    case 'write': return '提交相似度结果'
+    case 'read-result': return '读取相似度结果'
     case 'started':
       return '已启动'
     case 'failed':
@@ -179,19 +223,35 @@ function formatPhaseLabel(phase: string | null | undefined) {
 
 function getProgressWorkflow(action: string | null | undefined) {
   switch (action) {
+    case 'repair-database':
+      return [{ key: 'database_repair', label: '针对性修复', phases: [['audit_recheck', 'repair_stock_history', 'repair_index_history', 'rebuild_concept_performance']] }] as ProgressWorkflowStep[]
+    case 'score':
+      return ['score_prepare', 'score_compute', 'score_write', 'score_scene_rank', 'score_summary_rank', 'score_keys', 'score_publish', 'score_checkpoint'] as ProgressWorkflowStep[]
     case 'first-download':
       return [
-        'prepare_trade_calendar',
-        'prepare_stock_list',
-        'download_bars',
-        'retry_failed',
-        'write_db',
-        'rebuild_incremental_concept_performance',
-        'stock_download_done',
-        'prepare_index_download',
-        'download_index_bars',
-        'write_index_db',
-        'index_download_done',
+        {
+          key: 'stock_download',
+          label: '股票行情',
+          phases: [
+            'prepare_trade_calendar',
+            'prepare_stock_list',
+            ['download_bars', 'retry_failed', 'write_db'],
+            ['rebuild_incremental_concept_performance', 'stock_download_done'],
+          ],
+        },
+        {
+          key: 'index_download',
+          label: '指数行情',
+          phases: [
+            'prepare_index_download',
+            ['download_index_bars', 'write_index_db', 'index_download_done'],
+          ],
+        },
+        {
+          key: 'market_indicators',
+          label: '市场指标',
+          phases: ['panel_indicators'],
+        },
       ] as ProgressWorkflowStep[]
     case 'incremental-download':
       return [
@@ -204,10 +264,9 @@ function getProgressWorkflow(action: string | null | undefined) {
             'download_pending_trade_dates',
             'validate_pending_trade_dates',
             'calc_incremental_indicators',
-            'recover_failed_stocks',
             'write_db',
-            'rebuild_incremental_concept_performance',
-            'stock_download_done',
+            'recover_failed_stocks',
+            ['rebuild_incremental_concept_performance', 'stock_download_done'],
           ],
         },
         {
@@ -215,34 +274,61 @@ function getProgressWorkflow(action: string | null | undefined) {
           label: '指数行情',
           phases: [
             'prepare_index_download',
-            'download_index_bars',
-            'write_index_db',
-            'index_download_done',
+            ['download_index_bars', 'write_index_db', 'index_download_done'],
           ],
         },
-        'maintain_cyq_incremental',
+        {
+          key: 'market_indicators',
+          label: '市场指标',
+          phases: ['panel_indicators'],
+        },
+        {
+          key: 'chip_history',
+          label: '筹码历史维护',
+          phases: [['rebuild_cyq_history', 'repair_cyq_history']],
+        },
+        {
+          key: 'chip_incremental',
+          label: '筹码增量维护',
+          phases: ['maintain_cyq_incremental'],
+        },
       ] as ProgressWorkflowStep[]
     case 'repair-missing-stocks':
       return [
-        'download_bars',
-        'retry_failed',
-        'write_db',
+        { key: 'repair_prepare', label: '准备补救', phases: ['prepare_trade_calendar', 'prepare_stock_list'] },
+        {
+          key: 'stock_repair',
+          label: '补全股票行情',
+          phases: [['download_bars', 'retry_failed', 'write_db']],
+        },
+        {
+          key: 'market_indicators',
+          label: '市场指标',
+          phases: ['panel_indicators'],
+        },
         'rebuild_concept_performance',
-        'done',
       ] as ProgressWorkflowStep[]
     case 'download-ths-concepts':
       return [
-        'prepare_ths_concepts',
-        'fetch_ths_concept',
-        'retry_ths_concepts',
-        'write_ths_concepts',
-        'done_ths_concepts',
+        {
+          key: 'concept_download',
+          label: '概念同步',
+          phases: [['prepare_ths_concepts', 'fetch_ths_concept', 'retry_ths_concepts', 'write_ths_concepts']],
+        },
+      ] as ProgressWorkflowStep[]
+    case 'download-company-fundamentals':
+      return ['company_fundamentals'] as ProgressWorkflowStep[]
+    case 'download-shareholder-counts':
+      return [
+        'company_stk_holdernumber',
       ] as ProgressWorkflowStep[]
     case 'download-dragon-tiger':
       return [
-        'download_dragon_tiger',
-        'write_dragon_tiger',
-        'dragon_tiger_done',
+        {
+          key: 'dragon_tiger_download',
+          label: '龙虎榜同步',
+          phases: [['download_dragon_tiger', 'write_dragon_tiger']],
+        },
       ] as ProgressWorkflowStep[]
     case 'rebuild-concept-performance':
       return ['rebuild_concept_performance'] as ProgressWorkflowStep[]
@@ -359,7 +445,10 @@ function readDraft(): DataDownloadDraft {
     retryTimes: 3,
     limitCallsPerMin: 190,
     includeTurnover: true,
-    dragonTigerStartDate: '2005-01-01',
+    fundamentalsRefreshQuarters: 16,
+    shareholderStartDate: '2000-01-01',
+    shareholderEndDate: '',
+    shareholderUseTodayEnd: true,
     dragonTigerEndDate: '',
     dragonTigerUseTodayEnd: true,
     thsConceptRetryEnabled: true,
@@ -392,10 +481,24 @@ function readDraft(): DataDownloadDraft {
       typeof parsed.includeTurnover === 'boolean'
         ? parsed.includeTurnover
         : fallback.includeTurnover,
-    dragonTigerStartDate:
-      typeof parsed.dragonTigerStartDate === 'string'
-        ? parsed.dragonTigerStartDate
-        : fallback.dragonTigerStartDate,
+    fundamentalsRefreshQuarters:
+      typeof parsed.fundamentalsRefreshQuarters === 'number' &&
+      Number.isInteger(parsed.fundamentalsRefreshQuarters) &&
+      parsed.fundamentalsRefreshQuarters > 0
+        ? parsed.fundamentalsRefreshQuarters
+        : fallback.fundamentalsRefreshQuarters,
+    shareholderStartDate:
+      typeof parsed.shareholderStartDate === 'string'
+        ? parsed.shareholderStartDate
+        : fallback.shareholderStartDate,
+    shareholderEndDate:
+      typeof parsed.shareholderEndDate === 'string'
+        ? parsed.shareholderEndDate
+        : fallback.shareholderEndDate,
+    shareholderUseTodayEnd:
+      typeof parsed.shareholderUseTodayEnd === 'boolean'
+        ? parsed.shareholderUseTodayEnd
+        : fallback.shareholderUseTodayEnd,
     dragonTigerEndDate:
       typeof parsed.dragonTigerEndDate === 'string'
         ? parsed.dragonTigerEndDate
@@ -427,6 +530,87 @@ function readDraft(): DataDownloadDraft {
   }
 }
 
+function useIndependentDownload(onComplete: (result: DataDownloadRunResult) => void) {
+  const [taskId, setTaskId] = useState<string | null>(null)
+  const [progress, setProgress] = useState<DataDownloadProgress | null>(null)
+  const [percent, setPercent] = useState<number | null>(null)
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+  const activeId = useRef('')
+  const unlisten = useRef<(() => void) | null>(null)
+  const control = useTaskControl(taskId)
+  const timing = useProgressTiming(Boolean(taskId), progress, getProgressWorkflow)
+  const shownPercent = useAnimatedProgressPercent(Boolean(taskId), percent)
+
+  useEffect(() => () => { unlisten.current?.() }, [])
+
+  async function run(executor: (downloadId: string) => Promise<DataDownloadRunResult>) {
+    if (activeId.current) return
+    const id = `download-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    activeId.current = id
+    setTaskId(id)
+    setProgress(null)
+    setPercent(null)
+    setNotice('')
+    setError('')
+    try {
+      unlisten.current = await listenDataDownloadProgress(id, (next) => {
+        if (activeId.current !== id) return
+        setProgress((previous) => previous && (
+          next.elapsedMs < previous.elapsedMs ||
+          (next.phase === previous.phase && next.total === previous.total && next.finished < previous.finished)
+        ) ? previous : next)
+        setPercent((previous) => {
+          const nextPercent = calcProgressPercent(next, getProgressWorkflow, ['company_fundamentals_done', 'shareholder_counts_done'])
+          return nextPercent === null ? previous : Math.max(previous ?? 0, nextPercent)
+        })
+      })
+      const result = await executor(id)
+      onComplete(result)
+      setNotice(`${result.actionLabel}结束，用时 ${formatElapsedMs(result.elapsedMs)}；成功 ${result.summary.successCount} 只，写入 ${result.summary.savedRows} 行，失败 ${result.summary.failedCount} 只${formatCompletionDetailTail(result.completionDetails)}。`)
+      if (result.summary.failedCount > 0) setError(result.summary.failedItems.slice(0, 5).join('；'))
+    } catch (error) {
+      if (String(error).startsWith('任务已停止')) setNotice(String(error))
+      else setError(`执行下载失败: ${String(error)}`)
+    } finally {
+      unlisten.current?.()
+      unlisten.current = null
+      activeId.current = ''
+      setTaskId(null)
+    }
+  }
+
+  return { running: Boolean(taskId), progress, percent, shownPercent, timing, control, notice, error, setError, run }
+}
+
+function IndependentDownloadProgress({ task, label }: {
+  task: ReturnType<typeof useIndependentDownload>
+  label: string
+}) {
+  const step = getPhaseStep(task.progress?.action, task.progress?.phase, getProgressWorkflow)
+  return <>
+    {task.running ? <DataTaskProgress
+      onCancel={() => void task.control.stop()}
+      cancelDisabled={task.control.disabled}
+      phaseLabel={getProgressTaskLabel(task.progress?.action, task.progress?.phase, getProgressWorkflow, formatPhaseLabel)}
+      phaseStepPillText={step ? ` · ${step.current}/${step.total}` : ''}
+      phaseStepStatText={step ? ` ${step.current}/${step.total}` : ''}
+      actionLabel={task.progress?.actionLabel ?? label}
+      progressPercent={task.percent}
+      progressSegments={getProgressSegments(task.progress?.action, task.progress?.phase, getProgressWorkflow, ['company_fundamentals_done', 'shareholder_counts_done'], formatPhaseLabel)}
+      elapsedText={formatElapsedMs(task.timing.elapsedMs)}
+      shownProgressPercent={task.shownPercent}
+      progressCounterText={getProgressCounterText(task.progress, formatPhaseLabel)}
+      estimatedRemainingText={formatProgressEstimate(task.timing.estimatedRemainingMs)}
+      estimatedTotalText={formatProgressEstimate(task.timing.estimatedTotalMs)}
+      message={task.control.message || task.progress?.message}
+      fallbackMessage={`正在准备${label}。`}
+    /> : null}
+    {task.notice ? <div className="data-download-notice">{task.notice}</div> : null}
+    {task.error ? <div className="data-download-error">{task.error}</div> : null}
+  </>
+}
+
 type DataDownloadPageProps = {
   mergedMode?: boolean
   onMainTaskComplete?: () => void
@@ -442,7 +626,7 @@ export type DailyDownloadOutcome = {
 }
 
 export type DataDownloadPageHandle = {
-  runDailyIncrementalUpdate: () => Promise<DailyDownloadOutcome>
+  runDailyIncrementalUpdate: (taskGroup?: string) => Promise<DailyDownloadOutcome>
 }
 
 const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProps>(function DataDownloadPage(
@@ -457,6 +641,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 ) {
   const draft = useMemo(() => readDraft(), [])
   const [status, setStatus] = useState<DataDownloadStatus | null>(null)
+  const [auditReport, setAuditReport] = useState<DatabaseCheckReport | null>(null)
+  const [auditError, setAuditError] = useState('')
+  const [auditRepairConfirm, setAuditRepairConfirm] = useState<DatabaseIssue[] | null>(null)
   const [busyAction, setBusyAction] = useState<BusyAction>('loading')
   const [localToken, setLocalToken] = useState(draft.token)
   const [startDateInput, setStartDateInput] = useState(draft.startDate)
@@ -466,7 +653,13 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   const [retryTimes, setRetryTimes] = useState(String(draft.retryTimes))
   const [limitCallsPerMin, setLimitCallsPerMin] = useState(String(draft.limitCallsPerMin))
   const [includeTurnover, setIncludeTurnover] = useState(draft.includeTurnover)
-  const [dragonTigerStartDate, setDragonTigerStartDate] = useState(draft.dragonTigerStartDate)
+  const [fundamentalsRefreshQuarters, setFundamentalsRefreshQuarters] = useState(
+    String(draft.fundamentalsRefreshQuarters),
+  )
+  const [shareholderStartDate, setShareholderStartDate] = useState(draft.shareholderStartDate)
+  const [shareholderEndDate, setShareholderEndDate] = useState(draft.shareholderEndDate)
+  const [shareholderUseTodayEnd, setShareholderUseTodayEnd] = useState(draft.shareholderUseTodayEnd)
+  const [dragonTigerStartDate, setDragonTigerStartDate] = useState('2024-01-01')
   const [dragonTigerEndDate, setDragonTigerEndDate] = useState(draft.dragonTigerEndDate)
   const [dragonTigerUseTodayEnd, setDragonTigerUseTodayEnd] = useState(draft.dragonTigerUseTodayEnd)
   const [thsConceptRetryEnabled, setThsConceptRetryEnabled] = useState(draft.thsConceptRetryEnabled)
@@ -482,9 +675,13 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     message: string
   } | null>(null)
   const [progress, setProgress] = useState<DataDownloadProgress | null>(null)
+  const [progressPercent, setProgressPercent] = useState<number | null>(null)
   const [activeTaskSection, setActiveTaskSection] = useState<TaskSection | null>(null)
   const [feedbackSection, setFeedbackSection] = useState<TaskSection>('main')
   const activeDownloadIdRef = useRef('')
+  const [taskId, setTaskId] = useState<string | null>(null)
+  const taskGroupRef = useRef<string | undefined>(undefined)
+  const taskControl = useTaskControl(taskId)
   const progressUnlistenRef = useRef<null | (() => void)>(null)
   const busyActionRef = useRef(busyAction)
   busyActionRef.current = busyAction
@@ -495,45 +692,51 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     onSharedTokenChange?.(nextToken)
   }
 
+  const fundamentalsTask = useIndependentDownload((result) => {
+    setStatus((current) => current ? { ...current, fundamentalsDb: result.status.fundamentalsDb } : result.status)
+  })
+  const shareholderTask = useIndependentDownload((result) => {
+    setStatus((current) => current ? { ...current, shareholderCountsDb: result.status.shareholderCountsDb } : result.status)
+  })
+
   const sourcePath = status?.sourcePath?.trim() ?? ''
   const isBusy = busyAction !== 'idle'
   const isFirstDownload = status?.plannedAction === 'first-download'
   const latestDbTradeDate = formatTradeDate(status?.sourceDb.maxTradeDate)
-  const deferredProgress = useDeferredValue(progress)
+  const progressTiming = useProgressTiming(busyAction === 'running', progress, getProgressWorkflow)
   const resolvedIncrementalStartDate =
-    inputDateToCompact(startDateInput) || status?.sourceDb.minTradeDate || '20240101'
-  const progressPercent =
-    deferredProgress?.action === 'first-download'
-      ? calcPhaseProgressPercent(deferredProgress)
-      : calcProgressPercent(deferredProgress, getProgressWorkflow, [
-          'done',
-          'done_ths_concepts',
-          'dragon_tiger_done',
-        ])
+    status?.sourceDb.minTradeDate || status?.missingStockRepair.suggestedStartDate || ''
   const shownProgressPercent = useAnimatedProgressPercent(busyAction === 'running', progressPercent)
-  const phaseStep = getPhaseStep(deferredProgress?.action, deferredProgress?.phase, getProgressWorkflow)
+  const phaseStep = getPhaseStep(progress?.action, progress?.phase, getProgressWorkflow)
   const phaseLabel = getProgressTaskLabel(
-    deferredProgress?.action,
-    deferredProgress?.phase,
+    progress?.action,
+    progress?.phase,
     getProgressWorkflow,
     formatPhaseLabel,
   )
-  const progressCounterText = getProgressCounterText(
-    deferredProgress,
-    (phase) =>
-      getProgressTaskLabel(deferredProgress?.action, phase, getProgressWorkflow, formatPhaseLabel),
+  const progressCounterText = getProgressCounterText(progress, formatPhaseLabel)
+  const progressSegments = getProgressSegments(
+    progress?.action,
+    progress?.phase,
+    getProgressWorkflow,
+    ['done', 'done_ths_concepts', 'dragon_tiger_done', 'company_fundamentals_done', 'shareholder_counts_done'],
+    formatPhaseLabel,
   )
-  const progressSegments =
-    deferredProgress?.action === 'first-download'
-      ? null
-      : getProgressSegments(
-          deferredProgress?.action,
-          deferredProgress?.phase,
-          getProgressWorkflow,
-          ['done', 'done_ths_concepts', 'dragon_tiger_done'],
-          formatPhaseLabel,
-        )
   const missingStockRepair = status?.missingStockRepair ?? null
+  const fundamentalsReportRange = useMemo(() => {
+    const quarters = Number(fundamentalsRefreshQuarters)
+    if (!Number.isSafeInteger(quarters) || quarters < 1) return null
+    const today = new Date()
+    const start = new Date(today.getFullYear(), Math.floor(today.getMonth() / 3) * 3 - quarters * 3, 1)
+    const end = new Date(today.getFullYear(), Math.floor(today.getMonth() / 3) * 3, 0)
+    if (!Number.isFinite(start.getTime()) || start.getFullYear() < 1) return null
+    return {
+      startDate: `${String(start.getFullYear()).padStart(4, '0')}-${String(start.getMonth() + 1).padStart(2, '0')}-01`,
+      endDate: `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`,
+    }
+  }, [fundamentalsRefreshQuarters])
+  const isFirstFundamentalsDownload = !status?.fundamentalsDb?.completedWindows
+  const isFirstShareholderDownload = !status?.shareholderCountsDb?.completedWindows
   const showMainProgress = busyAction === 'running' && activeTaskSection === 'main'
   const showDragonTigerProgress = busyAction === 'running' && activeTaskSection === 'dragonTiger'
   const showConceptProgress = busyAction === 'running' && activeTaskSection === 'concept'
@@ -560,7 +763,10 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       retryTimes: Number(retryTimes),
       limitCallsPerMin: Number(limitCallsPerMin),
       includeTurnover,
-      dragonTigerStartDate,
+      fundamentalsRefreshQuarters: Number(fundamentalsRefreshQuarters),
+      shareholderStartDate,
+      shareholderEndDate,
+      shareholderUseTodayEnd,
       dragonTigerEndDate,
       dragonTigerUseTodayEnd,
       thsConceptRetryEnabled,
@@ -571,8 +777,11 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     })
   }, [
     endDateInput,
+    fundamentalsRefreshQuarters,
+    shareholderStartDate,
+    shareholderEndDate,
+    shareholderUseTodayEnd,
     dragonTigerEndDate,
-    dragonTigerStartDate,
     dragonTigerUseTodayEnd,
     includeTurnover,
     limitCallsPerMin,
@@ -594,9 +803,11 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     setError('')
 
     try {
-      const managedStatus = await inspectManagedSourceStatus()
-      const nextStatus = await getDataDownloadStatus(managedStatus.sourcePath)
+      const { downloadStatus: nextStatus } = await getDownloadComputeOverview()
       setStatus(nextStatus)
+      setDragonTigerStartDate(formatTradeDate(nextStatus.dragonTigerDb.maxTradeDate) === '--'
+        ? '2024-01-01'
+        : formatTradeDate(nextStatus.dragonTigerDb.maxTradeDate))
     } catch (loadError) {
       setNotice('')
       setError(`读取下载状态失败: ${String(loadError)}`)
@@ -618,9 +829,11 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
   async function runDataTask(
     section: TaskSection,
-    executor: (downloadId: string) => Promise<DataDownloadRunResult>,
+    executor: (downloadId: string, taskGroup?: string) => Promise<DataDownloadRunResult>,
   ) {
     setBusyAction('running')
+    busyActionRef.current = 'running'
+    setAuditReport(null)
     setActiveTaskSection(section)
     setFeedbackSection(section)
     setError('')
@@ -628,18 +841,36 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     setStaleStockListConfirmMessage('')
     setCyqChenStrategyConfirm(null)
     setProgress(null)
+    setProgressPercent(null)
 
     const downloadId = `download-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     activeDownloadIdRef.current = downloadId
+    setTaskId(downloadId)
     progressUnlistenRef.current?.()
     progressUnlistenRef.current = await listenDataDownloadProgress(downloadId, (nextProgress) => {
       if (activeDownloadIdRef.current !== downloadId) {
         return
       }
-      if (shouldSuppressFirstDownloadProgress(nextProgress)) {
-        return
-      }
+      const nextPercent = calcProgressPercent(nextProgress, getProgressWorkflow, [
+        'done',
+        'done_ths_concepts',
+        'dragon_tiger_done',
+        'company_fundamentals_done',
+        'shareholder_counts_done',
+      ])
+      // 重试准备、并行回调和未知总量不能把已确认的总进度倒退。
+      setProgressPercent((previous) =>
+        nextPercent === null ? previous : Math.max(previous ?? 0, nextPercent),
+      )
       setProgress((prev) => {
+        if (
+          prev &&
+          (nextProgress.elapsedMs < prev.elapsedMs ||
+            (prev.phase === nextProgress.phase && prev.total === nextProgress.total &&
+              nextProgress.finished < prev.finished))
+        ) {
+          return prev
+        }
         if (
           prev &&
           prev.phase === nextProgress.phase &&
@@ -656,8 +887,11 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     })
 
     try {
-      const result = await executor(downloadId)
+      const result = await executor(downloadId, taskGroupRef.current)
       setStatus(result.status)
+      if (section === 'dragonTiger' && result.status.dragonTigerDb.maxTradeDate) {
+        setDragonTigerStartDate(formatTradeDate(result.status.dragonTigerDb.maxTradeDate))
+      }
       if (section === 'main') {
         onMainTaskComplete?.()
       }
@@ -669,6 +903,8 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
         setNotice(
           `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}；写入 ${result.summary.savedRows} 行${formatCompletionDetailTail(result.completionDetails)}。`,
         )
+      } else if (result.action === 'repair-database') {
+        setNotice(`${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}${formatCompletionDetailTail(result.completionDetails)}。`)
       } else if (result.action === 'delete-stock-data-indicator-columns') {
         setNotice(
           `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}；清空 ${result.summary.successCount} 列，基础行情列已保留${formatCompletionDetailTail(result.completionDetails)}。`,
@@ -702,12 +938,20 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       }
 
       setNotice('')
-      setError(`执行下载失败: ${String(runError)}`)
+      if (String(runError).startsWith('任务已停止')) setNotice(String(runError))
+      else setError(`执行下载失败: ${String(runError)}`)
+      try {
+        setStatus(await getDataDownloadStatus(sourcePath))
+      } catch (statusError) {
+        console.warn('下载失败后刷新待补全状态失败', statusError)
+      }
+      if (taskGroupRef.current) throw runError
       return null
     } finally {
       progressUnlistenRef.current?.()
       progressUnlistenRef.current = null
       activeDownloadIdRef.current = ''
+      setTaskId(null)
       setBusyAction('idle')
     }
   }
@@ -773,9 +1017,10 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       return
     }
 
-    return runDataTask('main', (downloadId) =>
+    return runDataTask('main', (downloadId, taskGroup) =>
       runDataDownload({
         downloadId,
+        taskGroup,
         sourcePath,
         token: token.trim(),
         startDate,
@@ -792,7 +1037,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   }
 
   useImperativeHandle(ref, () => ({
-    async runDailyIncrementalUpdate() {
+    async runDailyIncrementalUpdate(taskGroup) {
       if (busyActionRef.current !== 'idle') {
         throw new Error('下载页当前有任务正在执行。')
       }
@@ -802,14 +1047,79 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
       const chipStrategySkipped =
         readStoredDetailCyqModel() === 'chen' && status.cyqChenMaintenance.strategyChanged
-      const result = await onRunDownload(false, false, true)
-      return {
-        completed: Boolean(result),
-        latestTradeDate: result?.status.sourceDb.maxTradeDate ?? null,
-        chipStrategySkipped,
+      taskGroupRef.current = taskGroup
+      try {
+        const result = await onRunDownload(false, false, true)
+        return {
+          completed: Boolean(
+            result &&
+            result.summary.failedCount === 0 &&
+            result.status.missingStockRepair.missingCount === 0,
+          ),
+          latestTradeDate: result?.status.sourceDb.maxTradeDate ?? null,
+          chipStrategySkipped,
+        }
+      } finally {
+        taskGroupRef.current = undefined
       }
     },
   }))
+
+  async function onCheckDatabases() {
+    if (!sourcePath || busyActionRef.current !== 'idle') return
+    busyActionRef.current = 'checking'
+    setBusyAction('checking')
+    setAuditError('')
+    setAuditReport(null)
+    try {
+      setAuditReport(await checkDatabases(sourcePath))
+    } catch (checkError) {
+      setAuditError(`数据库检查失败：${String(checkError)}`)
+    } finally {
+      busyActionRef.current = 'idle'
+      setBusyAction('idle')
+    }
+  }
+
+  async function onRepairDatabaseIssues(issues: DatabaseIssue[]) {
+    setAuditRepairConfirm(null)
+    if (busyActionRef.current !== 'idle' || !issues.length) return
+    const action = issues[0].repairAction
+    if (['stock', 'index'].includes(action ?? '') && !token.trim()) {
+      setAuditError('请先填写上方共用的 Tushare Token。')
+      return
+    }
+    const startDate = issues[0].startDate
+    const endDate = issues[0].endDate
+    await runDataTask('main', async (downloadId, taskGroup) => {
+      // 重算前重新检查，避免使用已经过期的检查结果。
+      if (action === 'ranking') {
+        const current = await checkDatabases(sourcePath)
+        if (!current.sourceReady) throw new Error('原始行情检查未通过，请先修复行情。')
+        if (!startDate || !endDate) throw new Error('缺少需要重算的历史区间。')
+        const currentIssues = issues.map((issue) => {
+          const currentIssue = current.issues.find((item) => item.id === issue.id)
+          if (!currentIssue) throw new Error('检查结果已变化，请重新检查。')
+          return currentIssue
+        })
+        const rebuildStart = currentIssues.map((item) => item.startDate ?? startDate).sort()[0]
+        const rebuildEnd = currentIssues.map((item) => item.endDate ?? endDate).sort().at(-1) ?? endDate
+        const result = await runRankingScoreCalculation(sourcePath, rebuildStart, rebuildEnd, undefined, downloadId, taskGroup)
+        return {
+          action: 'repair-database', actionLabel: '评分／排名修复',
+          elapsedMs: result.elapsedMs, summary: { successCount: 1, failedCount: 0, savedRows: 0, conceptPerformanceRows: 0, failedItems: [] },
+          completionDetails: ['按当前生效策略重算', ...result.warnings], status: await getDataDownloadStatus(sourcePath),
+        }
+      }
+      return repairDatabaseIssues(downloadId, {
+        sourcePath, issueIds: issues.map((issue) => issue.id), token: token.trim(),
+        threads: Math.max(1, Number(threads) || 1), retryTimes: Math.max(0, Number(retryTimes) || 0),
+        limitCallsPerMin: Math.max(1, Number(limitCallsPerMin) || 1), includeTurnover,
+      }, taskGroup)
+    })
+    busyActionRef.current = 'idle'
+    await onCheckDatabases()
+  }
 
   async function onRunMissingStockRepair() {
     if (!sourcePath) {
@@ -833,9 +1143,10 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       return
     }
 
-    await runDataTask('main', (downloadId) =>
+    await runDataTask('main', (downloadId, taskGroup) =>
       runMissingStockRepair({
         downloadId,
+        taskGroup,
         sourcePath,
         token: token.trim(),
         threads: Math.max(1, Number(threads) || 1),
@@ -853,9 +1164,10 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       return
     }
 
-    await runDataTask('concept', (downloadId) =>
+    await runDataTask('concept', (downloadId, taskGroup) =>
       runThsConceptDownload({
         downloadId,
+        taskGroup,
         sourcePath,
         retryEnabled: thsConceptRetryEnabled,
         retryTimes: Math.max(0, Number(thsConceptRetryTimes) || 0),
@@ -864,6 +1176,46 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
         workerThreads: Math.max(1, Number(thsConceptWorkerThreads) || 1),
       }),
     )
+  }
+
+  async function onRunFundamentalsDownload() {
+    if (!sourcePath || !token.trim()) {
+      fundamentalsTask.setError('请确认数据目录，并在通用参数中填写 Tushare Token。')
+      return
+    }
+    const refreshQuarters = Number(fundamentalsRefreshQuarters)
+    if (!Number.isInteger(refreshQuarters) || refreshQuarters < 1) {
+      fundamentalsTask.setError('基本面数据下载季度数必须是正整数。')
+      return
+    }
+    await fundamentalsTask.run((downloadId) => runCompanyFundamentalsDownload({
+      downloadId, sourcePath, token: token.trim(),
+      startDate: fundamentalsReportRange?.startDate.replaceAll('-', '') ?? '20240101',
+      endDate: 'today',
+      threads: Math.max(1, Number(threads) || 1),
+      retryTimes: Math.max(0, Number(retryTimes) || 0),
+      limitCallsPerMin: Math.max(1, Number(limitCallsPerMin) || 1),
+      refreshQuarters,
+    }))
+  }
+
+  async function onRunShareholderDownload() {
+    if (!sourcePath || !token.trim()) {
+      shareholderTask.setError('请确认数据目录，并在通用参数中填写 Tushare Token。')
+      return
+    }
+    if (!shareholderStartDate || (!shareholderUseTodayEnd && !shareholderEndDate)) {
+      shareholderTask.setError('请填写股东人数数据的开始和结束日期。')
+      return
+    }
+    await shareholderTask.run((downloadId) => runShareholderCountDownload({
+      downloadId, sourcePath, token: token.trim(),
+      startDate: inputDateToCompact(shareholderStartDate),
+      endDate: shareholderUseTodayEnd ? 'today' : inputDateToCompact(shareholderEndDate),
+      threads: Math.max(1, Number(threads) || 1),
+      retryTimes: Math.max(0, Number(retryTimes) || 0),
+      limitCallsPerMin: Math.max(1, Number(limitCallsPerMin) || 1),
+    }))
   }
 
   async function onRunDragonTigerDownload() {
@@ -896,9 +1248,10 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       return
     }
 
-    await runDataTask('dragonTiger', (downloadId) =>
+    await runDataTask('dragonTiger', (downloadId, taskGroup) =>
       runDragonTigerDownload({
         downloadId,
+        taskGroup,
         sourcePath,
         token: token.trim(),
         startDate,
@@ -916,9 +1269,10 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       return
     }
 
-    await runDataTask('concept', (downloadId) =>
+    await runDataTask('concept', (downloadId, taskGroup) =>
       runConceptMostRelatedRepair({
         downloadId,
+        taskGroup,
         sourcePath,
       }),
     )
@@ -931,7 +1285,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
           <span className="data-download-shared-params-label">公共参数</span>
           <div>
             <h2>下载任务 Token</h2>
-            <p>行情下载、缺失股票补全和龙虎榜下载共用；概念下载不需要 Token。</p>
+            <p>行情、基本面、股东人数和龙虎榜下载共用；概念下载不需要 Token。</p>
           </div>
         </div>
 
@@ -951,7 +1305,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
           <div>
             <h2>{mergedMode ? '行情数据下载' : '数据下载'}</h2>
             <p>
-              下载或增量更新行情数据，并按当前数据状态选择合适的参数表单。
+              下载或增量更新行情数据；可同时启动基本面和股东人数下载，各任务独立显示进度、支持单独停止。
             </p>
           </div>
 
@@ -1087,10 +1441,6 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
         <div className="data-download-panel-grid">
           <section className="data-download-panel">
-            <div className="data-download-panel-head">
-              <h3>行情下载参数</h3>
-            </div>
-
             <div className="data-download-form-grid">
               <div className="data-download-inline-grid data-download-field-span-2">
                 <label className="data-download-check data-download-check-compact">
@@ -1137,11 +1487,11 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
                     <span>补救回补起点</span>
                     <input
                       type="date"
-                      value={startDateInput}
-                      onChange={(event) => setStartDateInput(event.target.value)}
+                      value={resolvedIncrementalStartDate ? formatTradeDate(resolvedIncrementalStartDate) : ''}
+                      readOnly
                     />
                     <small>
-                      为空时，默认取当前原始库最早日期
+                      自动使用当前原始库最早日期
                       {status?.sourceDb.minTradeDate ? ` ${formatTradeDate(status.sourceDb.minTradeDate)}` : ''}。
                     </small>
                   </label>
@@ -1210,23 +1560,165 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
         {showMainProgress ? (
           <DataTaskProgress
+            onCancel={() => void taskControl.stop()}
+            cancelDisabled={taskControl.disabled}
             phaseLabel={phaseLabel}
             phaseStepPillText={phaseStep ? ` · ${phaseStep.current}/${phaseStep.total}` : ''}
             phaseStepStatText={phaseStep ? ` ${phaseStep.current}/${phaseStep.total}` : ''}
-            actionLabel={deferredProgress?.actionLabel ?? (status?.plannedActionLabel ?? '下载执行中')}
+            actionLabel={progress?.actionLabel ?? (status?.plannedActionLabel ?? '下载执行中')}
             progressPercent={progressPercent}
             progressSegments={progressSegments}
-            elapsedText={formatElapsedMs(deferredProgress?.elapsedMs ?? 0)}
+            elapsedText={formatElapsedMs(progressTiming.elapsedMs)}
             shownProgressPercent={shownProgressPercent}
             progressCounterText={progressCounterText}
-            currentObjectText={getCurrentObjectText(deferredProgress)}
-            message={deferredProgress?.message}
+            estimatedRemainingText={formatProgressEstimate(progressTiming.estimatedRemainingMs)}
+            estimatedTotalText={formatProgressEstimate(progressTiming.estimatedTotalMs)}
+            estimateNote={['rebuild_cyq_history', 'repair_cyq_history', 'maintain_cyq_incremental'].includes(progress?.phase ?? '')
+              ? '按已完成股票估算计算时间，写入和收尾另计。'
+              : undefined}
+            message={taskControl.message || progress?.message}
             fallbackMessage="下载已经启动，正在等待后端返回当前状态。安卓端长时间无响应时，可以先看这里的阶段提示和耗时。"
           />
         ) : null}
 
         {showMainNotice ? <div className="data-download-notice">{notice}</div> : null}
         {showMainError ? <div className="data-download-error">{error}</div> : null}
+      </section>
+
+      <DatabaseIntegrityPanel
+        report={auditReport?.sourcePath === sourcePath ? auditReport : null}
+        busy={isBusy}
+        checking={busyAction === 'checking'}
+        error={auditError}
+        onCheck={() => void onCheckDatabases()}
+        onRepair={(issues) => setAuditRepairConfirm(issues)}
+      />
+      <ConfirmDialog
+        open={Boolean(auditRepairConfirm)}
+        title="执行针对性修复"
+        message={auditRepairConfirm?.[0].repairAction === 'stock'
+          ? `将按所选问题重拉 ${new Set(auditRepairConfirm?.map((issue) => issue.tsCode)).size} 只股票的完整历史并重算指标。异常旧行情会先删除并保存待补回记录，失败后可继续修复；行业、筹码和排名在行情检查通过后另行重算。`
+          : '将按当前生效策略和检查给出的区间修复所选数据库，成功提交后自动复查。走势相似度请在计算页按日重算。'}
+        confirmText="开始修复"
+        busy={isBusy}
+        onConfirm={() => auditRepairConfirm && void onRepairDatabaseIssues(auditRepairConfirm)}
+        onCancel={() => setAuditRepairConfirm(null)}
+      />
+
+      <section className="data-download-card">
+        <section className="data-download-panel">
+          <div className="data-download-panel-head">
+            <h3>基本面数据下载</h3>
+            <p>
+              同步财报、财务指标、分红、股东及股本等数据。按最近已结束的季度下载（4 个季度为一年），已有历史数据保留。
+            </p>
+          </div>
+
+          <div className="data-download-dragon-status">
+            <strong>
+              {status?.fundamentalsDb
+                ? status.fundamentalsDb.exists
+                  ? `已同步 ${status.fundamentalsDb.syncedStocks} 只股票`
+                  : '尚未下载基本面数据'
+                : '正在读取基本面库状态'}
+            </strong>
+            {status?.fundamentalsDb?.syncStartDate && status.fundamentalsDb.syncEndDate ? (
+              <span>历史同步范围：{status.fundamentalsDb.syncStartDate} ～ {status.fundamentalsDb.syncEndDate}</span>
+            ) : null}
+            {status?.fundamentalsDb?.lastSyncedAt ? (
+              <span>最近下载：{status.fundamentalsDb.lastSyncedAt}</span>
+            ) : null}
+            {fundamentalsReportRange ? (
+              <span>本次报告期：{fundamentalsReportRange.startDate} ～ {fundamentalsReportRange.endDate}</span>
+            ) : null}
+          </div>
+
+          <div className="data-download-dragon-row data-download-fundamentals-row">
+            <label className="data-download-field data-download-field-compact">
+              <span>下载季度数</span>
+              <input
+                type="number"
+                min="1"
+                step="1"
+                inputMode="numeric"
+                value={fundamentalsRefreshQuarters}
+                onChange={(event) => setFundamentalsRefreshQuarters(event.target.value)}
+              />
+            </label>
+            <button
+              className="data-download-secondary-btn"
+              type="button"
+              onClick={() => void onRunFundamentalsDownload()}
+              disabled={fundamentalsTask.running || !sourcePath}
+            >
+              {fundamentalsTask.running ? '基本面下载中...' : isFirstFundamentalsDownload ? '首次下载' : '同步所选季度'}
+            </button>
+          </div>
+
+          <IndependentDownloadProgress task={fundamentalsTask} label="基本面数据下载" />
+        </section>
+      </section>
+
+      <section className="data-download-card">
+        <section className="data-download-panel">
+          <div className="data-download-panel-head">
+            <h3>股东人数下载</h3>
+            <p>
+              股东人数可能不定期披露，单独写入 shareholder_counts.db，并按完整日期范围重新同步，不套用基本面的季度范围。
+            </p>
+          </div>
+
+          <div className="data-download-dragon-status">
+            <strong>
+              {status?.shareholderCountsDb
+                ? status.shareholderCountsDb.exists
+                  ? `已保存 ${status.shareholderCountsDb.completedWindows} 个下载段`
+                  : '尚未下载股东人数'
+                : '正在读取股东人数库状态'}
+            </strong>
+            {status?.shareholderCountsDb?.lastSyncedAt ? (
+              <span>最近下载：{status.shareholderCountsDb.lastSyncedAt}</span>
+            ) : null}
+          </div>
+
+          <div className="data-download-dragon-row">
+            <label className="data-download-field data-download-field-compact">
+              <span>开始日期</span>
+              <input
+                type="date"
+                value={shareholderStartDate}
+                onChange={(event) => setShareholderStartDate(event.target.value)}
+              />
+            </label>
+            <label className="data-download-field data-download-field-compact">
+              <span>结束日期</span>
+              <input
+                type="date"
+                value={shareholderEndDate}
+                onChange={(event) => setShareholderEndDate(event.target.value)}
+                disabled={shareholderUseTodayEnd}
+              />
+            </label>
+            <label className="data-download-check data-download-check-compact">
+              <input
+                type="checkbox"
+                checked={shareholderUseTodayEnd}
+                onChange={(event) => setShareholderUseTodayEnd(event.target.checked)}
+              />
+              <span>自动到今天</span>
+            </label>
+            <button
+              className="data-download-secondary-btn"
+              type="button"
+              onClick={() => void onRunShareholderDownload()}
+              disabled={shareholderTask.running || !sourcePath}
+            >
+              {shareholderTask.running ? '股东人数下载中...' : isFirstShareholderDownload ? '开始下载' : '重新同步'}
+            </button>
+          </div>
+
+          <IndependentDownloadProgress task={shareholderTask} label="股东人数下载" />
+        </section>
       </section>
 
       <section className="data-download-card">
@@ -1288,17 +1780,19 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
           {showDragonTigerProgress ? (
             <DataTaskProgress
+              onCancel={() => void taskControl.stop()}
+              cancelDisabled={taskControl.disabled}
               phaseLabel={phaseLabel}
               phaseStepPillText={phaseStep ? ` · ${phaseStep.current}/${phaseStep.total}` : ''}
               phaseStepStatText={phaseStep ? ` ${phaseStep.current}/${phaseStep.total}` : ''}
-              actionLabel={deferredProgress?.actionLabel ?? '龙虎榜数据下载'}
+              actionLabel={progress?.actionLabel ?? '龙虎榜数据下载'}
               progressPercent={progressPercent}
               progressSegments={progressSegments}
-              elapsedText={formatElapsedMs(deferredProgress?.elapsedMs ?? 0)}
+              elapsedText={formatElapsedMs(progressTiming.elapsedMs)}
               shownProgressPercent={shownProgressPercent}
               progressCounterText={progressCounterText}
-              currentObjectText={getCurrentObjectText(deferredProgress)}
-              message={deferredProgress?.message}
+              currentObjectText={getCurrentObjectText(progress)}
+              message={taskControl.message || progress?.message}
               fallbackMessage="龙虎榜下载已经启动，正在等待后端返回当前交易日进度。"
             />
           ) : null}
@@ -1417,17 +1911,19 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
           {showConceptProgress ? (
             <DataTaskProgress
+              onCancel={() => void taskControl.stop()}
+              cancelDisabled={taskControl.disabled}
               phaseLabel={phaseLabel}
               phaseStepPillText={phaseStep ? ` · ${phaseStep.current}/${phaseStep.total}` : ''}
               phaseStepStatText={phaseStep ? ` ${phaseStep.current}/${phaseStep.total}` : ''}
-              actionLabel={deferredProgress?.actionLabel ?? '概念数据下载'}
+              actionLabel={progress?.actionLabel ?? '概念数据下载'}
               progressPercent={progressPercent}
               progressSegments={progressSegments}
-              elapsedText={formatElapsedMs(deferredProgress?.elapsedMs ?? 0)}
+              elapsedText={formatElapsedMs(progressTiming.elapsedMs)}
               shownProgressPercent={shownProgressPercent}
               progressCounterText={progressCounterText}
-              currentObjectText={getCurrentObjectText(deferredProgress)}
-              message={deferredProgress?.message}
+              currentObjectText={getCurrentObjectText(progress)}
+              message={taskControl.message || progress?.message}
               fallbackMessage="下载已经启动，正在等待后端返回当前状态。安卓端长时间无响应时，可以先看这里的阶段提示和耗时。"
             />
           ) : null}

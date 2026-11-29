@@ -30,7 +30,15 @@ type SyntaxGuideDynamicFunction = {
   meaning: string
 }
 
+const SYNTAX_GUIDE_CROSS_SECTION_FUNCTIONS: SyntaxGuideFunction[] = [
+  { name: 'CS_MEAN / CS_SUM / CS_COUNT / CS_MIN / CS_MAX / CS_MEDIAN / CS_STD / CS_VAR', signature: 'CS_MEAN(x[, filter[, group]])，其余同形', returns: '每日共享值或组内各股值', description: '只用于市场／横截面指标。按同一天的股票统计，filter筛选、数值group分组；忽略无效x，STD/VAR使用样本口径。COUNT统计有效值数量。', example: 'MA(CS_MEAN(PCT_CHG, LISTED_DAYS>=60), 5)' },
+  { name: 'CS_RANK / CS_ZSCORE', signature: 'CS_RANK(x[, filter[, group]])', returns: '每日各股值', description: '全市场或组内百分位排名／样本标准差标准化。RANK从小到大，平均并列名次除以样本数；不等同于时间窗口GRANK/LRANK。', example: 'CS_RANK(SUM(PCT_CHG,10), LISTED_DAYS>=60)' },
+  { name: 'CS_CORR / CS_SPEARMAN / CS_WMEAN', signature: 'CS_CORR(x,y[, filter[, group]])；CS_WMEAN(x,weight[, filter[, group]])', returns: '每日共享值或组内各股值', description: 'Pearson相关、平均并列秩相关、非负权重加权均值；数据成对有效才参与。', example: 'CS_SPEARMAN(PCT_CHG, AMOUNT/REF(MA(AMOUNT,20),1))' },
+  { name: 'CS_QUANTILE / CS_TOPSHARE', signature: 'CS_QUANTILE(x,q[, filter[, group]])；CS_TOPSHARE(x,q[, filter[, group]])', returns: '每日共享值或组内各股值', description: 'q为[0,1]常数：线性插值分位数／最大ceil(q×样本数)项的合计占比。TOPSHARE要求非负x。', example: 'CS_TOPSHARE(AMOUNT,0.1,LISTED_DAYS>=60)' },
+]
+
 const SYNTAX_GUIDE_FUNCTIONS: SyntaxGuideFunction[] = [
+  { name: 'LN / EXP / SQRT / ISVALID / NULL', signature: 'LN(x)、EXP(x)、SQRT(x)、ISVALID(x)、NULL()', returns: '数值', description: '自然对数、指数、平方根、有效值检测和显式空值；数学定义域错误或溢出为空。', example: 'IF(ISVALID(C), LN(C), NULL())' },
   { name: 'ABS', signature: 'ABS(x)', returns: '数值序列', description: '取绝对值。', example: '输入 [-2, 3] -> 输出 [2, 3]' },
   { name: 'MAX', signature: 'MAX(a, b)', returns: '数值序列', description: '逐项取较大值。', example: 'a=[1,5], b=[2,3] -> [2,5]' },
   { name: 'MIN', signature: 'MIN(a, b)', returns: '数值序列', description: '逐项取较小值。', example: 'a=[1,5], b=[2,3] -> [1,3]' },
@@ -64,6 +72,35 @@ const SYNTAX_GUIDE_DYNAMIC_FUNCTIONS: SyntaxGuideDynamicFunction[] = [
   { group: '动态扩展指标', functions: 'RSVD / GTOPCOUNTD / LTOPCOUNTD', signature: 'RSVD(C,H,L,win,max_win)；GTOPCOUNTD(x,cond,win,topn,max_win)', meaning: 'RSVD 是动态窗口 RSV；TOPCOUNTD 在动态 win 内排序后取前 topn 统计条件次数；max_win 必须是正整数。' },
 ]
 
+function SyntaxFunctionTable({ items }: { items: SyntaxGuideFunction[] }) {
+  return (
+    <div className="strategy-syntax-guide-table-wrap">
+      <table className="strategy-syntax-guide-table strategy-syntax-guide-function-table">
+        <thead>
+          <tr>
+            <th>函数</th>
+            <th>签名</th>
+            <th className="strategy-syntax-guide-return">返回</th>
+            <th>作用</th>
+            <th>输入输出例子</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((item) => (
+            <tr key={item.name}>
+              <td><code>{item.name}</code></td>
+              <td><code>{item.signature}</code></td>
+              <td className="strategy-syntax-guide-return">{item.returns}</td>
+              <td>{item.description}</td>
+              <td>{item.example}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
   {
     title: '5. 常用行情字段',
@@ -86,8 +123,9 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
     note: '这些字段由后端运行时统一注入，后续新增基础字段也会沿用这套入口。',
     fields: [
       { name: 'ZHANG', scope: '通用', description: '涨停幅比例，例如普通股约 0.095、创业板/科创板约 0.195、北交所约 0.295、ST 约 0.045。', example: 'PCT_CHG >= ZHANG * 100' },
-      { name: 'TOTAL_MV_YI', scope: '通用', description: '总市值，单位“亿”；按 stock_list.csv 的 total_share × 当日收盘价 C / 10000 逐日计算。', example: 'TOTAL_MV_YI <= 300' },
+      { name: 'TOTAL_MV_YI', scope: '通用', description: '推测流通市值，单位“亿”；AMOUNT（千元） ÷ TOR（%） ÷ 1000，按成交均价计价。成交额或换手率缺失、非正时为空。', example: 'TOTAL_MV_YI <= 300' },
       { name: 'S_RANK', scope: '通用', description: '走势相似榜排名；按已计算并保存的交易日逐日注入，未计算日期为空值。', example: 'S_RANK <= 100' },
+      { name: '自定义市场／横截面指标', scope: '通用', description: '在指标管理选择市场或横截面范围，使用CS_MEAN、CS_RANK、CS_SPEARMAN等跨股票函数，补算后按用户定义名称直接引用。市场同日共享，横截面同日各股不同；实时未保存日期为空。', example: 'MY_MARKET > 0 AND MY_RANK > 0.8' },
       { name: 'I / ISZ / I300', scope: '通用', description: '上证指数 / 深证成指 / 沪深300 的日涨幅，单位是百分比。', example: 'PCT_CHG > I300 + 2' },
       { name: 'I500 / ICY / I50 / I1000', scope: '通用', description: '中证500 / 创业板指 / 上证50 / 中证1000 的日涨幅，单位是百分比。', example: 'I1000 > I50' },
       { name: '指数字段_指标列名', scope: '通用', description: '读取对应指数在 stock_data 中的原始数值，按交易日与股票对齐；支持 O、H、L、C、V 等行情别名及自定义指标列。指数没有该日数据时为空值。', example: 'I_PCT_CHG > 1 AND I300_C > I300_MA5' },
@@ -97,6 +135,23 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
     title: '7. 新筹码库字段',
     note: '这些字段来自 cyq_chen.db 的 cyq_chen_snapshot，会按股票代码和交易日对齐注入；排名计算、表达式选股、统计验证、模拟盘和实时监控都可使用。库、表、列或日期缺失时按空值处理。',
     fields: [
+      { name: 'CYQ_TRAP_COEF', scope: '通用', description: '逐批汇总：筹码份额×正的(成本价/现价−1)×连续套牢日数/120，时间120日封顶；表示按时间加权的浮亏占当前流通市值比例，可超过1。解套归零，覆盖不足时为空。版本2需重建历史，旧阈值不适用。', example: 'CYQ_TRAP_COEF > 0.2' },
+      { name: 'CYQ_REAL_LOSS20', scope: '通用', description: '20个交易日的有界模拟实现亏损日均：卖出份额×正的(成本−成交代表价)/(成本＋成交代表价)。不是账户亏损或累计亏损百分比；不足20日为空。', example: 'CYQ_REAL_LOSS20 < 0.005' },
+      { name: 'CYQ_MAIN_AGE_NEW5', scope: '通用', description: '主力收盘0—4报价日新筹码占自身库存的百分点；旧历史或未启用主散年龄账本时为空。', example: 'CYQ_MAIN_AGE_NEW5 > 20' },
+      { name: 'CYQ_MAIN_AGE_KNOWN_GE20', scope: '通用', description: '主力收盘已知20报价日以上筹码占自身库存的百分点；旧历史或未启用主散年龄账本时为空。', example: 'CYQ_MAIN_AGE_KNOWN_GE20 > 20' },
+      { name: 'CYQ_MAIN_AGE_INITIAL', scope: '通用', description: '主力收盘初始年龄未知筹码占自身库存的百分点；旧历史或未启用主散年龄账本时为空。', example: 'CYQ_MAIN_AGE_INITIAL > 20' },
+      { name: 'CYQ_RETAIL_AGE_NEW5', scope: '通用', description: '散户收盘0—4报价日新筹码占自身库存的百分点；旧历史或未启用主散年龄账本时为空。', example: 'CYQ_RETAIL_AGE_NEW5 > 20' },
+      { name: 'CYQ_RETAIL_AGE_KNOWN_GE20', scope: '通用', description: '散户收盘已知20报价日以上筹码占自身库存的百分点；旧历史或未启用主散年龄账本时为空。', example: 'CYQ_RETAIL_AGE_KNOWN_GE20 > 20' },
+      { name: 'CYQ_RETAIL_AGE_INITIAL', scope: '通用', description: '散户收盘初始年龄未知筹码占自身库存的百分点；旧历史或未启用主散年龄账本时为空。', example: 'CYQ_RETAIL_AGE_INITIAL > 20' },
+      { name: 'CYQ_MAIN_BOUGHT', scope: '通用', description: '模型当日报价流量main_bought，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_MAIN_BOUGHT > 0' },
+      { name: 'CYQ_MAIN_SOLD', scope: '通用', description: '模型当日报价流量main_sold，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_MAIN_SOLD > 0' },
+      { name: 'CYQ_RETAIL_BOUGHT', scope: '通用', description: '模型当日报价流量retail_bought，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RETAIL_BOUGHT > 0' },
+      { name: 'CYQ_RETAIL_SOLD', scope: '通用', description: '模型当日报价流量retail_sold，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RETAIL_SOLD > 0' },
+      { name: 'CYQ_RECLASSIFIED_TO_MAIN', scope: '通用', description: '模型当日报价流量reclassified_to_main，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RECLASSIFIED_TO_MAIN > 0' },
+      { name: 'CYQ_RECLASSIFIED_TO_RETAIL', scope: '通用', description: '模型当日报价流量reclassified_to_retail，单位为每100份总库存；身份迁移与真实买卖分开，旧历史未补算为空。', example: 'CYQ_RECLASSIFIED_TO_RETAIL > 0' },
+      { name: 'CYQ_AGE_NEW5', scope: '通用', description: '混合年龄中0—4报价日成交筹码占全部库存的百分点（0—100）；至少5次观察，旧历史未补算时为空。', example: 'CYQ_AGE_NEW5 < 30' },
+      { name: 'CYQ_AGE_KNOWN_GE20', scope: '通用', description: '已知成交来源20+报价日占全部库存的百分点，不含初始未知；至少21次观察。', example: 'CYQ_AGE_KNOWN_GE20 > 40' },
+      { name: 'CYQ_AGE_INITIAL', scope: '通用', description: '混合年龄账本中初始年龄未知库存的百分点（0—100），不是主散初始来源或基础K/U。', example: 'CYQ_AGE_INITIAL < 10' },
       { name: 'CYQ_TPR / CYQ_TTR', scope: '通用', description: '新筹码整体获利 / 套牢筹码比例。', example: 'CYQ_TPR > 0.6 AND CYQ_TTR < 0.35' },
       { name: 'CYQ_MPR / CYQ_MTR', scope: '通用', description: '新筹码主力获利 / 套牢筹码比例。', example: 'CYQ_MPR > 0.6 AND CYQ_MTR < 0.35' },
       { name: 'CYQ_MAC', scope: '通用', description: '新筹码主力平均成本，按价格分桶的主力筹码加权计算。', example: 'C > CYQ_MAC' },
@@ -117,13 +172,15 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
       { name: 'RATEC', scope: '筹码变动策略', description: '当日收盘价相对当前价格分桶成本价的涨跌幅，单位是百分比。', example: 'RATEC > 10' },
       { name: 'MAIN_CHIP_RATIO', scope: '筹码变动策略', description: '当前价格分桶里主力筹码占该分桶总筹码的比例，取值通常在 0 到 1。', example: 'MAIN_CHIP_RATIO > 0.6' },
       { name: 'MAIN_CHIP_TOTAL / RETAIL_CHIP_TOTAL', scope: '筹码变动策略', description: '当前全分布主力 / 散户筹码量，按比例归一化后两者相加约等于 100。', example: 'MAIN_CHIP_TOTAL > RETAIL_CHIP_TOTAL' },
+      { name: 'MAIN_AGE_* / RETAIL_AGE_*', scope: '筹码变动策略', description: '当日交易前全分布主力／散户各自的年龄占比，单位为该身份库存的百分点。后缀：NEW5、5_19、20_59、60_119、GE120、KNOWN_GE20、INITIAL（初始年龄未知）。', example: 'MAIN_AGE_KNOWN_GE20 >= 60 AND MAIN_AGE_INITIAL < 10' },
+      { name: 'BUCKET_MAIN_AGE_* / BUCKET_RETAIL_AGE_*', scope: '筹码变动卖方策略', description: '当前成本桶内对应身份的年龄占比。报价日推进，初始未知单列；这些交易前状态直接用于条件，不支持REF、MA等时序包装。', example: 'BUCKET_MAIN_AGE_KNOWN_GE20 >= 70 AND RATEC > -5' },
     ],
   },
   {
     title: '9. 指标列自动注入',
     note: 'DataReader 会把 stock_data 里实际存在的数值列自动转成大写变量；这通常是行情基础列之外的指标列，不等于 stock_list.csv 里的市值字段都会天然出现在这里。',
     fields: [
-      { name: '已落库指标列 / 自定义数值列', scope: '按数据源实际情况', description: '只有已经写进 stock_data 的数值列才可直接引用，变量名会自动转成大写。', example: 'MY_IND > MA(MY_IND, 5)' },
+      { name: '已落库指标列 / 自定义数值列', scope: '按数据源实际情况', description: '已落库逐股指标和配置中的市场／横截面指标都可按名称引用；配置变更或修复待补算时为空。', example: 'MY_IND > MA(MY_IND, 5)' },
     ],
   },
   {
@@ -261,29 +318,11 @@ IF(C > O, C - O, 0)`}</pre>
 
         <section className="strategy-syntax-guide-section">
           <h4>4. 支持的函数</h4>
-          <div className="strategy-syntax-guide-table-wrap">
-            <table className="strategy-syntax-guide-table">
-              <thead>
-                <tr>
-                  <th>函数</th>
-                  <th>签名</th>
-                  <th>返回</th>
-                  <th>作用</th>
-                  <th>输入输出例子</th>
-                </tr>
-              </thead>
-              <tbody>
-                {SYNTAX_GUIDE_FUNCTIONS.map((item) => (
-                  <tr key={item.name}>
-                    <td><code>{item.name}</code></td>
-                    <td><code>{item.signature}</code></td>
-                    <td>{item.returns}</td>
-                    <td>{item.description}</td>
-                    <td>{item.example}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <SyntaxFunctionTable items={SYNTAX_GUIDE_FUNCTIONS} />
+          <div className="strategy-syntax-guide-subsection">
+            <h5>市场 / 横截面函数</h5>
+            <p>这些函数只用于指标管理中的市场或横截面范围，按同一天股票集合计算，不参与普通逐股时间序列。</p>
+            <SyntaxFunctionTable items={SYNTAX_GUIDE_CROSS_SECTION_FUNCTIONS} />
           </div>
           <div className="strategy-syntax-guide-subsection">
             <h5>动态窗口 D 函数</h5>
@@ -319,34 +358,37 @@ PRE_H := REFD(H, GAP + 1, 60);`}</pre>
           </div>
         </section>
 
-        {fieldSections.map((section) => (
-          <section key={section.title} className="strategy-syntax-guide-section">
-            <h4>{section.title}</h4>
-            <p>{section.note}</p>
-            <div className="strategy-syntax-guide-table-wrap">
-              <table className="strategy-syntax-guide-table">
-                <thead>
-                  <tr>
-                    <th>字段</th>
-                    <th>范围</th>
-                    <th>作用</th>
-                    <th>例子</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {section.fields.map((item) => (
-                    <tr key={`${section.title}-${item.name}`}>
-                      <td><code>{item.name}</code></td>
-                      <td>{item.scope}</td>
-                      <td>{item.description}</td>
-                      <td>{item.example}</td>
+        {fieldSections.map((section) => {
+          const omitScope = section.title.startsWith('8.') || section.title.startsWith('10.')
+          return (
+            <section key={section.title} className="strategy-syntax-guide-section">
+              <h4>{section.title}</h4>
+              <p>{section.note}</p>
+              <div className="strategy-syntax-guide-table-wrap">
+                <table className={`strategy-syntax-guide-table strategy-syntax-guide-field-table${omitScope ? ' is-without-scope' : ''}`}>
+                  <thead>
+                    <tr>
+                      <th>字段</th>
+                      {omitScope ? null : <th className="strategy-syntax-guide-scope">范围</th>}
+                      <th>作用</th>
+                      <th>例子</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        ))}
+                  </thead>
+                  <tbody>
+                    {section.fields.map((item) => (
+                      <tr key={`${section.title}-${item.name}`}>
+                        <td><code>{item.name}</code></td>
+                        {omitScope ? null : <td className="strategy-syntax-guide-scope">{item.scope}</td>}
+                        <td>{item.description}</td>
+                        <td>{item.example}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )
+        })}
       </div>
     </div>
   )

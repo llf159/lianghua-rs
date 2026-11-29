@@ -63,15 +63,13 @@ pub fn init_concept_performance_db(db_path: &Path) -> Result<(), String> {
 }
 
 pub fn rebuild_concept_performance_all(source_dir: &str) -> Result<usize, String> {
+    crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
     let source_db = source_db_path(source_dir);
     if !source_db.exists() {
         return Ok(0);
     }
 
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-    let source_conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+    let source_conn = crate::data::download_state::open_source_db_readonly(source_dir)?;
 
     let biaocunzai = source_conn
         .query_row(
@@ -103,8 +101,28 @@ pub fn rebuild_concept_performance_all(source_dir: &str) -> Result<usize, String
     let ks_rq: Option<String> = row.get(0).map_err(|e| format!("读取最早交易日失败:{e}"))?;
     let js_rq: Option<String> = row.get(1).map_err(|e| format!("读取最晚交易日失败:{e}"))?;
 
+    drop(rows);
+    drop(stmt);
+    drop(source_conn);
     match (ks_rq, js_rq) {
-        (Some(ks_rq), Some(js_rq)) => rebuild_concept_performance_range(source_dir, &ks_rq, &js_rq),
+        (Some(ks_rq), Some(js_rq)) => {
+            let pending = crate::data::download_state::load_pending_derived_rebuild_ranges(
+                source_dir, "concept",
+            )?;
+            let ks_rq = pending
+                .iter()
+                .map(|item| item.start_date.as_str())
+                .chain([ks_rq.as_str()])
+                .min()
+                .unwrap_or(&ks_rq);
+            let js_rq = pending
+                .iter()
+                .map(|item| item.end_date.as_str())
+                .chain([js_rq.as_str()])
+                .max()
+                .unwrap_or(&js_rq);
+            rebuild_concept_performance_range(source_dir, ks_rq, js_rq)
+        }
         _ => {
             let bx_db = concept_performance_db_path(source_dir);
             init_concept_performance_db(&bx_db)?;
@@ -119,6 +137,7 @@ pub fn rebuild_concept_performance_range(
     start_date: &str,
     end_date: &str,
 ) -> Result<usize, String> {
+    crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
     if start_date.trim().is_empty() || end_date.trim().is_empty() {
         return Ok(0);
     }
@@ -128,6 +147,63 @@ pub fn rebuild_concept_performance_range(
         ));
     }
 
+    let bx_rows = compute_concept_performance_range(source_dir, start_date, end_date)?;
+
+    let bx_db = concept_performance_db_path(source_dir);
+    init_concept_performance_db(&bx_db)?;
+    (|db_path: &Path,
+      start_date: &str,
+      end_date: &str,
+      bx_rows: &[GdNmBXRow]|
+     -> Result<(), String> {
+        let mut conn = Connection::open(db_path).map_err(|e| format!("打开概念表现库失败:{e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("创建概念表现事务失败:{e}"))?;
+        tx.execute(
+            "DELETE FROM concept_performance WHERE trade_date >= ? AND trade_date <= ?",
+            params![start_date, end_date],
+        )
+        .map_err(|e| format!("删除概念表现旧数据失败:{e}"))?;
+
+        if !bx_rows.is_empty() {
+            let mut app = tx
+                .appender("concept_performance")
+                .map_err(|e| format!("创建concept_performance写入器失败:{e}"))?;
+            for row in bx_rows {
+                app.append_row(params![
+                    &row.trade_date,
+                    &row.performance_type,
+                    &row.concept,
+                    row.performance_pct
+                ])
+                .map_err(|e| {
+                    format!(
+                        "写入概念表现失败, trade_date={}, performance_type={}, concept={}: {e}",
+                        row.trade_date, row.performance_type, row.concept
+                    )
+                })?;
+            }
+            app.flush()
+                .map_err(|e| format!("刷新concept_performance写入器失败:{e}"))?;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("提交概念表现事务失败:{e}"))?;
+        Ok(())
+    })(&bx_db, start_date, end_date, &bx_rows)?;
+    crate::data::download_state::clear_pending_derived_rebuild(
+        source_dir, "concept", start_date, end_date,
+    )?;
+    Ok(bx_rows.len())
+}
+
+// 与持久化入口共用计算过程，检查只重算，不写结果或清除待重算记录。
+pub fn compute_concept_performance_range(
+    source_dir: &str,
+    start_date: &str,
+    end_date: &str,
+) -> Result<Vec<GdNmBXRow>, String> {
     let concept_map =
         (|source_dir: &str| -> Result<Option<HashMap<String, Vec<String>>>, String> {
             let rows = match load_ths_concepts_list(source_dir) {
@@ -191,96 +267,27 @@ pub fn rebuild_concept_performance_range(
         Ok(industry_map)
     })(source_dir)?;
 
-    let uivi_map = (|source_dir: &str| -> Result<HashMap<String, f64>, String> {
-        let rows = load_stock_list(source_dir)?;
-        let mut uivi_map = HashMap::with_capacity(rows.len());
-        for cols in rows.iter() {
-            let Some(ts_code) = cols.first().map(|v| v.trim()).filter(|v| !v.is_empty()) else {
-                continue;
-            };
-
-            let Some(total_mv_raw) = cols.get(9).map(|v| v.trim()).filter(|v| !v.is_empty()) else {
-                continue;
-            };
-
-            let Ok(total_mv) = total_mv_raw.parse::<f64>() else {
-                continue;
-            };
-            if total_mv <= 0.0 || !total_mv.is_finite() {
-                continue;
-            }
-            uivi_map.insert(ts_code.to_string(), total_mv);
-        }
-
-        Ok(uivi_map)
-    })(source_dir)?;
-
     let mut bx_rows = Vec::new();
-    if !uivi_map.is_empty() && !concept_map.is_empty() {
+    if !concept_map.is_empty() {
         bx_rows.extend(calc_gdnm_bx_rows(
             source_dir,
             start_date,
             end_date,
             PERFORMANCE_TYPE_CONCEPT,
             &concept_map,
-            &uivi_map,
         )?);
     }
-    if !uivi_map.is_empty() && !industry_map.is_empty() {
+    if !industry_map.is_empty() {
         bx_rows.extend(calc_gdnm_bx_rows(
             source_dir,
             start_date,
             end_date,
             PERFORMANCE_TYPE_INDUSTRY,
             &industry_map,
-            &uivi_map,
         )?);
     }
 
-    let bx_db = concept_performance_db_path(source_dir);
-    init_concept_performance_db(&bx_db)?;
-    (|db_path: &Path,
-      start_date: &str,
-      end_date: &str,
-      bx_rows: &[GdNmBXRow]|
-     -> Result<(), String> {
-        let mut conn = Connection::open(db_path).map_err(|e| format!("打开概念表现库失败:{e}"))?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("创建概念表现事务失败:{e}"))?;
-        tx.execute(
-            "DELETE FROM concept_performance WHERE trade_date >= ? AND trade_date <= ?",
-            params![start_date, end_date],
-        )
-        .map_err(|e| format!("删除概念表现旧数据失败:{e}"))?;
-
-        if !bx_rows.is_empty() {
-            let mut app = tx
-                .appender("concept_performance")
-                .map_err(|e| format!("创建concept_performance写入器失败:{e}"))?;
-            for row in bx_rows {
-                app.append_row(params![
-                    &row.trade_date,
-                    &row.performance_type,
-                    &row.concept,
-                    row.performance_pct
-                ])
-                .map_err(|e| {
-                    format!(
-                        "写入概念表现失败, trade_date={}, performance_type={}, concept={}: {e}",
-                        row.trade_date, row.performance_type, row.concept
-                    )
-                })?;
-            }
-            app.flush()
-                .map_err(|e| format!("刷新concept_performance写入器失败:{e}"))?;
-        }
-
-        tx.commit()
-            .map_err(|e| format!("提交概念表现事务失败:{e}"))?;
-        Ok(())
-    })(&bx_db, start_date, end_date, &bx_rows)?;
-    Ok(bx_rows.len())
+    Ok(bx_rows)
 }
 
 fn clear_concept_performance_all(db_path: &Path) -> Result<(), String> {
@@ -301,7 +308,6 @@ fn calc_gdnm_bx_rows(
     end_date: &str,
     performance_type: &str,
     gdnm_map: &HashMap<String, Vec<String>>,
-    uivi_map: &HashMap<String, f64>,
 ) -> Result<Vec<GdNmBXRow>, String> {
     let trade_dates = load_trade_dates_in_range(source_dir, start_date, end_date)?;
     if trade_dates.is_empty() {
@@ -322,26 +328,24 @@ fn calc_gdnm_bx_rows(
     let chunk_results: Vec<Result<Vec<GdNmBXRow>, String>> = date_ranges
         .par_iter()
         .map(|(chunk_start, chunk_end)| {
-            (|source_dir : & str, start_date : & str, end_date : & str, performance_type : & str, gdnm_map : & HashMap < String , Vec < String > >, uivi_map : & HashMap < String , f64 >| -> Result < Vec < GdNmBXRow > , String > {
-    let source_db = source_db_path(source_dir);
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-    let conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+            (|source_dir : & str, start_date : & str, end_date : & str, performance_type : & str, gdnm_map : & HashMap < String , Vec < String > >| -> Result < Vec < GdNmBXRow > , String > {
+    let conn = crate::data::download_state::open_source_db_readonly(source_dir)?;
 
+    let market_cap_sql = crate::data::extras::estimated_market_cap_sql(&conn)?;
     let mut stmt = conn
         .prepare(
-            r#"
+            &format!(r#"
             SELECT
                 ts_code,
                 trade_date,
-                TRY_CAST(pct_chg AS DOUBLE) AS pct_chg
+                TRY_CAST(pct_chg AS DOUBLE) AS pct_chg,
+                {market_cap_sql} AS market_cap
             FROM stock_data
             WHERE adj_type = ?
               AND trade_date >= ?
               AND trade_date <= ?
             ORDER BY trade_date ASC, ts_code ASC
-            "#,
+            "#),
         )
         .map_err(|e| format!("预编译概念表现分块查询失败:{e}"))?;
     let mut rows = stmt
@@ -364,7 +368,8 @@ fn calc_gdnm_bx_rows(
         let Some(vhfu) = pct_chg.filter(|v| v.is_finite()) else {
             continue;
         };
-        let Some(uivi) = uivi_map.get(&ts_code).copied().filter(|v| *v > 0.0) else {
+        let market_cap: Option<f64> = row.get(3).map_err(|e| format!("读取推测市值失败:{e}"))?;
+        let Some(uivi) = market_cap.filter(|v| v.is_finite() && *v > 0.0) else {
             continue;
         };
         date_has_valid_data.insert(trade_date.clone(), true);
@@ -393,7 +398,7 @@ fn calc_gdnm_bx_rows(
             .collect::<Vec<_>>()
             .join("；");
         return Err(format!(
-            "概念/行业表现基础行情数据异常，{} 个交易日没有可用于计算的有效数据，前 {} 项: {}",
+            "概念/行业表现无法加权，{} 个交易日没有可用于计算的有效数据，前 {} 项: {}。计算需要有效涨跌幅、正成交额和正换手率；请确认已勾选下载换手率，并补齐这些日期的行情后再重算。",
             empty_dates.len(),
             empty_dates.len().min(DATA_ISSUE_SAMPLE_LIMIT),
             sample
@@ -402,6 +407,7 @@ fn calc_gdnm_bx_rows(
 
     let mut bx_rows = Vec::with_capacity(juhe_map.len());
     for ((trade_date, concept), juhe) in juhe_map {
+        lianghua_model::task::checkpoint()?;
         if juhe.qrvs_he <= 0.0 || !juhe.qrvs_he.is_finite() {
             continue;
         }
@@ -426,7 +432,6 @@ fn calc_gdnm_bx_rows(
                 chunk_end,
                 performance_type,
                 gdnm_map,
-                uivi_map,
             )
         })
         .collect();
@@ -451,11 +456,7 @@ fn load_trade_dates_in_range(
     start_date: &str,
     end_date: &str,
 ) -> Result<Vec<String>, String> {
-    let source_db = source_db_path(source_dir);
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-    let conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+    let conn = crate::data::download_state::open_source_db_readonly(source_dir)?;
 
     let mut stmt = conn
         .prepare(
@@ -569,7 +570,7 @@ pub fn load_performance_trend_series(
     let concept_db_str = concept_db
         .to_str()
         .ok_or_else(|| "concept_performance_db路径不是有效UTF-8".to_string())?;
-    let conn = Connection::open(concept_db_str)
+    let conn = crate::data::open_db_readonly(concept_db_str)
         .map_err(|e| format!("打开 concept_performance.db 失败: {e}"))?;
 
     let mut stmt = conn
@@ -674,7 +675,7 @@ fn load_performance_trend_series_map(
     let concept_db_str = concept_db
         .to_str()
         .ok_or_else(|| "concept_performance_db路径不是有效UTF-8".to_string())?;
-    let conn = Connection::open(concept_db_str)
+    let conn = crate::data::open_db_readonly(concept_db_str)
         .map_err(|e| format!("打开 concept_performance.db 失败: {e}"))?;
 
     for chunk in names.chunks(512) {
@@ -755,18 +756,19 @@ pub fn load_industry_trend_series_map(
 }
 
 pub fn rebuild_most_related_concept_csv(source_dir: &str) -> Result<usize, String> {
+    crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
     let source_db = source_db_path(source_dir);
     let source_db_str = source_db
         .to_str()
         .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-    let conn =
-        Connection::open(source_db_str).map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
+    let conn = crate::data::open_db_readonly(source_db_str)
+        .map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
 
     let concept_db = concept_performance_db_path(source_dir);
     let concept_db_str = concept_db
         .to_str()
         .ok_or_else(|| "concept_performance_db路径不是有效UTF-8".to_string())?;
-    let concept_conn = Connection::open(concept_db_str)
+    let concept_conn = crate::data::open_db_readonly(concept_db_str)
         .map_err(|e| format!("打开 concept_performance.db 失败: {e}"))?;
 
     let mut concept_stmt = concept_conn
@@ -829,6 +831,7 @@ pub fn rebuild_most_related_concept_csv(source_dir: &str) -> Result<usize, Strin
     let mut ts_code_set: HashSet<String> = HashSet::new();
 
     for rec in reader.records() {
+        lianghua_model::task::checkpoint()?;
         let record = rec.map_err(|e| format!("读取 stock_concepts.csv 记录失败: {e}"))?;
         let mut row = record.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         while row.len() <= related_idx {
@@ -876,6 +879,7 @@ pub fn rebuild_most_related_concept_csv(source_dir: &str) -> Result<usize, Strin
     let best_map: HashMap<String, String> = out_rows
         .par_iter()
         .filter_map(|row| {
+            lianghua_model::task::checkpoint().ok()?;
             let ts_code = row.first().map(|v| v.trim()).unwrap_or_default();
             let concept_raw = row.get(2).map(|v| v.trim()).unwrap_or_default();
             if ts_code.is_empty() || concept_raw.is_empty() {
@@ -940,6 +944,7 @@ pub fn rebuild_most_related_concept_csv(source_dir: &str) -> Result<usize, Strin
         }
     }
 
+    lianghua_model::task::checkpoint()?;
     let mut writer = csv::Writer::from_path(&concepts_path)
         .map_err(|e| format!("重写 stock_concepts.csv 失败: {e}"))?;
     writer
@@ -1022,24 +1027,35 @@ ts_code,concepts_code,concepts_name,stock_name
                 ts_code VARCHAR,
                 trade_date VARCHAR,
                 adj_type VARCHAR,
-                pct_chg DOUBLE
+                pct_chg DOUBLE,
+                close DOUBLE,
+                open DOUBLE DEFAULT 1, high DOUBLE DEFAULT 1, low DOUBLE DEFAULT 1,
+                pre_close DOUBLE DEFAULT 1, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, tor DOUBLE DEFAULT 1,
+                change DOUBLE DEFAULT 0
             )
             "#,
             [],
         )
         .expect("create stock_data");
-        let mut app = conn.appender("stock_data").expect("appender");
-        app.append_row(params!["000001.SZ", "20240102", "qfq", 10.0_f64])
+        let mut app = conn
+            .appender_with_columns(
+                "stock_data",
+                &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
+            )
+            .expect("appender");
+        app.append_row(params!["000001.SZ", "20240102", "qfq", 10.0_f64, 1.0_f64])
             .expect("row1");
-        app.append_row(params!["000002.SZ", "20240102", "qfq", 20.0_f64])
+        app.append_row(params!["000002.SZ", "20240102", "qfq", 20.0_f64, 1.0_f64])
             .expect("row2");
-        app.append_row(params!["000003.SZ", "20240102", "qfq", 30.0_f64])
+        app.append_row(params!["000003.SZ", "20240102", "qfq", 30.0_f64, 1.0_f64])
             .expect("row3");
-        app.append_row(params!["000001.SZ", "20240103", "qfq", -5.0_f64])
+        app.append_row(params!["000001.SZ", "20240103", "qfq", -5.0_f64, 1.0_f64])
             .expect("row4");
-        app.append_row(params!["000002.SZ", "20240103", "qfq", 15.0_f64])
+        app.append_row(params!["000002.SZ", "20240103", "qfq", 15.0_f64, 1.0_f64])
             .expect("row5");
         app.flush().expect("flush");
+        drop(app);
+        conn.execute("UPDATE stock_data SET amount = CASE ts_code WHEN '000002.SZ' THEN 300 WHEN '000003.SZ' THEN 50 ELSE 100 END", []).unwrap();
     }
 
     fn xieru_source_db_with_sparse_invalid_pct(source_dir: &Path) {
@@ -1051,25 +1067,58 @@ ts_code,concepts_code,concepts_name,stock_name
                 ts_code VARCHAR,
                 trade_date VARCHAR,
                 adj_type VARCHAR,
-                pct_chg DOUBLE
+                pct_chg DOUBLE,
+                close DOUBLE,
+                open DOUBLE DEFAULT 1, high DOUBLE DEFAULT 1, low DOUBLE DEFAULT 1,
+                pre_close DOUBLE DEFAULT 1, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, tor DOUBLE DEFAULT 1,
+                change DOUBLE DEFAULT 0
             )
             "#,
             [],
         )
         .expect("create stock_data");
-        let mut app = conn.appender("stock_data").expect("appender");
-        app.append_row(params!["000001.SZ", "20240102", "qfq", 10.0_f64])
+        let mut app = conn
+            .appender_with_columns(
+                "stock_data",
+                &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
+            )
+            .expect("appender");
+        app.append_row(params!["000001.SZ", "20240102", "qfq", 10.0_f64, 1.0_f64])
             .expect("row1");
-        app.append_row(params!["000002.SZ", "20240102", "qfq", Option::<f64>::None])
-            .expect("row2");
-        app.append_row(params!["000003.SZ", "20240102", "qfq", 30.0_f64])
+        app.append_row(params![
+            "000002.SZ",
+            "20240102",
+            "qfq",
+            Option::<f64>::None,
+            1.0_f64
+        ])
+        .expect("row2");
+        app.append_row(params!["000003.SZ", "20240102", "qfq", 30.0_f64, 1.0_f64])
             .expect("row3");
-        app.append_row(params!["000001.SZ", "20240103", "qfq", Option::<f64>::None])
-            .expect("row4");
-        app.append_row(params!["000002.SZ", "20240103", "qfq", Option::<f64>::None])
-            .expect("row5");
-        app.append_row(params!["000003.SZ", "20240103", "qfq", Option::<f64>::None])
-            .expect("row6");
+        app.append_row(params![
+            "000001.SZ",
+            "20240103",
+            "qfq",
+            Option::<f64>::None,
+            1.0_f64
+        ])
+        .expect("row4");
+        app.append_row(params![
+            "000002.SZ",
+            "20240103",
+            "qfq",
+            Option::<f64>::None,
+            1.0_f64
+        ])
+        .expect("row5");
+        app.append_row(params![
+            "000003.SZ",
+            "20240103",
+            "qfq",
+            Option::<f64>::None,
+            1.0_f64
+        ])
+        .expect("row6");
         app.flush().expect("flush");
     }
 
@@ -1080,6 +1129,9 @@ ts_code,concepts_code,concepts_name,stock_name
         xieru_stock_list(&source_dir);
         xieru_gdnm_csv(&source_dir);
         xieru_source_db(&source_dir);
+        let source_conn = Connection::open(source_db_path(source_dir.to_str().unwrap())).unwrap();
+        source_conn.execute("UPDATE stock_data SET close=0.5, low=0.5, amount=50 WHERE ts_code='000001.SZ' AND trade_date='20240102'; UPDATE stock_data SET pre_close=0.5 WHERE ts_code='000001.SZ' AND trade_date='20240103'", []).unwrap();
+        drop(source_conn);
 
         let row_count = rebuild_concept_performance_range(
             source_dir.to_str().expect("utf8 path"),
@@ -1114,7 +1166,7 @@ ts_code,concepts_code,concepts_name,stock_name
                     trade_date: "20240102".to_string(),
                     performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
                     concept: "AI".to_string(),
-                    performance_pct: 16.667,
+                    performance_pct: 20.0,
                 },
                 GdNmBXRow {
                     trade_date: "20240102".to_string(),
@@ -1126,7 +1178,7 @@ ts_code,concepts_code,concepts_name,stock_name
                     trade_date: "20240102".to_string(),
                     performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
                     concept: "算力".to_string(),
-                    performance_pct: 17.5,
+                    performance_pct: 18.571,
                 },
                 GdNmBXRow {
                     trade_date: "20240102".to_string(),
@@ -1203,19 +1255,26 @@ ts_code,concepts_code,concepts_name,stock_name
     }
 
     #[test]
-    fn rebuild_concept_performance_range_skips_sparse_missing_market_value_data() {
+    fn rebuild_concept_performance_range_skips_sparse_missing_turnover_data() {
         let source_dir = linshi_mulu();
         create_dir_all(&source_dir).expect("create dir");
         xieru_stock_list_with_issue(&source_dir, "total_mv");
         xieru_gdnm_csv(&source_dir);
         xieru_source_db(&source_dir);
+        let conn = Connection::open(source_db_path(source_dir.to_str().unwrap())).unwrap();
+        conn.execute(
+            "UPDATE stock_data SET tor = NULL WHERE ts_code = '000002.SZ'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
 
         let row_count = rebuild_concept_performance_range(
             source_dir.to_str().expect("utf8 path"),
             "20240102",
             "20240103",
         )
-        .expect("sparse missing total_mv should be skipped");
+        .expect("sparse missing turnover should be skipped");
 
         assert_eq!(row_count, 9);
 
@@ -1230,14 +1289,13 @@ ts_code,concepts_code,concepts_name,stock_name
         xieru_gdnm_csv(&source_dir);
         xieru_source_db_with_sparse_invalid_pct(&source_dir);
 
-        let row_count = rebuild_concept_performance_range(
+        let rows = rebuild_concept_performance_range(
             source_dir.to_str().expect("utf8 path"),
             "20240102",
             "20240102",
         )
-        .expect("sparse invalid pct rows should be skipped");
-
-        assert_eq!(row_count, 5);
+        .expect("valid rows should still participate in weighted performance");
+        assert_eq!(rows, 5);
 
         let _ = remove_dir_all(source_dir);
     }
@@ -1258,7 +1316,7 @@ ts_code,concepts_code,concepts_name,stock_name
         .expect_err("all invalid pct rows on a day should fail");
 
         assert!(error.contains("没有可用于计算的有效数据"));
-        assert!(error.contains("20240103"));
+        assert!(!source_dir.join("concept_performance.db").exists());
 
         let _ = remove_dir_all(source_dir);
     }
@@ -1270,7 +1328,19 @@ ts_code,concepts_code,concepts_name,stock_name
         xieru_stock_list(&source_dir);
         xieru_gdnm_csv(&source_dir);
 
-        let trade_dates: Vec<String> = (1..=40).map(|day| format!("202402{:02}", day)).collect();
+        let list_path = source_dir.join("stock_list.csv");
+        let stock_list = fs::read_to_string(&list_path)
+            .unwrap()
+            .replace(",20240103,0,0,", ",,0,0,");
+        fs::write(list_path, stock_list).unwrap();
+        let trade_dates: Vec<String> = (0..40)
+            .map(|offset| {
+                (chrono::NaiveDate::from_ymd_opt(2024, 2, 1).unwrap()
+                    + chrono::Duration::days(offset))
+                .format("%Y%m%d")
+                .to_string()
+            })
+            .collect();
         (|source_dir: &Path, trade_dates: &[String]| {
             let db_path = source_db_path(source_dir.to_str().expect("utf8 path"));
             let conn = Connection::open(db_path).expect("open source db");
@@ -1280,20 +1350,35 @@ ts_code,concepts_code,concepts_name,stock_name
                 ts_code VARCHAR,
                 trade_date VARCHAR,
                 adj_type VARCHAR,
-                pct_chg DOUBLE
+                pct_chg DOUBLE,
+                close DOUBLE,
+                open DOUBLE DEFAULT 1, high DOUBLE DEFAULT 1, low DOUBLE DEFAULT 1,
+                pre_close DOUBLE DEFAULT 1, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, tor DOUBLE DEFAULT 1,
+                change DOUBLE DEFAULT 0
             )
             "#,
                 [],
             )
             .expect("create stock_data");
 
-            let mut app = conn.appender("stock_data").expect("appender");
+            let mut app = conn
+                .appender_with_columns(
+                    "stock_data",
+                    &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
+                )
+                .expect("appender");
             for (index, trade_date) in trade_dates.iter().enumerate() {
                 let day_pct = (index + 1) as f64;
-                app.append_row(params!["000001.SZ", trade_date, "qfq", day_pct])
+                app.append_row(params!["000001.SZ", trade_date, "qfq", day_pct, 1.0_f64])
                     .expect("row stock1");
-                app.append_row(params!["000002.SZ", trade_date, "qfq", day_pct * 2.0_f64])
-                    .expect("row stock2");
+                app.append_row(params![
+                    "000002.SZ",
+                    trade_date,
+                    "qfq",
+                    day_pct * 2.0_f64,
+                    1.0_f64
+                ])
+                .expect("row stock2");
             }
             app.flush().expect("flush");
         })(&source_dir, &trade_dates);
@@ -1422,18 +1507,37 @@ ts_code,concepts_code,concepts_name,stock_name
                 ts_code VARCHAR,
                 trade_date VARCHAR,
                 adj_type VARCHAR,
-                pct_chg DOUBLE
+                pct_chg DOUBLE,
+                close DOUBLE,
+                open DOUBLE DEFAULT 1, high DOUBLE DEFAULT 1, low DOUBLE DEFAULT 1,
+                pre_close DOUBLE DEFAULT 1, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, tor DOUBLE DEFAULT 1,
+                change DOUBLE DEFAULT 0
             )
             "#,
             [],
         )
         .expect("create stock_data");
-        let mut app = conn.appender("stock_data").expect("appender");
-        app.append_row(params!["000001.SZ", "20240102", "qfq", 1.0_f64])
+        let mut app = conn
+            .appender_with_columns(
+                "stock_data",
+                &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
+            )
+            .expect("appender");
+        app.append_row(params!["000001.SZ", "20240102", "qfq", 1.0_f64, 1.0_f64])
             .expect("row1");
-        app.append_row(params!["000002.SZ", "20240102", "qfq", 1.111111_f64])
-            .expect("row2");
+        app.append_row(params![
+            "000002.SZ",
+            "20240102",
+            "qfq",
+            1.111111_f64,
+            1.0_f64
+        ])
+        .expect("row2");
+        app.append_row(params!["000003.SZ", "20240102", "qfq", 0.0_f64, 1.0_f64])
+            .expect("complete stock coverage");
         app.flush().expect("flush");
+        drop(app);
+        drop(conn);
 
         rebuild_concept_performance_range(
             source_dir.to_str().expect("utf8 path"),

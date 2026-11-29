@@ -1,20 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  getDataDownloadStatus,
   readStoredDragonTigerDownloadSettings,
 } from '../../apis/dataDownload'
+import { getDownloadComputeOverview } from '../../apis/downloadCompute'
 import { inspectManagedSourceStatus } from '../../apis/managedSource'
-import { getRankingComputeStatus } from '../../apis/rankingCompute'
-import {
-  getManagedStrategyAssetsStatus,
-  getManagedStrategyBackupDiff,
-} from '../../apis/strategyAssets'
 import DataTaskProgress from '../../shared/DataTaskProgress'
+import { beginTaskGroup, finishTaskGroup, useTaskControl } from '../../shared/taskControl'
 import DataDownloadPage, { type DataDownloadPageHandle } from './DataDownloadPage'
 import RankingComputePage, { type RankingComputePageHandle } from './RankingComputePage'
 import './css/DownloadComputePage.css'
 
-type DailyWorkflowStage = 'idle' | 'download' | 'ranking' | 'similarity' | 'completed' | 'skipped' | 'failed'
+type DailyWorkflowStage = 'idle' | 'download' | 'ranking' | 'similarity' | 'completed' | 'skipped' | 'failed' | 'stopped'
 
 type DailyCompletion = {
   loading: boolean
@@ -63,6 +59,8 @@ export default function DownloadComputePage() {
   const downloadPageRef = useRef<DataDownloadPageHandle>(null)
   const rankingPageRef = useRef<RankingComputePageHandle>(null)
   const dailyWorkflowRunningRef = useRef(false)
+  const [workflowTaskId, setWorkflowTaskId] = useState<string | null>(null)
+  const workflowControl = useTaskControl(workflowTaskId)
   const dailyWorkflowRunning = ['download', 'ranking', 'similarity'].includes(dailyWorkflowStage)
   const dailyAllCompleted =
     Boolean(dailyCompletion.targetTradeDate) &&
@@ -73,28 +71,34 @@ export default function DownloadComputePage() {
   const refreshDailyCompletion = useCallback(async () => {
     setDailyCompletion((current) => ({ ...current, loading: true, error: '' }))
     try {
-      const managedStatus = await inspectManagedSourceStatus()
-      const [downloadStatus, rankingStatus, strategyAssetsStatus] = await Promise.all([
-        getDataDownloadStatus(managedStatus.sourcePath),
-        getRankingComputeStatus(managedStatus.sourcePath),
-        getManagedStrategyAssetsStatus(),
-      ])
-      const latestComputeSnapshot = strategyAssetsStatus.backups.find(
-        (item) => item.sourceKind === 'rank_compute',
-      )
-      const rankingStrategyChanged = latestComputeSnapshot
-        ? (await getManagedStrategyBackupDiff(latestComputeSnapshot.backupId)).changedLineCount > 0
-        : false
+      const {
+        downloadStatus,
+        rankingStatus,
+        rankingStrategyChanged,
+      } = await getDownloadComputeOverview()
       const targetTradeDate = downloadStatus.dailyTargetTradeDate
       const reachesTarget = (latestTradeDate: string | null | undefined) =>
         Boolean(targetTradeDate && latestTradeDate && latestTradeDate >= targetTradeDate)
+      const latestSimilarityDate = rankingStatus.similarityRankDb.maxTradeDate
+      const targetRankingInvalidated = downloadStatus.rankingResultsInvalidated &&
+        (downloadStatus.pendingDerivedRebuilds ?? []).some((item) =>
+          item.component === 'ranking' && targetTradeDate &&
+          item.startDate <= targetTradeDate && item.endDate >= targetTradeDate,
+        )
+      const targetSimilarityInvalidated = downloadStatus.similarityResultsInvalidated &&
+        (downloadStatus.pendingDerivedRebuilds ?? []).some((item) =>
+          item.component === 'similarity' && targetTradeDate &&
+          item.startDate <= targetTradeDate && item.endDate >= targetTradeDate,
+        )
       setDailyCompletion({
         loading: false,
         targetTradeDate,
-        download: reachesTarget(downloadStatus.sourceDb.maxTradeDate),
-        ranking: !rankingStrategyChanged && reachesTarget(rankingStatus.resultDb.maxTradeDate),
+        download:
+          reachesTarget(downloadStatus.sourceDb.maxTradeDate) &&
+          downloadStatus.missingStockRepair.missingCount === 0,
+        ranking: !rankingStrategyChanged && !targetRankingInvalidated && reachesTarget(rankingStatus.resultDb.maxTradeDate),
         similarity:
-          !rankingStrategyChanged && reachesTarget(rankingStatus.similarityRankDb.maxTradeDate),
+          !rankingStrategyChanged && !targetRankingInvalidated && !targetSimilarityInvalidated && reachesTarget(latestSimilarityDate),
         rankingStrategyChanged,
         error: '',
       })
@@ -144,8 +148,14 @@ export default function DownloadComputePage() {
     setDailyWorkflowElapsedMs(0)
     setDailyWorkflowStage('download')
     setDailyWorkflowMessage('正在执行行情增量更新；如新筹码策略有变化，将自动跳过新筹码维护。')
+    const taskId = `daily-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    let groupStarted = false
+    setWorkflowTaskId(taskId)
     try {
-      const downloadResult = await downloadPageRef.current.runDailyIncrementalUpdate()
+      const managed = await inspectManagedSourceStatus()
+      await beginTaskGroup(taskId, managed.sourcePath)
+      groupStarted = true
+      const downloadResult = await downloadPageRef.current.runDailyIncrementalUpdate(taskId)
       if (!downloadResult.completed || !downloadResult.latestTradeDate) {
         setDailyWorkflowStage('failed')
         setDailyWorkflowMessage('增量更新未完成，工作流已停止；请查看下载任务提示。')
@@ -166,6 +176,7 @@ export default function DownloadComputePage() {
             )
           }
         },
+        taskId,
       )
       if (rankingResult.strategyChanged) {
         setDailyWorkflowStage('skipped')
@@ -178,11 +189,20 @@ export default function DownloadComputePage() {
         `每日工作流完成：增量更新、${downloadResult.latestTradeDate} 排名和走势相似度排名均已完成${downloadResult.chipStrategySkipped ? '；新筹码维护因策略变化已跳过' : ''}。`,
       )
     } catch (workflowError) {
-      setDailyWorkflowStage('failed')
-      setDailyWorkflowMessage(`每日工作流失败：${String(workflowError)}`)
+      setDailyWorkflowStage(String(workflowError).includes('已停止') ? 'stopped' : 'failed')
+      setDailyWorkflowMessage(String(workflowError).includes('已停止') ? `每日工作流已停止，已完成阶段保留。${String(workflowError)}` : `每日工作流失败：${String(workflowError)}`)
     } finally {
+      if (groupStarted) {
+        try { await finishTaskGroup(taskId) }
+        catch (error) {
+          setDailyWorkflowStage(String(error).includes('已停止') ? 'stopped' : 'failed')
+          setDailyWorkflowMessage(String(error))
+        }
+      }
+      setWorkflowTaskId(null)
       await refreshDailyCompletion()
       dailyWorkflowRunningRef.current = false
+      setRankingStatusRefreshSignal((current) => current + 1)
     }
   }
 
@@ -192,7 +212,7 @@ export default function DownloadComputePage() {
         <div>
           <span>公共参数</span>
           <h1 id="shared-token-title">Tushare Token</h1>
-          <p>行情下载、缺失股票补全和龙虎榜下载共用，并自动保存在当前浏览器。</p>
+          <p>行情、基本面、股东人数和龙虎榜下载共用，并自动保存在当前浏览器。</p>
         </div>
         <label>
           <span>Token</span>
@@ -228,6 +248,8 @@ export default function DownloadComputePage() {
         ) : null}
         {dailyWorkflowRunning ? (
           <DataTaskProgress
+            onCancel={() => void workflowControl.stop()}
+            cancelDisabled={workflowControl.disabled}
             phaseLabel={dailyStageLabels[dailyStageIndex]}
             phaseStepPillText={` · ${dailyStageIndex + 1}/3`}
             phaseStepStatText={` ${dailyStageIndex + 1}/3`}
@@ -238,7 +260,7 @@ export default function DownloadComputePage() {
             shownProgressPercent={dailyProgressPercent ?? 0}
             progressCounterText={`${dailyStageIndex + 1} / 3`}
             currentObjectText={formatCompactTradeDate(dailyCompletion.targetTradeDate)}
-            message={dailyWorkflowMessage}
+            message={workflowControl.message || dailyWorkflowMessage}
             fallbackMessage="每日工作流正在执行。"
           />
         ) : null}
@@ -273,7 +295,7 @@ export default function DownloadComputePage() {
           <span className="download-compute-section-index">01 · 数据获取</span>
           <div>
             <h1 id="download-task-title">下载任务</h1>
-            <p>从外部数据源拉取行情、龙虎榜和概念数据。需要鉴权的任务统一使用下方公共 Token。</p>
+            <p>按需启动行情、基本面、股东人数、龙虎榜和概念下载。行情、基本面和股东人数可同时运行，分别显示进度。</p>
           </div>
         </header>
 

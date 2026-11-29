@@ -1,7 +1,6 @@
 {
   "rust-analyzer.linkedProjects": [
-    "Cargo.toml",
-    "ui/lianghua_web/src-tauri/Cargo.toml"
+    "Cargo.toml"
   ],
   "rust-analyzer.procMacro.enable": true,
   "rust-analyzer.cargo.buildScripts.enable": true,
@@ -20,6 +19,5 @@
     "**/dist": true,
     "**/node_modules": true,
     "**/target": true
-  },
-  // "rust-analyzer.checkOnSave.command": "check"
+  }
 }

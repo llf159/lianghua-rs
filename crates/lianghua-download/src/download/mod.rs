@@ -1,3 +1,4 @@
+pub mod company;
 pub mod dragon_tiger;
 pub mod ind_calc;
 pub mod runner;
@@ -7,7 +8,6 @@ use rayon::prelude::*;
 use std::{
     collections::HashMap,
     sync::Mutex,
-    thread::sleep,
     time::{Duration, Instant},
 };
 
@@ -78,7 +78,6 @@ struct TradeCalParams<'a> {
 }
 
 pub struct TushareClient {
-    // 主要连接
     pub base_url: String,
     pub token: String,
     pub http: reqwest::blocking::Client,
@@ -126,7 +125,7 @@ impl RateLimiter {
         };
 
         if !sleep_for.is_zero() {
-            sleep(sleep_for);
+            lianghua_model::task::wait(sleep_for)?;
         }
 
         Ok(())
@@ -200,6 +199,8 @@ pub struct DownloadTask {
     pub ts_code: String,
     pub start_date: String,
     pub end_date: String,
+    pub list_date: Option<String>,
+    pub fetch_start_date: Option<String>,
     pub freq: BarFreq,
     pub adj_type: AdjType,
     pub with_factors: bool,
@@ -208,6 +209,8 @@ pub struct DownloadTask {
 impl TushareClient {
     pub fn new(token: String, calls_per_min: usize) -> Result<Self, String> {
         let http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("创建HTTP客户端失败: {e}"))?;
         Ok(Self {
@@ -224,7 +227,16 @@ impl TushareClient {
         params: &P,
         fields: &str,
     ) -> Result<TushareTable, String> {
-        self.limiter.wait(api_name)?;
+        lianghua_model::task::checkpoint()?;
+        if api_name == "stk_holdertrade" {
+            self.limiter.wait_with_interval(
+                api_name,
+                self.limiter.min_interval.max(Duration::from_millis(625)),
+            )?;
+        } else {
+            self.limiter.wait(api_name)?;
+        }
+        lianghua_model::task::checkpoint()?;
 
         let json_body = TushareRequest {
             api_name,
@@ -258,7 +270,6 @@ impl TushareClient {
     }
 
     pub fn fetch_stock_basic_table(
-        // 基础信息列, 一次调用basic
         &self,
         exchange: &str,
         list_status: &str,
@@ -546,8 +557,6 @@ impl TushareClient {
         adj_type: AdjType,
         with_factors: bool,
     ) -> Result<Vec<ProBarRow>, String> {
-        //单股下载总函数
-
         let bar_table = self.fetch_base_bar_table(ts_code, start_date, end_date, freq)?;
         let bar_rows = parse_bar_rows(&bar_table)?;
 
@@ -666,12 +675,19 @@ impl TushareClient {
                 self.prepare_one_stock_download(
                     source_dir.to_string(),
                     task.ts_code.to_string(),
-                    task.start_date.to_string(),
+                    task.fetch_start_date
+                        .as_ref()
+                        .unwrap_or(&task.start_date)
+                        .to_string(),
                     task.end_date.to_string(),
                     task.freq,
                     task.adj_type,
                     task.with_factors,
                 )
+                .map(|mut prepared| {
+                    prepared.start_date = task.start_date.clone();
+                    prepared
+                })
                 .map_err(|err| (task.ts_code.to_string(), err))
             })
             .collect::<Vec<_>>();
@@ -866,14 +882,29 @@ pub fn parse_bar_rows(table: &TushareTable) -> Result<Vec<BarRow>, String> {
     let mut rows = Vec::with_capacity(table.items.len());
 
     for item in &table.items {
+        let ts_code = TushareTable::value_as_string(&item[ts_code_idx], "ts_code")?;
+        let trade_date = TushareTable::value_as_string(&item[trade_date_idx], "trade_date")?;
+        let close = TushareTable::value_as_f64(&item[close_idx], "close")?;
+        let pre_close = if item[pre_close_idx].is_null() {
+            item[change_idx].as_f64().map(|change| close - change)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| format!("{ts_code} {trade_date}: pre_close 为 null，无法从 close={} 和 change={} 推算，pct_chg={}", item[close_idx], item[change_idx], item[pct_chg_idx]))?
+        } else {
+            TushareTable::value_as_f64(&item[pre_close_idx], "pre_close").map_err(|err| {
+                format!(
+                    "{ts_code} {trade_date}: {err}，上游返回 {}，close={}，change={}，pct_chg={}",
+                    item[pre_close_idx], item[close_idx], item[change_idx], item[pct_chg_idx]
+                )
+            })?
+        };
         rows.push(BarRow {
-            ts_code: TushareTable::value_as_string(&item[ts_code_idx], "ts_code")?,
-            trade_date: TushareTable::value_as_string(&item[trade_date_idx], "trade_date")?,
+            ts_code,
+            trade_date,
             open: TushareTable::value_as_f64(&item[open_idx], "open")?,
             high: TushareTable::value_as_f64(&item[high_idx], "high")?,
             low: TushareTable::value_as_f64(&item[low_idx], "low")?,
-            close: TushareTable::value_as_f64(&item[close_idx], "close")?,
-            pre_close: TushareTable::value_as_f64(&item[pre_close_idx], "pre_close")?,
+            close,
+            pre_close,
             change: TushareTable::value_as_f64(&item[change_idx], "change")?,
             pct_chg: TushareTable::value_as_f64(&item[pct_chg_idx], "pct_chg")?,
             vol: TushareTable::value_as_f64(&item[vol_idx], "vol")?,
@@ -1510,11 +1541,7 @@ fn normalize_stock_rows_like_pro_bar(rows: &mut [ProBarRow]) {
     for row in rows.iter_mut() {
         let change = row.close - row.pre_close;
         row.change = pro_bar_format(change, 2);
-        row.pct_chg = if row.pre_close.abs() < f64::EPSILON {
-            0.0
-        } else {
-            pro_bar_format(change / row.pre_close * 100.0, 2)
-        };
+        // 保留数据源涨幅；按分取整后的复权价格反算会随复权基准变化。
     }
 }
 
@@ -1638,6 +1665,37 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn missing_pre_close_requires_numeric_change() {
+        let mut table = TushareTable {
+            fields: "ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount"
+                .split(',')
+                .map(str::to_owned)
+                .collect(),
+            items: vec![
+                serde_json::json!([
+                    "920726.BJ",
+                    "20160930",
+                    10,
+                    11,
+                    9,
+                    10.5,
+                    null,
+                    0.5,
+                    5,
+                    100,
+                    1000
+                ])
+                .as_array()
+                .unwrap()
+                .clone(),
+            ],
+        };
+        assert_eq!(parse_bar_rows(&table).unwrap()[0].pre_close, 10.0);
+        table.items[0][7] = serde_json::Value::Null;
+        assert!(parse_bar_rows(&table).unwrap_err().contains("change=null"));
+    }
+
     fn probar_row(ts_code: &str, trade_date: &str, close: f64, pre_close: f64) -> ProBarRow {
         ProBarRow {
             ts_code: ts_code.to_string(),
@@ -1696,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn qfq_rows_match_tushare_pro_bar_price_rounding_before_change() {
+    fn qfq_price_rounding_preserves_source_pct_chg() {
         let mut rows = vec![
             probar_row("000739.SZ", "20180104", 6.56, 6.50),
             probar_row("000739.SZ", "20260429", 18.47, 18.58),
@@ -1715,13 +1773,14 @@ mod tests {
         ])
         .expect("adj factor map");
 
+        rows[0].pct_chg = 0.9231;
         apply_adj_to_rows(&mut rows, &AdjType::Qfq, &adj_map).expect("apply qfq");
         normalize_stock_rows_like_pro_bar(&mut rows);
 
         assert_eq!(rows[0].close, 5.70);
         assert_eq!(rows[0].pre_close, 5.64);
         assert_eq!(rows[0].change, 0.06);
-        assert_eq!(rows[0].pct_chg, 1.06);
+        assert_eq!(rows[0].pct_chg, 0.9231);
     }
 
     #[test]
@@ -1732,13 +1791,14 @@ mod tests {
     }
 
     #[test]
-    fn pct_chg_uses_unformatted_change_between_formatted_prices() {
+    fn normalization_preserves_source_pct_chg() {
         let mut rows = vec![probar_row("000739.SZ", "20040116", 0.99, 0.96)];
+        rows[0].pct_chg = 3.125;
 
         normalize_stock_rows_like_pro_bar(&mut rows);
 
         assert_eq!(rows[0].change, 0.03);
-        assert_eq!(rows[0].pct_chg, 3.13);
+        assert_eq!(rows[0].pct_chg, 3.125);
     }
 
     #[test]

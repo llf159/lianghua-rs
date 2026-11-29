@@ -145,6 +145,7 @@ export type IntradayMonitorRow = {
   realtime_change_pct?: number | null;
   realtime_change_open_pct?: number | null;
   realtime_vol_ratio?: number | null;
+  realtime_vol_ratio_opening_high?: number | null;
   return_5d_pct?: number | null;
   return_5d_base_close?: number | null;
   template_tag_text?: string | null;
@@ -195,9 +196,10 @@ export type AllMarketMonitorRow = {
   ts_code: string;
   name: string;
   board: string;
+  industry?: string;
   concept?: string;
   rank?: number | null;
-  best_rank_3d?: number | null;
+  best_rank_5d?: number | null;
   similarity_rank?: number | null;
   total_score?: number | null;
   realtime_trade_date?: string | null;
@@ -212,6 +214,8 @@ export type AllMarketMonitorRow = {
   realtime_vol?: number | null;
   realtime_amount?: number | null;
   realtime_vol_ratio?: number | null;
+  realtime_vol_ratio_high?: number | null;
+  realtime_vol_ratio_opening_high?: number | null;
   return_5d_pct?: number | null;
   other_sort_value?: number | null;
   scene_marker?: string | null;
@@ -226,6 +230,33 @@ export type AllMarketIndexRow = {
   realtime_trade_date?: string | null;
   realtime_price?: number | null;
   realtime_change_pct?: number | null;
+  realtime_amount?: number | null;
+};
+
+export type VolumeRatioSourceStatus = {
+  source: "tencent" | "eastmoney" | "microsoft" | "tonghuashun" | "xueqiu" | "sse" | "szse" | "local";
+  state:
+    | "paused"
+    | "not_ready"
+    | "cooling_down"
+    | "available"
+    | "retrying"
+    | "waiting"
+    | "data_unavailable"
+    | "cache_error"
+    | "incomplete"
+    | "blocked";
+};
+
+export type AllMarketMonitorTimings = {
+  metadata_ms: number;
+  quotes_ms: number;
+  volume_ratio_ms: number;
+  rows_ms: number;
+  templates_ms: number;
+  other_sort_ms: number;
+  indices_ms: number;
+  total_ms: number;
 };
 
 export type AllMarketMonitorSnapshotData = {
@@ -233,11 +264,17 @@ export type AllMarketMonitorSnapshotData = {
   index_rows?: AllMarketIndexRow[];
   data_version?: string | null;
   has_new_data?: boolean;
+  market_active?: boolean;
+  market_status_message?: string | null;
   refreshed_at?: string | null;
   rank_date?: string | null;
   requested_count: number;
   fetched_count: number;
   template_warning_message?: string | null;
+  volume_ratio_status_message?: string | null;
+  volume_ratio_has_tasks?: boolean;
+  volume_ratio_source_statuses?: VolumeRatioSourceStatus[];
+  timings?: AllMarketMonitorTimings;
 };
 
 export type IntradayRealtimeRefreshQuery = {
@@ -344,7 +381,7 @@ export async function validateIntradayMonitorTemplateExpression(
 
 export async function getAllMarketMonitorSnapshot(
   sourcePath: string,
-  realtimeProvider?: "sina" | "tencent",
+  realtimeProvider?: "sina" | "tencent" | "mixed",
   sceneStageThreshold?: "observe" | "trigger" | "confirm",
   templateEnabled?: boolean,
   templates?: IntradayMonitorTemplate[],
@@ -352,6 +389,7 @@ export async function getAllMarketMonitorSnapshot(
   otherSortExpression?: string,
   otherSortUseRealtime?: boolean,
   lastDataVersion?: string,
+  volumeRatioFetchEnabled?: boolean,
 ) {
   return invoke<AllMarketMonitorSnapshotData>(
     "get_all_market_monitor_snapshot",
@@ -365,6 +403,7 @@ export async function getAllMarketMonitorSnapshot(
       otherSortExpression,
       otherSortUseRealtime,
       lastDataVersion,
+      volumeRatioFetchEnabled,
     },
   );
 }
@@ -381,4 +420,20 @@ export function isMissingOverviewExtension(error: unknown) {
     message.includes("get_rank_overview_page") ||
     message.includes("get_rank_trade_date_options")
   );
+}
+
+export async function setAllMarketVolumeRatioPaused(paused: boolean) {
+  return invoke<void>("set_all_market_volume_ratio_paused", { paused });
+}
+
+export async function openEastmoneyVerification() {
+  return invoke<void>("open_eastmoney_verification");
+}
+
+export async function useEastmoneyVerifiedSession() {
+  return invoke<void>("use_eastmoney_verified_session");
+}
+
+export async function stopEastmoneyVerifiedSession() {
+  return invoke<void>("stop_eastmoney_verified_session");
 }

@@ -118,7 +118,7 @@ export default function DragonTigerMarketPanel({
     setNotice("");
     try {
       const startDate =
-        data?.latest_sync_trade_date || compactDate(settings.startDate) || "20050101";
+        data?.latest_sync_trade_date || "20240101";
       const result = await runDragonTigerDownload({
         downloadId: `dragon-tiger-quick-${Date.now()}`,
         sourcePath: sourcePath.trim(),
@@ -150,7 +150,6 @@ export default function DragonTigerMarketPanel({
       setViewDate(requestedDate);
     }
     void loadDragonTiger(requestedDate);
-    // referenceTradeDate changes only after the main analysis resolves.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourcePath, referenceTradeDate]);
 
@@ -177,9 +176,6 @@ export default function DragonTigerMarketPanel({
       <div className="dragon-tiger-heading">
         <div>
           <h2 className="scene-layer-title">龙虎榜</h2>
-          <p className="scene-layer-caption">
-            点击股票查看当日买卖席位与历史上榜记录；行情入口保留在个股龙虎榜详情中。
-          </p>
         </div>
         <div className="dragon-tiger-view-controls">
           <label className="scene-layer-field">

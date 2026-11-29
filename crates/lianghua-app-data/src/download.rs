@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     path::Path,
     sync::mpsc::{SyncSender, sync_channel},
@@ -29,6 +29,10 @@ use crate::{
             ensure_indicator_columns, flush_stock_data_indicator_stage_table,
             list_stock_data_indicator_columns, reset_stock_data_indicator_stage_table,
         },
+        download_state::{
+            ensure_stock_data_ready_for_derived, load_missing_stock_codes,
+            load_pending_stock_repairs, open_source_db_readonly,
+        },
         dragon_tiger_db_path, ind_toml_path, load_stock_list, load_ths_concepts_list,
         load_trade_date_list, source_db_path, stock_list_path, ths_concepts_path,
         trade_calendar_path,
@@ -47,8 +51,8 @@ use lianghua_download::download::{
         DownloadProgress, DownloadProgressCallback, DownloadRuntimeConfig,
         ThsConceptDownloadConfig, download_after_basic_data as core_run_download_with_progress,
         download_indices_after_basic_data as core_run_index_download_with_progress,
-        download_selected_stocks as core_run_selected_stock_download_with_progress,
         download_ths_concepts as core_download_ths_concepts, init_stock_basic_data,
+        repair_selected_stock_history as core_run_selected_stock_download_with_progress,
     },
 };
 
@@ -88,15 +92,32 @@ pub struct DragonTigerDbStatus {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CompanyDbStatus {
+    pub file_name: String,
+    pub exists: bool,
+    pub completed_windows: u64,
+    pub synced_stocks: u64,
+    pub sync_start_date: Option<String>,
+    pub sync_end_date: Option<String>,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DataDownloadStatus {
     pub source_path: String,
     pub source_db: DataDownloadDbRange,
     pub concept_performance_db: DataDownloadDbRange,
     pub dragon_tiger_db: DragonTigerDbStatus,
+    pub fundamentals_db: CompanyDbStatus,
+    pub shareholder_counts_db: CompanyDbStatus,
     pub stock_list: DataDownloadFileStatus,
     pub trade_calendar: DataDownloadFileStatus,
     pub ths_concepts: DataDownloadFileStatus,
     pub missing_stock_repair: DataDownloadMissingStockRepairStatus,
+    pub pending_derived_rebuilds: Vec<crate::data::download_state::PendingDerivedRebuild>,
+    pub ranking_results_invalidated: bool,
+    pub similarity_results_invalidated: bool,
     pub cyq_chen_maintenance: DataDownloadCyqChenMaintenanceStatus,
     pub daily_target_trade_date: Option<String>,
     pub planned_action: String,
@@ -157,6 +178,25 @@ pub struct DragonTigerDownloadRunInput {
     pub end_date: String,
     pub retry_times: usize,
     pub limit_calls_per_min: usize,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyDownloadRunInput {
+    pub source_path: String,
+    pub token: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub threads: usize,
+    pub retry_times: usize,
+    pub limit_calls_per_min: usize,
+    pub refresh_quarters: Option<usize>,
+}
+
+pub struct PreparedCompanyDownloadRun {
+    pub config: lianghua_download::download::company::CompanyDownloadConfig,
+    pub action: String,
+    pub action_label: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -238,6 +278,7 @@ pub struct DataDownloadCyqChenMaintenanceStatus {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndicatorManageItem {
+    pub scope: crate::data::IndicatorScope,
     pub index: usize,
     pub name: String,
     pub expr: String,
@@ -255,6 +296,8 @@ pub struct IndicatorManagePageData {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndicatorManageDraft {
+    #[serde(default)]
+    pub scope: crate::data::IndicatorScope,
     pub name: String,
     pub expr: String,
     pub prec: usize,
@@ -268,6 +311,7 @@ struct IndicatorManageFile {
 
 #[derive(Serialize)]
 struct IndicatorManageFileItem {
+    scope: crate::data::IndicatorScope,
     name: String,
     expr: String,
     prec: usize,
@@ -381,6 +425,7 @@ struct StockDataIndicatorWorkItem {
 }
 
 struct StockDataIndicatorRebuildBatch {
+    _memory_permit: std::sync::Arc<lianghua_model::resource::BytePermit>,
     ts_code: String,
     adj_type: AdjType,
     adj_type_label: String,
@@ -432,7 +477,7 @@ fn normalize_nested_data_download_progress(
                 progress.finished = 1;
                 progress.total = 1;
                 progress.current_label = Some("指数行情".to_string());
-                progress.message = "指数行情下载阶段完成，准备维护概念/行业表现库。".to_string();
+                progress.message = "指数行情下载阶段完成。".to_string();
             }
             _ => {}
         },
@@ -453,56 +498,24 @@ fn emit_nested_data_download_progress(
 
 fn emit_chip_maintenance_progress(
     progress_cb: Option<&DownloadProgressCallback<'_>>,
+    phase: &str,
     mut progress: DownloadProgress,
 ) {
     if let Some(cb) = progress_cb {
-        progress.phase = "maintain_cyq_incremental".to_string();
+        progress.phase = phase.to_string();
         cb(progress);
     }
-}
-
-fn hide_chip_repair_local_counter(mut progress: DownloadProgress) -> DownloadProgress {
-    let repair_done = progress.total > 0 && progress.finished >= progress.total;
-    progress.finished = 0;
-    progress.total = 0;
-    progress.message = if repair_done {
-        "断点股票的筹码局部修复已完成，正在衔接其余增量股票。".to_string()
-    } else if let Some(ts_code) = progress.current_label.as_deref() {
-        format!("正在修复断点股票 {ts_code} 的筹码数据，随后继续维护其余增量股票。")
-    } else {
-        "正在修复本轮断点股票的筹码数据，随后继续维护其余增量股票。".to_string()
-    };
-    progress
-}
-
-fn merge_chip_repair_into_incremental_progress(
-    mut progress: DownloadProgress,
-    repaired_stock_count: usize,
-) -> DownloadProgress {
-    if repaired_stock_count == 0 || progress.total == 0 {
-        return progress;
-    }
-
-    let incremental_finished = progress.finished.min(progress.total);
-    let incremental_total = progress.total;
-    progress.finished = repaired_stock_count.saturating_add(incremental_finished);
-    progress.total = repaired_stock_count.saturating_add(incremental_total);
-    progress.message = format!(
-        "断点股票已修复 {repaired_stock_count} 只；其余增量维护已完成 \
-         {incremental_finished} / {incremental_total} 只，总进度 {} / {}。",
-        progress.finished, progress.total
-    );
-    progress
 }
 
 fn with_transaction<T, F>(conn: &Connection, action: F) -> Result<T, String>
 where
     F: FnOnce(&Connection) -> Result<T, String>,
 {
+    lianghua_model::task::checkpoint()?;
     conn.execute_batch("BEGIN TRANSACTION")
         .map_err(|e| format!("开启事务失败: {e}"))?;
 
-    match action(conn) {
+    match action(conn).and_then(|value| lianghua_model::task::checkpoint().map(|_| value)) {
         Ok(value) => match conn.execute_batch("COMMIT") {
             Ok(()) => Ok(value),
             Err(commit_error) => match conn.execute_batch("ROLLBACK") {
@@ -574,13 +587,22 @@ fn list_stock_data_indicator_work_items(
 
 fn compute_stock_data_indicator_rebuild_batch(
     sender: &SyncSender<StockDataIndicatorRebuildMessage>,
+    queue_memory: &std::sync::Arc<lianghua_model::resource::ByteBudget>,
     source_path: &str,
+    conn: Connection,
     inds_cache: &[lianghua_download::download::ind_calc::IndsCache],
     work_group: &[StockDataIndicatorWorkItem],
 ) -> Result<(), String> {
-    let reader = DataReader::new(source_path)?;
+    let reader = DataReader::new_with_optional_tor_r(
+        source_path,
+        Some(conn),
+        inds_cache
+            .iter()
+            .any(|ind| ind.input_identifiers.contains("TOR_R")),
+    )?;
 
     for item in work_group {
+        lianghua_model::task::checkpoint()?;
         let row_data = reader.load_one(
             item.ts_code.as_str(),
             item.adj_type.as_str(),
@@ -615,6 +637,19 @@ fn compute_stock_data_indicator_rebuild_batch(
         sender
             .send(StockDataIndicatorRebuildMessage::Batch(
                 StockDataIndicatorRebuildBatch {
+                    _memory_permit: queue_memory.acquire(
+                        (trade_dates
+                            .iter()
+                            .map(|d| d.capacity() + std::mem::size_of::<String>())
+                            .sum::<usize>()
+                            + indicators
+                                .iter()
+                                .map(|(name, values)| {
+                                    name.capacity()
+                                        + values.capacity() * std::mem::size_of::<Option<f64>>()
+                                })
+                                .sum::<usize>()) as u64,
+                    )?,
                     ts_code: item.ts_code.clone(),
                     adj_type,
                     adj_type_label: item.adj_type.clone(),
@@ -654,7 +689,8 @@ fn query_trade_date_range(
     let db_path_str = db_path
         .to_str()
         .ok_or_else(|| format!("{file_name} 路径不是有效 UTF-8"))?;
-    let conn = Connection::open(db_path_str).map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
+    let conn = crate::data::open_db_readonly(db_path_str)
+        .map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
     let table_exists = conn
         .query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -742,8 +778,8 @@ fn query_stock_data_adj_type_range(
     let db_path_str = db_path
         .to_str()
         .ok_or_else(|| "stock_data.db 路径不是有效 UTF-8".to_string())?;
-    let conn =
-        Connection::open(db_path_str).map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
+    let conn = crate::data::open_db_readonly(db_path_str)
+        .map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
     let table_exists = conn
         .query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'stock_data'",
@@ -829,7 +865,7 @@ fn query_dragon_tiger_db_status(source_path: &str) -> Result<DragonTigerDbStatus
         });
     }
 
-    let conn = Connection::open(&db_path)
+    let conn = crate::data::open_db_readonly(&db_path)
         .map_err(|error| format!("打开 dragon_tiger.db 失败: {error}"))?;
     let (min_trade_date, max_trade_date, synced_trade_dates): (
         Option<String>,
@@ -883,7 +919,17 @@ fn scan_missing_stock_codes(
         ));
     }
 
-    if !source_db.exists || source_db.row_count == 0 {
+    let conn = if source_db.exists {
+        Some(open_source_db_readonly(source_path)?)
+    } else {
+        None
+    };
+    let pending_repairs = conn
+        .as_ref()
+        .map(|conn| load_pending_stock_repairs(conn))
+        .transpose()?
+        .unwrap_or_default();
+    if !source_db.exists || (source_db.row_count == 0 && pending_repairs.is_empty()) {
         return Ok((
             Vec::new(),
             DataDownloadMissingStockRepairStatus {
@@ -896,73 +942,33 @@ fn scan_missing_stock_codes(
             },
         ));
     }
-
-    let list_codes: Vec<String> = load_stock_list(source_path)?
-        .into_iter()
-        .filter_map(|row| row.first().cloned())
-        .filter(|value| !value.trim().is_empty())
-        .collect();
-    let existing_codes = (|source_path: &str| -> Result<HashSet<String>, String> {
-        let db_path = source_db_path(source_path);
-        if !db_path.exists() {
-            return Ok(HashSet::new());
-        }
-
-        let db_path_str = db_path
-            .to_str()
-            .ok_or_else(|| "stock_data.db 路径不是有效 UTF-8".to_string())?;
-        let conn =
-            Connection::open(db_path_str).map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
-        let table_exists = conn
-            .query_row(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
-                ["stock_data"],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|e| format!("检查 stock_data 表结构失败: {e}"))?;
-        if table_exists <= 0 {
-            return Ok(HashSet::new());
-        }
-
-        let mut stmt = conn
-            .prepare(
-                r#"
-            SELECT DISTINCT ts_code
-            FROM stock_data
-            WHERE adj_type = ? AND ts_code IS NOT NULL AND TRIM(ts_code) <> ''
-            "#,
-            )
-            .map_err(|e| format!("预编译现有股票代码查询失败: {e}"))?;
-        let mut rows = stmt
-            .query(["qfq"])
-            .map_err(|e| format!("查询现有股票代码失败: {e}"))?;
-
-        let mut out = HashSet::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("读取现有股票代码失败: {e}"))?
-        {
-            let ts_code: String = row.get(0).map_err(|e| format!("读取 ts_code 失败: {e}"))?;
-            if !ts_code.trim().is_empty() {
-                out.insert(ts_code);
-            }
-        }
-
-        Ok(out)
-    })(source_path)?;
-
-    let mut missing_codes: Vec<String> = list_codes
-        .into_iter()
-        .filter(|ts_code| !existing_codes.contains(ts_code))
-        .collect();
+    let conn = conn.ok_or_else(|| "原始库不存在".to_string())?;
+    let mut missing_codes = load_missing_stock_codes(source_path, &conn)?;
+    missing_codes.extend(
+        pending_repairs
+            .iter()
+            .map(|pending| pending.ts_code.clone()),
+    );
     missing_codes.sort();
     missing_codes.dedup();
+    let suggested_start_date = source_db
+        .min_trade_date
+        .iter()
+        .chain(pending_repairs.iter().map(|pending| &pending.start_date))
+        .min()
+        .cloned();
+    let suggested_end_date = source_db
+        .max_trade_date
+        .iter()
+        .chain(pending_repairs.iter().map(|pending| &pending.end_date))
+        .max()
+        .cloned();
 
     let detail = if missing_codes.is_empty() {
-        "当前 stock_list.csv 中的股票都已在原始库里出现过，无需补全。".to_string()
+        "当前没有完全缺失或复权待补救的股票，无需补全。".to_string()
     } else {
         format!(
-            "将按当前原始库起始日期到当前原始库最新交易日，补全 {} 只完全缺失的股票。",
+            "将按原始库与待补救记录的日期范围，补全 {} 只完全缺失或复权待补救的股票。",
             missing_codes.len()
         )
     };
@@ -973,8 +979,8 @@ fn scan_missing_stock_codes(
             ready: true,
             missing_count: missing_codes.len() as u64,
             missing_samples: missing_codes.into_iter().take(12).collect(),
-            suggested_start_date: source_db.min_trade_date.clone(),
-            suggested_end_date: source_db.max_trade_date.clone(),
+            suggested_start_date,
+            suggested_end_date,
             detail,
         },
     ))
@@ -1009,8 +1015,7 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
         return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
     }
 
-    let source_db =
-        query_trade_date_range(&source_db_path(trimmed), "stock_data.db", "stock_data")?;
+    let source_db = query_stock_data_adj_type_range(trimmed, "qfq")?;
     let concept_performance_db = query_trade_date_range(
         &concept_performance_db_path(trimmed),
         "concept_performance.db",
@@ -1141,21 +1146,95 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
         resolve_daily_target_trade_date(&trade_dates, &today, current_hhmm)
     });
 
+    let pending_derived_rebuilds = if source_db.exists {
+        let mut pending = Vec::new();
+        for component in ["concept", "ranking", "similarity"] {
+            pending.extend(
+                crate::data::download_state::load_pending_derived_rebuild_ranges(
+                    trimmed, component,
+                )?,
+            );
+        }
+        pending
+    } else {
+        Vec::new()
+    };
+    let ranking_results_invalidated = source_db.exists
+        && crate::data::download_state::pending_rebuild_affects_saved_results(trimmed, "ranking")?;
+    let similarity_results_invalidated = source_db.exists
+        && crate::data::download_state::pending_rebuild_affects_saved_results(
+            trimmed,
+            "similarity",
+        )?;
+    let fundamentals_db = read_company_db_status(
+        trimmed,
+        lianghua_data::data::company_data::CompanyDbKind::Fundamentals,
+    )?;
+    let shareholder_counts_db = read_company_db_status(
+        trimmed,
+        lianghua_data::data::company_data::CompanyDbKind::ShareholderCounts,
+    )?;
     Ok(DataDownloadStatus {
         source_path: trimmed.to_string(),
         source_db,
         concept_performance_db,
         dragon_tiger_db,
+        fundamentals_db,
+        shareholder_counts_db,
         stock_list,
         trade_calendar,
         ths_concepts,
         missing_stock_repair,
+        pending_derived_rebuilds,
+        ranking_results_invalidated,
+        similarity_results_invalidated,
         cyq_chen_maintenance,
         daily_target_trade_date,
         planned_action,
         planned_action_label,
         planned_action_detail,
     })
+}
+
+fn read_company_db_status(
+    source_dir: &str,
+    kind: lianghua_data::data::company_data::CompanyDbKind,
+) -> Result<CompanyDbStatus, String> {
+    let path = Path::new(source_dir).join(kind.file_name());
+    if path.exists() {
+        let conn =
+            crate::data::open_db_readonly(&path).map_err(|e| format!("读取公司库状态失败: {e}"))?;
+        Ok(conn
+            .query_row(
+                "SELECT count(*), CAST(max(synced_at) AS VARCHAR), count(DISTINCT ts_code),
+                    strftime(try_strptime(min(start_date), '%Y%m%d'), '%Y-%m-%d'),
+                    strftime(try_strptime(max(end_date), '%Y%m%d'), '%Y-%m-%d')
+                 FROM company_sync_log",
+                [],
+                |row| {
+                    Ok(CompanyDbStatus {
+                        file_name: kind.file_name().to_string(),
+                        exists: true,
+                        completed_windows: row.get(0)?,
+                        last_synced_at: row.get(1)?,
+                        synced_stocks: row.get(2)?,
+                        sync_start_date: row.get(3)?,
+                        sync_end_date: row.get(4)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("读取公司下载记录失败: {e}"))?)
+    } else {
+        Ok(CompanyDbStatus {
+            file_name: kind.file_name().to_string(),
+            exists: false,
+            completed_windows: 0,
+            synced_stocks: 0,
+            sync_start_date: None,
+            sync_end_date: None,
+            last_synced_at: None,
+        })
+    }
 }
 
 pub fn prepare_missing_stock_repair_run(
@@ -1286,6 +1365,122 @@ pub fn prepare_dragon_tiger_download_run(
     })
 }
 
+pub fn prepare_company_fundamentals_download_run(
+    input: CompanyDownloadRunInput,
+) -> Result<PreparedCompanyDownloadRun, String> {
+    prepare_company_download_run(
+        input,
+        lianghua_data::data::company_data::CompanyDbKind::Fundamentals,
+    )
+}
+
+pub fn prepare_shareholder_count_download_run(
+    input: CompanyDownloadRunInput,
+) -> Result<PreparedCompanyDownloadRun, String> {
+    prepare_company_download_run(
+        input,
+        lianghua_data::data::company_data::CompanyDbKind::ShareholderCounts,
+    )
+}
+
+fn prepare_company_download_run(
+    input: CompanyDownloadRunInput,
+    database: lianghua_data::data::company_data::CompanyDbKind,
+) -> Result<PreparedCompanyDownloadRun, String> {
+    let source_path = input.source_path.trim().to_string();
+    if source_path.is_empty() {
+        return Err("数据目录不能为空".into());
+    }
+    let token = input.token.trim().to_string();
+    if token.is_empty() {
+        return Err("Token 不能为空".into());
+    }
+    let start_date = normalize_download_date(&input.start_date, "开始日期")?;
+    let end_date = normalize_download_end_date(&input.end_date)?;
+    if end_date != "today" && start_date > end_date {
+        return Err("开始日期不能晚于结束日期".into());
+    }
+    if input.limit_calls_per_min == 0 {
+        return Err("每分钟调用次数必须大于 0".into());
+    }
+    let refresh_quarters = input
+        .refresh_quarters
+        .unwrap_or(lianghua_download::download::company::DEFAULT_COMPANY_REFRESH_QUARTERS);
+    if refresh_quarters == 0 {
+        return Err("公司数据下载季度数必须大于 0".into());
+    }
+    let start_date = if database == lianghua_data::data::company_data::CompanyDbKind::Fundamentals {
+        lianghua_download::download::company::company_report_start(
+            if end_date == "today" {
+                Local::now().date_naive()
+            } else {
+                chrono::NaiveDate::parse_from_str(&end_date, "%Y%m%d")
+                    .map_err(|e| format!("结束日期无效: {e}"))?
+            },
+            refresh_quarters,
+        )?
+        .format("%Y%m%d")
+        .to_string()
+    } else {
+        start_date
+    };
+    Ok(PreparedCompanyDownloadRun {
+        config: lianghua_download::download::company::CompanyDownloadConfig {
+            source_dir: source_path,
+            token,
+            start_date,
+            end_date,
+            threads: input.threads.max(1),
+            retry_times: input.retry_times,
+            limit_calls_per_min: input.limit_calls_per_min,
+            refresh_quarters,
+            database,
+        },
+        action: if database == lianghua_data::data::company_data::CompanyDbKind::Fundamentals {
+            "download-company-fundamentals".into()
+        } else {
+            "download-shareholder-counts".into()
+        },
+        action_label: if database == lianghua_data::data::company_data::CompanyDbKind::Fundamentals
+        {
+            "基本面数据下载".into()
+        } else {
+            "股东人数下载".into()
+        },
+    })
+}
+
+pub fn run_prepared_company_download(
+    prepared: &PreparedCompanyDownloadRun,
+    progress_cb: Option<&DownloadProgressCallback<'_>>,
+) -> Result<DataDownloadRunResult, String> {
+    let summary =
+        lianghua_download::download::company::download_company(&prepared.config, progress_cb)?;
+    Ok(DataDownloadRunResult {
+        action: prepared.action.clone(),
+        action_label: prepared.action_label.clone(),
+        elapsed_ms: 0,
+        summary: DataDownloadSummary {
+            success_count: summary.success_count as u64,
+            failed_count: summary.failed_count as u64,
+            saved_rows: summary.saved_rows as u64,
+            concept_performance_rows: 0,
+            failed_items: summary.failed_items,
+        },
+        completion_details: vec![if prepared.config.database
+            == lianghua_data::data::company_data::CompanyDbKind::Fundamentals
+        {
+            format!(
+                "基本面按最近已结束的 {} 个季度下载，财报按报告期筛选，不补更早历史",
+                prepared.config.refresh_quarters
+            )
+        } else {
+            "股东人数按完整日期范围重新同步".into()
+        }],
+        status: get_data_download_status(&prepared.config.source_dir)?,
+    })
+}
+
 pub fn prepare_ths_concept_download_run(
     input: ThsConceptDownloadRunInput,
 ) -> Result<PreparedThsConceptDownloadRun, String> {
@@ -1398,10 +1593,7 @@ pub fn prepare_stock_data_indicator_columns_rebuild_run(
     }
 
     ensure_default_indicator_manage_file(&source_path)?;
-    let inds_cache = cache_ind_build(&source_path)?;
-    if inds_cache.is_empty() {
-        return Err("指标配置不存在或为空，请先维护 ind.toml。".to_string());
-    }
+    cache_ind_build(&source_path)?;
 
     Ok(PreparedStockDataIndicatorColumnsRebuildRun {
         source_path,
@@ -1440,7 +1632,7 @@ pub fn run_prepared_data_download(
         effective_trade_date.as_str(),
         Some(&stock_progress_cb),
     )?;
-    let stock_recovered_stock_count = summary.recovered_stock_count;
+    ensure_stock_data_ready_for_derived(&prepared.source_path)?;
     let index_config = DownloadRuntimeConfig {
         source_dir: prepared.source_path.clone(),
         adj_type: AdjType::Ind,
@@ -1465,6 +1657,12 @@ pub fn run_prepared_data_download(
         effective_trade_date.as_str(),
         Some(&index_progress_cb),
     )?;
+    if index_summary.failed_count > 0 {
+        return Err(format!(
+            "有 {} 只指数下载失败，已停止本轮后续计算；已提交的数据保留。",
+            index_summary.failed_count
+        ));
+    }
     summary.success_count += index_summary.success_count;
     summary.failed_count += index_summary.failed_count;
     summary.saved_rows += index_summary.saved_rows;
@@ -1473,18 +1671,53 @@ pub fn run_prepared_data_download(
 
     let mut completion_details = Vec::new();
     if prepared.action == "incremental-download" {
-        let recovered_stock_codes = summary.recovered_stock_codes.clone();
+        let source_conn =
+            crate::data::download_state::open_source_db_readonly(&prepared.source_path)?;
+        let pending_table_exists: bool = source_conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'pending_chip_repair')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("检查筹码待修复记录失败: {e}"))?;
+        let recovered_stock_codes =
+            crate::data::download_state::load_pending_chip_repairs_for_model(
+                &source_conn,
+                &prepared.chip_model,
+            )?;
+        drop(source_conn);
         let has_recovered_stocks = !recovered_stock_codes.is_empty();
+        let chen_maintenance_status = if prepared.chip_model == "chen" {
+            Some(query_cyq_chen_strategy_maintenance_status(
+                &prepared.source_path,
+            )?)
+        } else {
+            None
+        };
+        let history_rebuild_required = chen_maintenance_status.as_ref().is_some_and(|status| {
+            status.strategy_changed
+                || status.feature_changed
+                || (status.db_exists && !status.has_data)
+        });
         if let Some(cb) = progress_cb {
             cb(lianghua_download::download::runner::DownloadProgress {
-                phase: "maintain_cyq_incremental".to_string(),
+                phase: if history_rebuild_required {
+                    "rebuild_cyq_history"
+                } else if has_recovered_stocks {
+                    "repair_cyq_history"
+                } else {
+                    "maintain_cyq_incremental"
+                }
+                .to_string(),
                 finished: 0,
                 total: 0,
                 current_label: None,
-                message: if has_recovered_stocks {
+                message: if history_rebuild_required {
+                    "检测到筹码库需要重建，开始从历史起点计算筹码数据。".to_string()
+                } else if has_recovered_stocks {
                     format!(
-                        "本轮有 {} 只股票发生整段补救重下，开始局部修复对应筹码并维护增量数据。",
-                        stock_recovered_stock_count
+                        "有 {} 只股票因历史行情变化需要重放筹码，随后维护增量数据。",
+                        recovered_stock_codes.len()
                     )
                 } else {
                     "开始按设置检查筹码库并维护增量筹码数据。".to_string()
@@ -1497,72 +1730,76 @@ pub fn run_prepared_data_download(
                              allow_cyq_chen_strategy_rebuild: bool,
                              progress_cb: Option<&DownloadProgressCallback<'_>>|
          -> Result<Option<String>, String> {
-            let chip_progress_cb = |progress: DownloadProgress| {
-                emit_chip_maintenance_progress(progress_cb, progress);
-            };
-
             match chip_model {
                 "chen" => {
-                    let maintenance_status =
-                        query_cyq_chen_strategy_maintenance_status(source_path)?;
+                    let maintenance_status = chen_maintenance_status
+                        .as_ref()
+                        .ok_or_else(|| "缺少新筹码维护状态".to_string())?;
                     if maintenance_status.strategy_changed && !allow_cyq_chen_strategy_rebuild {
                         return Ok(Some(
                             "检测到筹码策略已变化，已按确认选择跳过新筹码全量维护。".to_string(),
                         ));
                     }
-                    let merge_repair_progress =
-                        !maintenance_status.strategy_changed && !recovered_stock_codes.is_empty();
+                    let history_rebuild_required = maintenance_status.strategy_changed
+                        || maintenance_status.feature_changed
+                        || (maintenance_status.db_exists && !maintenance_status.has_data);
                     let repair_progress_cb = |progress: DownloadProgress| {
-                        if merge_repair_progress && progress.total > 0 {
-                            emit_chip_maintenance_progress(
-                                progress_cb,
-                                hide_chip_repair_local_counter(progress),
-                            );
+                        emit_chip_maintenance_progress(progress_cb, "repair_cyq_history", progress);
+                    };
+                    let repair_summary =
+                        if history_rebuild_required || recovered_stock_codes.is_empty() {
+                            None
                         } else {
-                            emit_chip_maintenance_progress(progress_cb, progress);
-                        }
-                    };
-                    let repair_summary = if recovered_stock_codes.is_empty() {
-                        None
-                    } else {
-                        repair_cyq_chen_stocks_if_db_exists(
-                            source_path,
-                            recovered_stock_codes,
-                            allow_cyq_chen_strategy_rebuild,
-                            Some(&repair_progress_cb),
-                        )?
-                    };
-                    let repaired_stock_count = if repair_summary.is_some() && merge_repair_progress
+                            repair_cyq_chen_stocks_if_db_exists(
+                                source_path,
+                                recovered_stock_codes,
+                                allow_cyq_chen_strategy_rebuild,
+                                Some(&repair_progress_cb),
+                            )?
+                        };
+                    // 历史修复已经独立发布；先记下完成，避免后续增量失败后重放同一批历史，
+                    // 从而改变增量续算输入并使已保存的维护进度失效。
+                    if repair_summary.is_some()
+                        && pending_table_exists
+                        && !recovered_stock_codes.is_empty()
                     {
-                        // These are the successfully recovered market-data stocks passed into the
-                        // chip repair. Use the stable task count instead of deriving it from callback
-                        // timing, otherwise the following incremental phase can briefly report 1/14
-                        // for a 15-stock combined job.
-                        recovered_stock_codes.len()
-                    } else {
-                        0
-                    };
+                        let source_conn = Connection::open(source_db_path(source_path))
+                            .map_err(|e| format!("打开原始库清除筹码修复记录失败: {e}"))?;
+                        crate::data::download_state::clear_completed_chip_repairs(
+                            &source_conn,
+                            source_path,
+                            chip_model,
+                            recovered_stock_codes,
+                        )?;
+                    }
+                    if !history_rebuild_required && !recovered_stock_codes.is_empty() {
+                        if let Some(cb) = progress_cb {
+                            cb(DownloadProgress {
+                                phase: "maintain_cyq_incremental".to_string(),
+                                finished: 0,
+                                total: 0,
+                                current_label: None,
+                                message: "单股筹码修复结束，开始准备全市场筹码增量维护。"
+                                    .to_string(),
+                            });
+                        }
+                    }
                     let incremental_progress_cb = |progress: DownloadProgress| {
                         emit_chip_maintenance_progress(
                             progress_cb,
-                            merge_chip_repair_into_incremental_progress(
-                                progress,
-                                repaired_stock_count,
-                            ),
+                            if history_rebuild_required {
+                                "rebuild_cyq_history"
+                            } else {
+                                "maintain_cyq_incremental"
+                            },
+                            progress,
                         );
                     };
-                    let incremental_summary = if maintenance_status.strategy_changed
-                        && allow_cyq_chen_strategy_rebuild
-                        && repair_summary.is_some()
-                    {
-                        None
-                    } else {
-                        maintain_cyq_chen_incremental_if_db_exists(
-                            source_path,
-                            allow_cyq_chen_strategy_rebuild,
-                            Some(&incremental_progress_cb),
-                        )?
-                    };
+                    let incremental_summary = maintain_cyq_chen_incremental_if_db_exists(
+                        source_path,
+                        allow_cyq_chen_strategy_rebuild,
+                        Some(&incremental_progress_cb),
+                    )?;
                     let snapshot_rows = repair_summary
                         .as_ref()
                         .map(|summary| summary.snapshot_rows)
@@ -1595,14 +1832,27 @@ pub fn run_prepared_data_download(
                                 .as_ref()
                                 .and_then(|summary| summary.end_date.as_deref())
                         });
+                    if history_rebuild_required
+                        && pending_table_exists
+                        && !recovered_stock_codes.is_empty()
+                    {
+                        let source_conn = Connection::open(source_db_path(source_path))
+                            .map_err(|e| format!("打开原始库清除筹码修复记录失败: {e}"))?;
+                        crate::data::download_state::clear_completed_chip_repairs(
+                            &source_conn,
+                            source_path,
+                            chip_model,
+                            recovered_stock_codes,
+                        )?;
+                    }
                     Ok(Some(
                         if repair_summary.is_none() && incremental_summary.is_none() {
                             "未发现新筹码库 cyq_chen.db，已跳过筹码数据维护。".to_string()
                         } else if snapshot_rows > 0 || bin_rows > 0 {
-                            let mode = if recovered_stock_codes.is_empty() {
-                                "增量"
-                            } else if maintenance_status.strategy_changed {
+                            let mode = if history_rebuild_required {
                                 "全量"
+                            } else if recovered_stock_codes.is_empty() {
+                                "增量"
                             } else {
                                 "局部+增量"
                             };
@@ -1620,15 +1870,30 @@ pub fn run_prepared_data_download(
                     ))
                 }
                 _ => {
+                    let repair_progress_cb = |progress: DownloadProgress| {
+                        emit_chip_maintenance_progress(progress_cb, "repair_cyq_history", progress);
+                    };
                     let repair_summary = if recovered_stock_codes.is_empty() {
                         None
                     } else {
                         repair_cyq_stocks_if_db_exists(
                             source_path,
                             recovered_stock_codes,
-                            Some(&chip_progress_cb),
+                            Some(&repair_progress_cb),
                         )?
                     };
+                    if !recovered_stock_codes.is_empty() {
+                        if let Some(cb) = progress_cb {
+                            cb(DownloadProgress {
+                                phase: "maintain_cyq_incremental".to_string(),
+                                finished: 0,
+                                total: 0,
+                                current_label: None,
+                                message: "单股筹码修复结束，开始准备全市场筹码增量维护。"
+                                    .to_string(),
+                            });
+                        }
+                    }
                     let incremental_summary = maintain_cyq_incremental_if_db_exists(source_path)?;
                     let snapshot_rows = repair_summary
                         .as_ref()
@@ -1662,6 +1927,16 @@ pub fn run_prepared_data_download(
                                 .as_ref()
                                 .and_then(|summary| summary.end_date.as_deref())
                         });
+                    if pending_table_exists && !recovered_stock_codes.is_empty() {
+                        let source_conn = Connection::open(source_db_path(source_path))
+                            .map_err(|e| format!("打开原始库清除筹码修复记录失败: {e}"))?;
+                        crate::data::download_state::clear_completed_chip_repairs(
+                            &source_conn,
+                            source_path,
+                            chip_model,
+                            recovered_stock_codes,
+                        )?;
+                    }
                     Ok(Some(
                         if repair_summary.is_none() && incremental_summary.is_none() {
                             "未发现筹码库 cyq.db，已跳过筹码数据维护。".to_string()
@@ -1705,7 +1980,12 @@ pub fn run_prepared_data_download(
         }
         if let Some(cb) = progress_cb {
             cb(lianghua_download::download::runner::DownloadProgress {
-                phase: "maintain_cyq_incremental".to_string(),
+                phase: if history_rebuild_required {
+                    "rebuild_cyq_history"
+                } else {
+                    "maintain_cyq_incremental"
+                }
+                .to_string(),
                 finished: 0,
                 total: 0,
                 current_label: None,
@@ -1751,11 +2031,29 @@ pub fn run_prepared_missing_stock_repair(
         allow_stale_stock_list: false,
     };
 
-    let summary = core_run_selected_stock_download_with_progress(
+    let source_progress_cb = |progress: DownloadProgress| {
+        if progress.phase != "done" {
+            if let Some(cb) = progress_cb {
+                cb(progress);
+            }
+        }
+    };
+    let mut summary = core_run_selected_stock_download_with_progress(
         &config,
         &prepared.missing_ts_codes,
-        progress_cb,
+        Some(&source_progress_cb),
     )?;
+    ensure_stock_data_ready_for_derived(&prepared.source_path)?;
+    if let Some(cb) = progress_cb {
+        cb(DownloadProgress {
+            phase: "rebuild_concept_performance".to_string(),
+            finished: 0,
+            total: 1,
+            current_label: None,
+            message: "行情已完整补回，正在重建概念/行业表现。".to_string(),
+        });
+    }
+    summary.concept_performance_rows = rebuild_concept_performance_all(&prepared.source_path)?;
     let completion_details =
         concept_performance_completion_detail(summary.concept_performance_rows)
             .into_iter()
@@ -1937,36 +2235,41 @@ pub fn run_prepared_stock_data_indicator_columns_delete(
 ) -> Result<DataDownloadRunResult, String> {
     let conn = open_source_db_conn(&prepared.source_path)?;
     let indicator_columns = list_stock_data_indicator_columns(&conn)?;
+    let count = indicator_columns.len()
+        + if crate::data::panel::has_values(&conn)? {
+            crate::data::panel::configured_fields(&prepared.source_path)?.len()
+        } else {
+            0
+        };
 
     if let Some(cb) = progress_cb {
         cb(lianghua_download::download::runner::DownloadProgress {
             phase: "delete_stock_data_indicator_columns".to_string(),
             finished: 0,
-            total: indicator_columns.len(),
+            total: count,
             current_label: None,
-            message: if indicator_columns.is_empty() {
-                "stock_data 当前没有可删除的指标列。".to_string()
+            message: if count == 0 {
+                "原始库当前没有可删除的指标列。".to_string()
             } else {
-                format!(
-                    "开始删除 {} 个行情指标列，只保留基础行情列。",
-                    indicator_columns.len()
-                )
+                format!("开始删除 {} 个行情指标列，只保留基础行情列。", count)
             },
         });
     }
 
     with_transaction(&conn, |tx| {
         drop_stock_data_columns(tx, &indicator_columns)?;
+        tx.execute_batch("DROP TABLE IF EXISTS indicator_panel_values; DROP TABLE IF EXISTS indicator_panel_state; DROP TABLE IF EXISTS indicator_panel_sessions; DROP TABLE IF EXISTS market_environment; DROP TABLE IF EXISTS market_environment_state;")
+            .map_err(|e|format!("删除跨股票指标失败: {e}"))?;
         Ok(())
     })?;
 
     if let Some(cb) = progress_cb {
         cb(lianghua_download::download::runner::DownloadProgress {
             phase: "delete_stock_data_indicator_columns".to_string(),
-            finished: indicator_columns.len(),
-            total: indicator_columns.len(),
+            finished: count,
+            total: count,
             current_label: None,
-            message: format!("指标列删除完成，共删除 {} 列。", indicator_columns.len()),
+            message: format!("指标列删除完成，共删除 {} 列。", count),
         });
     }
 
@@ -1977,7 +2280,7 @@ pub fn run_prepared_stock_data_indicator_columns_delete(
         action_label: prepared.action_label.clone(),
         elapsed_ms: 0,
         summary: DataDownloadSummary {
-            success_count: indicator_columns.len() as u64,
+            success_count: count as u64,
             failed_count: 0,
             saved_rows: 0,
             concept_performance_rows: 0,
@@ -1992,11 +2295,9 @@ pub fn run_prepared_stock_data_indicator_columns_rebuild(
     prepared: &PreparedStockDataIndicatorColumnsRebuildRun,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
 ) -> Result<DataDownloadRunResult, String> {
+    ensure_stock_data_ready_for_derived(&prepared.source_path)?;
     ensure_default_indicator_manage_file(&prepared.source_path)?;
     let inds_cache = cache_ind_build(&prepared.source_path)?;
-    if inds_cache.is_empty() {
-        return Err("指标配置不存在或为空，请先维护 ind.toml。".to_string());
-    }
 
     let indicator_names = inds_cache
         .iter()
@@ -2006,6 +2307,42 @@ pub fn run_prepared_stock_data_indicator_columns_rebuild(
     let work_items = list_stock_data_indicator_work_items(&conn)?;
     if work_items.is_empty() {
         return Err("stock_data 没有可补算的行情记录。".to_string());
+    }
+
+    let report_panel = |finished: usize, total: usize, name: &str| {
+        if let Some(cb) = progress_cb {
+            cb(DownloadProgress {
+                phase: "panel_indicators".into(),
+                finished,
+                total,
+                current_label: Some(name.to_string()),
+                message: format!("跨股票指标 {finished}/{total}：{name}"),
+            });
+        }
+    };
+    if inds_cache.is_empty() {
+        let panel_days = crate::data::panel::refresh_with_progress(
+            &conn,
+            &prepared.source_path,
+            true,
+            Some(&report_panel),
+        )?;
+        return Ok(DataDownloadRunResult {
+            action: prepared.action.clone(),
+            action_label: prepared.action_label.clone(),
+            elapsed_ms: 0,
+            summary: DataDownloadSummary {
+                success_count: panel_days as u64,
+                failed_count: 0,
+                saved_rows: 0,
+                concept_performance_rows: 0,
+                failed_items: Vec::new(),
+            },
+            completion_details: vec![format!(
+                "跨股票指标已补算{panel_days}个交易日；没有配置逐股指标。"
+            )],
+            status: get_data_download_status(&prepared.source_path)?,
+        });
     }
 
     if let Some(cb) = progress_cb {
@@ -2021,23 +2358,34 @@ pub fn run_prepared_stock_data_indicator_columns_rebuild(
         });
     }
 
-    let (tx, rx) = sync_channel(16);
+    let queue_memory = lianghua_model::resource::ByteBudget::new(32, 256 << 20);
+    let (tx, rx) =
+        sync_channel(lianghua_model::resource::ResourcePlan::detect().batch(8 << 20, 16));
     let abort_tx = tx.clone();
     let source_path = prepared.source_path.clone();
     let inds_cache_for_workers = inds_cache.clone();
-    let work_items_for_workers = work_items.clone();
+    let work_items_for_workers = work_items
+        .chunks(lianghua_model::resource::ResourcePlan::detect().batch(2 << 20, 256))
+        .map(|group| {
+            conn.try_clone()
+                .map(|reader_conn| (reader_conn, group.to_vec()))
+                .map_err(|err| format!("克隆指标补算读取连接失败: {err}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let compute_handle = thread::spawn(move || {
-        let compute_result =
-            work_items_for_workers
-                .par_chunks(256)
-                .try_for_each_with(tx, |sender, work_group| {
-                    compute_stock_data_indicator_rebuild_batch(
-                        sender,
-                        &source_path,
-                        &inds_cache_for_workers,
-                        work_group,
-                    )
-                });
+        let compute_result = work_items_for_workers.into_par_iter().try_for_each_with(
+            tx,
+            |sender, (reader_conn, work_group)| {
+                compute_stock_data_indicator_rebuild_batch(
+                    sender,
+                    &queue_memory,
+                    &source_path,
+                    reader_conn,
+                    &inds_cache_for_workers,
+                    &work_group,
+                )
+            },
+        );
 
         match &compute_result {
             Ok(_) => {
@@ -2054,81 +2402,90 @@ pub fn run_prepared_stock_data_indicator_columns_rebuild(
     let mut updated_rows = 0_u64;
     let mut committed_rows = 0_u64;
     let mut finished_groups = 0_usize;
-    let write_result = (|| -> Result<(), String> {
-        with_transaction(&conn, |tx| ensure_indicator_columns(tx, &indicator_names))?;
-
-        loop {
-            reset_stock_data_indicator_stage_table(&conn, &indicator_names)?;
-            let mut stage_appender =
-                create_stock_data_indicator_stage_appender_for_columns(&conn, &indicator_names)?;
-            let mut batch_rows = 0_u64;
-            let mut compute_done = false;
+    let write_result =
+        crate::data::bulk_write::BulkWriteSettings::run(&conn, || -> Result<(), String> {
+            with_transaction(&conn, |tx| {
+                ensure_indicator_columns(tx, &indicator_names)?;
+                if let Some(start) = work_items.iter().map(|item| item.start_date.as_str()).min() {
+                    crate::data::panel::invalidate(tx, start)?;
+                }
+                Ok(())
+            })?;
 
             loop {
-                match rx.recv() {
-                    Ok(StockDataIndicatorRebuildMessage::Batch(batch)) => {
-                        append_stock_data_indicator_stage_rows_with_appender(
-                            &mut stage_appender,
-                            &indicator_names,
-                            batch.ts_code.as_str(),
-                            batch.adj_type,
-                            &batch.trade_dates,
-                            &batch.indicators,
-                        )?;
-                        batch_rows += batch.row_count;
-                        updated_rows += batch.row_count;
-                        finished_groups += 1;
+                reset_stock_data_indicator_stage_table(&conn, &indicator_names)?;
+                let mut stage_appender = create_stock_data_indicator_stage_appender_for_columns(
+                    &conn,
+                    &indicator_names,
+                )?;
+                let mut batch_rows = 0_u64;
+                let mut compute_done = false;
+                let mut last_label = None;
 
-                        if let Some(cb) = progress_cb {
-                            cb(lianghua_download::download::runner::DownloadProgress {
-                                phase: "rebuild_stock_data_indicator_columns".to_string(),
-                                finished: finished_groups,
-                                total: work_items.len(),
-                                current_label: Some(format!(
-                                    "{} / {}",
-                                    batch.ts_code, batch.adj_type_label
-                                )),
-                                message: format!(
-                                    "已补算 {}/{} 组，当前 {} / {}，本组 {} 行。",
-                                    finished_groups,
-                                    work_items.len(),
-                                    batch.ts_code,
-                                    batch.adj_type_label,
-                                    batch.row_count
-                                ),
-                            });
+                loop {
+                    lianghua_model::task::checkpoint()?;
+                    match rx.recv() {
+                        Ok(StockDataIndicatorRebuildMessage::Batch(batch)) => {
+                            append_stock_data_indicator_stage_rows_with_appender(
+                                &mut stage_appender,
+                                &indicator_names,
+                                batch.ts_code.as_str(),
+                                batch.adj_type,
+                                &batch.trade_dates,
+                                &batch.indicators,
+                            )?;
+                            batch_rows += batch.row_count;
+                            updated_rows += batch.row_count;
+                            finished_groups += 1;
+                            last_label =
+                                Some(format!("{} / {}", batch.ts_code, batch.adj_type_label));
+
+                            if batch_rows >= 131_072 {
+                                break;
+                            }
                         }
-
-                        if batch_rows >= 131_072 {
+                        Ok(StockDataIndicatorRebuildMessage::Abort(err)) => return Err(err),
+                        Ok(StockDataIndicatorRebuildMessage::Done) => {
+                            compute_done = true;
                             break;
                         }
-                    }
-                    Ok(StockDataIndicatorRebuildMessage::Abort(err)) => return Err(err),
-                    Ok(StockDataIndicatorRebuildMessage::Done) => {
-                        compute_done = true;
-                        break;
-                    }
-                    Err(_) => {
-                        return Err("指标补算计算线程未正常完成。".to_string());
+                        Err(_) => {
+                            return Err("指标补算计算线程未正常完成。".to_string());
+                        }
                     }
                 }
-            }
 
-            stage_appender
-                .flush()
-                .map_err(|e| format!("刷新指标临时表 Appender 失败: {e}"))?;
-            drop(stage_appender);
-            with_transaction(&conn, |tx| {
-                flush_stock_data_indicator_stage_table(tx, &indicator_names)
-            })?;
-            committed_rows += batch_rows;
+                stage_appender
+                    .flush()
+                    .map_err(|e| format!("刷新指标临时表 Appender 失败: {e}"))?;
+                drop(stage_appender);
+                with_transaction(&conn, |tx| {
+                    flush_stock_data_indicator_stage_table(tx, &indicator_names)
+                })?;
+                committed_rows += batch_rows;
+                if batch_rows > 0 {
+                    if let Some(cb) = progress_cb {
+                        cb(DownloadProgress {
+                            phase: "rebuild_stock_data_indicator_columns".into(),
+                            finished: finished_groups,
+                            total: work_items.len(),
+                            current_label: last_label,
+                            message: format!(
+                                "已提交 {}/{} 组，累计回写 {} 行。",
+                                finished_groups,
+                                work_items.len(),
+                                committed_rows
+                            ),
+                        });
+                    }
+                }
 
-            if compute_done {
-                break;
+                if compute_done {
+                    break;
+                }
             }
-        }
-        Ok(())
-    })();
+            Ok(())
+        });
 
     drop(rx);
     let compute_result = match compute_handle.join() {
@@ -2144,6 +2501,21 @@ pub fn run_prepared_stock_data_indicator_columns_rebuild(
         }
     })?;
     compute_result?;
+    if let Some(cb) = progress_cb {
+        cb(DownloadProgress {
+            phase: "panel_indicators".into(),
+            finished: 0,
+            total: 1,
+            current_label: None,
+            message: "补算跨股票指标。".into(),
+        });
+    }
+    let panel_days = crate::data::panel::refresh_with_progress(
+        &conn,
+        &prepared.source_path,
+        true,
+        Some(&report_panel),
+    )?;
 
     let status = get_data_download_status(&prepared.source_path)?;
 
@@ -2158,7 +2530,7 @@ pub fn run_prepared_stock_data_indicator_columns_rebuild(
             concept_performance_rows: 0,
             failed_items: Vec::new(),
         },
-        completion_details: Vec::new(),
+        completion_details: vec![format!("跨股票指标已补算{panel_days}个交易日。")],
         status,
     })
 }
@@ -2181,6 +2553,7 @@ pub fn get_indicator_manage_page(source_path: &str) -> Result<IndicatorManagePag
             .enumerate()
             .map(|(index, item)| IndicatorManageItem {
                 index,
+                scope: item.scope,
                 name: item.name,
                 expr: item.expr,
                 prec: item.prec,
@@ -2213,6 +2586,7 @@ fn ensure_default_indicator_manage_file(source_path: &str) -> Result<(), String>
     let text = build_indicator_manage_toml(&(|| -> Vec<IndicatorManageDraft> {
         vec![
             IndicatorManageDraft {
+                scope: crate::data::IndicatorScope::Stock,
                 name: "J".to_string(),
                 expr: (r#"RSV1 := RSV(C, H, L, 9);
 K1 := SMA(RSV1, 3, 1);
@@ -2222,6 +2596,7 @@ D1 := SMA(K1, 3, 1);
                 prec: 2,
             },
             IndicatorManageDraft {
+                scope: crate::data::IndicatorScope::Stock,
                 name: "ER".to_string(),
                 expr: (r#"N := 20;
 (C - REF(C, N)) / SUM(ABS(C - REF(C, 1)), N);"#)
@@ -2249,6 +2624,7 @@ fn build_indicator_manage_toml(items: &[IndicatorManageDraft]) -> Result<String,
             }
 
             Ok(IndicatorManageFileItem {
+                scope: item.scope,
                 name,
                 expr,
                 prec: item.prec,
@@ -2263,6 +2639,7 @@ fn build_indicator_manage_toml(items: &[IndicatorManageDraft]) -> Result<String,
     .map_err(|e| format!("序列化指标配置失败: {e}"))?;
 
     let parsed_items = IndsData::parse_from_text(&text)?;
+    crate::data::panel::validate_definitions(&parsed_items)?;
     for item in parsed_items {
         let program = parse_expression_program(&item.expr)
             .map_err(|e| format!("指标 {} 表达式解析错误在{}:{}", item.name, e.idx, e.msg))?;
@@ -2320,6 +2697,39 @@ mod tests {
     }
 
     #[test]
+    fn pending_repair_remains_available_when_all_qfq_history_was_deleted() {
+        let source_dir = temp_dir_path("empty-pending-repair");
+        fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.to_str().unwrap();
+        crate::data::download_data::init_stock_data_db(source_db_path(source).to_str().unwrap())
+            .unwrap();
+        let conn = Connection::open(source_db_path(source)).unwrap();
+        conn.execute_batch("CREATE TABLE pending_stock_repair (ts_code VARCHAR PRIMARY KEY, start_date VARCHAR, end_date VARCHAR); INSERT INTO pending_stock_repair VALUES ('000001.SZ', '20110104', '20260106')").unwrap();
+        conn.execute(
+            "INSERT INTO stock_data (ts_code, trade_date, adj_type) VALUES ('000001.SH', '20260107', 'ind')",
+            [],
+        )
+        .unwrap();
+        fs::write(stock_list_path(source), "ts_code,symbol,name,area,industry,list_date,trade_date\n000001.SZ,1,A,,,19900101,20260106\n").unwrap();
+        let status = get_data_download_status(source).unwrap();
+        assert_eq!(status.source_db.row_count, 0);
+        assert_eq!(status.source_db.max_trade_date, None);
+        assert_eq!(status.planned_action, "first-download");
+        assert!(status.missing_stock_repair.ready);
+        assert_eq!(status.missing_stock_repair.missing_count, 1);
+        assert_eq!(
+            status.missing_stock_repair.suggested_start_date.as_deref(),
+            Some("20110104")
+        );
+        assert_eq!(
+            status.missing_stock_repair.suggested_end_date.as_deref(),
+            Some("20260106")
+        );
+        drop(conn);
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+
+    #[test]
     fn normalizes_stock_nested_terminal_progress_to_non_terminal_phase() {
         let next = normalize_nested_data_download_progress(
             DataDownloadNestedProgressScope::Stock,
@@ -2348,26 +2758,20 @@ mod tests {
     }
 
     #[test]
-    fn hides_the_separate_chip_repair_counter_before_incremental_progress() {
-        let mut repair_progress = progress("compute_cyq_chen", 1, 1);
-        repair_progress.current_label = Some("000001.SZ".to_string());
+    fn separates_chip_history_progress_from_incremental_counters() {
+        let observed = std::sync::Mutex::new(None);
+        let callback = |next| *observed.lock().unwrap() = Some(next);
 
-        let next = hide_chip_repair_local_counter(repair_progress);
+        emit_chip_maintenance_progress(
+            Some(&callback),
+            "repair_cyq_history",
+            progress("compute_cyq_chen", 3, 8),
+        );
 
-        assert_eq!(next.finished, 0);
-        assert_eq!(next.total, 0);
-        assert!(next.message.contains("局部修复已完成"));
-        assert!(next.message.contains("其余增量股票"));
-    }
-
-    #[test]
-    fn merges_repaired_stocks_into_following_chip_incremental_counter() {
-        let next =
-            merge_chip_repair_into_incremental_progress(progress("compute_cyq_chen", 6, 14), 1);
-
-        assert_eq!(next.finished, 7);
-        assert_eq!(next.total, 15);
-        assert!(next.message.contains("总进度 7 / 15"));
+        let next = observed.into_inner().unwrap().unwrap();
+        assert_eq!(next.phase, "repair_cyq_history");
+        assert_eq!(next.finished, 3);
+        assert_eq!(next.total, 8);
     }
 
     #[test]
@@ -2422,6 +2826,14 @@ mod tests {
         );
 
         let source_path = source_dir.to_str().expect("utf8 path");
+        let db_path = source_db_path(source_path);
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch("INSERT INTO stock_data VALUES ('000003.SZ','20240102','qfq')")
+            .unwrap();
+        let database_before = fs::read(&db_path).unwrap();
+        let wal_path = db_path.with_extension("db.wal");
+        let wal_before = fs::read(&wal_path).unwrap();
         let source_qfq = query_stock_data_adj_type_range(source_path, "qfq").expect("qfq range");
         let source_all =
             query_trade_date_range(&source_db_path(source_path), "stock_data.db", "stock_data")
@@ -2430,6 +2842,11 @@ mod tests {
         assert_eq!(source_all.max_trade_date.as_deref(), Some("20240103"));
         assert_eq!(source_qfq.max_trade_date.as_deref(), Some("20240102"));
 
+        assert_eq!(source_qfq.row_count, 3);
+        // 状态查询读取未落盘的行情，但不代替仍活跃的写实例 checkpoint。
+        assert_eq!(database_before, fs::read(&db_path).unwrap());
+        assert_eq!(wal_before, fs::read(&wal_path).unwrap());
+        drop(writer);
         let _ = remove_dir_all(source_dir);
     }
 
@@ -2493,8 +2910,15 @@ mod tests {
         let cache = cache_ind_build(source_path).expect("build indicator cache");
         let work_items = list_stock_data_indicator_work_items(&conn).expect("list work items");
         let (sender, receiver) = sync_channel(1);
-        compute_stock_data_indicator_rebuild_batch(&sender, source_path, &cache, &work_items)
-            .expect("compute rebuilt indicators");
+        compute_stock_data_indicator_rebuild_batch(
+            &sender,
+            &lianghua_model::resource::ByteBudget::new(32, 256 << 20),
+            source_path,
+            conn.try_clone().expect("clone reader connection"),
+            &cache,
+            &work_items,
+        )
+        .expect("compute rebuilt indicators");
 
         let StockDataIndicatorRebuildMessage::Batch(batch) =
             receiver.recv().expect("receive rebuilt indicators")

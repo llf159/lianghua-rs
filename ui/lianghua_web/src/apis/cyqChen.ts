@@ -1,3 +1,17 @@
+export type ChipMarketResponse = {
+  indicator: 'is5' | 'f5' | 'd10' | 'cf20'
+  mean: number
+  std: number
+  coefficient: number
+}
+
+export type IndependentBuyConfig = {
+  positive_strength: number
+  negative_strength: number
+  initial_main_pct: number
+  positive_market_response?: ChipMarketResponse | null
+}
+
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import type { DetailKlinePayload } from './details'
@@ -12,6 +26,8 @@ export type CyqChenStrategyDraft = {
   direction: CyqChenDirection
   when: string
   bias: number
+  response_target?: 'evidence' | 'positive_strength' | 'negative_evidence_ceiling' | null
+  market_response?: ChipMarketResponse | null
   confirm_after?: number
 }
 
@@ -26,6 +42,7 @@ export type CyqChenKlineRow = {
 }
 
 export type CyqChenBin = {
+  origin?: CyqChenOrigin | null
   index: number
   price: number
   priceLow: number
@@ -42,7 +59,38 @@ export type CyqChenPercentRange = {
   concentration: number
 }
 
+export type CyqChenFlow = {
+  mainSold: number
+  retailSold: number
+  mainBought: number
+  retailBought: number
+  reclassifiedToMain: number
+  reclassifiedToRetail: number
+}
+
+export type CyqChenOrigin = {
+  initialMain: number
+  initialRetail: number
+}
+
+export type CyqChenAgeSummary = {
+  version: number
+  tradeDate: string
+  observationStartDate?: string | null
+  observedDays: number
+  clock: 'quoteUpdates'
+  model: 'mixedProportionalSurvival'
+  totalMass: number
+  masses: [number, number, number, number, number, number]
+  new5Pct?: number | null
+  knownGe20Pct?: number | null
+  initialPct: number
+}
+
 export type CyqChenSnapshot = {
+  ageSummary?: CyqChenAgeSummary | null
+  origin?: CyqChenOrigin | null
+  flow?: CyqChenFlow | null
   tradeDate?: string | null
   close: number
   minPrice: number
@@ -61,7 +109,33 @@ export type CyqChenSnapshot = {
   bins: CyqChenBin[]
 }
 
+export type CyqChenBasis = {
+  model: string
+  inputFingerprint: string
+  priceCoordinate: string
+  simulationStartDate: string
+  days: {
+    tradeDate: string
+    status: 'conditionalUnverified'
+    floatObservationAvailable: boolean
+    issues: { detectedDate: string; possibleFrom: string; reason: string }[]
+    values: {
+      bins: { priceLow: number; priceHigh: number; price: number; mass: number; cdfLower: number; cdfUpper: number }[]
+      knownMass: number
+      unknownMass: number
+      unknownSources: { source: string; effectiveDate: string; mass: number }[]
+      knownAvgCost: number | null
+      profitLower: number
+      profitUpper: number
+    } | null
+  }[]
+}
+
 export type CyqChenSingleStockData = {
+  version: number
+  independentBuy?: IndependentBuyConfig | null
+  negativeEvidenceScale?: number | null
+  basis?: CyqChenBasis | null
   resolvedTsCode: string
   startDate: string
   endDate: string
@@ -69,9 +143,38 @@ export type CyqChenSingleStockData = {
   kline: CyqChenKlineRow[]
   klinePayload?: DetailKlinePayload | null
   snapshots: CyqChenSnapshot[]
+  retention?: CyqChenRetention | null
+  priceCoordinate?: string
+}
+
+export type CyqChenRetentionRequest = {
+  anchorDate: string
+  evaluationDate: string
+  priceLow: number
+  priceHigh: number
+}
+
+export type CyqChenRetention = {
+  request: CyqChenRetentionRequest
+  model: string
+  simulationStartDate?: string | null
+  quoteUpdates?: number | null
+  actualPriceLow?: number | null
+  actualPriceHigh?: number | null
+  anchorMass?: number | null
+  oldRemaining?: number | null
+  currentMass?: number | null
+  addedMass?: number | null
+  retentionRatio?: number | null
+  addedRatio?: number | null
+  unavailableReason?: string | null
 }
 
 export type CyqChenSingleStockRequest = {
+  retention?: CyqChenRetentionRequest | null
+  version: number
+  independentBuy?: IndependentBuyConfig | null
+  negativeEvidenceScale?: number | null
   sourcePath: string
   tsCode: string
   startDate?: string | null
@@ -94,6 +197,9 @@ export type CyqChenStrategyBackupItem = {
 }
 
 export type CyqChenStrategyPageData = {
+  version: number
+  independentBuy?: IndependentBuyConfig | null
+  negativeEvidenceScale?: number | null
   filePath: string
   exists: boolean
   strategies: CyqChenStrategyDraft[]
@@ -136,16 +242,19 @@ export async function getCyqChenStrategyPage(sourcePath: string) {
 export async function saveCyqChenStrategyFile(
   sourcePath: string,
   strategies: CyqChenStrategyDraft[],
+  version: number,
+  negativeEvidenceScale?: number | null,
+  independentBuy?: IndependentBuyConfig | null,
 ) {
   return invoke<CyqChenStrategyPageData>('save_cyq_chen_strategy_file', {
     sourcePath,
-    draft: { strategies },
+    draft: { version, negativeEvidenceScale, independentBuy, strategies },
   })
 }
 
-export async function checkCyqChenStrategyFileDraft(strategies: CyqChenStrategyDraft[]) {
+export async function checkCyqChenStrategyFileDraft(strategies: CyqChenStrategyDraft[], version: number, negativeEvidenceScale?: number | null, independentBuy?: IndependentBuyConfig | null) {
   return invoke<string>('check_cyq_chen_strategy_file_draft', {
-    draft: { strategies },
+    draft: { version, negativeEvidenceScale, independentBuy, strategies },
   })
 }
 

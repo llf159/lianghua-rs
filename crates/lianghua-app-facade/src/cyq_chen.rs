@@ -5,7 +5,7 @@ use std::{
 };
 
 use chrono::Local;
-use duckdb::{Connection, params};
+use duckdb::params;
 use serde::{Deserialize, Serialize};
 
 use crate::details::DetailKlinePayload;
@@ -13,9 +13,10 @@ use crate::{
     data::{
         DataReader, RowData, chip_change_rule_path,
         cyq_chen::{
-            ChenChipConfig, ChenChipSnapshot, ChipChangeConfig, ChipChangeStrategy,
-            collect_chen_chip_runtime_keys, compute_chen_chip_snapshots_with_compiled_config,
-            round_chen_chip_snapshot,
+            ChenChipBasis, ChenChipConfig, ChenChipRetention, ChenChipRetentionRequest,
+            ChenChipSnapshot, ChipChangeConfig, ChipChangeStrategy, IndependentBuyConfig,
+            collect_chen_chip_runtime_keys, compute_chen_chip_basis,
+            compute_chen_chip_snapshots_with_retention, round_chen_chip_snapshot,
         },
         load_trade_date_list, source_db_path,
     },
@@ -30,6 +31,10 @@ const EMPTY_CHIP_CHANGE_TEMPLATE: &str = "version = 1\n";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CyqChenSingleStockRequest {
+    pub version: Option<u32>,
+    pub negative_evidence_scale: Option<f64>,
+    pub independent_buy: Option<IndependentBuyConfig>,
+    pub retention: Option<ChenChipRetentionRequest>,
     pub source_path: String,
     pub ts_code: String,
     pub start_date: Option<String>,
@@ -53,6 +58,9 @@ pub struct CyqChenKlineRow {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CyqChenSingleStockData {
+    pub version: u32,
+    pub negative_evidence_scale: Option<f64>,
+    pub independent_buy: Option<IndependentBuyConfig>,
     pub resolved_ts_code: String,
     pub start_date: String,
     pub end_date: String,
@@ -60,11 +68,17 @@ pub struct CyqChenSingleStockData {
     pub kline: Vec<CyqChenKlineRow>,
     pub kline_payload: Option<DetailKlinePayload>,
     pub snapshots: Vec<ChenChipSnapshot>,
+    pub basis: Option<ChenChipBasis>,
+    pub retention: Option<ChenChipRetention>,
+    pub price_coordinate: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CyqChenStrategyPageData {
+    pub version: u32,
+    pub negative_evidence_scale: Option<f64>,
+    pub independent_buy: Option<IndependentBuyConfig>,
     pub file_path: String,
     pub exists: bool,
     pub strategies: Vec<ChipChangeStrategy>,
@@ -113,6 +127,9 @@ pub struct CyqChenStrategyBackupDiff {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CyqChenStrategyFileDraft {
+    pub version: Option<u32>,
+    pub negative_evidence_scale: Option<f64>,
+    pub independent_buy: Option<IndependentBuyConfig>,
     pub strategies: Vec<ChipChangeStrategy>,
 }
 
@@ -132,7 +149,9 @@ fn chip_change_backup_dir(source_path: &str) -> PathBuf {
 
 fn validate_chip_change_draft(draft: CyqChenStrategyFileDraft) -> Result<ChipChangeConfig, String> {
     let config = ChipChangeConfig {
-        version: 1,
+        version: draft.version.unwrap_or(1),
+        negative_evidence_scale: draft.negative_evidence_scale,
+        independent_buy: draft.independent_buy,
         strategy: draft.strategies,
     };
     config.compile()?;
@@ -268,10 +287,10 @@ fn copy_file_to_destination(
 fn build_strategy_page_data(source_path: &str) -> Result<CyqChenStrategyPageData, String> {
     let path = chip_change_rule_path(source_path);
     let exists = path.exists();
-    let strategies = if exists {
-        ChipChangeConfig::load(source_path)?.strategy
+    let config = if exists {
+        ChipChangeConfig::load(source_path)?
     } else {
-        (|| -> Vec<ChipChangeStrategy> {
+        (|| -> ChipChangeConfig {
             toml::from_str::<ChipChangeConfig>(
                 r#"
 version = 1
@@ -305,14 +324,16 @@ when = "RATEC > 20 AND C < O"
 bias = -0.6
 "#,
             )
-            .map(|config| config.strategy)
-            .unwrap_or_default()
+            .expect("built-in chip strategy must be valid")
         })()
     };
     Ok(CyqChenStrategyPageData {
+        version: config.version,
+        negative_evidence_scale: config.negative_evidence_scale,
+        independent_buy: config.independent_buy,
         file_path: path.display().to_string(),
         exists,
-        strategies,
+        strategies: config.strategy,
         backups: (|source_path: &str| -> Result<Vec<CyqChenStrategyBackupItem>, String> {
             let backup_dir = chip_change_backup_dir(source_path);
             if !backup_dir.exists() {
@@ -416,14 +437,28 @@ pub fn get_cyq_chen_strategy_page(source_path: &str) -> Result<CyqChenStrategyPa
 
 pub fn save_cyq_chen_strategy_file(
     source_path: &str,
-    draft: CyqChenStrategyFileDraft,
+    mut draft: CyqChenStrategyFileDraft,
 ) -> Result<CyqChenStrategyPageData, String> {
     let source_path = source_path.trim();
     if source_path.is_empty() {
         return Err("数据目录为空，请先确认当前数据源".to_string());
     }
-    let config = validate_chip_change_draft(draft)?;
     let path = chip_change_rule_path(source_path);
+    if (draft.version.is_none()
+        || draft.negative_evidence_scale.is_none()
+        || draft.independent_buy.is_none())
+        && path.exists()
+    {
+        let saved = ChipChangeConfig::load(source_path)?;
+        draft.version = Some(draft.version.unwrap_or(saved.version));
+        if draft.version == Some(3) && saved.version == 3 && draft.independent_buy.is_none() {
+            draft.independent_buy = saved.independent_buy;
+        }
+        if draft.version == Some(2) && draft.negative_evidence_scale.is_none() {
+            draft.negative_evidence_scale = saved.negative_evidence_scale;
+        }
+    }
+    let config = validate_chip_change_draft(draft)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建筹码策略目录失败: {e}"))?;
     }
@@ -946,8 +981,40 @@ pub fn run_cyq_chen_single_stock_test(
         warmup_days: request.warmup_days,
         bucket_pct: request.bucket_pct,
     };
+    let saved_config = if (request.version.is_none()
+        || request.negative_evidence_scale.is_none()
+        || request.independent_buy.is_none())
+        && chip_change_rule_path(source_path).exists()
+    {
+        Some(ChipChangeConfig::load(source_path)?)
+    } else {
+        None
+    };
     let chip_config = ChipChangeConfig {
-        version: 1,
+        version: request
+            .version
+            .or(saved_config.as_ref().map(|config| config.version))
+            .unwrap_or(1),
+        negative_evidence_scale: request.negative_evidence_scale.or_else(|| {
+            saved_config
+                .as_ref()
+                .filter(|config| {
+                    request
+                        .version
+                        .is_none_or(|version| version == config.version)
+                })
+                .and_then(|config| config.negative_evidence_scale)
+        }),
+        independent_buy: request.independent_buy.or_else(|| {
+            saved_config
+                .as_ref()
+                .filter(|config| {
+                    request
+                        .version
+                        .is_none_or(|version| version == config.version)
+                })
+                .and_then(|config| config.independent_buy)
+        }),
         strategy: request.strategies,
     };
     let compiled_chip_config = chip_config.compile()?;
@@ -960,7 +1027,8 @@ pub fn run_cyq_chen_single_stock_test(
         let source_db_str = source_db
             .to_str()
             .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-        let conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+        let conn = crate::data::open_db_readonly(source_db_str)
+            .map_err(|e| format!("打开原始库失败:{e}"))?;
 
         let mut stmt = conn
             .prepare("SELECT MIN(trade_date), MAX(trade_date) FROM stock_data WHERE adj_type = ?")
@@ -1025,13 +1093,17 @@ pub fn run_cyq_chen_single_stock_test(
     })(source_path, &start_date, &end_date, config.warmup_days)?
     .unwrap_or_else(|| start_date.clone());
 
-    let required_runtime_keys = collect_chen_chip_runtime_keys(&compiled_chip_config);
+    let mut required_runtime_keys = collect_chen_chip_runtime_keys(&compiled_chip_config);
+    required_runtime_keys.insert("V".into());
     let reader = DataReader::new_with_runtime_keys(source_path, &required_runtime_keys)?;
     let mut row_data =
         match reader.load_one(&ts_code, DEFAULT_ADJ_TYPE, &load_start_date, &end_date) {
             Ok(data) => data,
             Err(err) if err.contains("trade_dates为空") => {
                 return Ok(CyqChenSingleStockData {
+                    version: chip_config.version,
+                    negative_evidence_scale: chip_config.negative_evidence_scale,
+                    independent_buy: chip_config.independent_buy,
                     resolved_ts_code: ts_code,
                     start_date,
                     end_date,
@@ -1039,6 +1111,9 @@ pub fn run_cyq_chen_single_stock_test(
                     kline: Vec::new(),
                     kline_payload: None,
                     snapshots: Vec::new(),
+                    basis: None,
+                    retention: None,
+                    price_coordinate: DEFAULT_ADJ_TYPE.into(),
                 });
             }
             Err(err) => return Err(err),
@@ -1046,6 +1121,9 @@ pub fn run_cyq_chen_single_stock_test(
 
     if row_data.trade_dates.is_empty() {
         return Ok(CyqChenSingleStockData {
+            version: chip_config.version,
+            negative_evidence_scale: chip_config.negative_evidence_scale,
+            independent_buy: chip_config.independent_buy,
             resolved_ts_code: ts_code,
             start_date,
             end_date,
@@ -1053,6 +1131,9 @@ pub fn run_cyq_chen_single_stock_test(
             kline: Vec::new(),
             kline_payload: None,
             snapshots: Vec::new(),
+            basis: None,
+            retention: None,
+            price_coordinate: DEFAULT_ADJ_TYPE.into(),
         });
     }
 
@@ -1126,7 +1207,8 @@ pub fn run_cyq_chen_single_stock_test(
         let source_db_str = source_db
             .to_str()
             .ok_or_else(|| "source_db路径不是有效UTF-8".to_string())?;
-        let conn = Connection::open(source_db_str).map_err(|e| format!("打开原始库失败:{e}"))?;
+        let conn = crate::data::open_db_readonly(source_db_str)
+            .map_err(|e| format!("打开原始库失败:{e}"))?;
         let name_map = lianghua_app_shared::build_name_map(source_path).unwrap_or_default();
         let watermark_name = name_map.get(ts_code).cloned();
         let mut payload =
@@ -1142,33 +1224,29 @@ pub fn run_cyq_chen_single_stock_test(
     })(source_path, &ts_code, &start_date, &end_date)?;
     let output_start_date =
         resolve_output_start_date(&row_data, &start_date, &end_date, config.warmup_days);
-    let mut snapshots: Vec<ChenChipSnapshot> =
-        if let Some(output_start_date) = output_start_date.as_deref() {
-            compute_chen_chip_snapshots_with_compiled_config(
-                &row_data,
-                output_start_date,
-                &compiled_chip_config,
-                config,
-            )?
-            .into_iter()
-            .filter(|snapshot| {
-                snapshot
-                    .trade_date
-                    .as_deref()
-                    .map(|trade_date| {
-                        trade_date >= start_date.as_str() && trade_date <= end_date.as_str()
-                    })
-                    .unwrap_or(false)
-            })
-            .collect()
-        } else {
-            Vec::new()
-        };
+    let (mut snapshots, retention) = if let Some(output_start_date) = output_start_date.as_deref() {
+        compute_chen_chip_snapshots_with_retention(
+            &row_data,
+            output_start_date,
+            &compiled_chip_config,
+            config,
+            request.retention.as_ref(),
+        )?
+    } else {
+        (Vec::new(), None)
+    };
+    let basis = output_start_date
+        .as_deref()
+        .map(|date| compute_chen_chip_basis(&row_data, date, config))
+        .transpose()?;
     for snapshot in &mut snapshots {
         round_chen_chip_snapshot(snapshot);
     }
 
     Ok(CyqChenSingleStockData {
+        version: chip_config.version,
+        negative_evidence_scale: chip_config.negative_evidence_scale,
+        independent_buy: chip_config.independent_buy,
         resolved_ts_code: ts_code,
         start_date,
         end_date,
@@ -1176,6 +1254,9 @@ pub fn run_cyq_chen_single_stock_test(
         kline,
         kline_payload,
         snapshots,
+        basis,
+        retention,
+        price_coordinate: DEFAULT_ADJ_TYPE.into(),
     })
 }
 
@@ -1277,7 +1358,14 @@ mod tests {
                 pct_chg DOUBLE,
                 vol DOUBLE,
                 amount DOUBLE,
-                tor DOUBLE
+                tor DOUBLE,
+                b_sm_v DOUBLE,
+                b_md_v DOUBLE,
+                b_lg_v DOUBLE,
+                s_lg_v DOUBLE,
+                b_elg_v DOUBLE,
+                s_elg_v DOUBLE,
+                net_mf_v DOUBLE
             )
             "#,
             [],
@@ -1295,12 +1383,16 @@ mod tests {
                 r#"
                 INSERT INTO stock_data (
                     ts_code, trade_date, adj_type, open, high, low, close,
-                    pre_close, change, pct_chg, vol, amount, tor
-                ) VALUES ('000001.SZ', ?, 'qfq', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pre_close, change, pct_chg, vol, amount, tor,
+                    b_sm_v, b_md_v, b_lg_v, s_lg_v, b_elg_v, s_elg_v, net_mf_v
+                ) VALUES (
+                    '000001.SZ', ?, 'qfq', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    40, 20, 20, 15, 10, 5, 5
+                )
                 "#,
                 params![
-                    trade_date, open, high, low, close, close, 0.0_f64, 0.0_f64, 1.0_f64, 1.0_f64,
-                    tor
+                    trade_date, open, high, low, close, close, 0.0_f64, 0.0_f64, 100.0_f64,
+                    1000.0_f64, tor
                 ],
             )
             .expect("insert source row");
@@ -1312,7 +1404,16 @@ mod tests {
         let source_dir = unique_temp_source_dir();
         prepare_source_db(&source_dir);
 
-        let data = run_cyq_chen_single_stock_test(CyqChenSingleStockRequest {
+        let request = CyqChenSingleStockRequest {
+            version: None,
+            negative_evidence_scale: None,
+            independent_buy: None,
+            retention: Some(crate::data::cyq_chen::ChenChipRetentionRequest {
+                anchor_date: "20260403".into(),
+                evaluation_date: "20260407".into(),
+                price_low: 9.0,
+                price_high: 11.0,
+            }),
             source_path: source_dir.to_str().expect("utf8 path").to_string(),
             ts_code: "000001".to_string(),
             start_date: Some("20260401".to_string()),
@@ -1325,15 +1426,36 @@ mod tests {
                 direction: ChipDirection::Buy,
                 when: "C > O AND ZHANG > 0 AND TOTAL_MV_YI > 0".to_string(),
                 bias: 1.0,
+                market_response: None,
+                response_target: None,
                 confirm_after: 0,
             }],
-        })
-        .expect("run single stock test");
+        };
+        let data = run_cyq_chen_single_stock_test(request.clone()).expect("run single stock test");
 
         assert_eq!(data.resolved_ts_code, "000001.SZ");
         assert_eq!(data.kline.len(), 4);
         assert_eq!(data.output_start_date.as_deref(), Some("20260403"));
         assert_eq!(data.snapshots.len(), 2);
+        assert!(
+            data.snapshots
+                .iter()
+                .all(|snapshot| snapshot.age_summary.is_some())
+        );
+        assert_eq!(data.retention.as_ref().unwrap().quote_updates, Some(1));
+        assert!(
+            data.retention
+                .as_ref()
+                .unwrap()
+                .unavailable_reason
+                .is_none()
+        );
+        let basis = data.basis.as_ref().unwrap();
+        assert_eq!(basis.days.len(), 2);
+        assert!(basis.days.iter().all(|day| day.values.is_some()));
+        assert!(data.snapshots[0].origin.is_some());
+        assert!(data.snapshots[0].flow.is_some());
+        assert!(!source_dir.join("cyq_chen.db").exists());
 
         fs::remove_dir_all(source_dir).expect("cleanup temp dir");
     }
@@ -1344,6 +1466,10 @@ mod tests {
         prepare_source_db(&source_dir);
 
         let data = run_cyq_chen_single_stock_test(CyqChenSingleStockRequest {
+            version: None,
+            negative_evidence_scale: None,
+            independent_buy: None,
+            retention: None,
             source_path: source_dir.to_str().expect("utf8 path").to_string(),
             ts_code: "000999".to_string(),
             start_date: Some("20260401".to_string()),
@@ -1356,6 +1482,8 @@ mod tests {
                 direction: ChipDirection::Buy,
                 when: "C > O AND ZHANG > 0 AND TOTAL_MV_YI > 0".to_string(),
                 bias: 1.0,
+                market_response: None,
+                response_target: None,
                 confirm_after: 0,
             }],
         })
@@ -1367,5 +1495,148 @@ mod tests {
         assert!(data.snapshots.is_empty());
 
         fs::remove_dir_all(source_dir).expect("cleanup temp dir");
+    }
+    #[test]
+    fn inventory_memory_save_and_single_stock_test_preserve_model_version() {
+        let source_dir = unique_temp_source_dir();
+        prepare_source_db(&source_dir);
+        let source_path = source_dir.to_str().unwrap();
+        let config = crate::data::cyq_chen::ChipChangeConfig::from_toml_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/chip-inventory-memory.toml"
+        )))
+        .unwrap();
+        let page = super::save_cyq_chen_strategy_file(
+            source_path,
+            super::CyqChenStrategyFileDraft {
+                version: Some(2),
+                negative_evidence_scale: Some(1.0),
+                independent_buy: None,
+                strategies: config.strategy,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.version, 2);
+        assert_eq!(page.negative_evidence_scale, Some(1.0));
+        // A client without the new field must not downgrade an existing version 2 file on save.
+        let page = super::save_cyq_chen_strategy_file(
+            source_path,
+            super::CyqChenStrategyFileDraft {
+                version: None,
+                negative_evidence_scale: None,
+                independent_buy: None,
+                strategies: page.strategies,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.version, 2);
+        assert_eq!(page.negative_evidence_scale, Some(1.0));
+        let data = run_cyq_chen_single_stock_test(CyqChenSingleStockRequest {
+            version: Some(page.version),
+            negative_evidence_scale: None,
+            independent_buy: None,
+            retention: None,
+            source_path: source_path.into(),
+            ts_code: "000001".into(),
+            start_date: Some("20260401".into()),
+            end_date: Some("20260407".into()),
+            warmup_days: 2,
+            bucket_pct: 5.0,
+            strategies: page.strategies,
+        })
+        .unwrap();
+        assert_eq!(data.version, 2);
+        assert_eq!(data.negative_evidence_scale, Some(1.0));
+        assert!(!data.snapshots.is_empty());
+        assert!(
+            data.snapshots
+                .iter()
+                .all(|s| (s.main_total - 50.0).abs() < 1e-8)
+        );
+        assert!(!source_dir.join("cyq_chen.db").exists());
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+    #[test]
+    fn independent_buy_editor_save_and_single_stock_preserve_parameters() {
+        let source_dir = unique_temp_source_dir();
+        prepare_source_db(&source_dir);
+        let source_path = source_dir.to_str().unwrap();
+        fs::write(source_dir.join("ind.toml"), "version=1\nind=[]\n").unwrap();
+        let config = crate::data::cyq_chen::ChipChangeConfig::from_toml_str(
+            r#"
+version = 3
+[independent_buy]
+positive_strength = 0.08
+negative_strength = 0.65
+initial_main_pct = 17
+[independent_buy.positive_market_response]
+indicator = "is5"
+mean = 0.29
+std = 0.30
+coefficient = 0.25
+[[strategy]]
+name = "neutral turnover"
+holder = "retail"
+direction = "sell"
+when = "C > 0"
+bias = 1
+[[strategy]]
+name = "market continuation"
+holder = "main"
+direction = "buy"
+when = "C > O"
+bias = 0
+response_target = "positive_strength"
+[strategy.market_response]
+indicator = "f5"
+mean = 0.04
+std = 0.44
+coefficient = 0.007
+"#,
+        )
+        .unwrap();
+        let page = super::save_cyq_chen_strategy_file(
+            source_path,
+            super::CyqChenStrategyFileDraft {
+                version: Some(3),
+                negative_evidence_scale: None,
+                independent_buy: config.independent_buy,
+                strategies: config.strategy,
+            },
+        )
+        .unwrap();
+        let page = super::save_cyq_chen_strategy_file(
+            source_path,
+            super::CyqChenStrategyFileDraft {
+                version: None,
+                negative_evidence_scale: None,
+                independent_buy: None,
+                strategies: page.strategies,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.version, 3);
+        assert_eq!(page.independent_buy, config.independent_buy);
+        assert!(page.strategies[1].market_response.is_some());
+        assert!(page.strategies[1].response_target.is_some());
+        let result = run_cyq_chen_single_stock_test(CyqChenSingleStockRequest {
+            version: Some(3),
+            negative_evidence_scale: None,
+            independent_buy: None,
+            retention: None,
+            source_path: source_path.into(),
+            ts_code: "000001".into(),
+            start_date: Some("20260401".into()),
+            end_date: Some("20260407".into()),
+            warmup_days: 2,
+            bucket_pct: 5.0,
+            strategies: page.strategies,
+        })
+        .unwrap();
+        assert_eq!(result.independent_buy, config.independent_buy);
+        assert_eq!(result.version, 3);
+        assert!(!result.snapshots.is_empty());
+        assert!(!source_dir.join("cyq_chen.db").exists());
+        fs::remove_dir_all(source_dir).unwrap();
     }
 }

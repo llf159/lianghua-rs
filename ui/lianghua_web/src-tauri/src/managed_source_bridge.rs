@@ -18,7 +18,7 @@ use lianghua_app_data::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
 fn decode_percent_encoded_path(raw: &str) -> String {
     if !raw.contains('%') {
@@ -54,7 +54,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 use tauri_plugin_fs::{FilePath, FsExt};
-use zip::{write::FileOptions, CompressionMethod, ZipArchive, ZipWriter};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const IMPORT_BUFFER_SIZE: usize = 1024 * 1024;
 const IMPORT_PROGRESS_STEP_BYTES: u64 = 32 * 1024 * 1024;
@@ -254,8 +254,8 @@ fn append_directory_to_zip<W: Write + Seek>(
     Ok(file_count)
 }
 
-fn zip_file_options() -> FileOptions {
-    FileOptions::default()
+fn zip_file_options() -> SimpleFileOptions {
+    SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .large_file(true)
 }
@@ -318,6 +318,57 @@ fn managed_strategy_backup_root(source_root: &Path) -> PathBuf {
 fn managed_rank_compute_snapshot_root(source_root: &Path) -> PathBuf {
     (|source_root: &Path| -> PathBuf { source_root.join(STRATEGY_SNAPSHOT_DIR_NAME) })(source_root)
         .join(RANK_COMPUTE_SNAPSHOT_DIR_NAME)
+}
+
+fn delete_managed_result_db_inner(data_root: &Path, source_dir: &str) -> Result<(), String> {
+    let source_root = resolve_source_root(data_root, source_dir)?;
+    let snapshot_root = managed_rank_compute_snapshot_root(&source_root);
+    match std::fs::remove_dir_all(&snapshot_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "删除计算策略快照失败: path={}, err={error}",
+                snapshot_root.display()
+            ));
+        }
+    }
+
+    let result_db_path = source_root.join("scoring_result.db");
+    match std::fs::remove_file(&result_db_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "删除结果库失败: path={}, err={error}",
+            result_db_path.display()
+        )),
+    }
+}
+
+#[tauri::command]
+pub fn delete_managed_result_db(app: tauri::AppHandle, source_dir: String) -> Result<(), String> {
+    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let data_root = crate::warehouse::warehouse_root(&app)?;
+    delete_managed_result_db_inner(&data_root, &source_dir)
+}
+
+#[tauri::command]
+pub fn delete_managed_cyq_chen_storage(
+    app: tauri::AppHandle,
+    source_dir: String,
+    remove_official: bool,
+) -> Result<(), String> {
+    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let data_root = crate::warehouse::warehouse_root(&app)?;
+    let source_root = resolve_source_root(&data_root, &source_dir)?;
+    let source_path = source_root
+        .to_str()
+        .ok_or_else(|| format!("数据目录不是有效UTF-8: {}", source_root.display()))?;
+    lianghua_data::data::cyq_chen_data::remove_cyq_chen_storage(source_path, remove_official)
 }
 
 fn managed_strategy_backup_dir(source_root: &Path, backup_id: &str) -> PathBuf {
@@ -618,7 +669,7 @@ fn build_managed_strategy_backup_item(
 }
 
 pub(crate) fn snapshot_rank_compute_strategy(
-    app_data_root: &Path,
+    data_root: &Path,
     source_dir: &str,
     strategy_file_path: &Path,
     start_date: Option<&str>,
@@ -631,7 +682,34 @@ pub(crate) fn snapshot_rank_compute_strategy(
         ));
     }
 
-    let source_root = resolve_source_root(app_data_root, source_dir)?;
+    let source_root = resolve_source_root(data_root, source_dir)?;
+    let snapshot_root = managed_rank_compute_snapshot_root(&source_root);
+    if snapshot_root.exists() {
+        for entry in std::fs::read_dir(&snapshot_root).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
+                continue;
+            }
+            let backup_id = entry.file_name().to_string_lossy().to_string();
+            let backup_file_path = entry.path().join(STRATEGY_RULE_FILE_NAME);
+            if !backup_file_path.is_file() {
+                continue;
+            }
+            let Ok(meta) = read_strategy_backup_meta(&source_root, &backup_id) else {
+                continue;
+            };
+            if meta.source_kind == "rank_compute"
+                && files_have_same_content(strategy_file_path, &backup_file_path)?
+            {
+                return Ok(backup_file_path);
+            }
+        }
+    }
+
     let backup_id = current_strategy_backup_id();
     let backup_dir = managed_rank_compute_snapshot_dir(&source_root, &backup_id);
     std::fs::create_dir_all(&backup_dir).map_err(|error| error.to_string())?;
@@ -711,11 +789,35 @@ pub(crate) fn snapshot_rank_compute_strategy(
     Ok(backup_file_path)
 }
 
+// 数据库是已发布结果的来源；启动计算时生成的文件可能对应失败任务。
+fn latest_published_rank_strategy(source_root: &Path) -> Result<Option<(String, String)>, String> {
+    let db = source_root.join("scoring_result.db");
+    if !db.exists() {
+        return Ok(None);
+    }
+    let conn = lianghua_data::data::open_db_readonly(&db).map_err(|e| e.to_string())?;
+    let exists: bool = conn.query_row("SELECT COUNT(*)=2 FROM information_schema.tables WHERE table_name IN ('score_summary','rank_compute_strategy')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    if !exists {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT trade_date, strategy_text FROM rank_compute_strategy WHERE trade_date=(SELECT MAX(trade_date) FROM score_summary)").map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    rows.next()
+        .map_err(|e| e.to_string())?
+        .map(|row| {
+            Ok((
+                row.get::<_, String>(0).map_err(|e| e.to_string())?,
+                row.get::<_, String>(1).map_err(|e| e.to_string())?,
+            ))
+        })
+        .transpose()
+}
+
 fn get_managed_strategy_assets_status_inner(
-    app_data_root: &Path,
+    data_root: &Path,
     source_dir: &str,
 ) -> Result<ManagedStrategyAssetsStatus, String> {
-    let source_root = resolve_source_root(app_data_root, source_dir)?;
+    let source_root = resolve_source_root(data_root, source_dir)?;
     let backup_root = managed_strategy_backup_root(&source_root);
     let mut backups = Vec::new();
 
@@ -743,29 +845,19 @@ fn get_managed_strategy_assets_status_inner(
         }
     }
 
-    let snapshot_root = managed_rank_compute_snapshot_root(&source_root);
-    if snapshot_root.exists() {
-        for entry in std::fs::read_dir(&snapshot_root).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let entry_type = entry.file_type().map_err(|error| error.to_string())?;
-            if !entry_type.is_dir() {
-                continue;
-            }
-
-            let backup_id = entry.file_name().to_string_lossy().to_string();
-            let file_path = managed_rank_compute_snapshot_file_path(&source_root, &backup_id);
-            let meta_path = managed_rank_compute_snapshot_meta_path(&source_root, &backup_id);
-            if !file_path.exists() || !meta_path.exists() {
-                continue;
-            }
-
-            backups.push(build_managed_strategy_backup_item(
-                &source_root,
-                source_dir,
-                StrategyAssetLocation::RankComputeSnapshot,
-                &backup_id,
-            )?);
-        }
+    if let Some((date, text)) = latest_published_rank_strategy(&source_root)? {
+        backups.push(ManagedStrategyBackupItem {
+            backup_id: "rank-published".into(),
+            folder_name: "rank-published".into(),
+            relative_path: format!("{}/scoring_result.db", source_dir.trim_matches('/')),
+            absolute_path: source_root.join("scoring_result.db").display().to_string(),
+            created_at: String::new(),
+            modified_at: None,
+            size_bytes: text.len() as u64,
+            source_kind: "rank_compute".into(),
+            source_file_name: Some(STRATEGY_RULE_FILE_NAME.into()),
+            description: Some(format!("最新结果日 {date} 实际使用的策略")),
+        });
     }
 
     backups.sort_by(|left, right| right.backup_id.cmp(&left.backup_id));
@@ -802,6 +894,24 @@ fn get_managed_strategy_assets_status_inner(
     })
 }
 
+pub(crate) fn rank_compute_strategy_changed(
+    data_root: &Path,
+    source_dir: &str,
+) -> Result<bool, String> {
+    let source_root = resolve_source_root(data_root, source_dir)?;
+    let Some((_, snapshot_text)) = latest_published_rank_strategy(&source_root)? else {
+        return Ok(false);
+    };
+    let active_file_path = source_root.join(STRATEGY_RULE_FILE_NAME);
+    if !active_file_path.is_file() {
+        return Err("当前没有可对比的生效策略文件".to_string());
+    }
+
+    let active_text = std::fs::read_to_string(&active_file_path)
+        .map_err(|error| format!("读取当前生效策略失败: {error}"))?;
+    Ok(!snapshot_text.lines().eq(active_text.lines()))
+}
+
 fn copy_import_file_to_appdata_inner(
     app: tauri::AppHandle,
     source_path: String,
@@ -814,10 +924,8 @@ fn copy_import_file_to_appdata_inner(
     }
     validate_target_relative_path(&target_relative_path)?;
 
-    let target_path = app
-        .path()
-        .resolve(&target_relative_path, tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let target_path = crate::warehouse::warehouse_root(&app)?
+        .join(target_relative_path.trim().replace('\\', "/"));
 
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -901,6 +1009,9 @@ pub fn allow_import_path(
     directory: bool,
     recursive: bool,
 ) -> Result<(), String> {
+    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("empty import path".into());
@@ -932,6 +1043,9 @@ pub async fn copy_import_file_to_appdata(
     let import_id_for_error = import_id.clone();
     let app_for_copy = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         copy_import_file_to_appdata_inner(
             app_for_copy,
             source_path,
@@ -969,18 +1083,12 @@ pub async fn preview_managed_source_stock_data(
     limit: Option<usize>,
 ) -> Result<ManagedSourceDbPreviewResult, String> {
     let limit = limit.unwrap_or(100).clamp(20, 500);
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        core_preview_managed_source_stock_data(
-            &app_data_root,
-            source_dir,
-            trade_date,
-            ts_code,
-            limit,
-        )
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        core_preview_managed_source_stock_data(&data_root, source_dir, trade_date, ts_code, limit)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -996,18 +1104,13 @@ pub async fn preview_managed_source_dataset(
     limit: Option<usize>,
 ) -> Result<ManagedSourceDatasetPreviewResult, String> {
     let limit = limit.unwrap_or(100).clamp(20, 500);
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         core_preview_managed_source_dataset(
-            &app_data_root,
-            source_dir,
-            dataset_id,
-            trade_date,
-            ts_code,
-            limit,
+            &data_root, source_dir, dataset_id, trade_date, ts_code, limit,
         )
     })
     .await
@@ -1020,16 +1123,16 @@ pub fn export_managed_source_directory(
     source_dir: String,
     destination_dir: String,
 ) -> Result<ManagedSourceExportResult, String> {
+    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let destination_dir = destination_dir.trim();
     if destination_dir.is_empty() {
         return Err("empty export destination".into());
     }
 
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
-    let source_path = resolve_source_root(&app_data_root, &source_dir)?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
+    let source_path = resolve_source_root(&data_root, &source_dir)?;
 
     if !source_path.exists() {
         return Err(format!("当前应用数据目录不存在: {}", source_path.display()));
@@ -1070,16 +1173,16 @@ pub fn export_managed_source_directory_mobile(
     source_dir: String,
     destination_file: String,
 ) -> Result<ManagedSourceExportResult, String> {
+    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let destination_file = destination_file.trim();
     if destination_file.is_empty() {
         return Err("empty export destination file".into());
     }
 
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
-    let source_path = resolve_source_root(&app_data_root, &source_dir)?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
+    let source_path = resolve_source_root(&data_root, &source_dir)?;
 
     if !source_path.exists() {
         return Err(format!("当前应用数据目录不存在: {}", source_path.display()));
@@ -1131,6 +1234,9 @@ pub async fn export_managed_source_file(
     destination_file: String,
 ) -> Result<ManagedSourceFileExportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (|app: tauri::AppHandle,
           source_dir: String,
           file_id: String,
@@ -1141,12 +1247,9 @@ pub async fn export_managed_source_file(
                 return Err("empty export destination file".into());
             }
 
-            let app_data_root = app
-                .path()
-                .resolve("", tauri::path::BaseDirectory::AppData)
-                .map_err(|error| error.to_string())?;
+            let data_root = crate::warehouse::warehouse_root(&app)?;
             let (_, source_path) =
-                resolve_managed_source_file_path(&app_data_root, &source_dir, &file_id)?;
+                resolve_managed_source_file_path(&data_root, &source_dir, &file_id)?;
             let normalized_file_id = file_id.trim();
             let file_name = managed_source_file_name(normalized_file_id)
                 .ok_or_else(|| format!("未知文件项: {normalized_file_id}"))?;
@@ -1211,6 +1314,9 @@ pub async fn import_managed_source_zip(
     source_path: String,
 ) -> Result<ManagedSourceZipImportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (|app: tauri::AppHandle,
           source_dir: String,
           source_path: String|
@@ -1220,11 +1326,8 @@ pub async fn import_managed_source_zip(
                 return Err("empty import source path".into());
             }
 
-            let app_data_root = app
-                .path()
-                .resolve("", tauri::path::BaseDirectory::AppData)
-                .map_err(|error| error.to_string())?;
-            let source_root = resolve_source_root(&app_data_root, &source_dir)?;
+            let data_root = crate::warehouse::warehouse_root(&app)?;
+            let source_root = resolve_source_root(&data_root, &source_dir)?;
             std::fs::create_dir_all(&source_root).map_err(|error| error.to_string())?;
 
             let mut open_options = tauri_plugin_fs::OpenOptions::new();
@@ -1245,7 +1348,10 @@ pub async fn import_managed_source_zip(
                 let mut entry = archive
                     .by_index(index)
                     .map_err(|error| format!("读取 ZIP 条目失败: {error}"))?;
-                let entry_name = entry.name().replace('\\', "/");
+                let entry_name = entry
+                    .name()
+                    .map_err(|error| format!("读取 ZIP 条目名称失败: {error}"))?
+                    .replace('\\', "/");
                 if entry_name.trim().is_empty()
                     || entry_name == "__MACOSX"
                     || entry_name.starts_with("__MACOSX/")
@@ -1255,8 +1361,8 @@ pub async fn import_managed_source_zip(
 
                 let enclosed_name = entry
                     .enclosed_name()
-                    .ok_or_else(|| format!("ZIP 包含非法路径: {}", entry.name()))?;
-                let relative_path = strip_archive_root(enclosed_name, &archive_root);
+                    .ok_or_else(|| format!("ZIP 包含非法路径: {entry_name}"))?;
+                let relative_path = strip_archive_root(&enclosed_name, &archive_root);
                 if relative_path.as_os_str().is_empty() {
                     continue;
                 }
@@ -1306,12 +1412,12 @@ pub async fn import_managed_source_zip(
 }
 
 fn backup_active_strategy_with_meta(
-    app_data_root: &Path,
+    data_root: &Path,
     source_dir: String,
     source_kind: &str,
     description: &str,
 ) -> Result<ManagedStrategyBackupItem, String> {
-    let source_root = resolve_source_root(app_data_root, &source_dir)?;
+    let source_root = resolve_source_root(data_root, &source_dir)?;
     let active_file_path = source_root.join(STRATEGY_RULE_FILE_NAME);
     if !active_file_path.exists() || !active_file_path.is_file() {
         return Err("当前没有可备份的生效策略文件".into());
@@ -1353,11 +1459,11 @@ pub fn get_managed_strategy_assets_status(
     app: tauri::AppHandle,
     source_dir: String,
 ) -> Result<ManagedStrategyAssetsStatus, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
-    get_managed_strategy_assets_status_inner(&app_data_root, &source_dir)
+    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let data_root = crate::warehouse::warehouse_root(&app)?;
+    get_managed_strategy_assets_status_inner(&data_root, &source_dir)
 }
 
 #[tauri::command]
@@ -1367,6 +1473,9 @@ pub async fn import_managed_strategy_backup(
     source_path: String,
 ) -> Result<ManagedStrategyBackupItem, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (|app: tauri::AppHandle,
           source_dir: String,
           source_path: String|
@@ -1386,11 +1495,8 @@ pub async fn import_managed_strategy_backup(
                 return Err("仅支持导入 toml 策略文件".into());
             }
 
-            let app_data_root = app
-                .path()
-                .resolve("", tauri::path::BaseDirectory::AppData)
-                .map_err(|error| error.to_string())?;
-            let source_root = resolve_source_root(&app_data_root, &source_dir)?;
+            let data_root = crate::warehouse::warehouse_root(&app)?;
+            let source_root = resolve_source_root(&data_root, &source_dir)?;
             let backup_id = current_strategy_backup_id();
             let target_relative_path = format!(
                 "{}/{}/{}/{}",
@@ -1430,7 +1536,8 @@ pub async fn import_managed_strategy_backup(
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_archive_root, strip_archive_root, write_strategy_backup_meta_atomically,
+        delete_managed_result_db_inner, managed_rank_compute_snapshot_root, normalize_archive_root,
+        snapshot_rank_compute_strategy, strip_archive_root, write_strategy_backup_meta_atomically,
         StrategyBackupMeta,
     };
     use std::{
@@ -1469,6 +1576,37 @@ mod tests {
     }
 
     #[test]
+    fn deleting_result_db_removes_compute_snapshots_and_keeps_strategy_backups() {
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let data_root = std::env::temp_dir().join(format!(
+            "lianghua-result-db-delete-test-{}-{unique_suffix}",
+            std::process::id()
+        ));
+        let source_root = data_root.join("source");
+        let snapshot_dir = source_root.join("strategy_snapshots/rank_compute/20260920");
+        let backup_dir = source_root.join("strategy_backups/20260920");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(source_root.join("scoring_result.db"), "result").unwrap();
+        std::fs::write(snapshot_dir.join("score_rule.toml"), "snapshot").unwrap();
+        std::fs::write(backup_dir.join("score_rule.toml"), "backup").unwrap();
+
+        delete_managed_result_db_inner(&data_root, "source").unwrap();
+        assert!(!source_root.join("scoring_result.db").exists());
+        assert!(!source_root.join("strategy_snapshots/rank_compute").exists());
+        assert!(backup_dir.join("score_rule.toml").exists());
+
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        delete_managed_result_db_inner(&data_root, "source").unwrap();
+        assert!(!source_root.join("strategy_snapshots/rank_compute").exists());
+
+        std::fs::remove_dir_all(data_root).unwrap();
+    }
+
+    #[test]
     fn write_strategy_backup_meta_atomically_replaces_empty_meta() {
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1504,6 +1642,67 @@ mod tests {
 
         std::fs::remove_dir_all(temp_dir).unwrap();
     }
+
+    #[test]
+    fn reuses_rank_compute_snapshot_when_strategy_content_is_unchanged() {
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let data_root = std::env::temp_dir().join(format!(
+            "lianghua-rank-snapshot-reuse-test-{}-{unique_suffix}",
+            std::process::id()
+        ));
+        let source_root = data_root.join("source");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let active_file = source_root.join("score_rule.toml");
+        std::fs::write(&active_file, "rules = [1]\n").unwrap();
+
+        let first = snapshot_rank_compute_strategy(
+            &data_root,
+            "source",
+            &active_file,
+            Some("20261020"),
+            Some("20261020"),
+        )
+        .unwrap();
+        let repeated = snapshot_rank_compute_strategy(
+            &data_root,
+            "source",
+            &active_file,
+            Some("20261021"),
+            Some("20261021"),
+        )
+        .unwrap();
+        assert_eq!(first, repeated);
+        assert_eq!(
+            std::fs::read_dir(managed_rank_compute_snapshot_root(&source_root))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        std::fs::write(&active_file, "rules = [2]\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let changed = snapshot_rank_compute_strategy(
+            &data_root,
+            "source",
+            &active_file,
+            Some("20261022"),
+            Some("20261022"),
+        )
+        .unwrap();
+        assert_ne!(first, changed);
+        assert!(!first.exists());
+        assert_eq!(
+            std::fs::read_dir(managed_rank_compute_snapshot_root(&source_root))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        std::fs::remove_dir_all(data_root).unwrap();
+    }
 }
 
 #[tauri::command]
@@ -1511,19 +1710,19 @@ pub async fn backup_managed_active_strategy(
     app: tauri::AppHandle,
     source_dir: String,
 ) -> Result<ManagedStrategyBackupItem, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        (|app_data_root: &Path, source_dir: String| -> Result<ManagedStrategyBackupItem, String> {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (|data_root: &Path, source_dir: String| -> Result<ManagedStrategyBackupItem, String> {
             backup_active_strategy_with_meta(
-                app_data_root,
+                data_root,
                 source_dir,
                 "backup",
                 "手动备份当前生效策略",
             )
-        })(&app_data_root, source_dir)
+        })(&data_root, source_dir)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1534,15 +1733,15 @@ pub async fn auto_backup_managed_active_strategy_on_entry(
     app: tauri::AppHandle,
     source_dir: String,
 ) -> Result<Option<ManagedStrategyBackupItem>, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        (|app_data_root: &Path,
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (|data_root: &Path,
           source_dir: String|
          -> Result<Option<ManagedStrategyBackupItem>, String> {
-            let source_root = resolve_source_root(app_data_root, &source_dir)?;
+            let source_root = resolve_source_root(data_root, &source_dir)?;
             let active_file_path = source_root.join(STRATEGY_RULE_FILE_NAME);
             if !active_file_path.exists() || !active_file_path.is_file() {
                 return Ok(None);
@@ -1582,13 +1781,13 @@ pub async fn auto_backup_managed_active_strategy_on_entry(
             }
 
             backup_active_strategy_with_meta(
-                app_data_root,
+                data_root,
                 source_dir,
                 "auto_entry",
                 "自动备份：进入策略管理页",
             )
             .map(Some)
-        })(&app_data_root, source_dir)
+        })(&data_root, source_dir)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1600,35 +1799,33 @@ pub async fn get_managed_strategy_backup_diff(
     source_dir: String,
     backup_id: String,
 ) -> Result<ManagedStrategyBackupDiff, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        (|app_data_root: &Path,
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (|data_root: &Path,
           source_dir: String,
           backup_id: String|
          -> Result<ManagedStrategyBackupDiff, String> {
-            let source_root = resolve_source_root(app_data_root, &source_dir)?;
+            let source_root = resolve_source_root(data_root, &source_dir)?;
             let normalized_backup_id = validate_strategy_backup_id(&backup_id)?.to_string();
-            let backup_file_path = locate_strategy_asset(&source_root, &normalized_backup_id)
-                .map(|(_, asset_dir)| asset_dir.join(STRATEGY_RULE_FILE_NAME))
-                .ok_or_else(|| "目标备份策略不存在".to_string())?;
-            if !backup_file_path.exists() || !backup_file_path.is_file() {
-                return Err("目标备份策略不存在".into());
-            }
-
+            let backup_text = if normalized_backup_id == "rank-published" {
+                latest_published_rank_strategy(&source_root)?
+                    .ok_or("最新排名结果的策略来源未知，请重新计算以记录来源")?
+                    .1
+            } else {
+                let backup_file_path = locate_strategy_asset(&source_root, &normalized_backup_id)
+                    .map(|(_, asset_dir)| asset_dir.join(STRATEGY_RULE_FILE_NAME))
+                    .ok_or_else(|| "目标备份策略不存在".to_string())?;
+                std::fs::read_to_string(&backup_file_path).map_err(|error| {
+                    format!(
+                        "读取备份策略失败: path={}, err={error}",
+                        backup_file_path.display()
+                    )
+                })?
+            };
             let active_file_path = source_root.join(STRATEGY_RULE_FILE_NAME);
-            if !active_file_path.exists() || !active_file_path.is_file() {
-                return Err("当前没有可对比的生效策略文件".into());
-            }
-
-            let backup_text = std::fs::read_to_string(&backup_file_path).map_err(|error| {
-                format!(
-                    "读取备份策略失败: path={}, err={error}",
-                    backup_file_path.display()
-                )
-            })?;
             let active_text = std::fs::read_to_string(&active_file_path).map_err(|error| {
                 format!(
                     "读取当前生效策略失败: path={}, err={error}",
@@ -1822,7 +2019,7 @@ pub async fn get_managed_strategy_backup_diff(
                 changed_line_count,
                 lines,
             })
-        })(&app_data_root, source_dir, backup_id)
+        })(&data_root, source_dir, backup_id)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1833,13 +2030,13 @@ pub async fn create_managed_empty_strategy_backup(
     app: tauri::AppHandle,
     source_dir: String,
 ) -> Result<ManagedStrategyBackupItem, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        (|app_data_root: &Path, source_dir: String| -> Result<ManagedStrategyBackupItem, String> {
-            let source_root = resolve_source_root(app_data_root, &source_dir)?;
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (|data_root: &Path, source_dir: String| -> Result<ManagedStrategyBackupItem, String> {
+            let source_root = resolve_source_root(data_root, &source_dir)?;
             let backup_id = current_strategy_backup_id();
             let backup_dir = managed_strategy_backup_dir(&source_root, &backup_id);
             std::fs::create_dir_all(&backup_dir).map_err(|error| error.to_string())?;
@@ -1891,7 +2088,7 @@ explain = "空白模板占位规则，可直接编辑替换"
                 StrategyAssetLocation::Backup,
                 &backup_id,
             )
-        })(&app_data_root, source_dir)
+        })(&data_root, source_dir)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1903,16 +2100,16 @@ pub async fn activate_managed_strategy_backup(
     source_dir: String,
     backup_id: String,
 ) -> Result<ManagedStrategyAssetsStatus, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        (|app_data_root: &Path,
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (|data_root: &Path,
           source_dir: String,
           backup_id: String|
          -> Result<ManagedStrategyAssetsStatus, String> {
-            let source_root = resolve_source_root(app_data_root, &source_dir)?;
+            let source_root = resolve_source_root(data_root, &source_dir)?;
             let normalized_backup_id = validate_strategy_backup_id(&backup_id)?.to_string();
             let backup_file_path = locate_strategy_asset(&source_root, &normalized_backup_id)
                 .map(|(_, asset_dir)| asset_dir.join(STRATEGY_RULE_FILE_NAME))
@@ -1931,8 +2128,8 @@ pub async fn activate_managed_strategy_backup(
                     active_file_path.display()
                 )
             })?;
-            get_managed_strategy_assets_status_inner(app_data_root, &source_dir)
-        })(&app_data_root, source_dir, backup_id)
+            get_managed_strategy_assets_status_inner(data_root, &source_dir)
+        })(&data_root, source_dir, backup_id)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1944,16 +2141,16 @@ pub async fn delete_managed_strategy_backup(
     source_dir: String,
     backup_id: String,
 ) -> Result<ManagedStrategyAssetsStatus, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        (|app_data_root: &Path,
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (|data_root: &Path,
           source_dir: String,
           backup_id: String|
          -> Result<ManagedStrategyAssetsStatus, String> {
-            let source_root = resolve_source_root(app_data_root, &source_dir)?;
+            let source_root = resolve_source_root(data_root, &source_dir)?;
             let normalized_backup_id = validate_strategy_backup_id(&backup_id)?.to_string();
             let backup_dir = locate_strategy_asset(&source_root, &normalized_backup_id)
                 .map(|(_, asset_dir)| asset_dir)
@@ -1968,8 +2165,8 @@ pub async fn delete_managed_strategy_backup(
                     )
                 })?;
             }
-            get_managed_strategy_assets_status_inner(app_data_root, &source_dir)
-        })(&app_data_root, source_dir, backup_id)
+            get_managed_strategy_assets_status_inner(data_root, &source_dir)
+        })(&data_root, source_dir, backup_id)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1982,17 +2179,17 @@ pub async fn update_managed_strategy_backup_description(
     backup_id: String,
     description: String,
 ) -> Result<ManagedStrategyAssetsStatus, String> {
-    let app_data_root = app
-        .path()
-        .resolve("", tauri::path::BaseDirectory::AppData)
-        .map_err(|error| error.to_string())?;
+    let data_root = crate::warehouse::warehouse_root(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        (|app_data_root: &Path,
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (|data_root: &Path,
           source_dir: String,
           backup_id: String,
           description: String|
          -> Result<ManagedStrategyAssetsStatus, String> {
-            let source_root = resolve_source_root(app_data_root, &source_dir)?;
+            let source_root = resolve_source_root(data_root, &source_dir)?;
             let normalized_backup_id = validate_strategy_backup_id(&backup_id)?.to_string();
             let normalized_description = (|description: &str| -> Result<Option<String>, String> {
                 let trimmed = description.trim();
@@ -2011,8 +2208,8 @@ pub async fn update_managed_strategy_backup_description(
             meta.description = normalized_description;
             write_strategy_backup_meta(&source_root, &normalized_backup_id, &meta)?;
 
-            get_managed_strategy_assets_status_inner(app_data_root, &source_dir)
-        })(&app_data_root, source_dir, backup_id, description)
+            get_managed_strategy_assets_status_inner(data_root, &source_dir)
+        })(&data_root, source_dir, backup_id, description)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2026,6 +2223,9 @@ pub async fn export_managed_strategy_backup_file(
     destination_file: String,
 ) -> Result<ManagedSourceFileExportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (|app: tauri::AppHandle,
           source_dir: String,
           backup_id: String,
@@ -2036,11 +2236,8 @@ pub async fn export_managed_strategy_backup_file(
                 return Err("empty export destination file".into());
             }
 
-            let app_data_root = app
-                .path()
-                .resolve("", tauri::path::BaseDirectory::AppData)
-                .map_err(|error| error.to_string())?;
-            let source_root = resolve_source_root(&app_data_root, &source_dir)?;
+            let data_root = crate::warehouse::warehouse_root(&app)?;
+            let source_root = resolve_source_root(&data_root, &source_dir)?;
             let normalized_backup_id = validate_strategy_backup_id(&backup_id)?.to_string();
             let source_path = locate_strategy_asset(&source_root, &normalized_backup_id)
                 .map(|(_, asset_dir)| asset_dir.join(STRATEGY_RULE_FILE_NAME))
@@ -2094,6 +2291,9 @@ pub async fn export_managed_strategy_bundle(
     destination_file: String,
 ) -> Result<ManagedStrategyBundleExportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         (|app: tauri::AppHandle,
           source_dir: String,
           destination_file: String|
@@ -2103,11 +2303,8 @@ pub async fn export_managed_strategy_bundle(
                 return Err("empty export destination file".into());
             }
 
-            let app_data_root = app
-                .path()
-                .resolve("", tauri::path::BaseDirectory::AppData)
-                .map_err(|error| error.to_string())?;
-            let source_root = resolve_source_root(&app_data_root, &source_dir)?;
+            let data_root = crate::warehouse::warehouse_root(&app)?;
+            let source_root = resolve_source_root(&data_root, &source_dir)?;
             let active_file_path = source_root.join(STRATEGY_RULE_FILE_NAME);
             let backup_root = managed_strategy_backup_root(&source_root);
 

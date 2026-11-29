@@ -1,0 +1,171 @@
+.strategy-tracking-step {
+  padding: 0.8rem;
+  margin: 0.8rem 0;
+  display: grid;
+  gap: 0.7rem;
+  border: 1px solid #d8dee6;
+  border-radius: 8px;
+}
+
+/* Creating a track enables it; each row owns its enabled state. */
+.strategy-rule-tracking {
+  padding: 12px 14px;
+}
+.strategy-rule-tracking-header,
+.strategy-rule-tracking-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.strategy-rule-tracking-header {
+  justify-content: space-between;
+}
+.strategy-rule-tracking-header h4 {
+  margin: 0;
+  color: #243247;
+  font-size: 16px;
+}
+.strategy-rule-tracking-row {
+  min-width: 0;
+}
+.strategy-rule-tracking-row .strategy-rule-tracking-name {
+  flex: 1;
+  min-width: 0;
+  width: 0;
+}
+.strategy-rule-tracking .strategy-tracking-check {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.strategy-rule-tracking .strategy-tracking-check input {
+  width: 17px;
+  height: 17px;
+  min-height: 17px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--theme-orange-600);
+}
+.strategy-rule-tracking-row > button {
+  flex: 0 0 auto;
+}
+.strategy-rule-tracking-settings {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+.strategy-rule-tracking-settings + .strategy-rule-tracking-settings {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #e1e7ef;
+}
+.strategy-rule-tracking-duration {
+  margin-bottom: 6px;
+}
+.strategy-rule-tracking-duration > .strategy-manage-field {
+  max-width: 220px;
+}
+.strategy-rule-tracking-duration .strategy-manage-field > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.strategy-rule-tracking-duration input {
+  max-width: 88px;
+}
+.strategy-rule-tracking-duration .strategy-manage-field > div > span {
+  white-space: nowrap;
+}
+.strategy-rule-tracking-detail {
+  min-width: 0;
+  border: 1px solid #e1e7ef;
+  border-radius: 9px;
+}
+.strategy-rule-tracking-detail > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  min-height: 48px;
+  box-sizing: border-box;
+  cursor: pointer;
+  list-style: none;
+}
+.strategy-rule-tracking-detail > summary::-webkit-details-marker {
+  display: none;
+}
+.strategy-rule-tracking-detail > summary::before {
+  content: '›';
+  font-size: 22px;
+  color: #758295;
+  line-height: 1;
+  transition: transform 150ms;
+}
+.strategy-rule-tracking-detail[open] > summary::before {
+  transform: rotate(90deg);
+}
+.strategy-rule-tracking-detail summary strong {
+  font-size: 14px;
+  color: #425164;
+}
+.strategy-rule-tracking-detail summary > span {
+  margin-left: auto;
+  color: #607286;
+  font-size: 12px;
+  text-align: right;
+}
+.strategy-rule-tracking-detail[open] > summary {
+  border-bottom: 1px solid #e1e7ef;
+  background: #f8fafc;
+  border-radius: 9px 9px 0 0;
+}
+.strategy-rule-tracking-detail-body {
+  padding: 14px;
+  display: grid;
+  gap: 12px;
+}
+.strategy-rule-tracking-condition-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.strategy-rule-tracking-step-head,
+.strategy-rule-tracking-step-head > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.strategy-rule-tracking-step-head strong {
+  color: #425164;
+  font-size: 14px;
+}
+.strategy-rule-tracking .strategy-tracking-step {
+  margin: 0;
+  background: #f8fafc;
+}
+.strategy-rule-tracking button {
+  min-height: 44px;
+}
+.strategy-rule-tracking .strategy-manage-inline-btn {
+  font-size: 12px;
+  line-height: 1.4;
+}
+.strategy-rule-tracking-add {
+  justify-self: start;
+}
+@media (max-width: 900px) {
+  .strategy-rule-tracking-condition-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
+  .strategy-rule-tracking-detail > summary {
+    flex-wrap: wrap;
+  }
+}

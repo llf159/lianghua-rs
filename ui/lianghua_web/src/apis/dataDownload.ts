@@ -6,7 +6,6 @@ export const DATA_DOWNLOAD_DRAFT_STORAGE_KEY = 'lh_data_download_draft_v1'
 
 export type StoredDragonTigerDownloadSettings = {
   token: string
-  startDate: string
   retryTimes: number
   limitCallsPerMin: number
 }
@@ -14,7 +13,6 @@ export type StoredDragonTigerDownloadSettings = {
 export function readStoredDragonTigerDownloadSettings(): StoredDragonTigerDownloadSettings {
   const fallback: StoredDragonTigerDownloadSettings = {
     token: '',
-    startDate: '2005-01-01',
     retryTimes: 3,
     limitCallsPerMin: 190,
   }
@@ -30,10 +28,6 @@ export function readStoredDragonTigerDownloadSettings(): StoredDragonTigerDownlo
     const parsed = JSON.parse(raw) as Record<string, unknown>
     return {
       token: typeof parsed.token === 'string' ? parsed.token.trim() : fallback.token,
-      startDate:
-        typeof parsed.dragonTigerStartDate === 'string'
-          ? parsed.dragonTigerStartDate
-          : fallback.startDate,
       retryTimes:
         typeof parsed.retryTimes === 'number' && Number.isFinite(parsed.retryTimes)
           ? Math.max(0, parsed.retryTimes)
@@ -81,15 +75,30 @@ export type DataDownloadStatus = {
   sourceDb: RankComputeDbRange
   conceptPerformanceDb: RankComputeDbRange
   dragonTigerDb: DragonTigerDbStatus
+  fundamentalsDb: CompanyDbStatus
+  shareholderCountsDb: CompanyDbStatus
   stockList: DataDownloadFileStatus
   tradeCalendar: DataDownloadFileStatus
   thsConcepts: DataDownloadFileStatus
   missingStockRepair: DataDownloadMissingStockRepairStatus
+  pendingDerivedRebuilds: Array<{ component: string; startDate: string; endDate: string }>
+  rankingResultsInvalidated: boolean
+  similarityResultsInvalidated: boolean
   cyqChenMaintenance: DataDownloadCyqChenMaintenanceStatus
   dailyTargetTradeDate: string | null
   plannedAction: string
   plannedActionLabel: string
   plannedActionDetail: string
+}
+
+export type CompanyDbStatus = {
+  fileName: string
+  exists: boolean
+  completedWindows: number
+  syncedStocks: number
+  syncStartDate: string | null
+  syncEndDate: string | null
+  lastSyncedAt: string | null
 }
 
 export type DataDownloadMissingStockRepairStatus = {
@@ -110,6 +119,7 @@ export type DataDownloadCyqChenMaintenanceStatus = {
 
 export type DataDownloadRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
   token: string
   startDate: string
@@ -125,6 +135,7 @@ export type DataDownloadRequest = {
 
 export type MissingStockRepairRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
   token: string
   threads: number
@@ -135,6 +146,7 @@ export type MissingStockRepairRequest = {
 
 export type DragonTigerDownloadRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
   token: string
   startDate: string
@@ -143,8 +155,35 @@ export type DragonTigerDownloadRequest = {
   limitCallsPerMin: number
 }
 
+type CompanyDownloadBaseRequest = {
+  downloadId: string
+  taskGroup?: string
+  sourcePath: string
+  token: string
+  startDate: string
+  endDate: string
+  threads: number
+  retryTimes: number
+  limitCallsPerMin: number
+}
+
+export type CompanyFundamentalsDownloadRequest = CompanyDownloadBaseRequest & {
+  refreshQuarters: number
+}
+
+export type CompanyShareholderDownloadRequest = CompanyDownloadBaseRequest
+
+export async function runCompanyFundamentalsDownload(request: CompanyFundamentalsDownloadRequest) {
+  return invoke<DataDownloadRunResult>('run_company_fundamentals_download', { request })
+}
+
+export async function runShareholderCountDownload(request: CompanyShareholderDownloadRequest) {
+  return invoke<DataDownloadRunResult>('run_shareholder_count_download', { request })
+}
+
 export type ThsConceptDownloadRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
   retryEnabled: boolean
   retryTimes: number
@@ -155,21 +194,25 @@ export type ThsConceptDownloadRequest = {
 
 export type ConceptPerformanceRepairRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
 }
 
 export type ConceptMostRelatedRepairRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
 }
 
 export type StockDataIndicatorColumnsDeleteRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
 }
 
 export type StockDataIndicatorColumnsRebuildRequest = {
   downloadId: string
+  taskGroup?: string
   sourcePath: string
 }
 
@@ -203,6 +246,7 @@ export type DataDownloadProgress = {
 }
 
 export type IndicatorManageItem = {
+  scope: "stock" | "market" | "cross_section"
   index: number
   name: string
   expr: string
@@ -210,6 +254,7 @@ export type IndicatorManageItem = {
 }
 
 export type IndicatorManageDraft = {
+  scope: "stock" | "market" | "cross_section"
   name: string
   expr: string
   prec: number
@@ -280,4 +325,52 @@ export async function listenDataDownloadProgress(
 
     onProgress(event.payload)
   }) as Promise<UnlistenFn>
+}
+
+export type DatabaseIssue = {
+  id: string
+  checkId: string
+  database: string
+  severity: 'error' | 'warning' | 'info'
+  title: string
+  comparisons: Array<{ label: string; expected: string; actual: string }>
+  tsCode: string | null
+  stockName: string | null
+  startDate: string | null
+  endDate: string | null
+  repairAction: 'stock' | 'market' | 'index' | 'concept' | 'chip' | 'legacy-chip' | 'ranking' | 'similarity' | 'update' | null
+  blocksDerived: boolean
+}
+
+export type DatabaseCheckReport = {
+  sourcePath: string
+  checkedAt: string
+  sourceReady: boolean
+  targetTradeDate: string | null
+  stockCount: number
+  rowCount: number
+  checks: Array<{
+    id: string
+    title: string
+    status: 'passed' | 'warning' | 'error' | 'incomplete' | 'skipped'
+    summary: string
+  }>
+  issues: DatabaseIssue[]
+  limitations: string[]
+}
+
+export async function checkDatabases(sourcePath: string) {
+  return invoke<DatabaseCheckReport>('check_databases', { sourcePath })
+}
+
+export async function repairDatabaseIssues(downloadId: string, request: {
+  sourcePath: string
+  issueIds: string[]
+  token: string
+  threads: number
+  retryTimes: number
+  limitCallsPerMin: number
+  includeTurnover: boolean
+}, taskGroup?: string) {
+  return invoke<DataDownloadRunResult>('repair_database_issues', { downloadId, request, taskGroup })
 }

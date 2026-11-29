@@ -11,5 +11,45 @@ __pycache__
 /.cargo
 /.vscode
 .sisyphus
-/docs/
+/docs/*
+!/docs/strategy-meaning.md
+!/docs/tracking-strategies.md
+!/docs/cloud-sync.md
+!/docs/indicator-system.md
+!/docs/indicator-market-examples.toml
 /strategies
+market*
+!/docs/market-environment-analysis.md
+!/docs/chip-testing.md
+!/docs/chip-inventory-memory.toml
+!crates/lianghua-app-strategy/src/statistics/market_activity.rs
+!crates/lianghua-app-strategy/src/statistics/market_activity_model.json
+!crates/lianghua-app-strategy/src/statistics/market_environment.rs
+!crates/lianghua-app-strategy/src/statistics/market_reversal.rs
+!crates/lianghua-app-strategy/src/statistics/market_reversal_model.json
+# 本地研究脚本、报告和实验结果
+/src/bin/
+/research/
+research_runs_v1/
+/scripts/
+/crates/lianghua-app-strategy/src/bin/structure_cycle_research.rs
+/crates/lianghua-scoring/src/bin/tracking_research.rs
+
+# 本地研究记录（兼容旧根目录位置）
+/RESEARCH_SUMMARY.md
+/STRATEGY_CONFIRMATION_HANDOFF.md
+/STRATEGY_SYSTEM_DESIGN.md
+
+!/docs/research-backtest.md
+
+!/docs/chip-s6.toml
+
+# Local build caches and database spill files
+/node_modules/
+/.tmp/
+
+!/docs/realtime-monitor.md
+
+!/docs/chip-independent-buy.toml
+!/docs/chip-main-share.toml
+!/docs/chip-share-cost.toml

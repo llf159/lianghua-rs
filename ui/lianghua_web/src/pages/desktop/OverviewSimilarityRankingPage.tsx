@@ -1,7 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ensureManagedSourcePath } from '../../apis/managedSource'
-import { listRankTradeDates, listStockLookupRows, type StockLookupRow } from '../../apis/reader'
+import { listStockLookupRows, type StockLookupRow } from '../../apis/reader'
 import {
   getStrategyTriggerSimilarityRankingPage,
   type StrategyTriggerRankingPageData,
@@ -21,7 +21,7 @@ import {
   findExactStockLookupMatch,
   getLookupDigits,
 } from '../../shared/stockLookup'
-import { normalizeTradeDates, pickDateValue } from '../../shared/tradeDate'
+import { normalizeTradeDates } from '../../shared/tradeDate'
 import StickyHorizontalTable from '../../shared/StickyHorizontalTable'
 import './css/StrategyTriggerSimilarityPage.css'
 import './css/OverviewScenePage.css'
@@ -59,13 +59,15 @@ export default function OverviewSimilarityRankingPage() {
   const [error, setError] = useState('')
   const { excludedConcepts, excludeStBoard } = useConceptExclusions()
   const [limitInput, setLimitInput] = useState('100')
-  const [boardFilter, setBoardFilter] = useState(() => readStoredDefaultBoardFilter())
+  const [boardFilterInput, setBoardFilter] = useState(() => readStoredDefaultBoardFilter())
+  const boardFilter = excludeStBoard && isStBoard(boardFilterInput) ? '全部' : boardFilterInput
   const [lookupRows, setLookupRows] = useState<StockLookupRow[]>([])
   const [lookupInput, setLookupInput] = useState('')
   const [lookupFocused, setLookupFocused] = useState(false)
   const [selectedTsCode, setSelectedTsCode] = useState('')
   const [totalMvMinInput, setTotalMvMinInput] = useState('')
   const [totalMvMaxInput, setTotalMvMaxInput] = useState('')
+  const readRequestRef = useRef(0)
   const initialAutoReadFiltersRef = useRef({
     board:
       boardFilter === '全部' || (excludeStBoard && isStBoard(boardFilter))
@@ -88,27 +90,9 @@ export default function OverviewSimilarityRankingPage() {
   const showStockCandidates =
     lookupFocused && lookupInput.trim() !== '' && stockCandidates.length > 0
 
-  useEffect(() => {
-    if (excludeStBoard && isStBoard(boardFilter)) {
-      setBoardFilter('全部')
-    }
-  }, [boardFilter, excludeStBoard])
-
-  const navigationItems = useMemo(
-    () =>
-      (data?.items ?? []).map((row) => ({
-        tsCode: row.tsCode,
-        tradeDate: data?.resolvedTradeDate,
-        sourcePath: sourcePath || undefined,
-        name: row.name || row.tsCode,
-      })),
-    [data, sourcePath],
-  )
-
   const evidenceNavigationItems = useMemo<DetailsNavigationItem[]>(
     () =>
       (data?.items ?? []).flatMap((row) => {
-        const groupId = `${row.rank ?? row.tsCode}:${row.tsCode}`
         const groupItems: DetailsNavigationItem[] = [
           {
             tsCode: row.tsCode,
@@ -116,7 +100,7 @@ export default function OverviewSimilarityRankingPage() {
             sourcePath: sourcePath || undefined,
             name: row.name || row.tsCode,
             role: 'self',
-            groupId,
+            groupId: row.tsCode,
           },
         ]
         const matches = [
@@ -133,7 +117,7 @@ export default function OverviewSimilarityRankingPage() {
             sourcePath: sourcePath || undefined,
             name: match.name || match.tsCode,
             role,
-            groupId,
+            groupId: row.tsCode,
           })
         }
         return groupItems
@@ -145,26 +129,24 @@ export default function OverviewSimilarityRankingPage() {
     let cancelled = false
     void ensureManagedSourcePath()
       .then(async (path) => {
-        const [dates, stocks] = await Promise.all([
-          listRankTradeDates(path),
-          listStockLookupRows(path),
-        ])
         if (cancelled) return
-        const normalizedDates = normalizeTradeDates(dates)
-        const initialTradeDate = pickDateValue('', normalizedDates)
         setSourcePath(path)
-        setLookupRows(stocks)
-        setDateOptions(normalizedDates)
-        setTradeDate(initialTradeDate)
-        if (initialTradeDate) {
-          const initialData = await getStrategyTriggerSimilarityRankingPage({
-            sourcePath: path,
-            tradeDate: initialTradeDate,
-            limit: 100,
-            board: initialAutoReadFiltersRef.current.board,
-            excludeStBoard: initialAutoReadFiltersRef.current.excludeStBoard,
-          })
-          if (!cancelled) setData(initialData)
+        // 股票搜索名单不阻塞榜单首屏，失败也不妨碍展示已有排名。
+        void listStockLookupRows(path).then((stocks) => {
+          if (!cancelled) setLookupRows(stocks)
+        }).catch((loadError) => {
+          if (!cancelled) setError(`股票搜索名单读取失败: ${String(loadError)}`)
+        })
+        const initialData = await getStrategyTriggerSimilarityRankingPage({
+          sourcePath: path,
+          limit: 100,
+          board: initialAutoReadFiltersRef.current.board,
+          excludeStBoard: initialAutoReadFiltersRef.current.excludeStBoard,
+        })
+        if (!cancelled) {
+          setDateOptions(normalizeTradeDates(initialData.availableTradeDates))
+          setTradeDate(initialData.resolvedTradeDate)
+          setData(initialData)
         }
       })
       .catch((loadError) => {
@@ -175,16 +157,14 @@ export default function OverviewSimilarityRankingPage() {
       })
     return () => {
       cancelled = true
+      readRequestRef.current += 1
     }
   }, [])
 
-  async function onRead() {
-    if (!sourcePath || !tradeDate) return
-    setLoading(true)
-    setError('')
+  async function onRead(latest = false) {
+    if (!sourcePath || loading) return
     if (lookupInput.trim() && !targetTsCode) {
       setError('请从搜索候选中选择股票')
-      setLoading(false)
       return
     }
     let limit: number | undefined
@@ -193,7 +173,6 @@ export default function OverviewSimilarityRankingPage() {
       const parsedLimit = Number(limitRaw)
       if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
         setError('限制行数必须是正整数')
-        setLoading(false)
         return
       }
       limit = parsedLimit
@@ -205,7 +184,6 @@ export default function OverviewSimilarityRankingPage() {
       const parsedMin = Number(minRaw)
       if (!Number.isFinite(parsedMin)) {
         setError('总市值最小值必须是数字')
-        setLoading(false)
         return
       }
       totalMvMin = parsedMin
@@ -217,7 +195,6 @@ export default function OverviewSimilarityRankingPage() {
       const parsedMax = Number(maxRaw)
       if (!Number.isFinite(parsedMax)) {
         setError('总市值最大值必须是数字')
-        setLoading(false)
         return
       }
       totalMvMax = parsedMax
@@ -225,14 +202,17 @@ export default function OverviewSimilarityRankingPage() {
 
     if (totalMvMin !== undefined && totalMvMax !== undefined && totalMvMin > totalMvMax) {
       setError('总市值最小值不能大于最大值')
-      setLoading(false)
       return
     }
 
+    const requestId = ++readRequestRef.current
+    setLoading(true)
+    setError('')
+    setData(null)
     try {
       const result = await getStrategyTriggerSimilarityRankingPage({
         sourcePath,
-        tradeDate,
+        tradeDate: latest ? undefined : tradeDate || undefined,
         limit,
         board: boardFilter === '全部' ? undefined : boardFilter,
         excludeStBoard: excludeStBoard || undefined,
@@ -240,12 +220,16 @@ export default function OverviewSimilarityRankingPage() {
         totalMvMax,
         tsCode: targetTsCode || undefined,
       })
+      if (requestId !== readRequestRef.current) return
+      setDateOptions(normalizeTradeDates(result.availableTradeDates))
+      setTradeDate(result.resolvedTradeDate)
       setData(result)
     } catch (readError) {
+      if (requestId !== readRequestRef.current) return
       setData(null)
       setError(`读取走势相似排名失败: ${String(readError)}`)
     } finally {
-      setLoading(false)
+      if (requestId === readRequestRef.current) setLoading(false)
     }
   }
 
@@ -255,26 +239,26 @@ export default function OverviewSimilarityRankingPage() {
         <tr>
           <th>排名</th>
           <th>股票</th>
-          <th>板块</th>
+          <th>三日优排名</th>
           <th>总市值(亿)</th>
-          <th>预测分</th>
+          <th title="按近邻收盘达标比例排序的榜内名次刻度">榜内分</th>
+          <th title="相似度平方加权的历史近邻收盘涨幅至少15%比例">收盘≥15%</th>
           <th>收缩超额</th>
           <th>超额胜率</th>
           <th>收益 / 超额</th>
           <th>MFE / MAE</th>
-          <th>置信度</th>
-          <th>相似度</th>
-          <th>三日优排名</th>
-          <th>最相似成功模板</th>
-          <th>最相似失败模板</th>
-          <th>概念</th>
+          <th>匹配程度</th>
+          <th>超额分歧</th>
+          <th>跑赢案例</th>
+          <th>跑输案例</th>
+          <th className="trigger-sim-concept-cell">概念</th>
         </tr>
       </thead>
     )
   }
 
   return (
-    <div className="trigger-sim-page">
+    <div className="trigger-sim-page trigger-sim-overview-page">
       <section className="trigger-sim-card trigger-sim-query-card">
         <div className="trigger-sim-head">
           <div>
@@ -285,7 +269,12 @@ export default function OverviewSimilarityRankingPage() {
         <div className="overview-form-grid">
           <label className="overview-field">
             <span>排名日期</span>
-            <select value={tradeDate} onChange={(event) => setTradeDate(event.target.value)}>
+            <select value={tradeDate} disabled={loading} onChange={(event) => {
+              setTradeDate(event.target.value)
+              setData(null)
+              setError('')
+            }}>
+              {dateOptions.length === 0 ? <option value="">暂无已保存榜单</option> : null}
               {dateOptions.map((date) => (
                 <option key={date} value={date}>
                   {date}
@@ -395,6 +384,14 @@ export default function OverviewSimilarityRankingPage() {
           >
             {loading ? '读取中...' : '读取排名'}
           </button>
+          <button
+            className="overview-read-btn"
+            type="button"
+            disabled={loading || !sourcePath}
+            onClick={() => void onRead(true)}
+          >
+            读取最新榜单
+          </button>
         </div>
         {error ? <div className="trigger-sim-error">{error}</div> : null}
       </section>
@@ -420,8 +417,18 @@ export default function OverviewSimilarityRankingPage() {
               窗口 {data.windowTradeDays} · 池化 {data.poolSegments} · 后验 {data.outcomeTradeDays}
             </span>
             <span>基准 {data.benchmarkIndexCode}</span>
-            <span>实时水位核验通过</span>
+            <span>
+              {data.inputSignatureVerified ? '本地水位核验通过' : '已同步快照（本机历史不足，未复核水位）'}
+            </span>
           </div>
+          <p className="trigger-sim-direction-note">
+            按评级近邻在评价期内收盘涨幅至少15%的加权比例排序，同值时比较平均MFE。有效样本数至少8才排名；该比例是历史近邻统计，未经未来概率校准。
+          </p>
+          <details className="trigger-sim-indicator-details">
+            <summary>计算耗时与样本口径</summary>
+            <p>收益从次日开盘到第 {data.outcomeTradeDays} 个交易日收盘，未扣交易成本；MFE / MAE 描述期间路径。超额分歧为近邻超额收益的加权标准差。</p>
+            <p>{data.timings.map((timing) => `${timing.label} ${formatElapsed(timing.elapsedMs)}`).join(' · ')}</p>
+          </details>
           <StickyHorizontalTable
             scrollClassName="trigger-sim-ranking-scroll"
             stickyHeader={
@@ -438,6 +445,7 @@ export default function OverviewSimilarityRankingPage() {
                   const renderTemplateMatch = (
                     label: string,
                     match: typeof successMatch,
+                    role: 'success' | 'failure',
                   ) => match ? (
                     <DetailsLink
                       className="trigger-sim-stock-link trigger-sim-history-link"
@@ -446,7 +454,7 @@ export default function OverviewSimilarityRankingPage() {
                       intervalStartTradeDate={match.outcomeStartTradeDate}
                       intervalEndTradeDate={match.outcomeEndTradeDate}
                       sourcePath={sourcePath}
-                      navigationItems={navigationItems}
+                      evidenceSelection={{ groupId: row.tsCode, role }}
                       evidenceNavigationItems={evidenceNavigationItems}
                       title={`查看${label}${match.name || match.tsCode}的后验走势`}
                     >
@@ -465,16 +473,17 @@ export default function OverviewSimilarityRankingPage() {
                           tsCode={row.tsCode}
                           tradeDate={data.resolvedTradeDate}
                           sourcePath={sourcePath}
-                          navigationItems={navigationItems}
+                          evidenceSelection={{ groupId: row.tsCode, role: 'self' }}
                           evidenceNavigationItems={evidenceNavigationItems}
                         >
                           <strong>{row.name || row.tsCode}</strong>
                           <span>{row.tsCode}</span>
                         </DetailsLink>
                       </td>
-                      <td>{row.board || '--'}</td>
+                      <td>{row.bestRank3d ?? '--'}</td>
                       <td>{formatNumber(row.totalMvYi, 2)}</td>
                       <td>{formatNumber(row.rankingScore)}</td>
+                      <td>{formatPercent(row.predictionSignal, 1)}</td>
                       <td className={outcomeTone(row.shrunkExcessReturnPct)}>
                         {formatPercent(row.shrunkExcessReturnPct)}
                       </td>
@@ -485,16 +494,18 @@ export default function OverviewSimilarityRankingPage() {
                       <td>
                         {formatPercent(row.expectedMfePct)} / {formatPercent(row.expectedMaePct)}
                       </td>
-                      <td>{formatPercent(row.confidence * 100, 1)}</td>
                       <td>
-                        {formatNumber(row.averageSimilarity)} / {formatNumber(row.bestSimilarity)}
+                        <div>{formatNumber(row.averageSimilarity)} / {formatNumber(row.bestSimilarity)}</div>
+                        <small title={`背景候选相似度90分位 ${formatNumber(row.diagnostics.backgroundSimilarityP90)}；差值仅作参考，不参与排名门槛`}>
+                          近邻−背景 {formatNumber(row.diagnostics.similarityLift)}
+                        </small>
                       </td>
-                      <td>{row.bestRank3d ?? '--'}</td>
+                      <td>{formatPercent(row.diagnostics.excessReturnStdPct)}</td>
                       <td className="trigger-sim-template-cell">
-                        {renderTemplateMatch('成功', successMatch)}
+                        {renderTemplateMatch('跑赢', successMatch, 'success')}
                       </td>
                       <td className="trigger-sim-template-cell">
-                        {renderTemplateMatch('失败', failureMatch)}
+                        {renderTemplateMatch('跑输', failureMatch, 'failure')}
                       </td>
                       <td className="trigger-sim-concept-cell" title={conceptText}>
                         {conceptText}
