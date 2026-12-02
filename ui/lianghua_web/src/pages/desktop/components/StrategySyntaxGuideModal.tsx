@@ -154,7 +154,7 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
       { name: 'CYQ_AGE_INITIAL', scope: '通用', description: '混合年龄账本中初始年龄未知库存的百分点（0—100），不是主散初始来源或基础K/U。', example: 'CYQ_AGE_INITIAL < 10' },
       { name: 'CYQ_TPR / CYQ_TTR', scope: '通用', description: '新筹码整体获利 / 套牢筹码比例。', example: 'CYQ_TPR > 0.6 AND CYQ_TTR < 0.35' },
       { name: 'CYQ_MPR / CYQ_MTR', scope: '通用', description: '新筹码主力获利 / 套牢筹码比例。', example: 'CYQ_MPR > 0.6 AND CYQ_MTR < 0.35' },
-      { name: 'CYQ_MAC', scope: '通用', description: '新筹码主力平均成本，按价格分桶的主力筹码加权计算。', example: 'C > CYQ_MAC' },
+      { name: 'CYQ_MAC', scope: '通用', description: '主力成本桶加权均价。筹码生成中注入滞后一个有效报价的连续序列，支持REF/MA/COUNT和断点续算；评分和图表读取当日收盘值。', example: 'C > CYQ_MAC' },
       { name: 'CYQ_PEAK', scope: '通用', description: '新筹码总筹码峰值价格。', example: 'C > CYQ_PEAK' },
       { name: 'CYQ_MT / CYQ_RT', scope: '通用', description: '主力 / 散户归一化持仓量。', example: 'CYQ_MT > CYQ_RT' },
       { name: 'CYQ_MIN / CYQ_MAX', scope: '通用', description: '新筹码分布的最低 / 最高价格边界。', example: 'C >= CYQ_MIN AND C <= CYQ_MAX' },
@@ -172,8 +172,7 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
       { name: 'RATEC', scope: '筹码变动策略', description: '当日收盘价相对当前价格分桶成本价的涨跌幅，单位是百分比。', example: 'RATEC > 10' },
       { name: 'MAIN_CHIP_RATIO', scope: '筹码变动策略', description: '当前价格分桶里主力筹码占该分桶总筹码的比例，取值通常在 0 到 1。', example: 'MAIN_CHIP_RATIO > 0.6' },
       { name: 'MAIN_CHIP_TOTAL / RETAIL_CHIP_TOTAL', scope: '筹码变动策略', description: '当前全分布主力 / 散户筹码量，按比例归一化后两者相加约等于 100。', example: 'MAIN_CHIP_TOTAL > RETAIL_CHIP_TOTAL' },
-      { name: 'MAIN_AGE_* / RETAIL_AGE_*', scope: '筹码变动策略', description: '当日交易前全分布主力／散户各自的年龄占比，单位为该身份库存的百分点。后缀：NEW5、5_19、20_59、60_119、GE120、KNOWN_GE20、INITIAL（初始年龄未知）。', example: 'MAIN_AGE_KNOWN_GE20 >= 60 AND MAIN_AGE_INITIAL < 10' },
-      { name: 'BUCKET_MAIN_AGE_* / BUCKET_RETAIL_AGE_*', scope: '筹码变动卖方策略', description: '当前成本桶内对应身份的年龄占比。报价日推进，初始未知单列；这些交易前状态直接用于条件，不支持REF、MA等时序包装。', example: 'BUCKET_MAIN_AGE_KNOWN_GE20 >= 70 AND RATEC > -5' },
+      { name: 'AGE', scope: '筹码变动卖方策略', description: '当前批次的报价年龄，买入当天为0，下次有效报价为1；初始年龄未知。仅影响满足条件的年龄批次，可与成本条件组合，不支持REF、MA等时序包装。', example: 'AGE >= 3 AND RATEC > 0' },
     ],
   },
   {

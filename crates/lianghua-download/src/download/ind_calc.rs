@@ -17,6 +17,7 @@ use crate::{
     download::ProBarRow,
     expr::eval::Value,
     expr::{
+        optimize::CompiledExpression,
         parser::{Expr, Stmt, Stmts},
         validation::{
             estimate_expression_warmup, expression_input_identifiers, parse_expression_program,
@@ -29,6 +30,7 @@ use crate::{
 pub struct IndsCache {
     pub name: String,
     pub expr: Stmts,
+    pub compiled_expr: CompiledExpression,
     pub perc: usize,
     pub input_identifiers: HashSet<String>,
     pub assigned_identifiers: HashSet<String>,
@@ -93,6 +95,7 @@ fn compile_indicator_defs(inds: Vec<crate::data::IndData>) -> Result<Vec<IndsCac
             .collect();
         out.push(IndsCache {
             name: ind.name,
+            compiled_expr: CompiledExpression::compile(&stmt, false, &HashSet::new()),
             expr: stmt,
             perc: ind.prec,
             input_identifiers,
@@ -464,8 +467,9 @@ pub fn calc_inds_with_cache(
     let mut calculated = HashMap::with_capacity(inds_cache.len());
 
     for ind in inds_cache {
-        let value = rt
-            .eval_program(&ind.expr)
+        let value = ind
+            .compiled_expr
+            .evaluate(&mut rt)
             .map_err(|e| format!("指标{}计算失败: {}", ind.name, e.msg))?;
         let series = value
             .into_num_series(series_len)
@@ -493,7 +497,7 @@ pub fn calc_inds_with_cache_lossy(
     let mut calculated = HashMap::with_capacity(inds_cache.len());
 
     for ind in inds_cache {
-        let Ok(value) = rt.eval_program(&ind.expr) else {
+        let Ok(value) = ind.compiled_expr.evaluate(&mut rt) else {
             continue;
         };
         let Ok(series) = value.into_num_series(series_len) else {

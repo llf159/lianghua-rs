@@ -142,8 +142,9 @@ pub struct CompiledChipChangeConfig {
     pub sell_fallback: Option<ChipSellFallback>,
     sell_rate_fields: [bool; 4],
     buy_rate_fields: [bool; 4],
-    age_keys: Vec<String>,
+    age_boundaries: Option<Vec<usize>>,
     sell_uses_point_rates: bool,
+    uses_main_cost_history: bool,
     pub(in crate::data) sell_uses_main_ratio_history: bool,
     pub(in crate::data) sell_uses_bucket_dynamic_state: bool,
 }
@@ -159,9 +160,21 @@ pub struct CompiledChipChangeStrategy {
     pub when_ast: Stmts,
     optimized_when_ast: Stmts,
     cached_exprs: Vec<CompiledChipCachedExpr>,
+    bucket_cached_exprs: Vec<CompiledChipCachedExpr>,
+    stock_gate: Option<Stmts>,
+    age_condition: Option<CompiledChipAgeCondition>,
     assigned_names: Vec<String>,
     sell_uses_bucket_state: bool,
     sell_uses_dynamic_state: bool,
+    sell_uses_age: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CompiledChipAgeCondition {
+    gate: Stmts,
+    gate_assigned_names: Vec<String>,
+    when: Stmts,
+    assigned_names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

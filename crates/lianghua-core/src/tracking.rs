@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::expr::{
     eval::{DayValue, Runtime, Value, day_value_as_num},
+    optimize::CompiledExpression,
     parser::{Expr, Stmt, Stmts},
     validation::{
         estimate_expression_warmup, expression_input_identifiers, parse_expression_program,
@@ -98,6 +99,24 @@ impl TrackExpression {
         }
         let inputs = expression_input_identifiers(&program);
         let warmup = estimate_expression_warmup(&program)?;
+        let program = CompiledExpression::compile(&program, true, context)
+            .program()
+            .clone();
+        // Cache slots are ordinary ordered assignments; derive their context
+        // dependencies again after compilation instead of using old indices.
+        derived.clear();
+        derived_locals.clear();
+        for stmt in &program.item {
+            derived_locals.push(derived.clone());
+            let (name, expr) = statement_parts(stmt);
+            if let Some(name) = name {
+                if depends_on_track_context(expr, context, &derived) {
+                    derived.insert(name.clone());
+                } else {
+                    derived.remove(name);
+                }
+            }
+        }
         Ok(Self {
             program,
             inputs,
@@ -297,59 +316,27 @@ fn prepare_expression(
     derived_locals: &HashSet<String>,
     values: &mut HashMap<String, Value>,
 ) -> Result<Expr, String> {
-    if matches!(&expr, Expr::Call { .. })
-        && !depends_on_track_context(&expr, context, derived_locals)
-    {
-        let value = rt
-            .eval_program(&Stmts {
-                item: vec![Stmt::Expr(expr)],
-            })
-            .map_err(|e| e.msg)?;
-        let key = format!("__TRACK_{}", values.len());
-        let value = match value {
-            Value::BoolSeries(_) => value,
-            other => other.into_shared(),
-        };
-        values.insert(key.clone(), value);
-        return Ok(Expr::Ident(key));
-    }
-    Ok(match expr {
-        Expr::Call { name, args } => Expr::Call {
-            name,
-            args: args
-                .into_iter()
-                .map(|expr| prepare_expression(expr, rt, context, derived_locals, values))
-                .collect::<Result<_, _>>()?,
+    crate::expr::optimize::cache_static_subexpressions(
+        expr,
+        &|expr| {
+            matches!(expr, Expr::Call { .. })
+                && !depends_on_track_context(expr, context, derived_locals)
         },
-        Expr::Unary { op, rhs } => Expr::Unary {
-            op,
-            rhs: Box::new(prepare_expression(
-                *rhs,
-                rt,
-                context,
-                derived_locals,
-                values,
-            )?),
+        &mut |expr| {
+            let value = rt
+                .eval_program(&Stmts {
+                    item: vec![Stmt::Expr(expr)],
+                })
+                .map_err(|e| e.msg)?;
+            let key = format!("__TRACK_{}", values.len());
+            let value = match value {
+                Value::BoolSeries(_) => value,
+                other => other.into_shared(),
+            };
+            values.insert(key.clone(), value);
+            Ok(Expr::Ident(key))
         },
-        Expr::Binary { op, lhs, rhs } => Expr::Binary {
-            op,
-            lhs: Box::new(prepare_expression(
-                *lhs,
-                rt,
-                context,
-                derived_locals,
-                values,
-            )?),
-            rhs: Box::new(prepare_expression(
-                *rhs,
-                rt,
-                context,
-                derived_locals,
-                values,
-            )?),
-        },
-        other => other,
-    })
+    )
 }
 
 pub struct PreparedTrackExpression {

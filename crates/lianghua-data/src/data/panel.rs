@@ -771,6 +771,12 @@ fn refresh_inner(
         .iter()
         .map(|def| parse_expression_program(&def.expr).map_err(|e| e.msg))
         .collect::<Result<Vec<_>, _>>()?;
+    let compiled_programs = programs
+        .iter()
+        .map(|program| {
+            crate::expr::optimize::CompiledExpression::compile(program, true, &HashSet::new())
+        })
+        .collect::<Vec<_>>();
     let mut raw_inputs = HashSet::new();
     let mut last_use = HashMap::new();
     let mut needs = HashMap::new();
@@ -987,14 +993,14 @@ fn refresh_inner(
     let write_result = (|| -> Result<usize, String> {
         let count = panel_defs.len();
         let output_day = output_index.saturating_sub(warm_index);
-        for (index, (def, program)) in panel_defs.iter().zip(&programs).enumerate() {
+        for (index, def) in panel_defs.iter().enumerate() {
             lianghua_model::task::checkpoint()?;
             if let Some(cb) = progress {
                 cb(index, count + 1, &def.name);
             }
             let published = rt.vars.clone();
             let mut value = rt
-                .eval_program(program)
+                .eval_program(compiled_programs[index].program())
                 .map_err(|e| format!("指标{}计算失败:{e}", def.name))?;
             // Discard local assignments before rounding, so a unique output can be
             // rounded in place instead of cloning its entire stock/date matrix.

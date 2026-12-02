@@ -1,7 +1,9 @@
 use crate::data::cyq_chen::{
-    ChenChipConfig, ChipChangeConfig, ChipDirection, CompiledChipCachedExpr,
-    CompiledChipChangeConfig, CompiledChipChangeStrategy,
+    ChenChipConfig, ChipChangeConfig, ChipDirection, CompiledChipAgeCondition,
+    CompiledChipCachedExpr, CompiledChipChangeConfig, CompiledChipChangeStrategy,
 };
+use crate::expr::optimize::expr_depends_on_dynamic;
+use crate::expr::optimize::prune_unused_assignments;
 
 use crate::data::RuntimeKeyCollectOptions;
 use crate::data::chip_change_rule_path;
@@ -15,6 +17,13 @@ use crate::expr::validation::parse_expression_program;
 use crate::expr::validation::validate_expression_functions;
 use std::collections::HashMap;
 use std::collections::HashSet;
+pub(super) const INVENTORY_RUNTIME_KEYS: &[&str] = &[
+    "MAIN_CHIP_RATIO",
+    "MAIN_CHIP_TOTAL",
+    "RETAIL_CHIP_TOTAL",
+    "CYQ_MAC",
+];
+
 impl CompiledChipChangeConfig {
     pub(super) fn sell_uses_point_rates_for_span(
         &self,
@@ -49,39 +58,24 @@ impl ChipChangeConfig {
     pub fn compile(&self) -> Result<CompiledChipChangeConfig, String> {
         self.validate()?;
 
-        let age_names = super::ages::age_runtime_keys();
-        let age_refs = age_names.iter().map(String::as_str).collect::<Vec<_>>();
+        let age_refs = ["AGE", "age"];
         let mut strategies = Vec::with_capacity(self.strategy.len());
         for (index, strategy) in self.strategy.iter().enumerate() {
             let n = index + 1;
             let when_ast = parse_strategy_expression(&strategy.when, n, &strategy.name)?;
             let direction = strategy.direction;
-            if direction == ChipDirection::Buy
-                && program_depends_on_runtime_keys(
-                    &when_ast,
-                    &age_refs
-                        .iter()
-                        .copied()
-                        .filter(|key| key.starts_with("BUCKET_"))
-                        .collect::<Vec<_>>(),
-                )
-            {
-                return Err(format!(
-                    "筹码规则 {}：BUCKET_年龄仅供卖方当前成本桶使用，买方使用MAIN_AGE_/RETAIL_AGE_",
-                    strategy.name
-                ));
-            }
+            let point_state_refs = age_refs.as_slice();
             let mut age_locals = HashMap::new();
             for stmt in &when_ast.item {
                 let expr = match stmt {
                     Stmt::Assign { value, .. } => value,
                     Stmt::Expr(expr) => expr,
                 };
-                validate_age_expression(expr, &age_locals, &age_refs)?;
+                validate_age_expression(expr, &age_locals, &point_state_refs)?;
                 if let Stmt::Assign { name, value } = stmt {
                     age_locals.insert(
                         name.clone(),
-                        expr_depends_on_dynamic(value, &age_locals, &age_refs),
+                        expr_depends_on_dynamic(value, &age_locals, &point_state_refs),
                     );
                 }
             }
@@ -91,21 +85,11 @@ impl ChipChangeConfig {
                   strategy_index: usize|
                  -> (Stmts, Vec<CompiledChipCachedExpr>) {
                     let dynamic_runtime_keys = [
-                        match direction {
-                            ChipDirection::Buy => {
-                                (["MAIN_CHIP_RATIO", "MAIN_CHIP_TOTAL", "RETAIL_CHIP_TOTAL"])
-                                    .as_slice()
-                            }
-                            ChipDirection::Sell => ([
-                                "RATEO",
-                                "RATEH",
-                                "RATEL",
-                                "RATEC",
-                                "MAIN_CHIP_RATIO",
-                                "MAIN_CHIP_TOTAL",
-                                "RETAIL_CHIP_TOTAL",
-                            ])
-                            .as_slice(),
+                        INVENTORY_RUNTIME_KEYS,
+                        if direction == ChipDirection::Sell {
+                            &["RATEO", "RATEH", "RATEL", "RATEC"][..]
+                        } else {
+                            &[][..]
                         },
                         age_refs.as_slice(),
                     ]
@@ -154,26 +138,14 @@ impl ChipChangeConfig {
                         }
                     }
 
-                    (
-                        Stmts {
-                            item: optimized_items,
-                        },
-                        cached_exprs,
-                    )
+                    (prune_unused_assignments(optimized_items), cached_exprs)
                 })(&when_ast, direction, index);
             let sell_uses_bucket_state = direction == ChipDirection::Sell
                 && program_depends_on_runtime_keys(
                     &when_ast,
                     &[
-                        &[
-                            "RATEO",
-                            "RATEH",
-                            "RATEL",
-                            "RATEC",
-                            "MAIN_CHIP_RATIO",
-                            "MAIN_CHIP_TOTAL",
-                            "RETAIL_CHIP_TOTAL",
-                        ][..],
+                        &["RATEO", "RATEH", "RATEL", "RATEC"][..],
+                        INVENTORY_RUNTIME_KEYS,
                         age_refs.as_slice(),
                     ]
                     .concat(),
@@ -183,11 +155,7 @@ impl ChipChangeConfig {
                 ChipDirection::Sell => !sell_uses_bucket_state,
                 ChipDirection::Buy => !program_depends_on_runtime_keys(
                     &when_ast,
-                    &[
-                        &["MAIN_CHIP_RATIO", "MAIN_CHIP_TOTAL", "RETAIL_CHIP_TOTAL"][..],
-                        age_refs.as_slice(),
-                    ]
-                    .concat(),
+                    &[INVENTORY_RUNTIME_KEYS, age_refs.as_slice()].concat(),
                 ),
             };
             if stock_only {
@@ -202,16 +170,192 @@ impl ChipChangeConfig {
                     item: vec![Stmt::Expr(Expr::Ident(key))],
                 };
             }
-            let assigned_names = collect_assigned_names_from_expr_program(&optimized_when_ast);
             let sell_uses_dynamic_state = direction == ChipDirection::Sell
                 && program_depends_on_runtime_keys(
                     &when_ast,
-                    &[
-                        &["MAIN_CHIP_RATIO", "MAIN_CHIP_TOTAL", "RETAIL_CHIP_TOTAL"][..],
-                        age_refs.as_slice(),
-                    ]
-                    .concat(),
+                    &[INVENTORY_RUNTIME_KEYS, age_refs.as_slice()].concat(),
                 );
+            let mut bucket_cached_exprs = Vec::new();
+            if sell_uses_dynamic_state {
+                let dynamic_keys = [INVENTORY_RUNTIME_KEYS, age_refs.as_slice()].concat();
+                let mut locals = HashMap::new();
+                let mut prefix = Vec::new();
+                let mut items = Vec::with_capacity(optimized_when_ast.item.len());
+                for stmt in &optimized_when_ast.item {
+                    match stmt {
+                        Stmt::Assign { name, value } => {
+                            let dynamic = expr_depends_on_dynamic(value, &locals, &dynamic_keys);
+                            let value = optimize_strategy_expr(
+                                value,
+                                &locals,
+                                &dynamic_keys,
+                                &prefix,
+                                self.strategy.len() + index,
+                                &mut bucket_cached_exprs,
+                            );
+                            items.push(Stmt::Assign {
+                                name: name.clone(),
+                                value,
+                            });
+                            locals.insert(name.clone(), dynamic);
+                            if !dynamic {
+                                prefix.push(stmt.clone());
+                            }
+                        }
+                        Stmt::Expr(expr) => items.push(Stmt::Expr(optimize_strategy_expr(
+                            expr,
+                            &locals,
+                            &dynamic_keys,
+                            &prefix,
+                            self.strategy.len() + index,
+                            &mut bucket_cached_exprs,
+                        ))),
+                    }
+                }
+                optimized_when_ast = prune_unused_assignments(items);
+            }
+            let assigned_names = collect_assigned_names_from_expr_program(&optimized_when_ast);
+            // A dynamic holding condition still needs its stock background to be true.
+            // Cache the stock-only AND terms once, then skip the bucket work on other days.
+            let mut stock_gate = None;
+            if sell_uses_dynamic_state {
+                let dynamic_keys = [
+                    INVENTORY_RUNTIME_KEYS,
+                    &["RATEO", "RATEH", "RATEL", "RATEC"],
+                    age_refs.as_slice(),
+                ]
+                .concat();
+                let mut locals = HashMap::new();
+                let mut prefix = Vec::new();
+                for stmt in when_ast
+                    .item
+                    .iter()
+                    .take(when_ast.item.len().saturating_sub(1))
+                {
+                    if let Stmt::Assign { name, value } = stmt {
+                        let dynamic = expr_depends_on_dynamic(value, &locals, &dynamic_keys);
+                        locals.insert(name.clone(), dynamic);
+                        if !dynamic {
+                            prefix.push(stmt.clone());
+                        }
+                    }
+                }
+                if let Some(Stmt::Expr(expr)) = when_ast.item.last() {
+                    let mut pending = vec![expr];
+                    let mut terms = Vec::new();
+                    while let Some(expr) = pending.pop() {
+                        if let Expr::Binary {
+                            op: crate::expr::parser::BinaryOp::And,
+                            lhs,
+                            rhs,
+                        } = expr
+                        {
+                            pending.push(rhs);
+                            pending.push(lhs);
+                        } else if !expr_depends_on_dynamic(expr, &locals, &dynamic_keys) {
+                            terms.push(expr.clone());
+                        }
+                    }
+                    if let Some(gate) = terms.into_iter().reduce(|lhs, rhs| Expr::Binary {
+                        op: crate::expr::parser::BinaryOp::And,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    }) {
+                        prefix.push(Stmt::Expr(gate));
+                        let program = Stmts { item: prefix };
+                        let key = format!("__CYQ_CHEN_STOCK_GATE_{index}");
+                        cached_exprs.push(CompiledChipCachedExpr {
+                            key: key.clone(),
+                            reuse_key: None,
+                            assigned_names: collect_assigned_names_from_expr_program(&program),
+                            program,
+                        });
+                        stock_gate = Some(Stmts {
+                            item: vec![Stmt::Expr(Expr::Ident(key))],
+                        });
+                    }
+                }
+            }
+            let sell_uses_age = program_depends_on_runtime_keys(&when_ast, &["AGE", "age"]);
+            if sell_uses_age && direction != ChipDirection::Sell {
+                return Err("AGE仅供卖方读取当前年龄批次，买方不能使用AGE".into());
+            }
+            // A cost/inventory condition is constant across all ages in this bucket.
+            // Extract only required AND terms; an OR branch cannot act as a gate.
+            let mut age_condition = None;
+            if sell_uses_age {
+                let mut locals = HashMap::new();
+                let mut prefix = Vec::new();
+                for stmt in optimized_when_ast
+                    .item
+                    .iter()
+                    .take(optimized_when_ast.item.len().saturating_sub(1))
+                {
+                    if let Stmt::Assign { name, value } = stmt {
+                        let dynamic = expr_depends_on_dynamic(value, &locals, &age_refs);
+                        locals.insert(name.clone(), dynamic);
+                        if !dynamic {
+                            prefix.push(stmt.clone());
+                        }
+                    }
+                }
+                if let Some(Stmt::Expr(expr)) = optimized_when_ast.item.last() {
+                    let mut pending = vec![expr];
+                    let mut terms = Vec::new();
+                    let mut age_terms = Vec::new();
+                    while let Some(expr) = pending.pop() {
+                        if let Expr::Binary {
+                            op: crate::expr::parser::BinaryOp::And,
+                            lhs,
+                            rhs,
+                        } = expr
+                        {
+                            pending.push(rhs);
+                            pending.push(lhs);
+                        } else if !expr_depends_on_dynamic(expr, &locals, &age_refs) {
+                            terms.push(expr.clone());
+                        } else {
+                            age_terms.push(expr.clone());
+                        }
+                    }
+                    if let Some(gate) = terms.into_iter().reduce(|lhs, rhs| Expr::Binary {
+                        op: crate::expr::parser::BinaryOp::And,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    }) {
+                        prefix.push(Stmt::Expr(gate));
+                        let program = prune_unused_assignments(prefix);
+                        let bucket_keys = INVENTORY_RUNTIME_KEYS
+                            .iter()
+                            .copied()
+                            .chain(["RATEO", "RATEH", "RATEL", "RATEC"])
+                            .chain(bucket_cached_exprs.iter().map(|expr| expr.key.as_str()))
+                            .collect::<Vec<_>>();
+                        // Stock-only gates were already checked once for the whole day.
+                        if program_depends_on_runtime_keys(&program, &bucket_keys) {
+                            let mut when = optimized_when_ast.clone();
+                            if let Some(expr) =
+                                age_terms.into_iter().reduce(|lhs, rhs| Expr::Binary {
+                                    op: crate::expr::parser::BinaryOp::And,
+                                    lhs: Box::new(lhs),
+                                    rhs: Box::new(rhs),
+                                })
+                            {
+                                *when.item.last_mut().unwrap() = Stmt::Expr(expr);
+                            }
+                            let when = prune_unused_assignments(when.item);
+                            age_condition = Some(CompiledChipAgeCondition {
+                                gate_assigned_names: collect_assigned_names_from_expr_program(
+                                    &program,
+                                ),
+                                gate: program,
+                                assigned_names: collect_assigned_names_from_expr_program(&when),
+                                when,
+                            });
+                        }
+                    }
+                }
+            }
             strategies.push(CompiledChipChangeStrategy {
                 name: strategy.name.trim().to_string(),
                 holder: strategy.holder,
@@ -222,9 +366,13 @@ impl ChipChangeConfig {
                 when_ast,
                 optimized_when_ast,
                 cached_exprs,
+                bucket_cached_exprs,
+                stock_gate,
+                age_condition,
                 assigned_names,
                 sell_uses_bucket_state,
                 sell_uses_dynamic_state,
+                sell_uses_age,
             });
         }
 
@@ -264,18 +412,6 @@ impl ChipChangeConfig {
                     .iter()
                     .any(|key| crate::data::expr_program_uses_runtime_key(&strategy.when_ast, key))
         });
-        let age_keys = age_names
-            .into_iter()
-            .filter(|key| {
-                strategies.iter().any(|strategy| {
-                    crate::data::expr_program_uses_runtime_key(&strategy.when_ast, key)
-                        || crate::data::expr_program_uses_runtime_key(
-                            &strategy.when_ast,
-                            &key.to_ascii_lowercase(),
-                        )
-                })
-            })
-            .collect::<Vec<_>>();
         let sell_uses_bucket_dynamic_state = strategies
             .iter()
             .any(|strategy| strategy.sell_uses_dynamic_state);
@@ -291,16 +427,87 @@ impl ChipChangeConfig {
                         })
                     })
                 });
+        // Only direct comparisons with literals admit a fixed age partition.
+        // Other AGE expressions retain sparse exact lots and use their real ages.
+        let mut age_boundaries = Some(vec![0]);
+        for strategy in strategies.iter().filter(|rule| rule.sell_uses_age) {
+            let mut pending = strategy
+                .when_ast
+                .item
+                .iter()
+                .map(|stmt| match stmt {
+                    Stmt::Assign { value, .. } | Stmt::Expr(value) => value,
+                })
+                .collect::<Vec<_>>();
+            while let Some(expr) = pending.pop() {
+                match expr {
+                    Expr::Binary { op, lhs, rhs } => {
+                        if matches!(
+                            op,
+                            crate::expr::parser::BinaryOp::Gt
+                                | crate::expr::parser::BinaryOp::Ge
+                                | crate::expr::parser::BinaryOp::Lt
+                                | crate::expr::parser::BinaryOp::Le
+                                | crate::expr::parser::BinaryOp::Eq
+                                | crate::expr::parser::BinaryOp::Ne
+                        ) {
+                            let literal = match (lhs.as_ref(), rhs.as_ref()) {
+                                (Expr::Ident(key), Expr::Number(n))
+                                | (Expr::Number(n), Expr::Ident(key))
+                                    if key.eq_ignore_ascii_case("AGE")
+                                        && n.is_finite()
+                                        && *n >= 0.0
+                                        && *n < (usize::MAX / 2) as f64 =>
+                                {
+                                    Some(*n)
+                                }
+                                _ => None,
+                            };
+                            if let Some(n) = literal {
+                                if let Some(boundaries) = &mut age_boundaries {
+                                    use crate::expr::parser::BinaryOp::*;
+                                    let age_left = matches!(lhs.as_ref(), Expr::Ident(key) if key.eq_ignore_ascii_case("AGE"));
+                                    match (op, age_left) {
+                                        (Eq | Ne, _) if n.fract() == 0.0 => {
+                                            boundaries.extend([n as usize, n as usize + 1]);
+                                        }
+                                        (Eq | Ne, _) => {} // Integer ages never equal a fraction.
+                                        (Gt | Le, true) | (Lt | Ge, false) => {
+                                            boundaries.push(n.floor() as usize + 1);
+                                        }
+                                        _ => boundaries.push(n.ceil() as usize),
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        pending.extend([lhs.as_ref(), rhs.as_ref()]);
+                    }
+                    Expr::Call { args, .. } => pending.extend(args),
+                    Expr::Unary { rhs, .. } => pending.push(rhs),
+                    Expr::Ident(key) if key.eq_ignore_ascii_case("AGE") => age_boundaries = None,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(boundaries) = &mut age_boundaries {
+            boundaries.sort_unstable();
+            boundaries.dedup();
+        }
+        let uses_main_cost_history = strategies
+            .iter()
+            .any(|strategy| program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAC"]));
         Ok(CompiledChipChangeConfig {
             version: self.version,
             sell_fallback: self.sell_fallback,
             strategies,
             sell_rate_fields,
             buy_rate_fields,
-            age_keys,
+            age_boundaries,
             sell_uses_point_rates,
             sell_uses_main_ratio_history,
             sell_uses_bucket_dynamic_state,
+            uses_main_cost_history,
         })
     }
 
@@ -358,28 +565,14 @@ pub fn collect_chen_chip_runtime_keys(chip_config: &CompiledChipChangeConfig) ->
         .map(|strategy| &strategy.when_ast)
         .collect::<Vec<_>>();
 
-    let age_names = super::ages::age_runtime_keys();
     let mut keys = collect_runtime_keys_from_expr_programs(
         &programs,
         RuntimeKeyCollectOptions {
             always_keys: &(["O", "H", "L", "C", "TOR"]),
             injected_keys: &[
-                &[
-                    "RATEO",
-                    "RATEH",
-                    "RATEL",
-                    "RATEC",
-                    "MAIN_CHIP_RATIO",
-                    "MAIN_CHIP_TOTAL",
-                    "RETAIL_CHIP_TOTAL",
-                    "ZHANG",
-                    "TOTAL_MV_YI",
-                ][..],
-                age_names
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .as_slice(),
+                &["RATEO", "RATEH", "RATEL", "RATEC", "ZHANG", "TOTAL_MV_YI"][..],
+                INVENTORY_RUNTIME_KEYS,
+                &["AGE", "age"],
             ]
             .concat(),
             aliases: &[],
@@ -418,6 +611,45 @@ pub(super) fn parse_strategy_expression(
             error.idx, error.msg
         )
     })?;
+    let mut pending = program
+        .item
+        .iter()
+        .map(|stmt| match stmt {
+            Stmt::Assign { value, .. } | Stmt::Expr(value) => value,
+        })
+        .collect::<Vec<_>>();
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::Ident(key) => {
+                let upper = key.to_ascii_uppercase();
+                if matches!(
+                    upper.as_str(),
+                    "RETAIL_KNOWN_TOTAL" | "RETAIL_KNOWN_OVERHANG5" | "RETAIL_KNOWN_PROFIT20"
+                ) {
+                    return Err(format!(
+                        "筹码规则{strategy_name}：散户供给字段{key}已移除，请直接使用成本与AGE条件描述卖出行为"
+                    ));
+                }
+                if [
+                    "MAIN_AGE_",
+                    "RETAIL_AGE_",
+                    "BUCKET_MAIN_AGE_",
+                    "BUCKET_RETAIL_AGE_",
+                ]
+                .iter()
+                .any(|prefix| upper.starts_with(prefix))
+                {
+                    return Err(format!(
+                        "筹码规则{strategy_name}：年龄结构占比字段{key}已移除，请用AGE直接限定待卖筹码年龄；不能将占比阈值直接当作年龄阈值"
+                    ));
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } => pending.extend([lhs.as_ref(), rhs.as_ref()]),
+            Expr::Unary { rhs, .. } => pending.push(rhs),
+            Expr::Call { args, .. } => pending.extend(args),
+            _ => {}
+        }
+    }
     validate_expression_functions(&program)
         .map_err(|error| format!("第{strategy_index}个strategy({strategy_name}){error}"))?;
     Ok(program)
@@ -431,106 +663,27 @@ pub(super) fn optimize_strategy_expr(
     strategy_index: usize,
     cached_exprs: &mut Vec<CompiledChipCachedExpr>,
 ) -> Expr {
-    if expr_contains_call(expr)
-        && !expr_depends_on_dynamic(expr, local_dynamic, dynamic_runtime_keys)
-    {
-        let cache_index = cached_exprs.len();
-        let key = format!("__CYQ_CHEN_CACHE_{strategy_index}_{cache_index}");
-        let mut items = Vec::with_capacity(static_prefix.len() + 1);
-        items.extend_from_slice(static_prefix);
-        items.push(Stmt::Expr(expr.clone()));
-        let program = Stmts { item: items };
-        let assigned_names = collect_assigned_names_from_expr_program(&program);
-        cached_exprs.push(CompiledChipCachedExpr {
-            key: key.clone(),
-            reuse_key: None,
-            program,
-            assigned_names,
-        });
-        return Expr::Ident(key);
-    }
-
-    match expr {
-        Expr::Number(_) | Expr::Ident(_) => expr.clone(),
-        Expr::Call { name, args } => Expr::Call {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|arg| {
-                    optimize_strategy_expr(
-                        arg,
-                        local_dynamic,
-                        dynamic_runtime_keys,
-                        static_prefix,
-                        strategy_index,
-                        cached_exprs,
-                    )
-                })
-                .collect(),
+    let result = crate::expr::optimize::cache_static_subexpressions(
+        expr.clone(),
+        &|expr| !expr_depends_on_dynamic(expr, local_dynamic, dynamic_runtime_keys),
+        &mut |expr| {
+            let key = format!("__CYQ_CHEN_CACHE_{strategy_index}_{}", cached_exprs.len());
+            let mut items = static_prefix.to_vec();
+            items.push(Stmt::Expr(expr));
+            let program = Stmts { item: items };
+            let assigned_names = collect_assigned_names_from_expr_program(&program);
+            cached_exprs.push(CompiledChipCachedExpr {
+                key: key.clone(),
+                reuse_key: None,
+                program,
+                assigned_names,
+            });
+            Ok::<_, std::convert::Infallible>(Expr::Ident(key))
         },
-        Expr::Unary { op, rhs } => Expr::Unary {
-            op: op.clone(),
-            rhs: Box::new(optimize_strategy_expr(
-                rhs,
-                local_dynamic,
-                dynamic_runtime_keys,
-                static_prefix,
-                strategy_index,
-                cached_exprs,
-            )),
-        },
-        Expr::Binary { op, lhs, rhs } => Expr::Binary {
-            op: op.clone(),
-            lhs: Box::new(optimize_strategy_expr(
-                lhs,
-                local_dynamic,
-                dynamic_runtime_keys,
-                static_prefix,
-                strategy_index,
-                cached_exprs,
-            )),
-            rhs: Box::new(optimize_strategy_expr(
-                rhs,
-                local_dynamic,
-                dynamic_runtime_keys,
-                static_prefix,
-                strategy_index,
-                cached_exprs,
-            )),
-        },
-    }
-}
-
-pub(super) fn expr_contains_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call { .. } => true,
-        Expr::Unary { rhs, .. } => expr_contains_call(rhs),
-        Expr::Binary { lhs, rhs, .. } => expr_contains_call(lhs) || expr_contains_call(rhs),
-        Expr::Number(_) | Expr::Ident(_) => false,
-    }
-}
-
-pub(super) fn expr_depends_on_dynamic(
-    expr: &Expr,
-    local_dynamic: &HashMap<String, bool>,
-    dynamic_runtime_keys: &[&str],
-) -> bool {
-    match expr {
-        Expr::Number(_) => false,
-        Expr::Ident(name) => local_dynamic.get(name).copied().unwrap_or_else(|| {
-            let runtime_key = name.to_ascii_uppercase();
-            dynamic_runtime_keys.contains(&runtime_key.as_str())
-        }),
-        Expr::Call { args, .. } => args
-            .iter()
-            .any(|arg| expr_depends_on_dynamic(arg, local_dynamic, dynamic_runtime_keys)),
-        Expr::Unary { rhs, .. } => {
-            expr_depends_on_dynamic(rhs, local_dynamic, dynamic_runtime_keys)
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            expr_depends_on_dynamic(lhs, local_dynamic, dynamic_runtime_keys)
-                || expr_depends_on_dynamic(rhs, local_dynamic, dynamic_runtime_keys)
-        }
+    );
+    match result {
+        Ok(expr) => expr,
+        Err(never) => match never {},
     }
 }
 
@@ -577,7 +730,7 @@ fn validate_age_expression(
                 )
             {
                 return Err(format!(
-                    "持有人年龄是当前交易前状态，不能使用{name}时序调用；请直接使用年龄分档条件"
+                    "筹码年龄是当前批次状态，不能使用{name}时序调用；请直接使用当日状态条件"
                 ));
             }
             for arg in args {
@@ -622,6 +775,177 @@ mod tests {
     use crate::data::cyq_chen::ChipDirection;
     use crate::data::cyq_chen::ChipHolder;
     use crate::data::cyq_chen::test_support::*;
+
+    #[test]
+    fn bucket_history_and_stock_gate_preserve_replay_and_resume() {
+        use crate::data::cyq_chen::{
+            ChenChipFeatureState,
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features,
+            compute_chen_chip_snapshots_with_compiled_config_with_features,
+        };
+        for (when, gated) in [
+            (
+                "C>REF(C,1) AND MAIN_CHIP_TOTAL>=0 AND (RATEC>=0 OR COUNT(RATEC<0,3)<=2)",
+                true,
+            ),
+            (
+                "(C>REF(C,1) AND COUNT(RATEC<0,3)<=2) OR MAIN_CHIP_TOTAL>20",
+                false,
+            ),
+        ] {
+            let config = ChipChangeConfig::from_toml_str(&format!(
+                r#"
+version=5
+[[strategy]]
+name="buy"
+holder="main"
+direction="buy"
+when="C>0"
+bias=1
+[[strategy]]
+name="mixed"
+holder="main"
+direction="sell"
+when="{when}"
+bias=0.7
+"#
+            ))
+            .unwrap()
+            .compile()
+            .unwrap();
+            assert!(!config.strategies[1].bucket_cached_exprs.is_empty());
+            assert_eq!(config.strategies[1].stock_gate.is_some(), gated);
+            assert!(!program_contains_call(
+                &config.strategies[1].optimized_when_ast
+            ));
+            let mut original = config.clone();
+            for strategy in &mut original.strategies {
+                strategy.optimized_when_ast = strategy.when_ast.clone();
+                strategy.assigned_names =
+                    crate::data::collect_assigned_names_from_expr_program(&strategy.when_ast);
+                strategy.cached_exprs.clear();
+                strategy.bucket_cached_exprs.clear();
+                strategy.stock_gate = None;
+                strategy.age_condition = None;
+            }
+            let row = sample_row_data();
+            let settings = ChenChipConfig {
+                warmup_days: 0,
+                bucket_pct: 1.0,
+            };
+            let mut state = ChenChipFeatureState::default();
+            let full = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[0],
+                &config,
+                settings,
+                &mut state,
+            )
+            .unwrap();
+            let reference = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[0],
+                &original,
+                settings,
+                &mut ChenChipFeatureState::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_string(&full).unwrap(),
+                serde_json::to_string(&reference).unwrap()
+            );
+            let mut prefix = row.clone();
+            prefix.trade_dates.truncate(3);
+            for values in prefix.cols.values_mut() {
+                values.truncate(3);
+            }
+            let mut state = ChenChipFeatureState::default();
+            let head = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &prefix,
+                &prefix.trade_dates[0],
+                &config,
+                settings,
+                &mut state,
+            )
+            .unwrap();
+            let mut restored =
+                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            let mut reference_state =
+                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            let tail =
+                compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                    &row,
+                    &row.trade_dates[3],
+                    &head.last().unwrap().bins,
+                    &[],
+                    &config,
+                    settings,
+                    &mut restored,
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&tail).unwrap(),
+                serde_json::to_string(
+                    &compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                        &row, &row.trade_dates[3], &head.last().unwrap().bins, &[],
+                        &original, settings, &mut reference_state,
+                    ).unwrap()
+                ).unwrap()
+            );
+            for (resumed, expected) in tail.iter().zip(&full[3..]) {
+                assert_close(resumed.main_total, expected.main_total);
+                assert_close(resumed.main_avg_cost, expected.main_avg_cost);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_locals_drop_dead_inputs_and_preserve_reassignment() {
+        for when in [
+            "M:=2; TOP:=HHV(H,M); UNUSED:=HHV(H,M); X:=RATEC; X:=X+1; X>1 AND TOP>0",
+            "M:=2; UNUSED:=HHV(H,M); X:=RATEC; X:=X+1",
+            "M:=2; UNUSED:=HHV(H,M); TOP:=MA(H,M); TOP:=TOP+REF(TOP,1); R:=LLV(TOP,M); RATEC>0 AND R>0",
+        ] {
+            let config = ChipChangeConfig::from_toml_str(&format!(
+                "version=5\n[[strategy]]\nname=\"locals\"\nholder=\"main\"\ndirection=\"sell\"\nwhen=\"{when}\"\nbias=1\n"
+            ))
+            .unwrap()
+            .compile()
+            .unwrap();
+            assert!(
+                config.strategies[0].optimized_when_ast.item.len()
+                    < config.strategies[0].when_ast.item.len()
+            );
+            let mut original = config.clone();
+            original.strategies[0].cached_exprs.clear();
+            original.strategies[0].bucket_cached_exprs.clear();
+            original.strategies[0].stock_gate = None;
+            original.strategies[0].optimized_when_ast = original.strategies[0].when_ast.clone();
+            original.strategies[0].assigned_names =
+                crate::data::collect_assigned_names_from_expr_program(
+                    &original.strategies[0].when_ast,
+                );
+            let row = sample_row_data();
+            let settings = ChenChipConfig {
+                warmup_days: 0,
+                bucket_pct: 2.0,
+            };
+            let optimized =
+                crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
+                    &row, "20240102", &config, settings,
+                )
+                .unwrap();
+            let reference =
+                crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
+                    &row, "20240102", &original, settings,
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&optimized).unwrap(),
+                serde_json::to_string(&reference).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn chip_strategy_caches_static_history_subexpressions_but_not_rate_history() {
@@ -673,7 +997,7 @@ bias = 0.1
 name="age rule"
 holder="main"
 direction="sell"
-when="BUCKET_MAIN_AGE_NEW5 >= 0 AND RATEC < 10"
+when="MAIN_CHIP_TOTAL >= 0 AND RATEC < 10"
 bias = 0.2
 [[strategy]]
 name="static history tail"
@@ -766,6 +1090,9 @@ bias = 1
         for strategy in &mut uncached_config.strategies {
             strategy.optimized_when_ast = strategy.when_ast.clone();
             strategy.cached_exprs.clear();
+            strategy.bucket_cached_exprs.clear();
+            strategy.stock_gate = None;
+            strategy.age_condition = None;
         }
         let row_data = sample_row_data();
         let compute_config = ChenChipConfig {

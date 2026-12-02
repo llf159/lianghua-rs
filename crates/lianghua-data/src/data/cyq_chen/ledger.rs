@@ -2,8 +2,8 @@
 //! Every rule sees the pre-trade inventory; only yesterday's inventory is sold.
 use super::buckets::{normalize_buckets, sanitize_buckets};
 use super::simulate::{
-    SellBiasHistory, apply_buy_for_day, apply_sell_for_day, holder_chip_totals, set_num_with_alias,
-    write_main_ratio_for_day,
+    SellBiasHistory, apply_buy_for_day, apply_sell_for_day, holder_chip_totals,
+    set_num_series_arc_with_alias, set_num_with_alias, write_main_ratio_for_day,
 };
 use super::{
     ChenChipBar, ChenChipFeatureState, ChenChipFlow, ChipBucket, CompiledChipChangeConfig, EPS,
@@ -16,6 +16,7 @@ pub(super) struct ChipInventoryLedger {
     before: Vec<f64>,
     after_sell: Vec<f64>,
     after_buy: Vec<f64>,
+    main_cost_series: Arc<Vec<Option<f64>>>,
 }
 
 impl ChipInventoryLedger {
@@ -39,10 +40,59 @@ impl ChipInventoryLedger {
         }
         let day = features.observed_days + 1;
         let ages = features.holder_ages.get_or_insert_with(Default::default);
+        if config.strategies.iter().any(|rule| rule.sell_uses_age) && !ages.exact_ages {
+            if day > 1 {
+                return Err("AGE规则需要从原模拟起点重建精确年龄账本".into());
+            }
+            ages.exact_ages = true;
+            ages.age_boundaries = config.age_boundaries.clone();
+        }
+        if ages.exact_ages
+            && config.strategies.iter().any(|rule| rule.sell_uses_age)
+            && ages.age_boundaries != config.age_boundaries
+        {
+            return Err("AGE条件的年龄分组已改变，请从原模拟起点重建筹码".into());
+        }
         ages.align(buckets, day)?;
-        ages.inject(sell_runtime, day, None, &config.age_keys);
-        ages.inject(buy_runtime, day, None, &config.age_keys);
         let (main_before, retail_before) = holder_chip_totals(buckets);
+        if config.uses_main_cost_history {
+            if self.main_cost_series.is_empty() {
+                if features.main_cost_history.len() != features.observed_days
+                    || features.main_cost_history.last().map(|(date, _)| date)
+                        != features.trade_date.as_ref()
+                {
+                    return Err("CYQ_MAC缺少连续成本历史，请从原模拟起点重建筹码".into());
+                }
+                let costs = features
+                    .main_cost_history
+                    .iter()
+                    .map(|(date, value)| (date.as_str(), *value))
+                    .collect::<HashMap<_, _>>();
+                let mut series = vec![None; bars.len()];
+                for i in 1..bars.len() {
+                    series[i] = bars[i - 1]
+                        .as_ref()
+                        .and_then(|bar| costs.get(bar.trade_date.as_str()).copied());
+                }
+                self.main_cost_series = Arc::new(series);
+            }
+            // Remove both runtimes' aliases before updating, so the shared vector
+            // is uniquely owned and advancing a quote does not copy its history.
+            for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
+                runtime.vars.remove("CYQ_MAC");
+                runtime.vars.remove("cyq_mac");
+            }
+            Arc::make_mut(&mut self.main_cost_series)[index] =
+                features.main_cost_history.last().map(|(_, value)| *value);
+            for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
+                set_num_series_arc_with_alias(
+                    runtime,
+                    "CYQ_MAC",
+                    "cyq_mac",
+                    Arc::clone(&self.main_cost_series),
+                );
+            }
+        }
         for (key, alias, value) in [
             ("MAIN_CHIP_TOTAL", "main_chip_total", main_before),
             ("RETAIL_CHIP_TOTAL", "retail_chip_total", retail_before),
@@ -68,7 +118,7 @@ impl ChipInventoryLedger {
             index,
             bar.turnover_rate,
             point_rates,
-            Some((ages, day)),
+            Some((&mut *ages, day)),
         )?;
         sanitize_buckets(buckets)?;
         ages.update(buckets, day, false)?;
@@ -100,6 +150,21 @@ impl ChipInventoryLedger {
             &self.after_sell,
             &self.after_buy,
         )?;
+        if config.uses_main_cost_history {
+            let main = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
+            let cost = if main > EPS {
+                buckets
+                    .iter()
+                    .map(|bucket| bucket.price() * bucket.main_chip)
+                    .sum::<f64>()
+                    / main
+            } else {
+                0.0
+            };
+            features
+                .main_cost_history
+                .push((bar.trade_date.clone(), cost));
+        }
         let flow = ChenChipFlow {
             rule_sold,
             fallback_sold,
@@ -126,6 +191,96 @@ mod tests {
         test_support::{assert_close, sample_row_data},
     };
     use super::*;
+
+    #[test]
+    fn cost_injection_is_lagged_history_and_resumes_continuously() {
+        let text = r#"
+version=5
+sell_fallback="proportional"
+[[strategy]]
+name="main sell"
+holder="main"
+direction="sell"
+when="C>0"
+bias=1.0
+[[strategy]]
+name="retail buy"
+holder="retail"
+direction="buy"
+when="C>0"
+bias=1.0
+[[strategy]]
+name="first quote has no cost"
+holder="main"
+direction="buy"
+when="ISVALID(MA(CYQ_MAC,2))=0"
+bias=1.0
+[[strategy]]
+name="previous quote cost"
+holder="main"
+direction="buy"
+when="cyq_mac>=9.8 AND cyq_mac<=10.2 AND REF(CYQ_MAC,1)>=9.8 AND COUNT(CYQ_MAC>0,2)=2"
+bias=3.0
+"#;
+        let config = ChipChangeConfig::from_toml_str(text)
+            .unwrap()
+            .compile()
+            .unwrap();
+        assert!(!super::super::collect_chen_chip_runtime_keys(&config).contains("CYQ_MAC"));
+        let mut row = sample_row_data();
+        row.cols
+            .insert("TOR".into(), vec![Some(100.0); row.trade_dates.len()]);
+        // An externally supplied old/today cost must not replace the injected lag.
+        row.cols
+            .insert("CYQ_MAC".into(), vec![Some(999.0); row.trade_dates.len()]);
+        let compute = ChenChipConfig {
+            warmup_days: 0,
+            bucket_pct: 1.0,
+        };
+        let mut state = ChenChipFeatureState::default();
+        let full = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &row,
+            &row.trade_dates[0],
+            &config,
+            compute,
+            &mut state,
+        )
+        .unwrap();
+        for (snapshot, expected) in full.iter().zip([50.0, 50.0, 75.0, 0.0, 0.0]) {
+            assert_close(snapshot.main_total, expected);
+        }
+        let mut prefix = row.clone();
+        prefix.trade_dates.truncate(2);
+        for values in prefix.cols.values_mut() {
+            values.truncate(2);
+        }
+        let mut prefix_state = ChenChipFeatureState::default();
+        let first = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &prefix,
+            &row.trade_dates[0],
+            &config,
+            compute,
+            &mut prefix_state,
+        )
+        .unwrap();
+        let mut restored =
+            serde_json::from_str(&serde_json::to_string(&prefix_state).unwrap()).unwrap();
+        let tail =
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[2],
+                &first[1].bins,
+                &[],
+                &config,
+                compute,
+                &mut restored,
+            )
+            .unwrap();
+        for (expected, actual) in full[2..].iter().zip(tail) {
+            assert_close(expected.main_total, actual.main_total);
+            assert_close(expected.main_avg_cost, actual.main_avg_cost);
+        }
+    }
 
     #[test]
     fn preference_ledger_freezes_pretrade_inventory_and_settles_t1_books() {
@@ -219,6 +374,26 @@ bias = 0.25
                 actual.flow.as_ref().unwrap().main_sold,
             );
             assert_eq!(expected.holder_age_pcts, actual.holder_age_pcts);
+        }
+    }
+
+    #[test]
+    fn removed_retail_supply_fields_are_rejected() {
+        for field in [
+            "RETAIL_KNOWN_TOTAL",
+            "RETAIL_KNOWN_OVERHANG5",
+            "retail_known_profit20",
+        ] {
+            for direction in ["buy", "sell"] {
+                let text = format!(
+                    "version=5\n[[strategy]]\nname='removed'\nholder='main'\ndirection='{direction}'\nwhen='X:={field};X>0'\nbias=1"
+                );
+                assert!(
+                    ChipChangeConfig::from_toml_str(&text)
+                        .unwrap_err()
+                        .contains("散户供给字段")
+                );
+            }
         }
     }
 

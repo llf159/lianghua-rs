@@ -15,6 +15,8 @@ pub struct ChenChipFeatureState {
     pub(super) buckets: Vec<FeatureBucket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) holder_ages: Option<super::ages::HolderAgeState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) main_cost_history: Vec<(String, f64)>,
     losses: Vec<f64>,
 }
 

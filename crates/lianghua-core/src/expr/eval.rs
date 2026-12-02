@@ -100,6 +100,7 @@ fn day_value_as_truth(value: DayValue) -> Truth {
     Truth::from_num(day_value_as_num(value))
 }
 
+#[inline(always)]
 fn eval_day_binary(op: &BinaryOp, lhs: DayValue, rhs: DayValue) -> DayValue {
     if matches!(op, BinaryOp::And) {
         return DayValue::Bool(day_value_as_truth(lhs).and(day_value_as_truth(rhs)));
@@ -1899,20 +1900,54 @@ impl Runtime {
         }
         let left = Value::as_num_series(&lhs, len)?;
         let right = Value::as_num_series(&rhs, len)?;
-        let evaluated = left
-            .iter()
-            .zip(right.iter())
-            .map(|(lhs, rhs)| eval_day_binary(op, DayValue::Num(*lhs), DayValue::Num(*rhs)));
-        Ok(
-            if matches!(
-                op,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
-            ) {
-                Value::NumSeries(evaluated.map(day_value_as_num).collect())
-            } else {
-                Value::BoolSeries(evaluated.map(day_value_as_truth).collect())
-            },
-        )
+        // Dispatch once for the whole series rather than once per element.
+        macro_rules! numeric_series {
+            ($calculate:expr) => {
+                Value::NumSeries(
+                    left.iter()
+                        .zip(right.iter())
+                        .map(|(a, b)| {
+                            a.filter(|v| v.is_finite())
+                                .zip(b.filter(|v| v.is_finite()))
+                                .map(|(a, b)| ($calculate)(a, b))
+                                .filter(|v| v.is_finite())
+                        })
+                        .collect(),
+                )
+            };
+        }
+        macro_rules! comparison_series {
+            ($compare:expr) => {
+                Value::BoolSeries(
+                    left.iter()
+                        .zip(right.iter())
+                        .map(|(a, b)| {
+                            a.filter(|v| v.is_finite())
+                                .zip(b.filter(|v| v.is_finite()))
+                                .map(|(a, b)| Truth::from(($compare)(a, b)))
+                                .unwrap_or(Truth::Unknown)
+                        })
+                        .collect(),
+                )
+            };
+        }
+        Ok(match op {
+            BinaryOp::Add => numeric_series!(|a, b| a + b),
+            BinaryOp::Sub => numeric_series!(|a, b| a - b),
+            BinaryOp::Mul => numeric_series!(|a, b| a * b),
+            BinaryOp::Div => numeric_series!(|a, b: f64| if b.abs() < EPS { 0.0 } else { a / b }),
+            BinaryOp::Ge => {
+                comparison_series!(|a: f64, b: f64| a > b + EPS || (a - b).abs() <= EPS)
+            }
+            BinaryOp::Gt => comparison_series!(|a, b| a > b + EPS),
+            BinaryOp::Le => {
+                comparison_series!(|a: f64, b: f64| a < b - EPS || (a - b).abs() <= EPS)
+            }
+            BinaryOp::Lt => comparison_series!(|a, b| a < b - EPS),
+            BinaryOp::Eq => comparison_series!(|a: f64, b: f64| (a - b).abs() <= EPS),
+            BinaryOp::Ne => comparison_series!(|a: f64, b: f64| (a - b).abs() > EPS),
+            BinaryOp::And | BinaryOp::Or => unreachable!(),
+        })
     }
 
     fn eval_stmt(&mut self, stmt: &Stmt) -> Result<Value, EvalErr> {
@@ -2324,6 +2359,61 @@ fn call_test() {
     );
     let out = rt.eval_program(&stmts).expect("eval failed");
     println!("{out:?}");
+}
+
+#[test]
+fn binary_series_matches_scalar_with_missing_nonfinite_and_epsilon_values() {
+    let values = vec![
+        None,
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(-0.0),
+        Some(0.0),
+        Some(EPS / 2.0),
+        Some(EPS),
+        Some(1.0),
+        Some(1.0 + EPS),
+        Some(f64::MAX),
+    ];
+    let mut rt = Runtime::default();
+    rt.vars.insert("A".into(), Value::NumSeries(values.clone()));
+    for op in [
+        BinaryOp::Add,
+        BinaryOp::Sub,
+        BinaryOp::Mul,
+        BinaryOp::Div,
+        BinaryOp::Ge,
+        BinaryOp::Gt,
+        BinaryOp::Le,
+        BinaryOp::Lt,
+        BinaryOp::Eq,
+        BinaryOp::Ne,
+    ] {
+        for rhs in &values {
+            rt.vars
+                .insert("B".into(), Value::NumSeries(vec![*rhs; values.len()]));
+            let actual = rt
+                .eval_binary(&op, &Expr::Ident("A".into()), &Expr::Ident("B".into()))
+                .unwrap();
+            for (index, lhs) in values.iter().enumerate() {
+                match (
+                    eval_day_binary(&op, DayValue::Num(*lhs), DayValue::Num(*rhs)),
+                    &actual,
+                ) {
+                    (DayValue::Num(expected), Value::NumSeries(series)) => {
+                        assert_eq!(
+                            series[index].map(f64::to_bits),
+                            day_value_as_num(DayValue::Num(expected)).map(f64::to_bits)
+                        )
+                    }
+                    (DayValue::Bool(expected), Value::BoolSeries(series)) => {
+                        assert_eq!(series[index], expected)
+                    }
+                    _ => panic!("binary result type changed"),
+                }
+            }
+        }
+    }
 }
 
 #[test]

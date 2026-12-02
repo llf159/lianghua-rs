@@ -431,6 +431,18 @@ mod tests {
             .unwrap();
         assert_eq!(mean.at(0, 0), Some(2.));
         assert_eq!(mean.at(0, 1), Some(2.));
+        let expression = parse_expression_program("CS_MEAN(X)+CS_MEAN(X)").unwrap();
+        let compiled = crate::expr::optimize::CompiledExpression::compile(
+            &expression,
+            true,
+            &Default::default(),
+        );
+        let published = rt.vars.clone();
+        let repeated = rt.eval_program(compiled.program()).unwrap();
+        rt.vars = published;
+        assert_eq!(repeated.at(0, 0), Some(4.));
+        assert_eq!(repeated.at(0, 1), Some(4.));
+        assert!(!rt.vars.keys().any(|key| key.starts_with("__EXPR_CACHE_")));
         assert!(!rt.vars.keys().any(|key| key.starts_with("__CS_INTERNAL_")));
     }
 }

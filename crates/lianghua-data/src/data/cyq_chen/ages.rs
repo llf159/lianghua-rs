@@ -1,11 +1,14 @@
 use super::{ChipBucket, EPS};
-use crate::expr::eval::{Runtime, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct HolderAgeState {
     buckets: Vec<HolderAgeBucket>,
+    #[serde(default)]
+    pub(super) exact_ages: bool,
+    #[serde(default)]
+    pub(super) age_boundaries: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,7 +65,18 @@ impl HolderAgeState {
                 return Err("持有人年龄账本扩容丢失已有成本桶".into());
             }
         }
+        let horizon = if self.exact_ages {
+            self.age_boundaries
+                .as_ref()
+                .and_then(|b| b.last())
+                .map(|age| (*age).max(120))
+        } else {
+            Some(120)
+        };
         for state in &mut self.buckets {
+            if self.exact_ages && self.age_boundaries.is_none() {
+                state.cohorts.retain(|(_, q)| q[0] > 0.0 || q[1] > 0.0);
+            }
             state.cohort_total.get_or_insert_with(|| {
                 state.cohorts.iter().fold([0.0; 2], |mut total, (_, q)| {
                     for holder in 0..2 {
@@ -74,7 +88,7 @@ impl HolderAgeState {
             while state
                 .cohorts
                 .front()
-                .is_some_and(|(born, _)| day - born >= 120)
+                .is_some_and(|(born, _)| horizon.is_some_and(|horizon| day - born >= horizon))
             {
                 let (_, mass) = state.cohorts.pop_front().unwrap();
                 for holder in 0..2 {
@@ -84,6 +98,117 @@ impl HolderAgeState {
             }
             if state.cohorts.is_empty() {
                 state.cohort_total = Some([0.0; 2]);
+            }
+        }
+        Ok(())
+    }
+
+    // Sparse daily lots; initial inventory has no known age.
+    pub(super) fn sell_groups(
+        &self,
+        index: usize,
+        day: usize,
+        groups: &mut Vec<(Option<usize>, [f64; 2])>,
+    ) {
+        let state = &self.buckets[index];
+        groups.clear();
+        if let Some(boundaries) = &self.age_boundaries {
+            groups.extend(boundaries.iter().map(|age| (Some(*age), [0.0; 2])));
+            groups.last_mut().unwrap().1 = state.mature;
+            // Lots are ordered oldest first, so the group cursor only moves backwards.
+            let mut group = boundaries.len() - 1;
+            for (born, q) in &state.cohorts {
+                while boundaries[group] > day - born {
+                    group -= 1;
+                }
+                for holder in 0..2 {
+                    groups[group].1[holder] += q[holder] * state.scale[holder];
+                }
+            }
+        } else {
+            groups.extend(state.cohorts.iter().map(|(born, q)| {
+                (
+                    Some(day - born),
+                    [q[0] * state.scale[0], q[1] * state.scale[1]],
+                )
+            }));
+        }
+        groups.push((None, state.initial));
+    }
+
+    pub(super) fn settle_sell_groups(
+        &mut self,
+        buckets: &mut [ChipBucket],
+        day: usize,
+        offsets: &[usize],
+        remaining: &[ChipBucket],
+        quantities: &mut [[f64; 2]],
+    ) -> Result<(), String> {
+        for (index, bucket) in buckets.iter_mut().enumerate() {
+            let groups = &remaining[offsets[index]..offsets[index + 1]];
+            if groups.is_empty() {
+                continue;
+            }
+            let survival = &mut quantities[offsets[index]..offsets[index + 1]];
+            if groups.iter().zip(survival.iter()).all(|(after, before)| {
+                after.main_chip == before[0] && after.retail_chip == before[1]
+            }) {
+                continue;
+            }
+            if groups.len() == 1 {
+                // This is a whole bucket, or only its initial unknown class exists.
+                // update(false) can apply the lazy uniform scale without a rewrite.
+                bucket.apply_trade(
+                    super::ChipHolder::Main,
+                    groups[0].main_chip - bucket.main_chip,
+                )?;
+                bucket.apply_trade(
+                    super::ChipHolder::Retail,
+                    groups[0].retail_chip - bucket.retail_chip,
+                )?;
+                continue;
+            }
+            // Reuse the pre-sale masses as survival ratios; no second aggregation.
+            for (q, after) in survival.iter_mut().zip(groups) {
+                for (holder, current) in
+                    [after.main_chip, after.retail_chip].into_iter().enumerate()
+                {
+                    q[holder] = if q[holder] > 0.0 {
+                        (current / q[holder]).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            let state = &mut self.buckets[index];
+            let mut total = [0.0; 2];
+            let mut group = self.age_boundaries.as_ref().map_or(0, |b| b.len() - 1);
+            for (lot, (born, quantity)) in state.cohorts.iter_mut().enumerate() {
+                if let Some(boundaries) = &self.age_boundaries {
+                    while boundaries[group] > day - *born {
+                        group -= 1;
+                    }
+                } else {
+                    group = lot;
+                }
+                for holder in 0..2 {
+                    quantity[holder] *= survival[group][holder];
+                    total[holder] += quantity[holder];
+                }
+            }
+            state.cohort_total = Some(total);
+            if let Some(boundaries) = &self.age_boundaries {
+                for holder in 0..2 {
+                    state.mature[holder] *= survival[boundaries.len() - 1][holder];
+                }
+            }
+            let initial = groups.last().unwrap();
+            state.initial = [initial.main_chip, initial.retail_chip];
+            bucket.main_chip = groups.iter().map(|b| b.main_chip).sum();
+            bucket.retail_chip = groups.iter().map(|b| b.retail_chip).sum();
+            if let Some(origin) = &mut bucket.origin {
+                origin.initial_main = state.initial[0];
+                origin.initial_retail = state.initial[1];
             }
         }
         Ok(())
@@ -146,15 +271,30 @@ impl HolderAgeState {
         if self.buckets.len() != bins.len() {
             return Err("持有人年龄检查点成本桶数量不匹配，请重建筹码".into());
         }
+        let horizon = if self.exact_ages {
+            self.age_boundaries
+                .as_ref()
+                .and_then(|b| b.last())
+                .map(|age| (*age).max(120))
+        } else {
+            Some(120)
+        };
+        if self
+            .age_boundaries
+            .as_ref()
+            .is_some_and(|b| b.first() != Some(&0) || b.windows(2).any(|w| w[0] >= w[1]))
+        {
+            return Err("年龄分组检查点无效，请重建筹码".into());
+        }
         for (state, bin) in self.buckets.iter().zip(bins) {
             if state.low.to_bits() != bin.price_low.to_bits()
                 || state.high.to_bits() != bin.price_high.to_bits()
                 || state.scale.iter().any(|v| !v.is_finite() || *v <= 0.0)
-                || state.cohorts.len() > 120
+                || horizon.is_some_and(|horizon| state.cohorts.len() > horizon)
                 || state.cohorts.iter().any(|(born, q)| {
                     *born == 0
                         || *born > day
-                        || day - born >= 120
+                        || horizon.is_some_and(|horizon| day - born >= horizon)
                         || q.iter().any(|v| !v.is_finite() || *v < 0.0)
                 })
                 || state
@@ -162,6 +302,9 @@ impl HolderAgeState {
                     .iter()
                     .zip(state.cohorts.iter().skip(1))
                     .any(|(a, b)| a.0 >= b.0)
+                || (self.exact_ages
+                    && self.age_boundaries.is_none()
+                    && state.mature.iter().any(|q| *q != 0.0))
                 || state
                     .initial
                     .iter()
@@ -222,7 +365,8 @@ impl HolderAgeState {
                     0..=4 => 0,
                     5..=19 => 1,
                     20..=59 => 2,
-                    _ => 3,
+                    60..=119 => 3,
+                    _ => 4,
                 };
                 for holder in 0..2 {
                     mass[holder][band] += q[holder] * state.scale[holder];
@@ -231,80 +375,250 @@ impl HolderAgeState {
         }
         mass
     }
-
-    pub(super) fn inject(
-        &self,
-        runtime: &mut Runtime,
-        day: usize,
-        bucket_index: Option<usize>,
-        keys: &[String],
-    ) {
-        if !keys
-            .iter()
-            .any(|key| key.starts_with("BUCKET_") == bucket_index.is_some())
-        {
-            return;
-        }
-        let mass = self.masses(day, bucket_index);
-        for key in keys {
-            if key.starts_with("BUCKET_") != bucket_index.is_some() {
-                continue;
-            }
-            let field = key.strip_prefix("BUCKET_").unwrap_or(key);
-            let (holder, suffix) = if let Some(suffix) = field.strip_prefix("MAIN_AGE_") {
-                (0, suffix)
-            } else if let Some(suffix) = field.strip_prefix("RETAIL_AGE_") {
-                (1, suffix)
-            } else {
-                continue;
-            };
-            let quantity = match suffix {
-                "NEW5" => mass[holder][0],
-                "5_19" => mass[holder][1],
-                "20_59" => mass[holder][2],
-                "60_119" => mass[holder][3],
-                "GE120" => mass[holder][4],
-                "INITIAL" => mass[holder][5],
-                "KNOWN_GE20" => mass[holder][2..5].iter().sum(),
-                _ => continue,
-            };
-            let total = mass[holder].iter().sum::<f64>();
-            let value = if total > EPS {
-                Value::Num(100.0 * quantity / total)
-            } else {
-                Value::Bool(crate::expr::eval::Truth::Unknown)
-            };
-            super::simulate::set_runtime_value(runtime, key, value.clone());
-            super::simulate::set_runtime_value(runtime, &key.to_ascii_lowercase(), value);
-        }
-    }
-}
-
-pub(super) fn age_runtime_keys() -> Vec<String> {
-    ["", "BUCKET_"]
-        .into_iter()
-        .flat_map(|prefix| {
-            ["MAIN", "RETAIL"].into_iter().flat_map(move |holder| {
-                [
-                    "NEW5",
-                    "5_19",
-                    "20_59",
-                    "60_119",
-                    "GE120",
-                    "INITIAL",
-                    "KNOWN_GE20",
-                ]
-                .into_iter()
-                .map(move |band| format!("{prefix}{holder}_AGE_{band}"))
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::data::{RowData, cyq_chen::*};
+
+    #[test]
+    fn holder_age_selective_sell_preserves_young_lots_and_fallback_accounting() {
+        for (condition, amount, base_bias, expected) in [
+            ("AGE>=3", 15.0, 0.0, [15.0, 20.0, 10.0, 40.0]),
+            ("AGE>=2 AND AGE<=2", 15.0, 0.0, [30.0, 5.0, 10.0, 40.0]),
+            ("AGE+1>=4", 15.0, 0.0, [15.0, 20.0, 10.0, 40.0]),
+            (
+                "age>=3",
+                40.0,
+                0.0,
+                [0.0, 120.0 / 7.0, 60.0 / 7.0, 240.0 / 7.0],
+            ),
+            ("AGE>=3", 15.0, 1.0, [30.0, 10.0, 5.0, 40.0]),
+        ] {
+            let text = format!(
+                r#"
+version=5
+sell_fallback="proportional"
+[[strategy]]
+name="base"
+holder="main"
+direction="sell"
+when="C>0"
+bias={base_bias}
+[[strategy]]
+name="age"
+holder="main"
+direction="sell"
+when="{condition}"
+bias={}
+"#,
+                if base_bias > 0.0 { -1.0 } else { 1.0 }
+            );
+            let config = ChipChangeConfig::from_toml_str(&text)
+                .unwrap()
+                .compile()
+                .unwrap();
+            let row = super::super::test_support::sample_row_data();
+            let bars = super::super::bars::build_validated_bars(&row, 0).unwrap();
+            let mut runtime = crate::data::runtime::row_into_rt(row).unwrap();
+            super::super::simulate::inject_strategy_expression_caches(
+                &mut runtime,
+                &config,
+                ChipDirection::Sell,
+            )
+            .unwrap();
+            let mut buckets = vec![ChipBucket {
+                price_low: 9.0,
+                price_high: 10.0,
+                main_chip: 60.0,
+                retail_chip: 40.0,
+                origin: Some(ChenChipOrigin {
+                    initial_main: 0.0,
+                    initial_retail: 40.0,
+                }),
+                rateo: None,
+                rateh: None,
+                ratel: None,
+                ratec: None,
+            }];
+            let mut state = HolderAgeState {
+                exact_ages: true,
+                age_boundaries: config.age_boundaries.clone(),
+                buckets: vec![HolderAgeBucket {
+                    low: 9.0,
+                    high: 10.0,
+                    initial: [0.0, 40.0],
+                    cohorts: [(1, [30.0, 0.0]), (2, [20.0, 0.0]), (3, [10.0, 0.0])].into(),
+                    ..Default::default()
+                }],
+            };
+            state.align(&buckets, 4).unwrap();
+            let (sold, fallback) = super::super::simulate::apply_sell_for_day(
+                &mut buckets,
+                &bars,
+                &mut runtime,
+                &config,
+                &[],
+                &mut HashMap::new(),
+                0,
+                amount,
+                false,
+                Some((&mut state, 4)),
+            )
+            .unwrap();
+            state.update(&buckets, 4, false).unwrap();
+            assert!((sold - amount.min(30.0)).abs() < 1e-8);
+            assert!((fallback - (amount - 30.0).max(0.0)).abs() < 1e-8);
+            for (lot, expected) in state.buckets[0].cohorts.iter().zip(expected) {
+                assert!(
+                    (lot.1[0] * state.buckets[0].scale[0] - expected).abs() < 1e-8,
+                    "{condition}"
+                );
+            }
+            assert!((state.buckets[0].initial[1] - expected[3]).abs() < 1e-8);
+            assert!((buckets[0].origin.unwrap().initial_retail - expected[3]).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn holder_age_partition_matches_exact_lots_beyond_120_and_resumes() {
+        let text = r#"
+version=5
+sell_fallback="proportional"
+[[strategy]]
+name="buy"
+holder="main"
+direction="buy"
+when="C>0"
+bias=1
+[[strategy]]
+name="sell"
+holder="main"
+direction="sell"
+when="AGE>=150 AND RATEC>-100 AND C>REF(C,1)*0.9"
+bias=1
+[[strategy]]
+name="retail sell"
+holder="retail"
+direction="sell"
+when="C>0"
+bias=1
+"#;
+        let config = ChipChangeConfig::from_toml_str(text)
+            .unwrap()
+            .compile()
+            .unwrap();
+        let exact = ChipChangeConfig::from_toml_str(&text.replace("AGE>=150", "AGE+0>=150"))
+            .unwrap()
+            .compile()
+            .unwrap();
+        assert!(config.age_boundaries.is_some());
+        assert!(exact.age_boundaries.is_none());
+        let row = RowData {
+            trade_dates: (0..280)
+                .map(|d| {
+                    (chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+                        + chrono::Duration::days(d))
+                    .format("%Y%m%d")
+                    .to_string()
+                })
+                .collect(),
+            cols: ["O", "H", "L", "C", "TOR"]
+                .into_iter()
+                .map(|key| {
+                    (
+                        key.into(),
+                        vec![Some(if key == "TOR" { 2.0 } else { 10.0 }); 280],
+                    )
+                })
+                .collect(),
+        };
+        let settings = ChenChipConfig {
+            warmup_days: 0,
+            bucket_pct: 5.0,
+        };
+        let mut state = ChenChipFeatureState::default();
+        let grouped = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &row,
+            &row.trade_dates[0],
+            &config,
+            settings,
+            &mut state,
+        )
+        .unwrap();
+        let dense = compute_chen_chip_snapshots_with_compiled_config(
+            &row,
+            &row.trade_dates[0],
+            &exact,
+            settings,
+        )
+        .unwrap();
+        for (left, right) in grouped.iter().zip(&dense) {
+            assert!((left.main_total - right.main_total).abs() < 1e-8);
+            for (left, right) in left
+                .holder_age_pcts
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .zip(right.holder_age_pcts.unwrap().into_iter().flatten())
+            {
+                match (left, right) {
+                    (Some(left), Some(right)) => assert!((left - right).abs() < 1e-8),
+                    _ => assert_eq!(left, right),
+                }
+            }
+        }
+        let mut prefix = row.clone();
+        prefix.trade_dates.truncate(200);
+        for values in prefix.cols.values_mut() {
+            values.truncate(200);
+        }
+        for cfg in [&config, &exact] {
+            let mut checkpoint = ChenChipFeatureState::default();
+            let first = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &prefix,
+                &row.trade_dates[0],
+                cfg,
+                settings,
+                &mut checkpoint,
+            )
+            .unwrap();
+            let mut checkpoint: ChenChipFeatureState =
+                serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+            checkpoint
+                .validate(&row.trade_dates[199], &first.last().unwrap().bins)
+                .unwrap();
+            let tail =
+                compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                    &row,
+                    &row.trade_dates[200],
+                    &first.last().unwrap().bins,
+                    &[],
+                    cfg,
+                    settings,
+                    &mut checkpoint,
+                )
+                .unwrap();
+            for (left, right) in grouped[200..].iter().zip(tail) {
+                assert!((left.main_total - right.main_total).abs() < 1e-8);
+            }
+        }
+        for expression in ["REF(AGE,1)>3", "X:=AGE; MA(X,2)>3"] {
+            assert!(
+                ChipChangeConfig::from_toml_str(&text.replace("AGE>=150", expression))
+                    .unwrap()
+                    .compile()
+                    .is_err()
+            );
+        }
+        assert!(
+            ChipChangeConfig::from_toml_str(&text.replace("when=\"C>0\"", "when=\"AGE>3\""))
+                .unwrap()
+                .compile()
+                .is_err()
+        );
+    }
 
     #[test]
     fn holder_age_lazy_scaling_matches_dense_ledger_and_checkpoint_resume() {
@@ -446,7 +760,7 @@ bias = 1
 name="age sell"
 holder="main"
 direction="sell"
-when="BUCKET_MAIN_AGE_KNOWN_GE20>0 AND MAIN_AGE_INITIAL<50"
+when="AGE>=20"
 bias = 2
 "#;
         let cfg = ChipChangeConfig::from_toml_str(text)
@@ -523,16 +837,6 @@ bias = 2
                 assert!(ages.into_iter().flatten().sum::<f64>() <= 100.0 + 1e-8);
             }
         }
-        let mut rt = crate::data::runtime::row_to_shared_rt(&row);
-        checkpoint
-            .holder_ages
-            .as_ref()
-            .unwrap()
-            .inject(&mut rt, 27, None, &age_runtime_keys());
-        assert!(
-            matches!(rt.vars.get("MAIN_AGE_INITIAL"),Some(Value::Num(v)) if *v>0.0 && *v<100.0)
-        );
-        assert!(matches!(rt.vars.get("MAIN_AGE_KNOWN_GE20"),Some(Value::Num(v)) if *v>0.0));
         assert_eq!(checkpoint.observed_days, 26);
         assert_eq!(
             continued.last().unwrap().flow.as_ref().unwrap().main_bought,
@@ -541,38 +845,280 @@ bias = 2
     }
 
     #[test]
-    fn holder_age_expression_scope_and_dynamic_cache() {
-        for expression in ["REF(MAIN_AGE_NEW5,1)>0", "X:=MAIN_AGE_NEW5;MA(X,3)>0"] {
+    fn holder_age_inactive_rules_match_forced_age_splitting() {
+        for (condition, base_bias, gated) in [
+            ("AGE>=3 AND C>10.5 AND RATEC>-5", 0, true),
+            ("AGE>=3 AND C>10.5 AND RATEC>-5", 1, true),
+            ("AGE+0>=3 AND C>10.5 AND RATEC>-5", 0, true),
+            ("AGE+0>=3 AND C>10.5 AND RATEC>-5", 1, true),
+            ("X:=RATEC; Y:=AGE>=3; Y AND X>-5 AND C>10.5", 1, true),
+            ("X:=RATEC; X:=AGE; X>=3 AND C>10.5", 1, false),
+            ("(AGE>=3 AND RATEC>-5 OR RATEC>5) AND C>10.5", 1, false),
+            ("AGE>=3 AND COUNT(RATEC<0,5)>0 AND C>10.5", 1, true),
+            ("AGE>=3 AND MAIN_CHIP_RATIO>0.4 AND C>10.5", 1, true),
+        ] {
             let text = format!(
-                "version=5\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='{expression}'\nbias = 1"
+                r#"
+version=5
+sell_fallback="proportional"
+[[strategy]]
+name="buy main"
+holder="main"
+direction="buy"
+when="C>0"
+bias=1
+[[strategy]]
+name="buy retail"
+holder="retail"
+direction="buy"
+when="C>0"
+bias=1
+[[strategy]]
+name="base main"
+holder="main"
+direction="sell"
+when="C>0"
+bias={base_bias}
+[[strategy]]
+name="select old"
+holder="main"
+direction="sell"
+when="{condition}"
+bias=1.2
+[[strategy]]
+name="dynamic tail"
+holder="main"
+direction="sell"
+when="MAIN_CHIP_TOTAL>0"
+bias=-0.2
+[[strategy]]
+name="retail loss"
+holder="retail"
+direction="sell"
+when="RATEC<0"
+bias=1
+"#
+            );
+            let config = ChipChangeConfig::from_toml_str(&text)
+                .unwrap()
+                .compile()
+                .unwrap();
+            let mut forced = config.clone();
+            for rule in &mut forced.strategies {
+                if rule.sell_uses_age {
+                    assert!(rule.stock_gate.is_some());
+                    assert_eq!(rule.age_condition.is_some(), gated, "{condition}");
+                    rule.stock_gate = None;
+                    rule.age_condition = None;
+                }
+            }
+            let row = RowData {
+                trade_dates: (0..64)
+                    .map(|d| {
+                        (chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+                            + chrono::Duration::days(d))
+                        .format("%Y%m%d")
+                        .to_string()
+                    })
+                    .collect(),
+                cols: ["O", "H", "L", "C", "TOR"]
+                    .into_iter()
+                    .map(|key| {
+                        (
+                            key.into(),
+                            (0..64)
+                                .map(|day| {
+                                    Some(if key == "TOR" {
+                                        6.0
+                                    } else {
+                                        [10.0, 11.0, 12.0, 9.0][(day / 4) % 4]
+                                    })
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            };
+            let settings = ChenChipConfig {
+                warmup_days: 0,
+                bucket_pct: 5.0,
+            };
+            let mut optimized_state = ChenChipFeatureState::default();
+            let mut forced_state = ChenChipFeatureState::default();
+            let optimized = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[0],
+                &config,
+                settings,
+                &mut optimized_state,
+            )
+            .unwrap();
+            let reference = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[0],
+                &forced,
+                settings,
+                &mut forced_state,
+            )
+            .unwrap();
+            for (actual, expected) in optimized.iter().zip(&reference) {
+                assert_eq!(actual.bins.len(), expected.bins.len());
+                for (actual, expected) in actual.bins.iter().zip(&expected.bins) {
+                    assert!((actual.main_chip - expected.main_chip).abs() < 1e-8);
+                    assert!((actual.retail_chip - expected.retail_chip).abs() < 1e-8);
+                    for (actual, expected) in [
+                        actual.origin.unwrap().initial_main,
+                        actual.origin.unwrap().initial_retail,
+                    ]
+                    .into_iter()
+                    .zip([
+                        expected.origin.unwrap().initial_main,
+                        expected.origin.unwrap().initial_retail,
+                    ]) {
+                        assert!((actual - expected).abs() < 1e-8);
+                    }
+                }
+                for (actual, expected) in actual
+                    .holder_age_pcts
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .zip(expected.holder_age_pcts.unwrap().into_iter().flatten())
+                {
+                    match (actual, expected) {
+                        (Some(actual), Some(expected)) => assert!((actual - expected).abs() < 1e-8),
+                        _ => assert_eq!(actual, expected),
+                    }
+                }
+            }
+            optimized_state
+                .validate(&row.trade_dates[63], &optimized.last().unwrap().bins)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn holder_age_minimal_boundaries_match_exact_integer_comparisons() {
+        for (condition, expected) in [
+            ("AGE>=3", vec![0, 3]),
+            ("AGE>3", vec![0, 4]),
+            ("AGE<=3", vec![0, 4]),
+            ("AGE<3", vec![0, 3]),
+            ("3>=AGE", vec![0, 4]),
+            ("3>AGE", vec![0, 3]),
+            ("3<=AGE", vec![0, 3]),
+            ("3<AGE", vec![0, 4]),
+            ("AGE=3", vec![0, 3, 4]),
+            ("3!=AGE", vec![0, 3, 4]),
+            ("AGE>=3.5", vec![0, 4]),
+            ("AGE>3.5", vec![0, 4]),
+            ("AGE<=3.5", vec![0, 4]),
+            ("AGE<3.5", vec![0, 4]),
+            ("AGE=3.5", vec![0]),
+            ("AGE!=3.5", vec![0]),
+            ("AGE>=0", vec![0]),
+            ("AGE<=0", vec![0, 1]),
+        ] {
+            let text = format!(
+                r#"version=5
+sell_fallback="proportional"
+[[strategy]]
+name="buy"
+holder="main"
+direction="buy"
+when="C>0"
+bias=1
+[[strategy]]
+name="sell"
+holder="main"
+direction="sell"
+when="{condition}"
+bias=1
+"#
+            );
+            let config = ChipChangeConfig::from_toml_str(&text)
+                .unwrap()
+                .compile()
+                .unwrap();
+            assert_eq!(config.age_boundaries, Some(expected), "{condition}");
+            let exact = ChipChangeConfig::from_toml_str(&text.replace("AGE", "(AGE+0)"))
+                .unwrap()
+                .compile()
+                .unwrap();
+            let row = super::super::test_support::sample_row_data();
+            let settings = ChenChipConfig {
+                warmup_days: 0,
+                bucket_pct: 5.0,
+            };
+            let mut state = ChenChipFeatureState::default();
+            let grouped = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[0],
+                &config,
+                settings,
+                &mut state,
+            )
+            .unwrap();
+            let reference = compute_chen_chip_snapshots_with_compiled_config(
+                &row,
+                &row.trade_dates[0],
+                &exact,
+                settings,
+            )
+            .unwrap();
+            for (actual, expected) in grouped.iter().zip(reference) {
+                for (actual, expected) in actual.bins.iter().zip(expected.bins) {
+                    assert!(
+                        (actual.main_chip - expected.main_chip).abs() < 1e-8,
+                        "{condition}"
+                    );
+                    assert!(
+                        (actual.retail_chip - expected.retail_chip).abs() < 1e-8,
+                        "{condition}"
+                    );
+                }
+                for (actual, expected) in actual
+                    .holder_age_pcts
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .zip(expected.holder_age_pcts.unwrap().into_iter().flatten())
+                {
+                    match (actual, expected) {
+                        (Some(actual), Some(expected)) => {
+                            assert!((actual - expected).abs() < 1e-8, "{condition}")
+                        }
+                        _ => assert_eq!(actual, expected),
+                    }
+                }
+            }
+            state
+                .validate(
+                    row.trade_dates.last().unwrap(),
+                    &grouped.last().unwrap().bins,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn holder_age_rejects_removed_distribution_fields() {
+        for field in [
+            "MAIN_AGE_NEW5",
+            "retail_age_initial",
+            "BUCKET_MAIN_AGE_KNOWN_GE20",
+            "BUCKET_RETAIL_AGE_5_19",
+        ] {
+            let text = format!(
+                "version=5\n[[strategy]]\nname='removed'\nholder='main'\ndirection='sell'\nwhen='X:={field};X>0'\nbias=1"
             );
             assert!(
                 ChipChangeConfig::from_toml_str(&text)
-                    .unwrap()
-                    .compile()
                     .unwrap_err()
-                    .contains("时序")
+                    .contains("已移除")
             );
         }
-        let cfg=ChipChangeConfig::from_toml_str("version=5\n[[strategy]]\nname='age'\nholder='main'\ndirection='buy'\nwhen='MAIN_AGE_NEW5>0 AND REF(C,1)>0'\nbias=1").unwrap().compile().unwrap();
-        assert_eq!(cfg.age_keys, vec!["MAIN_AGE_NEW5"]);
-        let keys = collect_chen_chip_runtime_keys(&cfg);
-        assert!(!keys.contains("MAIN_AGE_NEW5"));
-        assert!(cfg.strategies[0].cached_exprs.iter().all(|expr| {
-            !crate::data::expr_program_uses_runtime_key(&expr.program, "MAIN_AGE_NEW5")
-        }));
-        let row = RowData {
-            trade_dates: vec!["20260101".into()],
-            cols: HashMap::new(),
-        };
-        let mut runtime = crate::data::runtime::row_to_shared_rt(&row);
-        HolderAgeState::default().inject(&mut runtime, 1, None, &["MAIN_AGE_NEW5".into()]);
-        let expr =
-            crate::expr::validation::parse_expression_program("ISVALID(MAIN_AGE_NEW5)").unwrap();
-        assert!(matches!(runtime.eval_program(&expr).unwrap(), Value::Num(value) if value == 0.0));
-        assert!(matches!(
-            runtime.vars.get("MAIN_AGE_NEW5"),
-            Some(Value::Bool(crate::expr::eval::Truth::Unknown))
-        ));
+        let config = ChipChangeConfig::from_toml_str("version=5\n[[strategy]]\nname='age'\nholder='main'\ndirection='sell'\nwhen='AGE>=3 AND REF(C,1)>0'\nbias=1").unwrap().compile().unwrap();
+        assert!(!collect_chen_chip_runtime_keys(&config).contains("AGE"));
     }
 }

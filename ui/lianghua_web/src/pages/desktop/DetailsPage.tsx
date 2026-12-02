@@ -244,7 +244,6 @@ type CyqSummaryItem = {
   label: string;
   value: string;
   subValue?: string;
-  priority: "primary" | "secondary";
 };
 
 type ChartDragState = {
@@ -1427,37 +1426,31 @@ function buildDetailCyqSummaryItems(
       key: "main",
       label: "主力筹码",
       value: formatNumber(getDetailCyqMainTotal(snapshot)),
-      priority: "primary",
     },
     {
       key: "retail",
       label: "散户筹码",
       value: formatNumber(getDetailCyqRetailTotal(snapshot)),
-      priority: "primary",
     },
     {
       key: "total",
       label: "总筹码",
       value: formatNumber(getDetailCyqTotalChips(snapshot)),
-      priority: "primary",
     },
     {
       key: "close",
       label: "收盘价",
       value: formatNumber(snapshot.close),
-      priority: "primary",
     },
     {
       key: "profit",
       label: "获利比例",
       value: formatCyqRatio(getDetailCyqProfitRatio(snapshot) ?? Number.NaN),
-      priority: "primary",
     },
     {
       key: "trapped",
       label: "套牢比例",
       value: formatCyqRatio(getDetailCyqTrappedRatio(snapshot) ?? Number.NaN),
-      priority: "primary",
     },
     {
       key: "main-profit",
@@ -1465,7 +1458,6 @@ function buildDetailCyqSummaryItems(
       value: formatCyqRatio(
         getDetailCyqMainProfitRatio(snapshot) ?? Number.NaN,
       ),
-      priority: "primary",
     },
     {
       key: "main-trapped",
@@ -1473,13 +1465,11 @@ function buildDetailCyqSummaryItems(
       value: formatCyqRatio(
         getDetailCyqMainTrappedRatio(snapshot) ?? Number.NaN,
       ),
-      priority: "primary",
     },
     {
       key: "main-avg-cost",
       label: "主力成本",
       value: formatNumber(snapshot.main_avg_cost),
-      priority: "primary",
     },
     {
       key: "peak",
@@ -1488,7 +1478,6 @@ function buildDetailCyqSummaryItems(
       subValue: mixedPeakBin
         ? formatNumber(getCyqBinChipValue(mixedPeakBin, "mixed"), 4)
         : undefined,
-      priority: "primary",
     },
     {
       key: "main-peak",
@@ -1497,7 +1486,6 @@ function buildDetailCyqSummaryItems(
       subValue: mainPeakBin
         ? formatNumber(getCyqBinChipValue(mainPeakBin, "main"), 4)
         : undefined,
-      priority: "secondary",
     },
     {
       key: "retail-peak",
@@ -1506,7 +1494,6 @@ function buildDetailCyqSummaryItems(
       subValue: retailPeakBin
         ? formatNumber(getCyqBinChipValue(retailPeakBin, "retail"), 4)
         : undefined,
-      priority: "secondary",
     },
     {
       key: "selected-peak",
@@ -1515,7 +1502,6 @@ function buildDetailCyqSummaryItems(
       subValue: selectedPeakBin
         ? formatNumber(getCyqBinChipValue(selectedPeakBin, holderView), 4)
         : undefined,
-      priority: "secondary",
     },
     {
       key: "p70",
@@ -1524,7 +1510,6 @@ function buildDetailCyqSummaryItems(
         ? `${formatNumber(percent70.low)} - ${formatNumber(percent70.high)}`
         : "--",
       subValue: `集中度 ${formatCyqRatio(percent70?.concentration ?? Number.NaN)}`,
-      priority: "secondary",
     },
     {
       key: "p90",
@@ -1533,7 +1518,6 @@ function buildDetailCyqSummaryItems(
         ? `${formatNumber(percent90.low)} - ${formatNumber(percent90.high)}`
         : "--",
       subValue: `集中度 ${formatCyqRatio(percent90?.concentration ?? Number.NaN)}`,
-      priority: "secondary",
     },
   ];
 }
@@ -1541,44 +1525,42 @@ function buildDetailCyqSummaryItems(
 const DetailCyqSummaryPanel = memo(function DetailCyqSummaryPanel({
   snapshot,
   holderView,
-  isIndicatorSlot,
 }: {
   snapshot: DetailCyqSnapshot | null;
   holderView: DetailCyqHolderView;
-  isIndicatorSlot: boolean;
 }) {
   const items = buildDetailCyqSummaryItems(snapshot, holderView);
-  if (items.length === 0) {
-    return null;
-  }
+  if (!snapshot) return null;
 
   return (
-    <div
-      className={[
-        "details-chart-cyq-summary",
-        "is-overlay",
-        isIndicatorSlot ? "is-indicator-slot" : "",
-        items.length <= 2 ? "is-sparse" : "",
-      ]
-        .filter(Boolean)
-        .join(" ")}
-    >
-      {items.map((item) => (
-        <div
-          className={[
-            "details-chart-cyq-summary-item",
-            item.priority === "secondary" ? "is-secondary" : "",
-          ]
-            .filter(Boolean)
-            .join(" ")}
-          key={item.key}
-        >
-          <span>{item.label}</span>
-          <strong>{item.value}</strong>
-          {item.subValue ? <small>{item.subValue}</small> : null}
-        </div>
-      ))}
-    </div>
+    <section className="details-chart-cyq-summary" aria-label="筹码数据">
+      <div className="details-chart-cyq-summary-heading">
+        <strong>筹码透视</strong>
+        <span>随主图选中日期更新 · {snapshot.trade_date}</span>
+      </div>
+      <div className="details-chart-cyq-summary-groups">
+        {[
+          { title: "持仓结构", keys: ["total", "retail", "close", "profit", "trapped"] },
+          { title: "主力持仓", keys: ["main", "main-avg-cost", "main-profit", "main-trapped", "main-peak"] },
+          { title: "成本分布", keys: ["peak", "retail-peak", "selected-peak", "p70", "p90"] },
+        ].map((group) => (
+          <div className="details-chart-cyq-summary-group" key={group.title}>
+            <h4>{group.title}</h4>
+            <dl>
+              {group.keys.map((key) => {
+                const item = items.find((entry) => entry.key === key)!;
+                return (
+                  <div className={`details-chart-cyq-summary-item is-${item.key}`} key={item.key}>
+                    <dt>{item.label}</dt>
+                    <dd><strong>{item.value}</strong>{item.subValue ? <small>{item.subValue}{item.key.includes("peak") ? " · 峰值筹码" : ""}</small> : null}</dd>
+                  </div>
+                );
+              })}
+            </dl>
+          </div>
+        ))}
+      </div>
+    </section>
   );
 });
 
@@ -2692,15 +2674,84 @@ function buildChartExtremaOverlayPoints(
   const extrema: Array<{
     kind: "high" | "low";
     point: { itemIndex: number; value: number; tradeDate: string };
+    prominence: number;
   }> = [];
   if (highPoint) {
-    extrema.push({ kind: "high", point: highPoint });
+    extrema.push({ kind: "high", point: highPoint, prominence: Infinity });
   }
   if (lowPoint) {
-    extrema.push({ kind: "low", point: lowPoint });
+    extrema.push({ kind: "low", point: lowPoint, prominence: Infinity });
   }
 
-  return extrema.map((item) => {
+  if (highPoint && lowPoint && highPoint.value > lowPoint.value) {
+    const radius = Math.max(2, Math.ceil(items.length / 12));
+    const minimumProminence = (highPoint.value - lowPoint.value) * 0.12;
+    for (let itemIndex = radius; itemIndex < items.length - radius; itemIndex++) {
+      for (const kind of ["high", "low"] as const) {
+        const value = getNumericField(items[itemIndex], kind);
+        if (value === null) continue;
+        let isExtremum = true;
+        let leftReversal = 0;
+        let rightReversal = 0;
+        for (let offset = -radius; offset <= radius; offset++) {
+          if (offset === 0) continue;
+          const neighbor = getNumericField(items[itemIndex + offset], kind);
+          if (neighbor === null) {
+            isExtremum = false;
+            break;
+          }
+          // Equal-price plateaus keep only their first candidate.
+          const reversal = kind === "high" ? value - neighbor : neighbor - value;
+          if (reversal < 0 || (reversal === 0 && offset < 0)) {
+            isExtremum = false;
+            break;
+          }
+        }
+        if (!isExtremum) continue;
+        // Measure the whole slope, so broad, shallow turns are not lost.
+        // Stop at a more extreme price rather than borrowing another wave's move.
+        for (const direction of [-1, 1]) {
+          let reversal = 0;
+          for (
+            let index = itemIndex + direction;
+            index >= 0 && index < items.length;
+            index += direction
+          ) {
+            const neighbor = getNumericField(items[index], kind);
+            if (neighbor === null) break;
+            const distance = kind === "high" ? value - neighbor : neighbor - value;
+            if (distance < 0) break;
+            reversal = Math.max(reversal, distance);
+          }
+          if (direction < 0) leftReversal = reversal;
+          else rightReversal = reversal;
+        }
+        if (Math.min(leftReversal, rightReversal) >= minimumProminence) {
+          extrema.push({
+            kind,
+            point: { itemIndex, value, tradeDate: items[itemIndex].trade_date },
+            prominence: Math.min(leftReversal, rightReversal),
+          });
+        }
+      }
+    }
+  }
+
+  extrema.sort((a, b) => b.prominence - a.prominence);
+  const selected: typeof extrema = [];
+  for (const item of extrema) {
+    if (selected.some((other) =>
+      (other.kind === item.kind && other.point.itemIndex === item.point.itemIndex) ||
+      (item.prominence !== Infinity &&
+        (Math.abs(xAt(other.point.itemIndex) - xAt(item.point.itemIndex)) < 140 ||
+          (Math.abs(xAt(other.point.itemIndex) - xAt(item.point.itemIndex)) < 220 &&
+            Math.abs(yAt(other.point.value) - yAt(item.point.value)) < 24)))
+    )) continue;
+    selected.push(item);
+    if (selected.length >= 6) break;
+  }
+
+  return selected.map((item) => {
     const x = xAt(item.point.itemIndex);
     const y = yAt(item.point.value);
     return {
@@ -5112,17 +5163,12 @@ function DetailChart({
   );
   const {
     shouldReserveCyqPanelWidth,
-    shouldUseCyqSummaryIndicatorSlot,
     chartShellHeight,
     chartTemplateRows,
-    cyqSummaryOverlayStyle,
   } = useMemo(() => {
     const shouldReserveCyqPanelWidth =
       detailCyqVisible &&
       panels.some((panel) => isInteractivePricePanel(panel));
-    const shouldUseCyqSummaryIndicatorSlot =
-      shouldReserveCyqPanelWidth &&
-      (useSideIndicator || !panels.some((panel) => !isMainChartPanel(panel)));
     const chartMainPanelHeight = chartLayoutWidth * chartMainWidthRatio;
     const chartIndicatorPanelBaseHeight =
       (chartLayoutWidth * chartIndicatorWidthRatio) /
@@ -5137,48 +5183,16 @@ function DetailChart({
           chartMainPanelHeight,
           chartIndicatorPanelBaseHeight,
         );
-    const cyqSummaryIndicatorSlotHeight = shouldUseCyqSummaryIndicatorSlot
-      ? chartIndicatorPanelBaseHeight
-      : 0;
-    const chartPanelsHeight =
+    const chartShellHeight =
       chartPanelHeights.reduce((sum, panelHeight) => sum + panelHeight, 0) +
       Math.max(0, chartPanelHeights.length - 1) * CHART_PANEL_GAP_PX;
-    const chartShellHeight = shouldUseCyqSummaryIndicatorSlot
-      ? chartPanelsHeight + CHART_PANEL_GAP_PX + cyqSummaryIndicatorSlotHeight
-      : chartPanelsHeight;
-    const chartTemplateRows = [
-      ...chartPanelHeights.map((height) => `${height.toFixed(2)}px`),
-      shouldUseCyqSummaryIndicatorSlot
-        ? `${cyqSummaryIndicatorSlotHeight.toFixed(2)}px`
-        : "",
-    ]
-      .filter(Boolean)
+    const chartTemplateRows = chartPanelHeights
+      .map((height) => `${height.toFixed(2)}px`)
       .join(" ");
-    const cyqSummaryPlotWidth =
-      CHART_VIEWBOX_WIDTH - CHART_MARGIN.left - CHART_MARGIN.right;
-    const cyqSummaryPanelWidth =
-      cyqSummaryPlotWidth * CHART_CYQ_PANEL_WIDTH_RATIO;
-    const cyqSummaryPanelLeft =
-      CHART_VIEWBOX_WIDTH - CHART_MARGIN.right - cyqSummaryPanelWidth;
-    const cyqSummaryTop =
-      (useSideIndicator ? chartPanelsHeight : chartMainPanelHeight) +
-      CHART_PANEL_GAP_PX;
-    const cyqSummaryOverlayStyle = {
-      "--details-cyq-summary-top": `${cyqSummaryTop}px`,
-      "--details-cyq-summary-left": shouldUseCyqSummaryIndicatorSlot
-        ? "0px"
-        : `${(cyqSummaryPanelLeft / CHART_VIEWBOX_WIDTH) * 100}%`,
-      "--details-cyq-summary-right": shouldUseCyqSummaryIndicatorSlot
-        ? "0px"
-        : `${(CHART_MARGIN.right / CHART_VIEWBOX_WIDTH) * 100}%`,
-      "--details-cyq-summary-height": `${cyqSummaryIndicatorSlotHeight.toFixed(2)}px`,
-    } as CSSProperties;
     return {
       shouldReserveCyqPanelWidth,
-      shouldUseCyqSummaryIndicatorSlot,
       chartShellHeight,
       chartTemplateRows,
-      cyqSummaryOverlayStyle,
     };
   }, [
     panels,
@@ -6734,29 +6748,13 @@ function DetailChart({
             </section>
           </>
         ) : chartPanelElements}
-        {shouldShowCyqSummary ? (
-          <div
-            className={[
-              "details-chart-cyq-summary-overlay",
-              shouldUseCyqSummaryIndicatorSlot ? "is-indicator-slot" : "",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-            style={cyqSummaryOverlayStyle}
-            onPointerDown={stopEventPropagation}
-            onPointerMove={stopEventPropagation}
-            onPointerUp={stopEventPropagation}
-            onPointerCancel={stopEventPropagation}
-            onClick={stopEventPropagation}
-          >
-            <DetailCyqSummaryPanel
-              snapshot={selectedCyqSnapshot}
-              holderView={detailCyqHolderView}
-              isIndicatorSlot={shouldUseCyqSummaryIndicatorSlot}
-            />
-          </div>
-        ) : null}
       </div>
+      {shouldShowCyqSummary ? (
+        <DetailCyqSummaryPanel
+          snapshot={selectedCyqSnapshot}
+          holderView={detailCyqHolderView}
+        />
+      ) : null}
     </section>
   );
 }

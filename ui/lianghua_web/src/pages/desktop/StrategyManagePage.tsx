@@ -1327,16 +1327,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
         {isChipView && chipStrategyError ? <div className="strategy-manage-message strategy-manage-message-error">{chipStrategyError}</div> : null}
       </section>
 
-      {view === 'rules' ? <StrategyTrackingPanel tracks={tracks} scenes={scenes.map((scene) => scene.name)} disabled={busyAction !== 'idle'}
-        onSave={async (draft) => {
-          if (backtest) applyPageData(await updateBacktest({ action: 'track', draft }))
-          else { await saveStrategyTrack(sourcePath, draft); applyPageData(await getStrategyManagePage(sourcePath)) }
-        }}
-        onRemove={async (id) => {
-          if (backtest) applyPageData(await updateBacktest({ action: 'remove_track', id }))
-          else { await removeStrategyTrack(sourcePath, id); applyPageData(await getStrategyManagePage(sourcePath)) }
-        }} /> : null}
-
       {view === 'rules' ? (
         <>
       <section className="strategy-manage-card">
@@ -1428,6 +1418,22 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
             })}
           </div>
         )}
+        <details className="strategy-manage-scene-tracking">
+          <summary>跟踪策略 <span>{tracks.length} 条</span></summary>
+          <StrategyTrackingPanel
+            tracks={tracks}
+            scenes={scenes.map((scene) => scene.name)}
+            disabled={busyAction !== 'idle'}
+            onSave={async (draft) => {
+              if (backtest) applyPageData(await updateBacktest({ action: 'track', draft }))
+              else { await saveStrategyTrack(sourcePath, draft); applyPageData(await getStrategyManagePage(sourcePath)) }
+            }}
+            onRemove={async (id) => {
+              if (backtest) applyPageData(await updateBacktest({ action: 'remove_track', id }))
+              else { await removeStrategyTrack(sourcePath, id); applyPageData(await getStrategyManagePage(sourcePath)) }
+            }}
+          />
+        </details>
       </section>
 
       {!backtest ? <section className="strategy-manage-card">
@@ -1450,7 +1456,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                     <div>
                       <div className="strategy-manage-rule-card-name">{rule.name}</div>
                       <div className="strategy-manage-rule-card-source">
-                        {rule.scene_name} · #{rule.index + 1} · 数值公式
+                        {rule.scene_name} · #{rule.index + 1}
                       </div>
                     </div>
                     <div className="strategy-manage-rule-card-actions">
@@ -1498,9 +1504,9 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
           </span>
         </div>
 
-        <label className="strategy-manage-field">
-          <span>卖出不足时补足成交</span>
-          <select value={chipSellFallback ?? 'proportional'} disabled={chipStrategySaving} onChange={(event) => {
+        <label className="strategy-manage-field strategy-manage-chip-fallback">
+          <span>卖出补足</span>
+          <select aria-label="卖出补足方式" title="规则卖出不足时的成交补足方式；修改后需重建筹码历史。" value={chipSellFallback ?? 'proportional'} disabled={chipStrategySaving} onChange={(event) => {
             const policy = event.target.value as 'retail_first' | 'proportional'
             void (async () => {
               setChipStrategySaving(true)
@@ -1512,10 +1518,9 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
               finally { setChipStrategySaving(false) }
             })()
           }}>
-            <option value="retail_first">优先散户／套牢库存，再补足其余</option>
-            <option value="proportional">按剩余主散库存等比例补足</option>
+            <option value="retail_first">散户／套牢优先</option>
+            <option value="proportional">主散库存等比例</option>
           </select>
-          <small>总成交量仍由换手决定，零权重不代表锁仓；单股测试展示兜底卖出量。</small>
         </label>
 
         {chipRequiresReplacement ? <div className="strategy-manage-note">
@@ -1699,6 +1704,11 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                     )
                   }
                 />
+                {chipStrategyDraft.direction === 'sell' ? (
+                  <small className="strategy-manage-field-help">
+                    AGE 是当前桶内这一批筹码的报价年龄，例如 AGE &gt;= 3 只对三天及以上批次生效，可与 RATEC 等条件组合。初始年龄未知；其他规则及兜底仍可能卖出年轻筹码。直接与固定数字比较可合组加速。
+                  </small>
+                ) : null}
               </label>
             </div>
             <div className="strategy-manage-editor-actions">
@@ -1850,9 +1860,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                           <div>
                             <div className="strategy-manage-rule-card-name">
                               {rule.name}
-                              <span className="strategy-manage-rule-kind-badge">
-                                数值公式
-                              </span>
                             </div>
                           </div>
                           <div className="strategy-manage-rule-card-actions">
@@ -2202,7 +2209,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                     >
                       <div>
                         <div className="strategy-manage-rule-card-name">{rule.name}</div>
-                        <div className="strategy-manage-tip">{rule.scene_name} · {rule.stage} · 数值公式</div>
+                        <div className="strategy-manage-tip">{rule.scene_name} · {rule.stage}</div>
                       </div>
                     </button>
                   ))}
@@ -2305,7 +2312,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                               onClick={() => removeRuleFromScene(index)}
                             >
                               <div className="strategy-manage-rule-card-name">{rule.name || '未命名 Rule'}</div>
-                              <div className="strategy-manage-tip">{rule.stage} · 数值公式</div>
+                              <div className="strategy-manage-tip">{rule.stage}</div>
                             </button>
                           ))}
                         </div>

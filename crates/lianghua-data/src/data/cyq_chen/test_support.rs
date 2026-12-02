@@ -64,10 +64,8 @@ pub(in crate::data::cyq_chen) fn program_contains_call(
 ) -> bool {
     program.item.iter().any(|stmt| match stmt {
         crate::expr::parser::Stmt::Assign { value, .. } => {
-            crate::data::cyq_chen::config::expr_contains_call(value)
+            crate::expr::optimize::expr_contains_call(value)
         }
-        crate::expr::parser::Stmt::Expr(expr) => {
-            crate::data::cyq_chen::config::expr_contains_call(expr)
-        }
+        crate::expr::parser::Stmt::Expr(expr) => crate::expr::optimize::expr_contains_call(expr),
     })
 }
