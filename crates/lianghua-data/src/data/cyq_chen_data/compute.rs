@@ -813,6 +813,7 @@ pub(super) fn compute_prepared_cyq_chen_stock_group_batch(
                     config,
                     &mut state,
                     None,
+                    None,
                     |snapshot| {
                         if snapshot
                             .trade_date

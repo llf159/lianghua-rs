@@ -16,7 +16,7 @@ pub struct StockDataRuntimeField {
     pub value_from_row: fn(&ProBarRow) -> Option<f64>,
 }
 
-pub const STOCK_DATA_RUNTIME_FIELDS: [StockDataRuntimeField; 19] = [
+pub const STOCK_DATA_RUNTIME_FIELDS: [StockDataRuntimeField; 28] = [
     StockDataRuntimeField {
         db_column: "open",
         runtime_key: "O",
@@ -168,5 +168,77 @@ pub const STOCK_DATA_RUNTIME_FIELDS: [StockDataRuntimeField; 19] = [
         persisted_scale: None,
         required_in_database: false,
         value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.net_mf_v),
+    },
+    StockDataRuntimeField {
+        db_column: "b_sm_a",
+        runtime_key: "B_SM_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.b_sm_a),
+    },
+    StockDataRuntimeField {
+        db_column: "s_sm_a",
+        runtime_key: "S_SM_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.s_sm_a),
+    },
+    StockDataRuntimeField {
+        db_column: "b_md_a",
+        runtime_key: "B_MD_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.b_md_a),
+    },
+    StockDataRuntimeField {
+        db_column: "s_md_a",
+        runtime_key: "S_MD_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.s_md_a),
+    },
+    StockDataRuntimeField {
+        db_column: "b_lg_a",
+        runtime_key: "B_LG_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.b_lg_a),
+    },
+    StockDataRuntimeField {
+        db_column: "s_lg_a",
+        runtime_key: "S_LG_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.s_lg_a),
+    },
+    StockDataRuntimeField {
+        db_column: "b_elg_a",
+        runtime_key: "B_ELG_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.b_elg_a),
+    },
+    StockDataRuntimeField {
+        db_column: "s_elg_a",
+        runtime_key: "S_ELG_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.s_elg_a),
+    },
+    StockDataRuntimeField {
+        db_column: "net_mf_a",
+        runtime_key: "NET_MF_A",
+        sql_type: "DOUBLE",
+        persisted_scale: None,
+        required_in_database: false,
+        value_from_row: |row| row.moneyflow.as_ref().and_then(|value| value.net_mf_a),
     },
 ];

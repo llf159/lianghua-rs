@@ -13,10 +13,10 @@ use crate::{
     data::{
         DataReader, RowData, chip_change_rule_path,
         cyq_chen::{
-            ChenChipBasis, ChenChipConfig, ChenChipRetention, ChenChipRetentionRequest,
-            ChenChipSnapshot, ChipChangeConfig, ChipChangeStrategy, ChipSellFallback,
-            collect_chen_chip_runtime_keys, compute_chen_chip_basis,
-            compute_chen_chip_snapshots_with_retention, round_chen_chip_snapshot,
+            ChenChipAttribution, ChenChipBasis, ChenChipConfig, ChenChipRetention,
+            ChenChipRetentionRequest, ChenChipSnapshot, ChipChangeConfig, ChipChangeStrategy,
+            ChipSellFallback, collect_chen_chip_runtime_keys, compute_chen_chip_basis,
+            compute_chen_chip_test, round_chen_chip_snapshot,
         },
         load_trade_date_list, source_db_path,
     },
@@ -36,6 +36,7 @@ pub struct CyqChenSingleStockRequest {
 
     pub sell_fallback: Option<ChipSellFallback>,
     pub retention: Option<ChenChipRetentionRequest>,
+    pub attribution_anchor_date: Option<String>,
     pub source_path: String,
     pub ts_code: String,
     pub start_date: Option<String>,
@@ -71,6 +72,7 @@ pub struct CyqChenSingleStockData {
     pub snapshots: Vec<ChenChipSnapshot>,
     pub basis: Option<ChenChipBasis>,
     pub retention: Option<ChenChipRetention>,
+    pub attribution: Option<ChenChipAttribution>,
     pub price_coordinate: String,
 }
 
@@ -1046,6 +1048,7 @@ pub fn run_cyq_chen_single_stock_test(
                     snapshots: Vec::new(),
                     basis: None,
                     retention: None,
+                    attribution: None,
                     price_coordinate: DEFAULT_ADJ_TYPE.into(),
                 });
             }
@@ -1067,6 +1070,7 @@ pub fn run_cyq_chen_single_stock_test(
             snapshots: Vec::new(),
             basis: None,
             retention: None,
+            attribution: None,
             price_coordinate: DEFAULT_ADJ_TYPE.into(),
         });
     }
@@ -1158,17 +1162,23 @@ pub fn run_cyq_chen_single_stock_test(
     })(source_path, &ts_code, &start_date, &end_date)?;
     let output_start_date =
         resolve_output_start_date(&row_data, &start_date, &end_date, config.warmup_days);
-    let (mut snapshots, retention) = if let Some(output_start_date) = output_start_date.as_deref() {
-        compute_chen_chip_snapshots_with_retention(
-            &row_data,
-            output_start_date,
-            &compiled_chip_config,
-            config,
-            request.retention.as_ref(),
-        )?
-    } else {
-        (Vec::new(), None)
-    };
+    let (mut snapshots, retention, attribution) =
+        if let Some(output_start_date) = output_start_date.as_deref() {
+            compute_chen_chip_test(
+                &row_data,
+                output_start_date,
+                &compiled_chip_config,
+                config,
+                request.retention.as_ref(),
+                Some(
+                    normalize_trade_date_input(request.attribution_anchor_date)
+                        .as_deref()
+                        .unwrap_or(output_start_date),
+                ),
+            )?
+        } else {
+            (Vec::new(), None, None)
+        };
     let basis = output_start_date
         .as_deref()
         .map(|date| compute_chen_chip_basis(&row_data, date, config))
@@ -1191,6 +1201,7 @@ pub fn run_cyq_chen_single_stock_test(
         snapshots,
         basis,
         retention,
+        attribution,
         price_coordinate: DEFAULT_ADJ_TYPE.into(),
     })
 }
@@ -1344,6 +1355,7 @@ mod tests {
 
             sell_fallback: None,
 
+            attribution_anchor_date: None,
             retention: Some(crate::data::cyq_chen::ChenChipRetentionRequest {
                 anchor_date: "20260403".into(),
                 evaluation_date: "20260407".into(),
@@ -1377,6 +1389,16 @@ mod tests {
                 .iter()
                 .all(|snapshot| snapshot.age_summary.is_some())
         );
+        let attribution = data.attribution.as_ref().unwrap();
+        assert_eq!(attribution.anchor_date, "20260403");
+        assert_eq!(attribution.days.len(), data.snapshots.len());
+        assert!(attribution.unavailable_reason.is_none());
+        assert!(
+            attribution.days[0]
+                .sources
+                .iter()
+                .all(|source| source.old_remaining == Some(source.remaining))
+        );
         assert_eq!(data.retention.as_ref().unwrap().quote_updates, Some(1));
         assert!(
             data.retention
@@ -1406,6 +1428,8 @@ mod tests {
             sell_fallback: None,
 
             retention: None,
+            attribution_anchor_date: None,
+
             source_path: source_dir.to_str().expect("utf8 path").to_string(),
             ts_code: "000999".to_string(),
             start_date: Some("20260401".to_string()),
@@ -1499,6 +1523,8 @@ coefficient = 0.007
             sell_fallback: config.sell_fallback,
 
             retention: None,
+            attribution_anchor_date: None,
+
             source_path: source_path.into(),
             ts_code: "000001".into(),
             start_date: Some("20260401".into()),

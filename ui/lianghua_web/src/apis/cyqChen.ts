@@ -124,6 +124,27 @@ export type CyqChenBasis = {
   }[]
 }
 
+export type CyqChenAttributionSource = {
+  name: string
+  holder: CyqChenHolder
+  kind: 'rule' | 'initial' | 'fallback'
+  ruleIndex?: number | null
+  bought: number
+  sold: number
+  totalBought: number
+  totalSold: number
+  remaining: number
+  anchorMass?: number | null
+  oldRemaining?: number | null
+  addedRemaining?: number | null
+}
+
+export type CyqChenAttribution = {
+  anchorDate: string
+  unavailableReason?: string | null
+  days: { tradeDate: string; sources: CyqChenAttributionSource[] }[]
+}
+
 export type CyqChenSingleStockData = {
   version: number
   sellFallback?: ChipSellFallback | null
@@ -136,6 +157,7 @@ export type CyqChenSingleStockData = {
   kline: CyqChenKlineRow[]
   klinePayload?: DetailKlinePayload | null
   snapshots: CyqChenSnapshot[]
+  attribution?: CyqChenAttribution | null
   retention?: CyqChenRetention | null
   priceCoordinate?: string
 }
@@ -164,6 +186,7 @@ export type CyqChenRetention = {
 }
 
 export type CyqChenSingleStockRequest = {
+  attributionAnchorDate?: string | null
   retention?: CyqChenRetentionRequest | null
   version: number
   sellFallback?: ChipSellFallback | null

@@ -2,8 +2,11 @@
   min-height: 100%;
   display: grid;
   grid-template-columns: 320px minmax(0, 1fr);
+  align-content: start;
+  align-items: start;
   gap: 14px;
   color: #172033;
+  font: 14px/1.5 "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
 }
 
 .cyq-chen-panel {
@@ -942,3 +945,18 @@ body .cyq-chen-bin-table-wrap {
     grid-template-columns: 1fr;
   }
 }
+
+.cyq-chen-source-data { margin-top: 12px; padding: 14px; border: 1px solid #d8dee6; border-radius: 10px; background: #fff; min-width: 0; }
+.cyq-chen-source-data > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.cyq-chen-source-data h4 { margin: 0; font-size: 15px; }
+.cyq-chen-source-data header p { margin: 4px 0 0; color: #7b8799; font-size: 12px; }
+.cyq-chen-source-data select { min-height: 32px; padding: 4px 10px; border: 1px solid #d6dfeb; border-radius: 6px; background: #fff; color: #42536b; font: inherit; }
+.cyq-chen-source-table-wrap { overflow-x: auto; overscroll-behavior-x: contain; }
+.cyq-chen-source-data table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+.cyq-chen-source-data th, .cyq-chen-source-data td { padding: 11px 10px; text-align: right; border-bottom: 1px solid #e8edf4; vertical-align: middle; }
+.cyq-chen-source-data thead { background: #f7f9fc; color: #748196; font-size: 12px; }
+.cyq-chen-source-data thead th { font-weight: 500; white-space: nowrap; }
+.cyq-chen-source-data th:first-child { text-align: left; min-width: 150px; max-width: 260px; font-weight: 500; }
+.cyq-chen-source-data td { min-width: 80px; }
+.cyq-chen-source-data small { display: block; margin-top: 3px; font-size: 11px; color: #8a95a5; font-weight: 400; }
+.cyq-chen-source-note { margin: 12px 0 0; color: #7b8799; font-size: 11px; line-height: 1.6; }

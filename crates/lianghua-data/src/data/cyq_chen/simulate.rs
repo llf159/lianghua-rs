@@ -848,20 +848,7 @@ pub(super) fn strategy_biases_at(
         .iter()
         .filter(|strategy| strategy.direction == direction)
     {
-        let triggered = condition_triggered_at(
-            bucket_runtime,
-            &strategy.optimized_when_ast,
-            &strategy.assigned_names,
-            &strategy.name,
-            len,
-            day_index,
-        )?;
-
-        if triggered {
-            let bias = strategy.value
-                + strategy.market_response.map_or(0.0, |response| {
-                    response.adjustment_at(bucket_runtime, len, day_index)
-                });
+        if let Some(bias) = strategy_bias_at(bucket_runtime, strategy, len, day_index)? {
             match strategy.holder {
                 ChipHolder::Main => main_bias += bias,
                 ChipHolder::Retail => retail_bias += bias,
@@ -873,6 +860,32 @@ pub(super) fn strategy_biases_at(
         return Err("买入偏好系数合计必须为有限数值".into());
     }
     Ok((main_bias, retail_bias))
+}
+
+pub(super) fn strategy_bias_at(
+    runtime: &mut Runtime,
+    strategy: &super::CompiledChipChangeStrategy,
+    len: usize,
+    day_index: usize,
+) -> Result<Option<f64>, String> {
+    if !condition_triggered_at(
+        runtime,
+        &strategy.optimized_when_ast,
+        &strategy.assigned_names,
+        &strategy.name,
+        len,
+        day_index,
+    )? {
+        return Ok(None);
+    }
+    let bias = strategy.value
+        + strategy.market_response.map_or(0.0, |response| {
+            response.adjustment_at(runtime, len, day_index)
+        });
+    if !bias.is_finite() {
+        return Err(format!("策略 {} 买入偏好必须为有限数值", strategy.name));
+    }
+    Ok(Some(bias))
 }
 
 pub(super) fn holder_chip_totals(buckets: &[ChipBucket]) -> (f64, f64) {

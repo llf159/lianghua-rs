@@ -375,12 +375,67 @@ impl HolderAgeState {
         }
         mass
     }
+
+    pub(super) fn recent_main_position(&self, day: usize, window: usize) -> (f64, f64) {
+        let mut quantity = 0.0;
+        let mut value = 0.0;
+        for state in &self.buckets {
+            let recent = state
+                .cohorts
+                .iter()
+                .rev()
+                .take_while(|(born, _)| day - born < window)
+                .map(|(_, mass)| mass[0] * state.scale[0])
+                .sum::<f64>();
+            quantity += recent;
+            value += recent * (state.low + state.high) / 2.0;
+        }
+        (
+            quantity,
+            if quantity > EPS {
+                value / quantity
+            } else {
+                0.0
+            },
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::data::{RowData, cyq_chen::*};
+
+    #[test]
+    fn recent_main_position_excludes_seed_and_expired_lots() {
+        let ages = HolderAgeState {
+            buckets: vec![
+                HolderAgeBucket {
+                    low: 9.0,
+                    high: 11.0,
+                    initial: [50.0, 0.0],
+                    mature: [20.0, 0.0],
+                    cohorts: VecDeque::from([(1, [4.0, 0.0]), (10, [3.0, 0.0]), (20, [2.0, 0.0])]),
+                    scale: [2.0, 1.0],
+                    ..Default::default()
+                },
+                HolderAgeBucket {
+                    low: 12.0,
+                    high: 14.0,
+                    cohorts: VecDeque::from([(20, [1.0, 0.0])]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (quantity, cost) = ages.recent_main_position(20, 20);
+        assert_eq!(quantity, 19.0);
+        assert!((cost - 193.0 / 19.0).abs() < 1e-12);
+        let (quantity, cost) = ages.recent_main_position(21, 20);
+        assert_eq!(quantity, 11.0);
+        assert!((cost - 113.0 / 11.0).abs() < 1e-12);
+        assert_eq!(ages.recent_main_position(40, 20), (0.0, 0.0));
+    }
 
     #[test]
     fn holder_age_selective_sell_preserves_young_lots_and_fallback_accounting() {

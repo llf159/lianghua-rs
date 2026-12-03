@@ -1998,6 +1998,30 @@ impl Runtime {
             }
             Expr::Call { name, args } => {
                 let function = ExpressionFunction::parse(name);
+                if function == Some(ExpressionFunction::Ref)
+                    && let [Expr::Ident(key), Expr::Number(offset)] = args.as_slice()
+                    && !locals.contains_key(key)
+                    && offset.is_finite()
+                    && *offset >= 0.0
+                    && offset.fract() == 0.0
+                    && matches!(
+                        self.vars.get(key),
+                        Some(
+                            Value::NumSeries(_)
+                                | Value::SharedNumSeries(_)
+                                | Value::NumWindow { .. }
+                                | Value::BoolSeries(_)
+                        )
+                    )
+                {
+                    let value = day_index
+                        .checked_sub(*offset as usize)
+                        .map(|index| self.day_value(key, index))
+                        .transpose()?
+                        .map(day_value_as_num)
+                        .flatten();
+                    return Ok(Some(DayValue::Num(value)));
+                }
                 let arity = match function {
                     Some(ExpressionFunction::Abs) => 1,
                     Some(ExpressionFunction::Min | ExpressionFunction::Max) => 2,
@@ -2447,7 +2471,7 @@ fn scalar_binary_keeps_scalar() {
 fn eval_program_bool_at_matches_full_series_with_pointwise_functions() {
     use crate::expr::parser::{Parser, lex_all};
 
-    let expr = "spread := MAX(C - O, MIN(ABS(RATEC), 2)); RATEC > 1 AND spread > 0 AND MAIN_CHIP_RATIO >= 0.5";
+    let expr = "spread := MAX(C - O, MIN(ABS(RATEC), 2)); RATEC > 1 AND spread > 0 AND MAIN_CHIP_RATIO >= 0.5 AND REF(C,1)>0 AND REF(C,0)=C";
     let toks = lex_all(expr);
     let mut p = Parser::new(toks);
     let stmts = p.parse_main().expect("parse failed");

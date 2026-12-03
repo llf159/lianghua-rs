@@ -70,6 +70,7 @@ type BusyAction =
   | 'recomputing-result-db'
   | 'cyq-computing'
   | 'cyq-chen-computing'
+  | 'recomputing-cyq-chen-db'
   | 'deleting-cyq-chen-db'
   | 'discarding-cyq-chen-rebuild'
   | 'indicator-running'
@@ -80,6 +81,7 @@ type PendingConfirmState =
   | { kind: 'delete-indicator'; item: IndicatorManageItem }
   | { kind: 'delete-stock-indicator-columns' }
   | { kind: 'recompute-result-db' }
+  | { kind: 'recompute-cyq-chen-db' }
   | { kind: 'delete-cyq-chen-db' }
   | { kind: 'discard-cyq-chen-rebuild' }
   | {
@@ -407,7 +409,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const showComputeProgress =
     busyAction === 'indicator-running' ||
     busyAction === 'cyq-computing' ||
-    busyAction === 'cyq-chen-computing'
+    busyAction === 'cyq-chen-computing' ||
+    busyAction === 'recomputing-cyq-chen-db'
   const showRankingComputeProgress =
     busyAction === 'computing' || busyAction === 'recomputing-result-db'
   const showTaskProgress = showComputeProgress || showRankingComputeProgress
@@ -847,7 +850,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         estimatedTotalText={
           showEstimatedTime ? formatProgressEstimate(progressTiming.estimatedTotalMs) : undefined
         }
-        estimateNote={busyAction === 'cyq-computing' || busyAction === 'cyq-chen-computing'
+        estimateNote={busyAction === 'cyq-computing' || busyAction === 'cyq-chen-computing' || busyAction === 'recomputing-cyq-chen-db'
           ? '按已完成股票估算计算时间，写入和收尾另计。'
           : undefined}
         message={taskControl.message || deferredProgress?.message}
@@ -1510,7 +1513,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     }
   }
 
-  async function onRunCyqChenCompute() {
+  async function onRunCyqChenCompute(recompute = false) {
     if (!sourcePath) {
       setFeedbackError('cyqChen', '当前数据目录为空，请先到数据管理页确认目录。')
       return
@@ -1518,8 +1521,16 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
     const warmupDays = normalizeIndicatorPrecInput(cyqChenWarmupDaysInput, 120)
     const bucketPct = Number(cyqChenBucketPctInput.trim() || '1')
-    const startDate = cyqChenStartDateInput.trim()
-    const endDate = cyqChenEndDateInput.trim()
+    const startDate = recompute ? status?.cyqChenDb.minTradeDate ?? '' : cyqChenStartDateInput.trim()
+    const endDate = recompute ? status?.sourceDb.maxTradeDate ?? '' : cyqChenEndDateInput.trim()
+    if (recompute && (!startDate || !endDate)) {
+      setFeedbackError('cyqChen', '缺少新筹码库开始日期或原始库最新日期，无法一键重算。')
+      return
+    }
+    if (startDate && endDate && inputDateToCompact(startDate) > inputDateToCompact(endDate)) {
+      setFeedbackError('cyqChen', '开始日期不能晚于结束日期。')
+      return
+    }
     if (!Number.isFinite(bucketPct) || bucketPct <= 0) {
       setFeedbackError('cyqChen', '新筹码分桶百分比必须是正数。')
       return
@@ -1527,13 +1538,18 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
     setCyqChenWarmupDaysInput(String(warmupDays))
     setCyqChenBucketPctInput(String(bucketPct))
-    setBusyAction('cyq-chen-computing')
+    setBusyAction(recompute ? 'recomputing-cyq-chen-db' : 'cyq-chen-computing')
     clearFeedback('cyqChen')
     cyqChenStrategyDiffRequestRef.current += 1
     setCyqChenStrategyDiff(null)
     setProgress(null)
 
     try {
+      if (recompute) {
+        await removeManagedSourceFile('cyq-chen-db')
+        setCyqChenStartDateInput(compactDateToInput(startDate))
+        setCyqChenEndDateInput(compactDateToInput(endDate))
+      }
       const downloadId = await startProgressListener('cyq-chen')
       const result = await runCyqChenCompute(
         sourcePath,
@@ -1555,7 +1571,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         : ''
       setFeedbackNotice(
         'cyqChen',
-        `新筹码计算完成，预热 ${result.warmupDays} 天，分桶 ${result.bucketPct}%${rangeText}，写入 ${result.snapshotRows} 条摘要和 ${result.binRows} 条分桶${errorText}，用时 ${formatElapsedMs(result.elapsedMs)}。`,
+        `${recompute ? '新筹码库已重置并重算完成' : '新筹码计算完成'}，预热 ${result.warmupDays} 天，分桶 ${result.bucketPct}%${rangeText}，写入 ${result.snapshotRows} 条摘要和 ${result.binRows} 条分桶${errorText}，用时 ${formatElapsedMs(result.elapsedMs)}。`,
       )
     } catch (actionError) {
       try {
@@ -1563,7 +1579,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       } catch {
         // 保留原始计算错误，状态刷新失败时仍让用户看到计算失败原因。
       }
-      setFeedbackError('cyqChen', `新筹码计算失败: ${String(actionError)}`)
+      setFeedbackError('cyqChen', `${recompute ? '一键重算新筹码库失败' : '新筹码计算失败'}: ${String(actionError)}`)
     } finally {
       stopProgressListener()
       setBusyAction('idle')
@@ -1584,6 +1600,11 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
     if (current.kind === 'delete-stock-indicator-columns') {
       await onRunStockDataIndicatorColumnsDelete()
+      return
+    }
+
+    if (current.kind === 'recompute-cyq-chen-db') {
+      await onRunCyqChenCompute(true)
       return
     }
 
@@ -2083,6 +2104,24 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             >
               {cyqChenStrategyDiffLoading ? '对比中...' : '显示筹码策略 diff'}
             </button>
+            <button
+              className="ranking-compute-danger-btn"
+              type="button"
+              onClick={() => setPendingConfirm({ kind: 'recompute-cyq-chen-db' })}
+              disabled={
+                isBusy ||
+                sourcePath === '' ||
+                !status?.cyqChenDb.minTradeDate ||
+                !status.sourceDb.maxTradeDate
+              }
+              title={
+                status?.cyqChenDb.minTradeDate && status.sourceDb.maxTradeDate
+                  ? `从原新筹码库起点 ${formatTradeDate(status.cyqChenDb.minTradeDate)} 重算至原始库最新日期 ${formatTradeDate(status.sourceDb.maxTradeDate)}`
+                  : '缺少新筹码库开始日期或原始库最新日期'
+              }
+            >
+              {busyAction === 'recomputing-cyq-chen-db' ? '重算中...' : '一键重算'}
+            </button>
             {status?.cyqChenRebuild ? (
               <button
                 className="ranking-compute-secondary-btn"
@@ -2121,7 +2160,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           </details>
         ) : null}
 
-        {busyAction === 'cyq-chen-computing'
+        {busyAction === 'cyq-chen-computing' || busyAction === 'recomputing-cyq-chen-db'
           ? renderProgressCard('新筹码计算已经启动，正在等待后端返回当前股票进度。', true)
           : null}
 
@@ -2361,6 +2400,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             ? '确认删除指标'
             : pendingConfirm?.kind === 'delete-stock-indicator-columns'
               ? '确认清空指标列'
+              : pendingConfirm?.kind === 'recompute-cyq-chen-db'
+                ? '确认一键重算新筹码库'
               : pendingConfirm?.kind === 'delete-cyq-chen-db'
                 ? '确认删除新筹码库'
                 : pendingConfirm?.kind === 'discard-cyq-chen-rebuild'
@@ -2374,6 +2415,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             ? `确认删除指标 ${pendingConfirm.item.name} 吗？`
             : pendingConfirm?.kind === 'delete-stock-indicator-columns'
               ? '确认清空 stock_data 中的所有非基础指标列吗？\n\n该操作会重建 stock_data 表，只保留基础行情列和已有基础行情数据；数据量较大时耗时会更久。'
+              : pendingConfirm?.kind === 'recompute-cyq-chen-db'
+                ? `确认先删除当前新筹码库 cyq_chen.db、WAL 和未完成续算现场，再从原新筹码库起点 ${formatTradeDate(status?.cyqChenDb.minTradeDate)} 重算至原始库最新日期 ${formatTradeDate(status?.sourceDb.maxTradeDate)} 吗？\n\n使用当前填写的预热天数和分桶百分比，以及当前生效的筹码策略；日期输入不影响本次重算区间。`
               : pendingConfirm?.kind === 'delete-cyq-chen-db'
                 ? '确认删除当前新筹码库 cyq_chen.db 吗？将同时清除正式库、WAL 和未完成续算现场，删除后需要重新计算新筹码。'
                 : pendingConfirm?.kind === 'discard-cyq-chen-rebuild'

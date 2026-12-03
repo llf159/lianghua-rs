@@ -17,6 +17,9 @@ pub(super) struct ChipInventoryLedger {
     after_sell: Vec<f64>,
     after_buy: Vec<f64>,
     main_cost_series: Arc<Vec<Option<f64>>>,
+    main_known_series: Arc<Vec<Option<f64>>>,
+    main_recent20_total_series: Arc<Vec<Option<f64>>>,
+    main_recent20_cost_series: Arc<Vec<Option<f64>>>,
 }
 
 impl ChipInventoryLedger {
@@ -32,6 +35,7 @@ impl ChipInventoryLedger {
         index: usize,
         point_rates: bool,
         features: &mut ChenChipFeatureState,
+        mut attribution: Option<&mut super::attribution::ChenChipAttributionCapture>,
     ) -> Result<ChenChipFlow, String> {
         let bar = bars[index].as_ref().ok_or("结算日缺少有效报价")?;
         features.align(buckets)?;
@@ -54,43 +58,69 @@ impl ChipInventoryLedger {
             return Err("AGE条件的年龄分组已改变，请从原模拟起点重建筹码".into());
         }
         ages.align(buckets, day)?;
+        if let Some(capture) = attribution.as_deref_mut() {
+            capture.begin_day(buckets, ages, day);
+        }
         let (main_before, retail_before) = holder_chip_totals(buckets);
-        if config.uses_main_cost_history {
-            if self.main_cost_series.is_empty() {
-                if features.main_cost_history.len() != features.observed_days
-                    || features.main_cost_history.last().map(|(date, _)| date)
-                        != features.trade_date.as_ref()
+        for (enabled, key, alias, history, series) in [
+            (
+                config.uses_main_cost_history,
+                "CYQ_MAC",
+                "cyq_mac",
+                &features.main_cost_history,
+                &mut self.main_cost_series,
+            ),
+            (
+                config.uses_main_known_history,
+                "CYQ_MAIN_KNOWN",
+                "cyq_main_known",
+                &features.main_known_history,
+                &mut self.main_known_series,
+            ),
+            (
+                config.uses_main_recent20_history,
+                "CYQ_MAIN_RECENT20",
+                "cyq_main_recent20",
+                &features.main_recent20_total_history,
+                &mut self.main_recent20_total_series,
+            ),
+            (
+                config.uses_main_recent20_history,
+                "CYQ_MAIN_RECENT20_COST",
+                "cyq_main_recent20_cost",
+                &features.main_recent20_cost_history,
+                &mut self.main_recent20_cost_series,
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
+            if series.is_empty() {
+                if history.len() != features.observed_days
+                    || history.last().map(|(date, _)| date) != features.trade_date.as_ref()
                 {
-                    return Err("CYQ_MAC缺少连续成本历史，请从原模拟起点重建筹码".into());
+                    return Err(format!("{key}缺少连续历史，请从原模拟起点重建筹码"));
                 }
-                let costs = features
-                    .main_cost_history
+                let values = history
                     .iter()
                     .map(|(date, value)| (date.as_str(), *value))
                     .collect::<HashMap<_, _>>();
-                let mut series = vec![None; bars.len()];
+                let mut restored = vec![None; bars.len()];
                 for i in 1..bars.len() {
-                    series[i] = bars[i - 1]
+                    restored[i] = bars[i - 1]
                         .as_ref()
-                        .and_then(|bar| costs.get(bar.trade_date.as_str()).copied());
+                        .and_then(|bar| values.get(bar.trade_date.as_str()).copied());
                 }
-                self.main_cost_series = Arc::new(series);
+                *series = Arc::new(restored);
             }
-            // Remove both runtimes' aliases before updating, so the shared vector
-            // is uniquely owned and advancing a quote does not copy its history.
+            // Drop the runtime aliases before advancing the shared history.
             for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
-                runtime.vars.remove("CYQ_MAC");
-                runtime.vars.remove("cyq_mac");
+                runtime.vars.remove(key);
+                runtime.vars.remove(alias);
             }
-            Arc::make_mut(&mut self.main_cost_series)[index] =
-                features.main_cost_history.last().map(|(_, value)| *value);
+            Arc::make_mut(series)[index] = history.last().map(|(_, value)| *value);
             for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
-                set_num_series_arc_with_alias(
-                    runtime,
-                    "CYQ_MAC",
-                    "cyq_mac",
-                    Arc::clone(&self.main_cost_series),
-                );
+                set_num_series_arc_with_alias(runtime, key, alias, Arc::clone(series));
             }
         }
         for (key, alias, value) in [
@@ -122,6 +152,9 @@ impl ChipInventoryLedger {
         )?;
         sanitize_buckets(buckets)?;
         ages.update(buckets, day, false)?;
+        if let Some(capture) = attribution.as_deref_mut() {
+            capture.record_sell(buckets, ages, config, day)?;
+        }
         self.after_sell.clear();
         self.after_sell
             .extend(buckets.iter().map(ChipBucket::total_chip));
@@ -136,6 +169,9 @@ impl ChipInventoryLedger {
             index,
             bar.turnover_rate,
         )?;
+        if let Some(capture) = attribution.as_deref_mut() {
+            capture.record_buy(buckets, buy_runtime, config, bars.len(), index, day)?;
+        }
         ages.update(buckets, day, true)?;
         self.after_buy.clear();
         self.after_buy
@@ -163,6 +199,32 @@ impl ChipInventoryLedger {
             };
             features
                 .main_cost_history
+                .push((bar.trade_date.clone(), cost));
+        }
+        if config.uses_main_known_history {
+            let mut known = 0.0;
+            for bucket in buckets.iter() {
+                known += bucket.main_chip
+                    - bucket
+                        .origin
+                        .ok_or("已知主力库存缺少初始来源账本")?
+                        .initial_main;
+            }
+            features
+                .main_known_history
+                .push((bar.trade_date.clone(), known.max(0.0)));
+        }
+        if config.uses_main_recent20_history {
+            let (quantity, cost) = features
+                .holder_ages
+                .as_ref()
+                .ok_or("近期主力成本缺少年龄账本")?
+                .recent_main_position(day, 20);
+            features
+                .main_recent20_total_history
+                .push((bar.trade_date.clone(), quantity));
+            features
+                .main_recent20_cost_history
                 .push((bar.trade_date.clone(), cost));
         }
         let flow = ChenChipFlow {
@@ -219,7 +281,7 @@ bias=1.0
 name="previous quote cost"
 holder="main"
 direction="buy"
-when="cyq_mac>=9.8 AND cyq_mac<=10.2 AND REF(CYQ_MAC,1)>=9.8 AND COUNT(CYQ_MAC>0,2)=2"
+when="cyq_mac>=9.8 AND cyq_mac<=10.2 AND REF(CYQ_MAC,1)>=9.8 AND COUNT(CYQ_MAC>0,2)=2 AND cyq_main_known>=50 AND REF(CYQ_MAIN_KNOWN,1)>=50 AND CYQ_MAIN_RECENT20>=50 AND CYQ_MAIN_RECENT20_COST>=9.8 AND REF(CYQ_MAIN_RECENT20_COST,1)<=10.2"
 bias=3.0
 "#;
         let config = ChipChangeConfig::from_toml_str(text)
@@ -227,6 +289,7 @@ bias=3.0
             .compile()
             .unwrap();
         assert!(!super::super::collect_chen_chip_runtime_keys(&config).contains("CYQ_MAC"));
+        assert!(!super::super::collect_chen_chip_runtime_keys(&config).contains("CYQ_MAIN_KNOWN"));
         let mut row = sample_row_data();
         row.cols
             .insert("TOR".into(), vec![Some(100.0); row.trade_dates.len()]);
@@ -248,6 +311,12 @@ bias=3.0
         .unwrap();
         for (snapshot, expected) in full.iter().zip([50.0, 50.0, 75.0, 0.0, 0.0]) {
             assert_close(snapshot.main_total, expected);
+        }
+        for ((_, known), snapshot) in state.main_known_history.iter().zip(&full) {
+            assert_close(
+                *known,
+                snapshot.main_total - snapshot.origin.unwrap().initial_main,
+            );
         }
         let mut prefix = row.clone();
         prefix.trade_dates.truncate(2);

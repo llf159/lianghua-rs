@@ -230,6 +230,24 @@ pub fn init_stock_data_db(db_path: &str) -> Result<(), String> {
     conn.execute_batch(&build_stock_data_create_sql(STOCK_DATA_TABLE, &[]))
         .map_err(|e| format!("创建stock_data失败:{e}"))?;
 
+    let existing = load_table_columns(&conn, STOCK_DATA_TABLE)?;
+    for field in STOCK_DATA_RUNTIME_FIELDS
+        .iter()
+        .filter(|field| !field.required_in_database)
+    {
+        if !existing
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(field.db_column))
+        {
+            conn.execute_batch(&format!(
+                "ALTER TABLE stock_data ADD COLUMN {} {}",
+                quote_ident(field.db_column),
+                field.sql_type,
+            ))
+            .map_err(|e| format!("新增行情基础列{}失败:{e}", field.db_column))?;
+        }
+    }
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_stock_data_ts_adj_date ON stock_data(ts_code, adj_type, trade_date)",
         [],
@@ -1057,6 +1075,49 @@ mod tests {
     }
 
     #[test]
+    fn stock_data_init_adds_moneyflow_amounts_without_filling_old_rows() {
+        let source_dir = temp_dir_path("stock-data-moneyflow-migration");
+        create_dir_all(&source_dir).unwrap();
+        let db_path = source_dir.join("stock_data.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_data (
+            ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR,
+            close DOUBLE, b_lg_v DOUBLE, CUSTOM_IND DOUBLE);
+            INSERT INTO stock_data VALUES ('000001.SZ','20240102','qfq',10.2,9,123)",
+        )
+        .unwrap();
+        drop(conn);
+
+        init_stock_data_db(db_path.to_str().unwrap()).unwrap();
+        init_stock_data_db(db_path.to_str().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        let row: (f64, f64, f64, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT close,b_lg_v,CUSTOM_IND,b_lg_a,net_mf_a FROM stock_data",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, (10.2, 9.0, 123.0, None, None));
+        assert!(
+            !list_stock_data_indicator_columns(&conn)
+                .unwrap()
+                .contains(&"b_lg_a".into())
+        );
+        drop(conn);
+        let _ = remove_dir_all(source_dir);
+    }
+
+    #[test]
     fn stock_data_rows_persist_attached_moneyflow_fields() {
         let source_dir = temp_dir_path("stock-data-moneyflow");
         create_dir_all(&source_dir).expect("create temp dir");
@@ -1093,6 +1154,15 @@ mod tests {
                     b_elg_v: Some(13.0),
                     s_elg_v: Some(15.0),
                     net_mf_v: Some(17.0),
+                    b_sm_a: Some(100.0),
+                    s_sm_a: None,
+                    b_md_a: Some(100.2),
+                    s_md_a: Some(100.3),
+                    b_lg_a: Some(100.4),
+                    s_lg_a: Some(100.5),
+                    b_elg_a: Some(100.6),
+                    s_elg_a: Some(100.7),
+                    net_mf_a: Some(100.8),
                 }),
             }],
         )
@@ -1107,6 +1177,25 @@ mod tests {
             .expect("read moneyflow fields");
         assert_eq!(b_sm_v, 1.0);
         assert_eq!(net_mf_v, 17.0);
+
+        for (column, expected) in [
+            ("b_sm_a", Some(100.0)),
+            ("s_sm_a", None),
+            ("b_md_a", Some(100.2)),
+            ("s_md_a", Some(100.3)),
+            ("b_lg_a", Some(100.4)),
+            ("s_lg_a", Some(100.5)),
+            ("b_elg_a", Some(100.6)),
+            ("s_elg_a", Some(100.7)),
+            ("net_mf_a", Some(100.8)),
+        ] {
+            let actual: Option<f64> = conn
+                .query_row(&format!("SELECT {column} FROM stock_data"), [], |row| {
+                    row.get(0)
+                })
+                .expect("read moneyflow amount");
+            assert_eq!(actual, expected, "{column}");
+        }
 
         drop(conn);
         let _ = remove_dir_all(source_dir);

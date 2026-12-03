@@ -2890,6 +2890,15 @@ mod tests {
                     b_elg_v: Some(13.0),
                     s_elg_v: Some(15.0),
                     net_mf_v: Some(17.0),
+                    b_sm_a: Some(100.0),
+                    s_sm_a: None,
+                    b_md_a: Some(100.2),
+                    s_md_a: Some(100.3),
+                    b_lg_a: Some(100.4),
+                    s_lg_a: Some(100.5),
+                    b_elg_a: Some(100.6),
+                    s_elg_a: Some(100.7),
+                    net_mf_a: Some(100.8),
                 }),
             }],
         )
@@ -2901,7 +2910,7 @@ mod tests {
 
             [[ind]]
             name = "FLOW_SUM"
-            expr = "B_SM_V + NET_MF_V"
+            expr = "B_SM_V + NET_MF_V + B_LG_A + NET_MF_A"
             prec = 2
             "#,
         )
@@ -2926,7 +2935,7 @@ mod tests {
             panic!("expected rebuilt indicator batch");
         };
         assert_eq!(batch.trade_dates, vec!["20240102".to_string()]);
-        assert_eq!(batch.indicators.get("FLOW_SUM"), Some(&vec![Some(18.0)]));
+        assert_eq!(batch.indicators.get("FLOW_SUM"), Some(&vec![Some(219.2)]));
 
         drop(receiver);
         drop(conn);
@@ -2942,7 +2951,7 @@ mod tests {
         let value: Option<f64> = conn
             .query_row("SELECT FLOW_SUM FROM stock_data", [], |row| row.get(0))
             .expect("read rebuilt indicator");
-        assert_eq!(value, Some(18.0));
+        assert_eq!(value, Some(219.2));
         drop(conn);
         let _ = remove_dir_all(source_dir);
     }

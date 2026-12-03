@@ -1,3 +1,5 @@
+mod attribution;
+pub use attribution::{ChenChipAttribution, ChenChipAttributionDay, ChenChipAttributionSource};
 mod ages;
 mod basis;
 pub use basis::{ChenChipBasis, compute_chen_chip_basis};
@@ -145,6 +147,8 @@ pub struct CompiledChipChangeConfig {
     age_boundaries: Option<Vec<usize>>,
     sell_uses_point_rates: bool,
     uses_main_cost_history: bool,
+    uses_main_known_history: bool,
+    uses_main_recent20_history: bool,
     pub(in crate::data) sell_uses_main_ratio_history: bool,
     pub(in crate::data) sell_uses_bucket_dynamic_state: bool,
 }
@@ -430,6 +434,7 @@ pub fn compute_chen_chip_snapshots_with_compiled_config_with_features(
         config,
         feature_state,
         None,
+        None,
         |snapshot| {
             snapshots.push(snapshot);
             Ok(())
@@ -446,6 +451,35 @@ pub fn compute_chen_chip_snapshots_with_retention(
     config: ChenChipConfig,
     request: Option<&ChenChipRetentionRequest>,
 ) -> Result<(Vec<ChenChipSnapshot>, Option<ChenChipRetention>), String> {
+    let (snapshots, retention, _) = compute_chen_chip_test(
+        row_data,
+        output_start_date,
+        chip_config,
+        config,
+        request,
+        None,
+    )?;
+    Ok((snapshots, retention))
+}
+
+/// Single-stock software test: attribution only observes the native replay.
+pub fn compute_chen_chip_test(
+    row_data: &RowData,
+    output_start_date: &str,
+    chip_config: &CompiledChipChangeConfig,
+    config: ChenChipConfig,
+    request: Option<&ChenChipRetentionRequest>,
+    attribution_anchor_date: Option<&str>,
+) -> Result<
+    (
+        Vec<ChenChipSnapshot>,
+        Option<ChenChipRetention>,
+        Option<ChenChipAttribution>,
+    ),
+    String,
+> {
+    let mut attribution = attribution_anchor_date
+        .map(|date| attribution::ChenChipAttributionCapture::new(chip_config, date));
     let mut retention = request
         .map(|request| ChenChipRetention::new(output_start_date, chip_config, config, request))
         .transpose()?;
@@ -463,12 +497,17 @@ pub fn compute_chen_chip_snapshots_with_retention(
                 result,
                 query_only: false,
             }),
+        attribution.as_mut(),
         |snapshot| {
             snapshots.push(snapshot);
             Ok(())
         },
     )?;
-    Ok((snapshots, retention))
+    Ok((
+        snapshots,
+        retention,
+        attribution.map(|capture| capture.result),
+    ))
 }
 
 /// Emit each output snapshot immediately, without retaining its historical bins.
@@ -480,6 +519,7 @@ pub(super) fn replay_chen_chip_snapshots(
     config: ChenChipConfig,
     feature_state: &mut ChenChipFeatureState,
     mut retention: Option<ChenChipRetentionCapture<'_>>,
+    mut attribution: Option<&mut attribution::ChenChipAttributionCapture>,
     mut emit: impl FnMut(ChenChipSnapshot) -> Result<(), String>,
 ) -> Result<(), String> {
     validate_compute_config(config)?;
@@ -584,7 +624,16 @@ pub(super) fn replay_chen_chip_snapshots(
             day_index,
             point_rates,
             feature_state,
+            attribution.as_deref_mut(),
         )?;
+        if let Some(capture) = attribution.as_deref_mut() {
+            capture.finish_day(
+                &buckets,
+                &bar.trade_date,
+                output_start_date,
+                feature_state.observed_days,
+            )?;
+        }
         if let Some(capture) = retention.as_mut() {
             let request = capture.request;
             let result = &mut capture.result;
@@ -851,6 +900,7 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
             day_index,
             point_rates,
             feature_state,
+            None,
         )?;
 
         let mut snapshot = build_snapshot(bar, &buckets)?;
@@ -888,6 +938,7 @@ mod tests {
                 bucket_pct: 5.0,
             },
             &mut super::ChenChipFeatureState::default(),
+            None,
             None,
             |_| {
                 emitted += 1;

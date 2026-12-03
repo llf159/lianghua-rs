@@ -59,7 +59,7 @@ struct MoneyflowTradeDateParams<'a> {
     trade_date: &'a str,
 }
 
-const MONEYFLOW_FIELDS: &str = "ts_code,trade_date,buy_sm_vol,sell_sm_vol,buy_md_vol,sell_md_vol,buy_lg_vol,sell_lg_vol,buy_elg_vol,sell_elg_vol,net_mf_vol";
+const MONEYFLOW_FIELDS: &str = "ts_code,trade_date,buy_sm_vol,sell_sm_vol,buy_md_vol,sell_md_vol,buy_lg_vol,sell_lg_vol,buy_elg_vol,sell_elg_vol,net_mf_vol,buy_sm_amount,sell_sm_amount,buy_md_amount,sell_md_amount,buy_lg_amount,sell_lg_amount,buy_elg_amount,sell_elg_amount,net_mf_amount";
 
 #[derive(Debug, Clone)]
 pub struct StockListFetchResult {
@@ -946,6 +946,15 @@ pub fn parse_moneyflow_rows(table: &TushareTable) -> Result<Vec<MoneyflowRow>, S
         "buy_elg_vol",
         "sell_elg_vol",
         "net_mf_vol",
+        "buy_sm_amount",
+        "sell_sm_amount",
+        "buy_md_amount",
+        "sell_md_amount",
+        "buy_lg_amount",
+        "sell_lg_amount",
+        "buy_elg_amount",
+        "sell_elg_amount",
+        "net_mf_amount",
     ];
     let numeric_indexes = numeric_fields
         .iter()
@@ -978,6 +987,15 @@ pub fn parse_moneyflow_rows(table: &TushareTable) -> Result<Vec<MoneyflowRow>, S
             b_elg_v: values.next().transpose()?.flatten(),
             s_elg_v: values.next().transpose()?.flatten(),
             net_mf_v: values.next().transpose()?.flatten(),
+            b_sm_a: values.next().transpose()?.flatten(),
+            s_sm_a: values.next().transpose()?.flatten(),
+            b_md_a: values.next().transpose()?.flatten(),
+            s_md_a: values.next().transpose()?.flatten(),
+            b_lg_a: values.next().transpose()?.flatten(),
+            s_lg_a: values.next().transpose()?.flatten(),
+            b_elg_a: values.next().transpose()?.flatten(),
+            s_elg_a: values.next().transpose()?.flatten(),
+            net_mf_a: values.next().transpose()?.flatten(),
         });
     }
 
@@ -1737,6 +1755,15 @@ mod tests {
                 b_elg_v: Some(13.0),
                 s_elg_v: Some(15.0),
                 net_mf_v: Some(net_mf_v),
+                b_sm_a: None,
+                s_sm_a: None,
+                b_md_a: None,
+                s_md_a: None,
+                b_lg_a: None,
+                s_lg_a: None,
+                b_elg_a: None,
+                s_elg_a: None,
+                net_mf_a: None,
             }
         })("000001.SZ", "20240103", 123.45)])
         .expect("build moneyflow map");
@@ -1815,11 +1842,20 @@ mod tests {
             "buy_elg_vol",
             "sell_elg_vol",
             "net_mf_vol",
+            "buy_sm_amount",
+            "sell_sm_amount",
+            "buy_md_amount",
+            "sell_md_amount",
+            "buy_lg_amount",
+            "sell_lg_amount",
+            "buy_elg_amount",
+            "sell_elg_amount",
+            "net_mf_amount",
         ]
         .into_iter()
         .map(str::to_string)
         .collect();
-        let table = TushareTable {
+        let mut table = TushareTable {
             fields,
             items: vec![vec![
                 serde_json::json!("000001.SZ"),
@@ -1833,14 +1869,41 @@ mod tests {
                 serde_json::json!(13),
                 serde_json::json!(15),
                 serde_json::json!(17),
+                serde_json::json!(100.0),
+                serde_json::Value::Null,
+                serde_json::json!(100.2),
+                serde_json::json!(100.3),
+                serde_json::json!(100.4),
+                serde_json::json!(100.5),
+                serde_json::json!(100.6),
+                serde_json::json!(100.7),
+                serde_json::json!(100.8),
             ]],
         };
 
+        for field in &table.fields {
+            assert!(
+                MONEYFLOW_FIELDS
+                    .split(',')
+                    .any(|requested| requested == field)
+            );
+        }
+        table.fields.reverse();
+        table.items[0].reverse();
         let rows = parse_moneyflow_rows(&table).expect("parse moneyflow");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ts_code, "000001.SZ");
         assert_eq!(rows[0].s_sm_v, None);
         assert_eq!(rows[0].net_mf_v, Some(17.0));
+        assert_eq!(rows[0].b_sm_a, Some(100.0));
+        assert_eq!(rows[0].s_sm_a, None);
+        assert_eq!(rows[0].b_md_a, Some(100.2));
+        assert_eq!(rows[0].s_md_a, Some(100.3));
+        assert_eq!(rows[0].b_lg_a, Some(100.4));
+        assert_eq!(rows[0].s_lg_a, Some(100.5));
+        assert_eq!(rows[0].b_elg_a, Some(100.6));
+        assert_eq!(rows[0].s_elg_a, Some(100.7));
+        assert_eq!(rows[0].net_mf_a, Some(100.8));
     }
 
     #[test]

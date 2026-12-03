@@ -1504,33 +1504,26 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
           </span>
         </div>
 
-        <label className="strategy-manage-field strategy-manage-chip-fallback">
-          <span>卖出补足</span>
-          <select aria-label="卖出补足方式" title="规则卖出不足时的成交补足方式；修改后需重建筹码历史。" value={chipSellFallback ?? 'proportional'} disabled={chipStrategySaving} onChange={(event) => {
-            const policy = event.target.value as 'retail_first' | 'proportional'
-            void (async () => {
-              setChipStrategySaving(true)
-              try {
-                const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, policy)
-                applyChipStrategyPage(page)
-                setChipStrategyNotice('已保存卖出兜底方式；需重建筹码历史后生效。')
-              } catch (error) { setChipStrategyError(String(error)) }
-              finally { setChipStrategySaving(false) }
-            })()
-          }}>
-            <option value="retail_first">散户／套牢优先</option>
-            <option value="proportional">主散库存等比例</option>
-          </select>
-        </label>
-
-        {chipRequiresReplacement ? <div className="strategy-manage-note">
-          <p>当前配置属于已停用协议，不能计算。以下是新的四方偏好底座草稿，不包含旧规则。</p>
-          <button type="button" disabled={chipStrategySaving} onClick={() => void saveChipStrategies(chipStrategies, '已启用四方偏好底座；请重建筹码历史。')}>启用四方偏好底座</button>
-        </div> : null}
-        {filteredChipStrategies.length === 0 ? (
-          <div className="strategy-manage-empty">{chipStrategies.length === 0 ? '当前尚未添加行为规则；买入偏好都为0时，成交归散户。' : '没有匹配当前搜索条件的筹码策略。'}</div>
-        ) : (
-          <div className="strategy-manage-chip-browser">
+        <div className="strategy-manage-chip-toolbar">
+          <label className="strategy-manage-field strategy-manage-chip-fallback">
+            <span>卖出补足</span>
+            <select aria-label="卖出补足方式" title="规则卖出不足时的成交补足方式；修改后需重建筹码历史。" value={chipSellFallback ?? 'proportional'} disabled={chipStrategySaving} onChange={(event) => {
+              const policy = event.target.value as 'retail_first' | 'proportional'
+              void (async () => {
+                setChipStrategySaving(true)
+                try {
+                  const page = await saveCyqChenStrategyFile(sourcePath, chipStrategies, chipVersion, policy)
+                  applyChipStrategyPage(page)
+                  setChipStrategyNotice('已保存卖出兜底方式；需重建筹码历史后生效。')
+                } catch (error) { setChipStrategyError(String(error)) }
+                finally { setChipStrategySaving(false) }
+              })()
+            }}>
+              <option value="retail_first">散户／套牢优先</option>
+              <option value="proportional">主散库存等比例</option>
+            </select>
+          </label>
+          {filteredChipStrategies.length > 0 ? (
             <div className="strategy-manage-chip-tabs" role="tablist" aria-label="筹码策略分类">
               {visibleChipStrategyGroups.map((group) => (
                 <button
@@ -1550,54 +1543,60 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                 </button>
               ))}
             </div>
+          ) : null}
+        </div>
 
-            {selectedChipStrategyGroup?.items.length === 0 ? (
-              <div className="strategy-manage-empty">当前分类暂无策略。</div>
-            ) : selectedChipStrategyGroup ? (
-              <div className="strategy-manage-chip-rule-grid">
-                {splitStrategyCardColumns(selectedChipStrategyGroup.items).map((column, columnIndex) => (
-                  <div className="strategy-manage-rule-card-column" key={`chip-${columnIndex}`}>
-                    {column.map(({ strategy, index }) => (
-                      <article className="strategy-manage-rule-card strategy-manage-rule-card-compact" key={`${index}-${strategy.name}`}>
-                    <div className="strategy-manage-rule-card-head">
-                      <div>
-                        <div className="strategy-manage-rule-card-name">{strategy.name}</div>
-                        <div className="strategy-manage-rule-card-source">
-                          #{index + 1} · {chipVersion === 5 && strategy.direction === 'buy'
-                            ? `${formatChipHolder(strategy.holder)}买入`
-                            : `${formatChipHolder(strategy.holder)} · ${formatChipDirection(strategy.direction)}`}
-                        </div>
-                      </div>
-                      <div className="strategy-manage-rule-card-actions">
-                        <button className="strategy-manage-inline-btn" type="button" onClick={() => openEditChipStrategy(index)}>
-                          编辑
-                        </button>
-                        <button
-                          className="strategy-manage-inline-btn is-danger"
-                          type="button"
-                          onClick={() => setChipStrategyDeleteTarget({ index, name: strategy.name })}
-                          disabled={chipStrategySaving}
-                        >
-                          删除
-                        </button>
-                      </div>
+        {chipRequiresReplacement ? <div className="strategy-manage-note">
+          <p>当前配置属于已停用协议，不能计算。以下是新的四方偏好底座草稿，不包含旧规则。</p>
+          <button type="button" disabled={chipStrategySaving} onClick={() => void saveChipStrategies(chipStrategies, '已启用四方偏好底座；请重建筹码历史。')}>启用四方偏好底座</button>
+        </div> : null}
+        {filteredChipStrategies.length === 0 ? (
+          <div className="strategy-manage-empty">{chipStrategies.length === 0 ? '当前尚未添加行为规则；买入偏好都为0时，成交归散户。' : '没有匹配当前搜索条件的筹码策略。'}</div>
+        ) : selectedChipStrategyGroup?.items.length === 0 ? (
+          <div className="strategy-manage-empty">当前分类暂无策略。</div>
+        ) : selectedChipStrategyGroup ? (
+          <div className="strategy-manage-chip-rule-grid">
+            {splitStrategyCardColumns(selectedChipStrategyGroup.items).map((column, columnIndex) => (
+              <div className="strategy-manage-rule-card-column" key={`chip-${columnIndex}`}>
+                {column.map(({ strategy, index }) => (
+                  <article className="strategy-manage-rule-card strategy-manage-rule-card-compact" key={`${index}-${strategy.name}`}>
+                <div className="strategy-manage-rule-card-head">
+                  <div>
+                    <div className="strategy-manage-rule-card-name">{strategy.name}</div>
+                    <div className="strategy-manage-rule-card-source">
+                      #{index + 1} · {chipVersion === 5 && strategy.direction === 'buy'
+                        ? `${formatChipHolder(strategy.holder)}买入`
+                        : `${formatChipHolder(strategy.holder)} · ${formatChipDirection(strategy.direction)}`}
                     </div>
-                    <div className="strategy-manage-rule-metrics">
-                      <div className="strategy-manage-summary-item">
-                        <span>偏好系数</span>
-                        <strong>{formatNumber(strategy.bias)}</strong>
-                      </div>
-                    </div>
-
-                        <StrategyExpressionPreview expression={strategy.when} />
-                      </article>
-                    ))}
                   </div>
+                  <div className="strategy-manage-rule-card-actions">
+                    <button className="strategy-manage-inline-btn" type="button" onClick={() => openEditChipStrategy(index)}>
+                      编辑
+                    </button>
+                    <button
+                      className="strategy-manage-inline-btn is-danger"
+                      type="button"
+                      onClick={() => setChipStrategyDeleteTarget({ index, name: strategy.name })}
+                      disabled={chipStrategySaving}
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+                <div className="strategy-manage-rule-metrics">
+                  <div className="strategy-manage-summary-item">
+                    <span>偏好系数</span>
+                    <strong>{formatNumber(strategy.bias)}</strong>
+                  </div>
+                </div>
+
+                    <StrategyExpressionPreview expression={strategy.when} />
+                  </article>
                 ))}
               </div>
-            ) : null}
+            ))}
           </div>
-        )}
+        ) : null}
 
       </section>
       ) : null}

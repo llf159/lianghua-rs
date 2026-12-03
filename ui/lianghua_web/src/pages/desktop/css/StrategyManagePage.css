@@ -519,8 +519,10 @@
   gap: 12px;
 }
 
-.strategy-manage-chip-browser {
+.strategy-manage-chip-toolbar {
   display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
   gap: 12px;
 }
 
@@ -1733,9 +1735,7 @@
 .strategy-manage-scene-tracking > .strategy-rule-tracking { padding: 0; }
 .strategy-manage-chip-fallback {
   display: flex;
-  flex-direction: row;
   align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
 }
 .strategy-manage-chip-fallback > span { flex-shrink: 0; }

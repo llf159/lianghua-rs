@@ -60,6 +60,16 @@ pub struct MoneyflowRow {
     pub b_elg_v: Option<f64>,
     pub s_elg_v: Option<f64>,
     pub net_mf_v: Option<f64>,
+    /// Tushare moneyflow 原始成交金额，单位万元，不随行情价格复权。
+    pub b_sm_a: Option<f64>,
+    pub s_sm_a: Option<f64>,
+    pub b_md_a: Option<f64>,
+    pub s_md_a: Option<f64>,
+    pub b_lg_a: Option<f64>,
+    pub s_lg_a: Option<f64>,
+    pub b_elg_a: Option<f64>,
+    pub s_elg_a: Option<f64>,
+    pub net_mf_a: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

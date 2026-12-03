@@ -788,7 +788,7 @@ mod tests {
 
             [[ind]]
             name = "FLOW_SUM"
-            expr = "B_SM_V + NET_MF_V"
+            expr = "B_SM_V + NET_MF_V + B_LG_A + NET_MF_A"
             prec = 2
             "#,
         )
@@ -820,12 +820,21 @@ mod tests {
                 b_elg_v: Some(13.0),
                 s_elg_v: Some(15.0),
                 net_mf_v: Some(17.0),
+                b_sm_a: Some(100.0),
+                s_sm_a: None,
+                b_md_a: Some(100.2),
+                s_md_a: Some(100.3),
+                b_lg_a: Some(100.4),
+                s_lg_a: Some(100.5),
+                b_elg_a: Some(100.6),
+                s_elg_a: Some(100.7),
+                net_mf_a: Some(100.8),
             }),
         }];
 
         let result = calc_inds_for_rows_with_cache(&cache, &rows).expect("calculate indicators");
 
-        assert_eq!(result.get("FLOW_SUM"), Some(&vec![Some(18.0)]));
+        assert_eq!(result.get("FLOW_SUM"), Some(&vec![Some(219.2)]));
 
         let conn = duckdb::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE, change DOUBLE, pct_chg DOUBLE, vol DOUBLE, amount DOUBLE, tor DOUBLE)").unwrap();

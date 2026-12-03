@@ -22,6 +22,9 @@ pub(super) const INVENTORY_RUNTIME_KEYS: &[&str] = &[
     "MAIN_CHIP_TOTAL",
     "RETAIL_CHIP_TOTAL",
     "CYQ_MAC",
+    "CYQ_MAIN_KNOWN",
+    "CYQ_MAIN_RECENT20",
+    "CYQ_MAIN_RECENT20_COST",
 ];
 
 impl CompiledChipChangeConfig {
@@ -497,6 +500,15 @@ impl ChipChangeConfig {
         let uses_main_cost_history = strategies
             .iter()
             .any(|strategy| program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAC"]));
+        let uses_main_known_history = strategies.iter().any(|strategy| {
+            program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAIN_KNOWN"])
+        });
+        let uses_main_recent20_history = strategies.iter().any(|strategy| {
+            program_depends_on_runtime_keys(
+                &strategy.when_ast,
+                &["CYQ_MAIN_RECENT20", "CYQ_MAIN_RECENT20_COST"],
+            )
+        });
         Ok(CompiledChipChangeConfig {
             version: self.version,
             sell_fallback: self.sell_fallback,
@@ -508,6 +520,8 @@ impl ChipChangeConfig {
             sell_uses_main_ratio_history,
             sell_uses_bucket_dynamic_state,
             uses_main_cost_history,
+            uses_main_known_history,
+            uses_main_recent20_history,
         })
     }
 
