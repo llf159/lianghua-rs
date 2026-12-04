@@ -42,6 +42,7 @@ use crate::{
             incremental_ind_history_need, load_many_tail_rows_with_warmup_need,
             warmup_ind_estimate,
         },
+        repair_turnover_rates,
     },
 };
 
@@ -1123,7 +1124,7 @@ fn apply_pending_stock_repairs(
             .find(|item| item.ts_code == task.ts_code)
         {
             task.start_date = pending.start_date.clone();
-            task.end_date = pending.end_date.clone();
+            task.end_date = task.end_date.clone().max(pending.end_date.clone());
             if let Some(list_date) = task
                 .list_date
                 .as_ref()
@@ -1682,6 +1683,18 @@ fn download_selected_stocks_with_context(
         for (batch_idx, batch) in tasks.chunks(pool.current_num_threads().max(1)).enumerate() {
             lianghua_model::task::checkpoint()?;
             let prepared_batch = pool.install(|| client.prepare_stock_downloads(source_dir, batch));
+            for (code, error) in &prepared_batch.failed_items {
+                if error.contains("换手率修复待后续数据") {
+                    prepare_stock_repairs(
+                        conn,
+                        &HashSet::from([code.clone()]),
+                        adj_type,
+                        start_date,
+                        effective_trade_date,
+                        false,
+                    )?;
+                }
+            }
             let batch_summary = prepared_batch.summary();
             emit_progress(
                 progress_cb,
@@ -2044,6 +2057,23 @@ pub fn download_selected_indices(
     end_date: &str,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
 ) -> Result<DownloadSummary, String> {
+    download_index_ranges(
+        config,
+        &ts_codes
+            .iter()
+            .map(|code| (code.clone(), start_date.to_string()))
+            .collect::<Vec<_>>(),
+        end_date,
+        progress_cb,
+    )
+}
+
+fn download_index_ranges(
+    config: &DownloadRuntimeConfig,
+    ranges: &[(String, String)],
+    end_date: &str,
+    progress_cb: Option<&DownloadProgressCallback<'_>>,
+) -> Result<DownloadSummary, String> {
     let effective_trade_date = end_date.to_string();
     let source_dir = config.source_dir.as_str();
     let db_path = source_db_path(source_dir);
@@ -2053,7 +2083,7 @@ pub fn download_selected_indices(
     init_stock_data_db(db_path_str)?;
     let conn = Connection::open(db_path_str).map_err(|e| format!("数据库连接错误:{e}"))?;
 
-    if ts_codes.is_empty() {
+    if ranges.is_empty() {
         emit_progress(
             progress_cb,
             "done",
@@ -2066,7 +2096,7 @@ pub fn download_selected_indices(
         return Ok(DownloadSummary::default());
     }
 
-    let total_tasks = ts_codes.len();
+    let total_tasks = ranges.len();
     let total = crate::data::bulk_write::BulkWriteSettings::run(&conn, || {
         let client = TushareClient::new(config.token.clone(), config.limit_calls_per_min)?;
         let pool = build_download_pool(config.threads)?;
@@ -2081,13 +2111,9 @@ pub fn download_selected_indices(
             format!("指数下载开始，共 {total_tasks} 只指数待处理。"),
         );
 
-        for (batch_idx, batch) in ts_codes
-            .chunks(pool.current_num_threads().max(1))
-            .enumerate()
-        {
-            let mut prepared_batch = pool.install(|| {
-                client.prepare_index_downloads(source_dir, batch, start_date, end_date)
-            });
+        for (batch_idx, batch) in ranges.chunks(pool.current_num_threads().max(1)).enumerate() {
+            let mut prepared_batch =
+                pool.install(|| client.prepare_index_downloads(source_dir, batch, end_date));
             (|source_dir: &str,
               prepared_items: &mut [PreparedStockDownload]|
              -> Result<(), String> {
@@ -2105,10 +2131,11 @@ pub fn download_selected_indices(
 
                 let warmup_need =
                     incremental_ind_history_need(&inds_cache, warmup_ind_estimate(source_dir)?);
+                // 各指数从自身末日之后续传，最晚起点涵盖每只指数已保存的预热历史。
                 let history_anchor_date = prepared_items
                     .iter()
                     .map(|item| item.start_date.as_str())
-                    .min()
+                    .max()
                     .ok_or_else(|| "缺少指数增量起始日期".to_string())?;
                 let latest_map_before =
                     load_latest_close_map_before(source_dir, "ind", history_anchor_date)?;
@@ -2281,34 +2308,43 @@ pub fn download_indices_after_basic_data(
         ),
     );
 
-    let start_date = match load_latest_trade_date(source_dir, AdjType::Ind)? {
-        Some(last_saved_trade_date) if last_saved_trade_date.as_str() < effective_trade_date => {
-            let trade_dates = load_trade_date_list(source_dir)?;
-            let pending_trade_dates: Vec<String> = trade_dates
-                .iter()
-                .filter(|d| d.as_str() > last_saved_trade_date.as_str())
-                .filter(|d| d.as_str() <= effective_trade_date)
-                .cloned()
-                .collect();
-            pending_trade_dates.into_iter().next()
-        }
-        Some(_) => None,
-        None => Some(config.start_date.clone()),
-    };
-    let ts_codes = if start_date.is_some() {
-        INDEX_TS_CODES.iter().map(|code| code.to_string()).collect()
+    let ranges = if source_db_path(source_dir).exists() {
+        let conn = crate::data::open_db_readonly(source_db_path(source_dir))
+            .map_err(|e| format!("数据库连接错误:{e}"))?;
+        let mut stmt = conn
+            .prepare("SELECT ts_code, MAX(trade_date) FROM stock_data WHERE adj_type='ind' GROUP BY ts_code")
+            .map_err(|e| format!("读取指数进度失败:{e}"))?;
+        let latest_dates = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("读取指数进度失败:{e}"))?
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|e| format!("读取指数进度失败:{e}"))?;
+        let trade_dates = load_trade_date_list(source_dir)?;
+        INDEX_TS_CODES
+            .iter()
+            .filter_map(|code| {
+                let start_date = match latest_dates.get(*code) {
+                    Some(last) => trade_dates
+                        .iter()
+                        .find(|date| *date > last && date.as_str() <= effective_trade_date)
+                        .cloned(),
+                    None => Some(config.start_date.clone()),
+                }?;
+                (start_date.as_str() <= effective_trade_date)
+                    .then(|| (code.to_string(), start_date))
+            })
+            .collect::<Vec<_>>()
     } else {
-        Vec::new()
+        INDEX_TS_CODES
+            .iter()
+            .filter(|_| config.start_date.as_str() <= effective_trade_date)
+            .map(|code| (code.to_string(), config.start_date.clone()))
+            .collect()
     };
-    // Also finish the panel phase when indexes are already current: the stock
-    // phase or an interrupted previous run may still have left dirty results.
-    download_selected_indices(
-        config,
-        &ts_codes,
-        start_date.as_deref().unwrap_or(effective_trade_date),
-        effective_trade_date,
-        progress_cb,
-    )
+    // 已追平的指数跳过请求，缺失及落后的指数各自续传；最后统一维护面板。
+    download_index_ranges(config, &ranges, effective_trade_date, progress_cb)
 }
 
 pub fn download_pending_all_market(
@@ -2507,6 +2543,18 @@ fn download_pending_all_market_after_basic_data(
                 skipped_count
             ),
         );
+    }
+
+    if with_factors {
+        passed_rows_by_stock.retain(|code, rows| {
+            if let Err(error) = repair_turnover_rates(rows) {
+                failed_ts_codes.insert(code.clone());
+                failed_items.push((code.clone(), error));
+                false
+            } else {
+                true
+            }
+        });
     }
 
     let mut passed_prepared_items = Vec::new();
@@ -3201,6 +3249,12 @@ prec=6
             indicators: HashMap::new(),
         };
         write_prepared_stock_batch(&conn, std::slice::from_ref(&index), false).unwrap();
+        for code in INDEX_TS_CODES.iter().filter(|code| **code != "000001.SH") {
+            conn.execute(
+                "INSERT INTO stock_data(ts_code,trade_date,adj_type,pct_chg) SELECT ?,trade_date,adj_type,pct_chg FROM stock_data WHERE ts_code='000001.SH' AND adj_type='ind'",
+                [code],
+            ).unwrap();
+        }
         drop(conn);
         // No network requests: all indexes are now current, but the final phase
         // must still consume the dirty range left by the stock/index writes.
@@ -3409,13 +3463,14 @@ prec=6
         let mut tasks = build_download_task_with_list_dates(
             &codes,
             "20100101",
-            "20261030",
+            "20261031",
             AdjType::Qfq,
             true,
             &dates,
         );
         apply_pending_stock_repairs(&conn, &mut tasks).unwrap();
         assert_eq!(tasks[0].start_date, "20100101");
+        assert_eq!(tasks[0].end_date, "20261031");
         assert_eq!(tasks[0].fetch_start_date.as_deref(), Some("20210527"));
         conn.execute_batch("INSERT INTO stock_data VALUES ('920726.BJ','qfq','20160930')")
             .unwrap();

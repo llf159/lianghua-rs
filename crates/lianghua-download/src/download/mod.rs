@@ -570,6 +570,9 @@ impl TushareClient {
         };
 
         rows.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
+        if with_factors && freq == BarFreq::Daily {
+            repair_turnover_rates(&mut rows)?;
+        }
         if adj_type != AdjType::Raw {
             let adj_table = self.fetch_single_adj_factor(ts_code, start_date, end_date)?;
             let adj_rows = parse_adj_factor_rows(&adj_table)?;
@@ -710,13 +713,12 @@ impl TushareClient {
     pub fn prepare_index_downloads(
         &self,
         source_dir: &str,
-        ts_codes: &[String],
-        start_date: &str,
+        ranges: &[(String, String)],
         end_date: &str,
     ) -> PreparedDownloadBatch {
-        let results = ts_codes
+        let results = ranges
             .par_iter()
-            .map(|ts_code| {
+            .map(|(ts_code, start_date)| {
                 self.prepare_one_index_download(
                     source_dir.to_string(),
                     ts_code.to_string(),
@@ -885,6 +887,26 @@ pub fn parse_bar_rows(table: &TushareTable) -> Result<Vec<BarRow>, String> {
         let ts_code = TushareTable::value_as_string(&item[ts_code_idx], "ts_code")?;
         let trade_date = TushareTable::value_as_string(&item[trade_date_idx], "trade_date")?;
         let close = TushareTable::value_as_f64(&item[close_idx], "close")?;
+        // 基日占位只有 1000 点收盘，无交易行情；实际日线自次日发布开始。
+        // https://www.szse.cn/disclosure/notice/general/t20100531_500454.html
+        if ts_code == "399006.SZ"
+            && trade_date == "20100531"
+            && close == 1000.0
+            && [
+                open_idx,
+                high_idx,
+                low_idx,
+                pre_close_idx,
+                change_idx,
+                pct_chg_idx,
+                vol_idx,
+                amount_idx,
+            ]
+            .iter()
+            .all(|index| item[*index].is_null())
+        {
+            continue;
+        }
         let pre_close = if item[pre_close_idx].is_null() {
             item[change_idx].as_f64().map(|change| close - change)
                 .filter(|value| value.is_finite() && *value > 0.0)
@@ -1678,6 +1700,52 @@ pub fn build_market_basic_with_basiccol(
     Ok(out)
 }
 
+// 输入为同一股票的升序日线；逆序推进使连续异常复用已修复的后续报价。
+pub(super) fn repair_turnover_rates(rows: &mut [ProBarRow]) -> Result<(), String> {
+    let mut unresolved = None;
+    for index in (0..rows.len()).rev() {
+        let Some(original) = rows[index].turnover_rate else {
+            continue;
+        };
+        if original.is_finite() && (0.0..=100.0).contains(&original) {
+            continue;
+        }
+        let mut repaired = None;
+        if rows[index].vol.is_finite() && rows[index].vol >= 0.0 {
+            for next in &rows[index + 1..] {
+                let Some(rate) = next.turnover_rate else {
+                    continue;
+                };
+                if next.vol.is_finite()
+                    && next.vol > 0.0
+                    && rate.is_finite()
+                    && rate > 0.0
+                    && rate <= 100.0
+                {
+                    let estimate = (rows[index].vol / next.vol) * rate;
+                    if estimate.is_finite() && (0.0..=100.0).contains(&estimate) {
+                        repaired = Some((estimate, next.trade_date.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((rate, reference_date)) = repaired {
+            eprintln!(
+                "换手率估算修复: {} {} 原值={}%，修复值={}%，后续参照日={}",
+                rows[index].ts_code, rows[index].trade_date, original, rate, reference_date
+            );
+            rows[index].turnover_rate = Some(rate);
+        } else {
+            unresolved = Some(format!(
+                "换手率修复待后续数据: {} {} 原值={}%，已检查本次全部后续报价，等待有效成交量和换手率参照",
+                rows[index].ts_code, rows[index].trade_date, original
+            ));
+        }
+    }
+    unresolved.map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1714,6 +1782,46 @@ mod tests {
         assert!(parse_bar_rows(&table).unwrap_err().contains("change=null"));
     }
 
+    #[test]
+    fn chinext_base_placeholder_is_skipped_only_at_official_base() {
+        let mut table = TushareTable {
+            fields: "ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount"
+                .split(',')
+                .map(str::to_owned)
+                .collect(),
+            items: vec![
+                serde_json::json!([
+                    "399006.SZ",
+                    "20100531",
+                    null,
+                    null,
+                    null,
+                    1000,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null
+                ])
+                .as_array()
+                .unwrap()
+                .clone(),
+            ],
+        };
+        assert!(parse_bar_rows(&table).unwrap().is_empty());
+        table.items[0][1] = serde_json::json!("20100601");
+        assert!(parse_bar_rows(&table).is_err());
+        table.items[0][1] = serde_json::json!("20100531");
+        table.items[0][0] = serde_json::json!("399001.SZ");
+        assert!(parse_bar_rows(&table).is_err());
+        table.items[0][0] = serde_json::json!("399006.SZ");
+        table.items[0][5] = serde_json::json!(1001.0);
+        assert!(parse_bar_rows(&table).is_err());
+        table.items[0][5] = serde_json::json!(1000.0);
+        table.items[0][2] = serde_json::json!(1000.0);
+        assert!(parse_bar_rows(&table).is_err());
+    }
+
     fn probar_row(ts_code: &str, trade_date: &str, close: f64, pre_close: f64) -> ProBarRow {
         ProBarRow {
             ts_code: ts_code.to_string(),
@@ -1731,6 +1839,55 @@ mod tests {
             volume_ratio: None,
             moneyflow: None,
         }
+    }
+
+    #[test]
+    fn turnover_repair_matches_xianhe_volume_ratio() {
+        let mut rows = vec![
+            probar_row("603733.SH", "20200805", 25.07, 25.12),
+            probar_row("603733.SH", "20200806", 23.95, 25.07),
+        ];
+        rows[0].vol = 660275.99;
+        rows[0].turnover_rate = Some(106.4833);
+        rows[1].vol = 534461.65;
+        rows[1].turnover_rate = Some(41.9362);
+        repair_turnover_rates(&mut rows).unwrap();
+        assert!((rows[0].turnover_rate.unwrap() - 51.8081437121597).abs() < 1e-10);
+        assert_eq!(rows[1].turnover_rate, Some(41.9362));
+    }
+
+    #[test]
+    fn turnover_repair_recurses_and_searches_past_unsuitable_references() {
+        let mut rows = (1..=6)
+            .map(|day| probar_row("603733.SH", &format!("2020080{day}"), 10.0, 10.0))
+            .collect::<Vec<_>>();
+        for (row, (vol, rate)) in rows.iter_mut().zip([
+            (200.0, 120.0),
+            (100.0, 130.0),
+            (0.0, 0.0),
+            (100.0, 80.0),
+            (100.0, 0.0),
+            (400.0, 100.0),
+        ]) {
+            row.vol = vol;
+            row.turnover_rate = Some(rate);
+        }
+        repair_turnover_rates(&mut rows).unwrap();
+        assert_eq!(rows[1].turnover_rate, Some(80.0));
+        // 第2、4日折算均达160%，继续搜索到第6日后得到50%。
+        assert_eq!(rows[0].turnover_rate, Some(50.0));
+        assert_eq!(rows[2].turnover_rate, Some(0.0));
+        assert_eq!(rows[3].turnover_rate, Some(80.0));
+    }
+
+    #[test]
+    fn turnover_repair_waits_for_a_usable_future_quote() {
+        let mut rows = vec![probar_row("603733.SH", "20200805", 25.07, 25.12)];
+        rows[0].vol = 660275.99;
+        rows[0].turnover_rate = Some(106.4833);
+        let error = repair_turnover_rates(&mut rows).unwrap_err();
+        assert!(error.contains("20200805"));
+        assert_eq!(rows[0].turnover_rate, Some(106.4833));
     }
 
     #[test]
