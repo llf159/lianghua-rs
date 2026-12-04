@@ -759,6 +759,8 @@ fn inject_chart_indicator_extra_runtime_fields(
     ts_code: &str,
     input_fields: &HashSet<String>,
 ) -> Result<(), String> {
+    crate::data::chip_fields::CyqChenFieldInjector::new(source_path, input_fields)
+        .inject(row_data, ts_code);
     crate::data::panel::inject_fields(
         &crate::data::open_db_readonly(source_db_path(source_path)).map_err(|e| e.to_string())?,
         source_path,

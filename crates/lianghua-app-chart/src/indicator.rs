@@ -1077,6 +1077,7 @@ fn normalize_identifier(identifier: &str) -> String {
 
 fn is_injected_runtime_key(key: &str) -> bool {
     (["RANK", "SCORE", "S_RANK", "ZHANG", "TOTAL_MV_YI"]).contains(&key)
+        || crate::data::chip_fields::cyq_chen_runtime_key_names().contains(&key)
 }
 
 fn injected_runtime_db_dependency(key: &str) -> Option<&'static str> {
@@ -1249,6 +1250,83 @@ kind = "line"
             .expect("previous series reference should compile");
 
         assert!(compiled.database_indicator_columns.is_empty());
+    }
+
+    #[test]
+    fn snapshot_fields_compile_without_stock_data_columns() {
+        let mut config = default_chart_indicator_config();
+        config.panels[0].tooltips[0].expr = "MA(CYQ_MT,5) + CYQ_MPR * 100".into();
+        let compiled = compile_chart_indicator_config(&config, Some(&HashSet::new())).unwrap();
+        assert!(compiled.runtime_input_fields.contains("CYQ_MT"));
+        assert!(compiled.runtime_input_fields.contains("CYQ_MPR"));
+        assert!(
+            !compiled
+                .database_indicator_columns
+                .iter()
+                .any(|key| key.starts_with("CYQ_"))
+        );
+    }
+
+    #[test]
+    fn snapshot_chart_reads_chip_database_and_computes_series_in_memory() {
+        let directory = std::env::temp_dir().join(format!(
+            "lianghua-chart-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let conn = duckdb::Connection::open(directory.join("cyq_chen.db")).unwrap();
+        conn.execute_batch(&format!("CREATE TABLE cyq_chen_meta(key VARCHAR,value VARCHAR); INSERT INTO cyq_chen_meta VALUES ('feature_version','{0}'); CREATE TABLE cyq_chen_snapshot(ts_code VARCHAR,trade_date VARCHAR,adj_type VARCHAR,main_total DOUBLE,feature_version INTEGER); INSERT INTO cyq_chen_snapshot VALUES ('A','20240102','qfq',40,{0}),('A','20240103','qfq',60,{0});", crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION)).unwrap();
+        drop(conn);
+        let config = parse_chart_indicator_config(
+            r#"
+version=1
+[[panel]]
+key="price"
+label="价格"
+role="main"
+kind="candles"
+[[panel]]
+key="holding"
+label="主力持仓"
+role="sub"
+kind="line"
+[[panel.series]]
+key="holding_pct"
+expr="CYQ_MT"
+kind="line"
+[[panel.series]]
+key="holding_ma2"
+expr="MA(CYQ_MT,2)"
+kind="line"
+"#,
+        )
+        .unwrap();
+        let compiled = compile_chart_indicator_config(&config, Some(&HashSet::new())).unwrap();
+        let mut row = RowData {
+            trade_dates: vec!["20240102".into(), "20240103".into(), "20240104".into()],
+            cols: HashMap::new(),
+        };
+        crate::data::chip_fields::CyqChenFieldInjector::new(
+            directory.to_str().unwrap(),
+            &compiled.runtime_input_fields,
+        )
+        .inject(&mut row, "A");
+        let execution = execute_chart_indicator_config(&compiled, row).unwrap();
+        assert_eq!(
+            execution.values["holding_pct"],
+            vec![
+                serde_json::json!(40.),
+                serde_json::json!(60.),
+                serde_json::Value::Null
+            ]
+        );
+        assert_eq!(execution.values["holding_ma2"][1], serde_json::json!(50.));
+        assert!(!directory.join("stock_data.db").exists());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

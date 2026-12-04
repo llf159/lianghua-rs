@@ -156,7 +156,7 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
       { name: 'CYQ_MPR / CYQ_MTR', scope: '通用', description: '新筹码主力获利 / 套牢筹码比例。', example: 'CYQ_MPR > 0.6 AND CYQ_MTR < 0.35' },
       { name: 'CYQ_MAC', scope: '通用', description: '主力成本桶加权均价。筹码生成中注入滞后一个有效报价的连续序列，支持REF/MA/COUNT和断点续算；评分和图表读取当日收盘值。', example: 'C > CYQ_MAC' },
       { name: 'CYQ_PEAK', scope: '通用', description: '新筹码总筹码峰值价格。', example: 'C > CYQ_PEAK' },
-      { name: 'CYQ_MT / CYQ_RT', scope: '通用', description: '主力 / 散户归一化持仓量。', example: 'CYQ_MT > CYQ_RT' },
+      { name: 'CYQ_MT / CYQ_RT', scope: '通用', description: '每日收盘主力 / 散户持仓百分点，总筹码归一化为100；CYQ_MT=65表示主力持仓65%。详情图绘图表达式可引用。', example: 'MA(CYQ_MT, 5)' },
       { name: 'CYQ_MIN / CYQ_MAX', scope: '通用', description: '新筹码分布的最低 / 最高价格边界。', example: 'C >= CYQ_MIN AND C <= CYQ_MAX' },
       { name: 'CYQ_P70L / CYQ_P70H / CYQ_P70C', scope: '通用', description: '70% 筹码集中区下沿 / 上沿 / 集中度。', example: 'CYQ_P70C > 0.4' },
       { name: 'CYQ_P90L / CYQ_P90H / CYQ_P90C', scope: '通用', description: '90% 筹码集中区下沿 / 上沿 / 集中度。', example: 'C > CYQ_P90H' },

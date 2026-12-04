@@ -1,4 +1,5 @@
 pub mod bulk_write;
+pub mod chip_fields;
 pub mod company_data;
 pub mod concept_performance_data;
 pub mod cyq;

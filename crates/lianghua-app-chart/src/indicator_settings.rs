@@ -221,6 +221,11 @@ fn summarize_chart_indicator_config_with_columns(
             .into_iter()
             .map(|(name, _)| name),
     );
+    database_indicator_columns.extend(
+        crate::data::chip_fields::cyq_chen_runtime_key_names()
+            .into_iter()
+            .map(str::to_string),
+    );
     database_indicator_columns.sort();
     database_indicator_columns.dedup();
 
