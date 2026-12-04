@@ -398,7 +398,7 @@ pub(super) fn current_chip_change_strategy_hash(source_dir: &str) -> Result<Stri
     if header.get("version").and_then(toml::Value::as_integer) != Some(5) {
         return Err("筹码生成仅支持V5，请替换旧策略后重建历史".into());
     }
-    let algorithm = "v5-four-preferences-ledger-t1:";
+    let algorithm = "v5-four-preferences-ledger-t1-tor120-1pct:";
     Ok((|text: &str| -> String {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for byte in text.as_bytes() {

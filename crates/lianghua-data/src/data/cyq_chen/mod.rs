@@ -40,6 +40,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::{borrow::Cow, sync::Arc};
 pub(super) const EPS: f64 = 1e-10;
+pub const CHEN_TURNOVER_HISTORY_DAYS: usize = 120;
+pub(super) const CHEN_NORMAL_TURNOVER: f64 = 1.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -372,6 +374,7 @@ pub(super) struct ChenChipBar {
     low: f64,
     close: f64,
     turnover_rate: f64,
+    model_turnover_rate: f64,
 }
 
 #[derive(Debug, Clone)]

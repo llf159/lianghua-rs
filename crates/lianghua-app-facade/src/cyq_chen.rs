@@ -13,10 +13,10 @@ use crate::{
     data::{
         DataReader, RowData, chip_change_rule_path,
         cyq_chen::{
-            ChenChipAttribution, ChenChipBasis, ChenChipConfig, ChenChipRetention,
-            ChenChipRetentionRequest, ChenChipSnapshot, ChipChangeConfig, ChipChangeStrategy,
-            ChipSellFallback, collect_chen_chip_runtime_keys, compute_chen_chip_basis,
-            compute_chen_chip_test, round_chen_chip_snapshot,
+            CHEN_TURNOVER_HISTORY_DAYS, ChenChipAttribution, ChenChipBasis, ChenChipConfig,
+            ChenChipRetention, ChenChipRetentionRequest, ChenChipSnapshot, ChipChangeConfig,
+            ChipChangeStrategy, ChipSellFallback, collect_chen_chip_runtime_keys,
+            compute_chen_chip_basis, compute_chen_chip_test, round_chen_chip_snapshot,
         },
         load_trade_date_list, source_db_path,
     },
@@ -1024,7 +1024,14 @@ pub fn run_cyq_chen_single_stock_test(
 
         let load_start_index = first_output_index.saturating_sub(warmup_days);
         Ok(Some(trade_dates[load_start_index].clone()))
-    })(source_path, &start_date, &end_date, config.warmup_days)?
+    })(
+        source_path,
+        &start_date,
+        &end_date,
+        config
+            .warmup_days
+            .saturating_add(CHEN_TURNOVER_HISTORY_DAYS),
+    )?
     .unwrap_or_else(|| start_date.clone());
 
     let mut required_runtime_keys = collect_chen_chip_runtime_keys(&compiled_chip_config);
@@ -1075,7 +1082,16 @@ pub fn run_cyq_chen_single_stock_test(
         });
     }
 
-    if resolve_output_start_date(&row_data, &start_date, &end_date, config.warmup_days).is_none() {
+    if resolve_output_start_date(
+        &row_data,
+        &start_date,
+        &end_date,
+        config
+            .warmup_days
+            .saturating_add(CHEN_TURNOVER_HISTORY_DAYS),
+    )
+    .is_none()
+    {
         let output_rows = (|row_data: &RowData, start_date: &str, end_date: &str| -> usize {
             row_data
                 .trade_dates
@@ -1086,7 +1102,10 @@ pub fn run_cyq_chen_single_stock_test(
                 })
                 .count()
         })(&row_data, &start_date, &end_date);
-        let need_rows = config.warmup_days.saturating_add(output_rows);
+        let need_rows = config
+            .warmup_days
+            .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
+            .saturating_add(output_rows);
         if need_rows > 0 {
             let tail_row_data =
                 reader.load_one_tail_rows(&ts_code, DEFAULT_ADJ_TYPE, &end_date, need_rows)?;

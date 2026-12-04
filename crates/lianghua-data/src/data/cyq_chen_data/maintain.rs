@@ -22,8 +22,8 @@ use crate::data::cyq_chen_data::{
 use crate::data::DataReader;
 use crate::data::cyq_chen::ChenChipConfig;
 use crate::data::cyq_chen::collect_chen_chip_runtime_keys;
-use crate::data::cyq_chen::estimate_chen_chip_expression_warmup;
 use crate::data::cyq_chen::load_compiled_chip_change_config;
+use crate::data::cyq_chen::{CHEN_TURNOVER_HISTORY_DAYS, estimate_chen_chip_expression_warmup};
 use crate::data::cyq_chen_db_path;
 use crate::data::extras::load_st_list;
 use crate::data::extras::load_total_share_map;
@@ -207,7 +207,11 @@ pub fn maintain_cyq_chen_incremental_if_db_exists(
 
     let expression_warmup_need = estimate_chen_chip_expression_warmup(&chip_config)?;
     // 即使模型无需预热，续算也需要该股上一根行情来校验检查点衔接。
-    let load_warmup_need = config.warmup_days.max(expression_warmup_need).max(1);
+    let load_warmup_need = config
+        .warmup_days
+        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
+        .max(expression_warmup_need)
+        .max(1);
     let Some(load_start_date) =
         resolve_cyq_chen_load_start_date(source_dir, &start_date, &end_date, load_warmup_need)?
     else {
@@ -590,7 +594,10 @@ pub fn repair_cyq_chen_stocks_if_db_exists(
     };
 
     let expression_warmup_need = estimate_chen_chip_expression_warmup(&chip_config)?;
-    let load_warmup_need = config.warmup_days.max(expression_warmup_need);
+    let load_warmup_need = config
+        .warmup_days
+        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
+        .max(expression_warmup_need);
     let Some(load_start_date) =
         resolve_cyq_chen_load_start_date(source_dir, &start_date, &end_date, load_warmup_need)?
     else {
@@ -826,7 +833,10 @@ pub fn rebuild_cyq_chen_all_with_progress(
     let chip_config = load_compiled_chip_change_config(source_dir)?;
     let strategy_hash = current_chip_change_strategy_hash(source_dir)?;
     let expression_warmup_need = estimate_chen_chip_expression_warmup(&chip_config)?;
-    let load_warmup_need = config.warmup_days.max(expression_warmup_need);
+    let load_warmup_need = config
+        .warmup_days
+        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
+        .max(expression_warmup_need);
     let Some(load_start_date) =
         resolve_cyq_chen_load_start_date(source_dir, &start_date, &end_date, load_warmup_need)?
     else {
@@ -2531,7 +2541,7 @@ bias = 0.5
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(hash.starts_with("v5-preference-ledger-t1:"));
+        assert!(hash.starts_with("v5-four-preferences-ledger-t1-tor120-1pct:"));
         drop(conn);
         fs::remove_dir_all(source_dir).unwrap();
     }

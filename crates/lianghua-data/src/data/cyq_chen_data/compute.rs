@@ -16,8 +16,8 @@ use crate::data::cyq_chen::ChenChipFeatureState;
 use crate::data::cyq_chen::CompiledChipChangeConfig;
 use crate::data::cyq_chen::compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features;
 use crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config_with_features;
-use crate::data::cyq_chen::estimate_chen_chip_expression_warmup;
 use crate::data::cyq_chen::round_chen_chip_value;
+use crate::data::cyq_chen::{CHEN_TURNOVER_HISTORY_DAYS, estimate_chen_chip_expression_warmup};
 use crate::data::extras::inject_stock_extra_fields;
 use crate::data::load_trade_date_list;
 use duckdb::Appender;
@@ -261,6 +261,7 @@ fn compute_cyq_chen_loaded_stock_batch(
 ) -> Result<CyqChenWriteBatch, String> {
     let lookback = config
         .warmup_days
+        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
         .max(estimate_chen_chip_expression_warmup(chip_config)?)
         .max(usize::from(state_conn.is_some()));
     let needs_main_ratio_history = chip_config.sell_uses_main_ratio_history;
@@ -598,6 +599,7 @@ pub fn compute_cyq_chen_stock_group_batch(
 ) -> Result<CyqChenWriteBatch, String> {
     let lookback = config
         .warmup_days
+        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
         .max(estimate_chen_chip_expression_warmup(chip_config)?)
         .max(usize::from(state_conn.is_some()));
     let mut rows = load_cyq_chen_group_rows(
@@ -644,6 +646,7 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
 ) -> Result<(), String> {
     let lookback = config
         .warmup_days
+        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
         .max(estimate_chen_chip_expression_warmup(chip_config)?)
         .max(1);
     // Fetch each group's large checkpoint column once, instead of decoding its storage blocks per stock.
@@ -780,6 +783,7 @@ pub(super) fn compute_prepared_cyq_chen_stock_group_batch(
 ) -> Result<(usize, usize), String> {
     let lookback = config
         .warmup_days
+        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
         .max(estimate_chen_chip_expression_warmup(chip_config)?);
     let compute_stock =
         |ts_code: &str, mut row: RowData| -> Result<PreparedCyqChenWriteBatch, String> {

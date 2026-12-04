@@ -969,13 +969,13 @@ bias = 1.0
     fn retail_buy_competes_for_turnover_and_preserves_resume() {
         for (main_preference, retail_preference, expected_main_buy) in [
             (0.0, 0.0, 0.0),
-            (1.0, 0.0, 10.0),
+            (1.0, 0.0, 1.0),
             (0.0, 1.0, 0.0),
-            (2.0, 1.0, 20.0 / 3.0),
-            (20.0, 10.0, 20.0 / 3.0),
+            (2.0, 1.0, 2.0 / 3.0),
+            (20.0, 10.0, 2.0 / 3.0),
             (-1.0, 1.0, 0.0),
-            (1.0, -1.0, 10.0),
-            (1e308, 1e308, 5.0),
+            (1.0, -1.0, 1.0),
+            (1e308, 1e308, 0.5),
         ] {
             let config = ChipChangeConfig::from_toml_str(&format!(
                 r#"
@@ -1016,13 +1016,13 @@ bias = {retail_preference:e}
             );
             assert_close(
                 full[0].flow.as_ref().unwrap().retail_bought,
-                10.0 - expected_main_buy,
+                1.0 - expected_main_buy,
             );
             for (index, snapshot) in full.iter().enumerate() {
                 let flow = snapshot.flow.as_ref().unwrap();
                 assert_close(
                     flow.main_bought + flow.retail_bought,
-                    if index == 2 { 0.0 } else { 10.0 },
+                    [1.0, 1.0, 0.0, 1.5, 4.0 / 3.0][index],
                 );
                 assert_close(snapshot.total_chips, 100.0);
                 assert!(
@@ -1104,7 +1104,7 @@ bias = 1.0
         .unwrap();
         assert_close(
             missing_market[2].flow.as_ref().unwrap().retail_bought,
-            10.0 * 0.05 / 1.05,
+            1.0 * 0.05 / 1.05,
         );
         row.cols
             .insert("CYQ_MKT_F5_TODAY".into(), vec![Some(1.0); 5]);
@@ -1120,7 +1120,7 @@ bias = 1.0
         assert_close(full[1].flow.as_ref().unwrap().retail_bought, 0.0);
         assert_close(
             full[2].flow.as_ref().unwrap().retail_bought,
-            10.0 * 0.10 / 1.10,
+            1.0 * 0.10 / 1.10,
         );
         let mut prefix = row.clone();
         prefix.trade_dates.truncate(3);

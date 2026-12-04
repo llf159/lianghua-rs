@@ -480,6 +480,7 @@ mod tests {
                 low: 11.0,
                 close: if day % 151 < 130 { 10.0 } else { 20.0 },
                 turnover_rate: (1.0 - survival) * 100.0,
+                model_turnover_rate: (1.0 - survival) * 100.0,
             };
             state
                 .observe(&bar, &buckets, &before, &after_sell, &after_buy)
@@ -558,6 +559,7 @@ mod tests {
             low: 10.0,
             close: 10.0,
             turnover_rate: 0.0,
+            model_turnover_rate: 0.0,
         };
         for day in 1..=120 {
             bar.trade_date = format!("{day:08}");
@@ -667,6 +669,7 @@ mod tests {
             low: 10.0,
             close: 10.0,
             turnover_rate: 0.0,
+            model_turnover_rate: 0.0,
         };
         let mut state = ChenChipFeatureState::default();
         state.align(&buckets).unwrap();

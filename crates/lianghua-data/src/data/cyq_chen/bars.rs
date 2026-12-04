@@ -83,6 +83,7 @@ pub(super) fn build_validated_bars(
                 low,
                 close,
                 turnover_rate,
+                model_turnover_rate: turnover_rate,
             })
         })(
             row_data.trade_dates[index].as_str(),
@@ -101,6 +102,28 @@ pub(super) fn build_validated_bars(
         }
     }
 
+    let mut history = std::collections::VecDeque::new();
+    let mut turnover_sum = 0.0;
+    for bar in bars.iter_mut().flatten() {
+        let baseline = if history.is_empty() {
+            bar.turnover_rate
+        } else {
+            turnover_sum / history.len() as f64
+        };
+        bar.model_turnover_rate = if bar.turnover_rate == 0.0 {
+            0.0
+        } else if baseline > 0.0 {
+            (super::CHEN_NORMAL_TURNOVER * bar.turnover_rate / baseline).min(100.0)
+        } else {
+            super::CHEN_NORMAL_TURNOVER
+        };
+        history.push_back(bar.turnover_rate);
+        if history.len() > super::CHEN_TURNOVER_HISTORY_DAYS {
+            history.pop_front();
+        }
+        // A short rolling sum also resets exactly after an all-zero window.
+        turnover_sum = history.iter().sum::<f64>();
+    }
     Ok(bars)
 }
 
@@ -348,6 +371,58 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn normalized_turnover_uses_only_previous_120_valid_bars() {
+        use crate::data::cyq_chen::{CHEN_TURNOVER_HISTORY_DAYS, test_support::sample_row_data};
+        let mut row = sample_row_data();
+        row.trade_dates = (0..123).map(|i| format!("{i:08}")).collect();
+        for key in ["O", "H", "L", "C"] {
+            row.cols.insert(key.into(), vec![Some(10.0); 123]);
+        }
+        let mut turnover = vec![Some(2.0); 123];
+        turnover[0] = Some(20.0);
+        turnover[121] = Some(4.0);
+        turnover[122] = Some(0.0);
+        row.cols.insert("TOR".into(), turnover);
+        let bars = super::build_validated_bars(&row, 0).unwrap();
+        assert_eq!(bars[0].as_ref().unwrap().model_turnover_rate, 1.0);
+        assert_eq!(
+            bars[CHEN_TURNOVER_HISTORY_DAYS + 1]
+                .as_ref()
+                .unwrap()
+                .model_turnover_rate,
+            2.0
+        );
+        assert_eq!(bars[122].as_ref().unwrap().model_turnover_rate, 0.0);
+        assert_eq!(bars[121].as_ref().unwrap().turnover_rate, 4.0);
+        for value in row.cols.get_mut("TOR").unwrap().iter_mut().flatten() {
+            *value *= 0.1;
+        }
+        let scaled = super::build_validated_bars(&row, 0).unwrap();
+        for (a, b) in bars.iter().flatten().zip(scaled.iter().flatten()) {
+            assert!((a.model_turnover_rate - b.model_turnover_rate).abs() < 1e-10);
+        }
+        let mut tail = row.clone();
+        tail.trade_dates.remove(0);
+        for values in tail.cols.values_mut() {
+            values.remove(0);
+        }
+        let resumed = super::build_validated_bars(&tail, 120).unwrap();
+        assert!(
+            (resumed[120].as_ref().unwrap().model_turnover_rate
+                - scaled[121].as_ref().unwrap().model_turnover_rate)
+                .abs()
+                < 1e-10
+        );
+        row.cols.insert("TOR".into(), vec![Some(0.0); 123]);
+        row.cols.get_mut("TOR").unwrap()[121] = Some(1.0);
+        row.cols.get_mut("TOR").unwrap()[122] = Some(100.0);
+        let bars = super::build_validated_bars(&row, 0).unwrap();
+        assert_eq!(bars[120].as_ref().unwrap().model_turnover_rate, 0.0);
+        assert_eq!(bars[121].as_ref().unwrap().model_turnover_rate, 1.0);
+        assert_eq!(bars[122].as_ref().unwrap().model_turnover_rate, 100.0);
+    }
+
+    #[test]
     fn sell_bucket_rate_series_are_enabled_only_when_strategy_uses_rate_fields() {
         let no_rate = ChipChangeConfig::from_toml_str(
             r#"
@@ -419,6 +494,7 @@ mod tests {
                 low: 9.0,
                 close: 10.5,
                 turnover_rate: 1.0,
+                model_turnover_rate: 1.0,
             }),
             None,
         ];
@@ -438,6 +514,7 @@ mod tests {
                 low: 9.8,
                 close: 10.1,
                 turnover_rate: 1.0,
+                model_turnover_rate: 1.0,
             }),
             Some(ChenChipBar {
                 trade_date: "20240103".to_string(),
@@ -446,6 +523,7 @@ mod tests {
                 low: 11.8,
                 close: 12.1,
                 turnover_rate: 1.0,
+                model_turnover_rate: 1.0,
             }),
         ];
         let mut buckets = vec![ChipBucket {

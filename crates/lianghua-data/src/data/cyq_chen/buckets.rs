@@ -463,6 +463,7 @@ mod tests {
             low: 9.8,
             close: 10.0,
             turnover_rate: 1.0,
+            model_turnover_rate: 1.0,
         })];
         let mut base_runtime = row_into_rt(row_data).expect("runtime should build");
         crate::data::cyq_chen::simulate::inject_strategy_expression_caches(

@@ -200,7 +200,7 @@ pub fn compute_chen_chip_basis(
             &bars,
             [false; 4],
         )?;
-        let tau = bar.turnover_rate / 100.0;
+        let tau = bar.model_turnover_rate / 100.0;
         for b in &mut buckets {
             b.main_chip *= 1.0 - tau;
         }

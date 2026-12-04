@@ -176,7 +176,7 @@ mod tests {
             config,
         )
         .unwrap();
-        for (distance, remaining) in [(0, 100.0), (1, 40.0), (120, 40.0), (121, 0.0)] {
+        for (distance, remaining) in [(0, 100.0), (1, 97.0), (120, 97.0), (121, 0.0)] {
             let result = query_chen_chip_retention(
                 &row,
                 &row.trade_dates[0],
@@ -236,8 +236,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_close(outside.old_remaining.unwrap(), 40.0);
-        assert_close(outside.current_mass.unwrap(), 40.0);
+        assert_close(outside.old_remaining.unwrap(), 97.0);
+        assert_close(outside.current_mass.unwrap(), 97.0);
         assert_close(outside.added_mass.unwrap(), 0.0);
         let empty = query_chen_chip_retention(
             &expanded,
@@ -257,9 +257,9 @@ mod tests {
         assert!(empty.retention_ratio.is_none());
         assert!(empty.added_ratio.is_none());
         let at120 = snapshots[120].age_summary.as_ref().unwrap();
-        assert_close(at120.masses[3], 60.0);
+        assert_close(at120.masses[3], 3.0);
         let at121 = snapshots[121].age_summary.as_ref().unwrap();
-        assert_close(at121.masses[4], 60.0);
-        assert_close(at121.masses[5], 40.0);
+        assert_close(at121.masses[4], 3.0);
+        assert_close(at121.masses[5], 97.0);
     }
 }

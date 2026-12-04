@@ -146,7 +146,7 @@ impl ChipInventoryLedger {
             main_ratio_history,
             sell_bias_cache,
             index,
-            bar.turnover_rate,
+            bar.model_turnover_rate,
             point_rates,
             Some((&mut *ages, day)),
         )?;
@@ -167,7 +167,7 @@ impl ChipInventoryLedger {
             config,
             bars.len(),
             index,
-            bar.turnover_rate,
+            bar.model_turnover_rate,
         )?;
         if let Some(capture) = attribution.as_deref_mut() {
             capture.record_buy(buckets, buy_runtime, config, bars.len(), index, day)?;
@@ -231,12 +231,12 @@ impl ChipInventoryLedger {
             rule_sold,
             fallback_sold,
             main_sold: (main_before - main_after_sell).max(0.0),
-            retail_sold: (bar.turnover_rate - main_before + main_after_sell).max(0.0),
+            retail_sold: (bar.model_turnover_rate - main_before + main_after_sell).max(0.0),
             main_bought: (main_after_buy - main_after_sell).max(0.0),
-            retail_bought: (bar.turnover_rate - main_after_buy + main_after_sell).max(0.0),
+            retail_bought: (bar.model_turnover_rate - main_after_buy + main_after_sell).max(0.0),
         };
-        if (flow.main_sold + flow.retail_sold - bar.turnover_rate).abs() > EPS
-            || (flow.main_bought + flow.retail_bought - bar.turnover_rate).abs() > EPS
+        if (flow.main_sold + flow.retail_sold - bar.model_turnover_rate).abs() > EPS
+            || (flow.main_bought + flow.retail_bought - bar.model_turnover_rate).abs() > EPS
         {
             return Err("筹码结算成交不守恒".into());
         }
@@ -281,7 +281,7 @@ bias=1.0
 name="previous quote cost"
 holder="main"
 direction="buy"
-when="cyq_mac>=9.8 AND cyq_mac<=10.2 AND REF(CYQ_MAC,1)>=9.8 AND COUNT(CYQ_MAC>0,2)=2 AND cyq_main_known>=50 AND REF(CYQ_MAIN_KNOWN,1)>=50 AND CYQ_MAIN_RECENT20>=50 AND CYQ_MAIN_RECENT20_COST>=9.8 AND REF(CYQ_MAIN_RECENT20_COST,1)<=10.2"
+when="cyq_mac>=9.8 AND cyq_mac<=10.2 AND REF(CYQ_MAC,1)>=9.8 AND COUNT(CYQ_MAC>0,2)=2 AND cyq_main_known>=1.5 AND REF(CYQ_MAIN_KNOWN,1)>=1.5 AND CYQ_MAIN_RECENT20>=1.5 AND CYQ_MAIN_RECENT20_COST>=9.8 AND REF(CYQ_MAIN_RECENT20_COST,1)<=10.2"
 bias=3.0
 "#;
         let config = ChipChangeConfig::from_toml_str(text)
@@ -293,6 +293,10 @@ bias=3.0
         let mut row = sample_row_data();
         row.cols
             .insert("TOR".into(), vec![Some(100.0); row.trade_dates.len()]);
+        for key in ["O", "H", "L", "C"] {
+            row.cols
+                .insert(key.into(), vec![Some(10.0); row.trade_dates.len()]);
+        }
         // An externally supplied old/today cost must not replace the injected lag.
         row.cols
             .insert("CYQ_MAC".into(), vec![Some(999.0); row.trade_dates.len()]);
@@ -309,7 +313,7 @@ bias=3.0
             &mut state,
         )
         .unwrap();
-        for (snapshot, expected) in full.iter().zip([50.0, 50.0, 75.0, 0.0, 0.0]) {
+        for (snapshot, expected) in full.iter().zip([48.5, 47.0, 46.25, 45.5, 44.75]) {
             assert_close(snapshot.main_total, expected);
         }
         for ((_, known), snapshot) in state.main_known_history.iter().zip(&full) {
@@ -391,17 +395,22 @@ bias = 0.25
         )
         .unwrap();
         let flow = full[0].flow.as_ref().unwrap();
-        assert_close(flow.main_sold, 50.0);
-        assert_close(flow.main_bought, 100.0);
-        assert_close(flow.rule_sold, 50.0);
-        assert_close(flow.fallback_sold, 50.0);
-        assert_close(full[0].main_total, 100.0);
-        assert_close(full[1].flow.as_ref().unwrap().main_sold, 100.0);
+        assert_close(flow.main_sold, 3.0);
+        assert_close(flow.main_bought, 3.0);
+        assert_close(flow.rule_sold, 3.0);
+        assert_close(flow.fallback_sold, 0.0);
+        assert_close(full[0].main_total, 50.0);
+        assert_close(full[1].flow.as_ref().unwrap().main_sold, 3.0);
         for snapshot in &full {
             assert_close(snapshot.total_chips, 100.0);
             let origin = snapshot.origin.unwrap();
-            assert_close(origin.initial_main + origin.initial_retail, 0.0);
-            assert_close(snapshot.age_summary.as_ref().unwrap().initial_pct, 0.0);
+            assert!(origin.initial_main + origin.initial_retail > 0.0);
+            assert!(origin.initial_main + origin.initial_retail <= 97.0 + 1e-8);
+            let flow = snapshot.flow.as_ref().unwrap();
+            assert_close(flow.main_sold + flow.retail_sold, 3.0);
+            assert_close(flow.main_bought + flow.retail_bought, 3.0);
+            assert!(snapshot.age_summary.as_ref().unwrap().initial_pct > 0.0);
+            assert!(snapshot.age_summary.as_ref().unwrap().initial_pct <= 97.0 + 1e-8);
         }
         state
             .validate(
