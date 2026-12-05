@@ -24,7 +24,7 @@ use lianghua_model::{DownloadProgress, DownloadProgressCallback};
 
 use crate::data::{
     DataReader, RowData,
-    cyq::{CyqConfig, CyqSnapshot, compute_cyq_snapshots_from_row_data},
+    cyq::{CyqConfig, CyqSnapshot, compute_cyq_snapshots_from_row_data_in_range},
     cyq_db_path, load_trade_date_list, source_db_path,
 };
 
@@ -390,26 +390,17 @@ fn compute_cyq_stock_group_batch(
                 return None;
             }
 
-            let mut first_output_index = None;
-            let mut output_rows = 0usize;
-            for (index, trade_date) in row_data.trade_dates.iter().enumerate() {
-                let trade_date = trade_date.as_str();
-                if trade_date < start_date || trade_date > end_date {
-                    continue;
-                }
-
-                if first_output_index.is_none() {
-                    first_output_index = Some(index);
-                }
-                output_rows += 1;
-            }
-
-            let first_output_index = first_output_index?;
-            if first_output_index + 1 >= range {
+            let first = row_data
+                .trade_dates
+                .partition_point(|date| date.as_str() < start_date);
+            let end = row_data
+                .trade_dates
+                .partition_point(|date| date.as_str() <= end_date);
+            if first >= end || first + 1 >= range {
                 return None;
             }
 
-            Some(range + output_rows.saturating_sub(1))
+            Some(range + end - first - 1)
         })(&row_data, start_date, end_date, config.range)
         {
             let tail =
@@ -438,23 +429,19 @@ fn compute_cyq_stock_group_batch(
                 });
             }
 
-            let snapshots = compute_cyq_snapshots_from_row_data(&row_data, config)?;
-            let snapshots = snapshots
-                .into_iter()
-                .enumerate()
-                .filter_map(|(snapshot_index, snapshot)| {
-                    if config.range > 0 && snapshot_index + 1 < config.range {
-                        return None;
-                    }
-
-                    let trade_date = snapshot.trade_date.clone().unwrap_or_default();
-                    if trade_date.as_str() < start_date || trade_date.as_str() > end_date {
-                        return None;
-                    }
-
-                    Some((trade_date, snapshot))
-                })
-                .collect();
+            let start = row_data
+                .trade_dates
+                .partition_point(|date| date.as_str() < start_date)
+                .max(config.range.saturating_sub(1));
+            let end = row_data
+                .trade_dates
+                .partition_point(|date| date.as_str() <= end_date);
+            let snapshots =
+                compute_cyq_snapshots_from_row_data_in_range(&row_data, config, start..end)?
+                    .into_iter()
+                    .zip(row_data.trade_dates.into_iter().skip(start))
+                    .map(|(snapshot, trade_date)| (trade_date, snapshot))
+                    .collect();
 
             Ok(ComputedCyqStock {
                 ts_code: ts_code.to_string(),

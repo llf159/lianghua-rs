@@ -93,6 +93,7 @@ pub fn comparison_input_digests(
         "trade_calendar.csv",
         "stock_concepts.csv",
         "score_rule.toml",
+        "ranking_sort.json",
         "ind.toml",
         "chip_change_rule.toml",
     ] {

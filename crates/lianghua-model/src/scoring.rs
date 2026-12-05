@@ -1,9 +1,36 @@
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TieBreakWay {
     TsCode,
     KdjJ,
+    Indicator(RankingSortSettings),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RankingSortSettings {
+    pub indicator: String,
+    pub descending: bool,
+}
+
+impl Default for RankingSortSettings {
+    fn default() -> Self {
+        Self {
+            indicator: "j".into(),
+            descending: false,
+        }
+    }
+}
+
+impl TieBreakWay {
+    pub fn indicator_order(&self) -> Option<(&str, bool)> {
+        match self {
+            Self::TsCode => None,
+            Self::KdjJ => Some(("j", false)),
+            Self::Indicator(settings) => Some((&settings.indicator, settings.descending)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

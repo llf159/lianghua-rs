@@ -2766,8 +2766,7 @@ fn export_cyq_chen_strategy_file_to_destination(
     })?;
     let mut open_options = tauri_plugin_fs::OpenOptions::new();
     open_options.write(true).truncate(true).create(true);
-    let destination_path =
-        FilePath::from_str(destination_file).map_err(|error| error.to_string())?;
+    let destination_path = FilePath::from_str(destination_file).unwrap();
     let destination_label = decode_percent_encoded_path(&destination_path.to_string());
     let mut target = app
         .fs()
@@ -2923,7 +2922,7 @@ async fn import_cyq_chen_strategy_backup(
         if source_file.is_empty() {
             return Err("导入文件为空".to_string());
         }
-        let file_path = FilePath::from_str(source_file).map_err(|error| error.to_string())?;
+        let file_path = FilePath::from_str(source_file).unwrap();
         let source_label = match &file_path {
             FilePath::Url(url) => decode_percent_encoded_path(url.path()),
             FilePath::Path(path) => path.to_string_lossy().into_owned(),
@@ -3047,8 +3046,7 @@ async fn export_cyq_chen_strategy_bundle(
             let backup_root = source_root.join(CHIP_CHANGE_BACKUP_DIR_NAME);
             let mut open_options = tauri_plugin_fs::OpenOptions::new();
             open_options.write(true).truncate(true).create(true);
-            let destination_file =
-                FilePath::from_str(destination_file).map_err(|error| error.to_string())?;
+            let destination_file = FilePath::from_str(destination_file).unwrap();
             let destination_label = decode_percent_encoded_path(&destination_file.to_string());
             let target_file = app
                 .fs()
@@ -3114,18 +3112,53 @@ fn activate_cyq_chen_strategy_backup(
 }
 
 #[tauri::command]
-async fn run_ranking_tiebreak_fill(
+async fn get_ranking_sort_settings(
     source_path: String,
-    strategy_path: Option<String>,
-) -> Result<RankComputeRunResult, String> {
+) -> Result<(lianghua_model::scoring::RankingSortSettings, Vec<String>), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_run_ranking_tiebreak_fill(&source_path, strategy_path.as_deref())
+        use lianghua_data::data::scoring_store::{
+            load_ranking_sort_settings, ranking_sort_indicators,
+        };
+        let mut settings = load_ranking_sort_settings(&source_path)?;
+        let indicators = ranking_sort_indicators(&source_path)?;
+        if let Some(indicator) = indicators
+            .iter()
+            .find(|indicator| indicator.eq_ignore_ascii_case(&settings.indicator))
+        {
+            settings.indicator = indicator.clone();
+        }
+        Ok((settings, indicators))
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn save_ranking_sort_settings(
+    source_path: String,
+    settings: lianghua_model::scoring::RankingSortSettings,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        lianghua_data::data::scoring_store::save_ranking_sort_settings(&source_path, &settings)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn run_ranking_tiebreak_fill(
+    app: tauri::AppHandle,
+    source_path: String,
+    strategy_path: Option<String>,
+) -> Result<RankComputeRunResult, String> {
+    crate::task_control::run(
+        app,
+        format!("rank-sort-{}", chrono::Utc::now().timestamp_millis()),
+        source_path.clone(),
+        None,
+        move || core_run_ranking_tiebreak_fill(&source_path, strategy_path.as_deref()),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3638,6 +3671,8 @@ pub fn run() {
             export_cyq_chen_strategy_bundle,
             get_cyq_chen_strategy_backup_diff,
             activate_cyq_chen_strategy_backup,
+            get_ranking_sort_settings,
+            save_ranking_sort_settings,
             run_ranking_tiebreak_fill,
             get_strategy_manage_page,
             strategy_tracking_bridge::get_strategy_tracking_page,

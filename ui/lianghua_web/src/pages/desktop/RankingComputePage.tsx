@@ -20,11 +20,15 @@ import {
 } from '../../apis/dataDownload'
 import {
   getRankingComputeStatus,
+  getRankingSortSettings,
   previewRankingScoreCalculationWarnings,
   runConceptPerformanceCompute,
   runCyqChenCompute,
   runCyqCompute,
   runRankingScoreCalculation,
+  runRankingTiebreakFill,
+  saveRankingSortSettings,
+  type RankingSortSettings,
   type RankComputeDbRange,
   type RankComputeResultContinuity,
   type RankingComputeStatus,
@@ -68,6 +72,7 @@ type BusyAction =
   | 'computing'
   | 'similarity-ranking-computing'
   | 'recomputing-result-db'
+  | 'ranking-tiebreak'
   | 'cyq-computing'
   | 'cyq-chen-computing'
   | 'recomputing-cyq-chen-db'
@@ -379,6 +384,11 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const strategyDiffRequestRef = useRef(0)
   const cyqChenStrategyDiffRequestRef = useRef(0)
 
+  const [sortModalOpen, setSortModalOpen] = useState(false)
+  const [sortDraft, setSortDraft] = useState<RankingSortSettings | null>(null)
+  const [sortIndicators, setSortIndicators] = useState<string[]>([])
+  const [sortError, setSortError] = useState('')
+  const [sortSaving, setSortSaving] = useState(false)
   const [indicatorModalOpen, setIndicatorModalOpen] = useState(false)
   const [indicatorItems, setIndicatorItems] = useState<IndicatorManageItem[]>([])
   const [indicatorFilePath, setIndicatorFilePath] = useState('')
@@ -1065,6 +1075,46 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     )
   }
 
+  async function openSortSettings() {
+    setSortModalOpen(true)
+    setSortDraft(null)
+    setSortError('')
+    try {
+      const [settings, indicators] = await getRankingSortSettings(sourcePath)
+      setSortIndicators(indicators)
+      setSortDraft(settings)
+    } catch (error) {
+      setSortError(String(error))
+    }
+  }
+
+  async function saveSortSettings(applyToExisting: boolean) {
+    if (!sortDraft || sortSaving) {
+      return
+    }
+    setSortSaving(true)
+    setSortError('')
+    try {
+      await saveRankingSortSettings(sourcePath, sortDraft)
+      if (applyToExisting) {
+        setBusyAction('ranking-tiebreak')
+        const result = await runRankingTiebreakFill(sourcePath)
+        setStatus(result.status)
+        setFeedbackNotice('rank', `已有总榜名次已更新，耗时 ${formatElapsedMs(result.elapsedMs)}。`)
+      } else {
+        setFeedbackNotice('rank', '已保存同分排序设置，下次计算时生效。')
+      }
+      setSortModalOpen(false)
+    } catch (error) {
+      setSortError(String(error))
+    } finally {
+      setSortSaving(false)
+      if (applyToExisting) {
+        setBusyAction('idle')
+      }
+    }
+  }
+
   async function runRankingComputeForRange(startDate: string, endDate: string, successPrefix = '排名计算完成') {
     const previewWarnings = await previewRankingScoreCalculationWarnings(sourcePath, startDate, endDate)
     if (previewWarnings.length > 0) {
@@ -1080,7 +1130,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         : ''
       setFeedbackNotice(
         'rank',
-        `${successPrefix}（含J值同分排序），区间 ${formatTradeDate(scoreResult.startDate ?? null)} 至 ${formatTradeDate(scoreResult.endDate ?? null)}，耗时 ${formatElapsedMs(scoreResult.elapsedMs)}。${warningText}`,
+        `${successPrefix}，区间 ${formatTradeDate(scoreResult.startDate ?? null)} 至 ${formatTradeDate(scoreResult.endDate ?? null)}，耗时 ${formatElapsedMs(scoreResult.elapsedMs)}。${warningText}`,
       )
     } finally {
       stopProgressListener()
@@ -1785,6 +1835,9 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             <button className="ranking-compute-primary-btn" type="button" onClick={() => void onRunCompute()} disabled={isBusy || sourcePath === ''}>
               {busyAction === 'computing' ? '计算中...' : canResumeScore ? '继续排名' : '计算排名'}
             </button>
+            <button className="ranking-compute-secondary-btn" type="button" onClick={() => void openSortSettings()} disabled={isBusy || !sourcePath}>
+              设置
+            </button>
             <button
               className="ranking-compute-secondary-btn"
               type="button"
@@ -2262,6 +2315,80 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
         {renderCardFeedback('indicatorTask')}
       </section>
+
+      {sortModalOpen ? (
+        <div className="data-download-modal-backdrop" onClick={() => !sortSaving && setSortModalOpen(false)}>
+          <div
+            className="data-download-modal ranking-sort-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ranking-sort-title"
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !sortSaving) setSortModalOpen(false)
+            }}
+          >
+            <div className="data-download-modal-head">
+              <div>
+                <h3 id="ranking-sort-title">总榜同分排序</h3>
+                <p>总分相同时比较所选指标，指标缺值排在最后。</p>
+              </div>
+              <button className="data-download-secondary-btn" type="button" onClick={() => setSortModalOpen(false)} disabled={sortSaving}>
+                关闭
+              </button>
+            </div>
+            {sortError ? <div className="data-download-error">{sortError}</div> : null}
+            {sortDraft ? (
+              <>
+                <div className="ranking-compute-form">
+                  <label className="ranking-compute-field">
+                    <span>指标</span>
+                    <select
+                      value={sortDraft.indicator}
+                      onChange={(event) => setSortDraft({ ...sortDraft, indicator: event.target.value })}
+                      disabled={sortSaving}
+                    >
+                      {!sortIndicators.includes(sortDraft.indicator) ? (
+                        <option value={sortDraft.indicator} disabled>{sortDraft.indicator}（库中缺失）</option>
+                      ) : null}
+                      {sortIndicators.map((indicator) => <option key={indicator} value={indicator}>{indicator.toLowerCase() === 'j' ? 'J（KDJ）' : indicator}</option>)}
+                    </select>
+                  </label>
+                  <label className="ranking-compute-field">
+                    <span>优先顺序</span>
+                    <select
+                      value={sortDraft.descending ? 'desc' : 'asc'}
+                      onChange={(event) => setSortDraft({ ...sortDraft, descending: event.target.value === 'desc' })}
+                      disabled={sortSaving}
+                    >
+                      <option value="asc">小值优先</option>
+                      <option value="desc">大值优先</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="data-download-modal-actions">
+                  <button
+                    className="ranking-compute-secondary-btn"
+                    type="button"
+                    onClick={() => void saveSortSettings(false)}
+                    disabled={sortSaving || !sortIndicators.includes(sortDraft.indicator)}
+                  >
+                    保存设置
+                  </button>
+                  <button
+                    className="ranking-compute-primary-btn"
+                    type="button"
+                    onClick={() => void saveSortSettings(true)}
+                    disabled={sortSaving || !sortIndicators.includes(sortDraft.indicator) || !status?.resultDb.rowCount}
+                  >
+                    {sortSaving && busyAction === 'ranking-tiebreak' ? '更新已有总榜中…' : '保存并更新已有总榜'}
+                  </button>
+                </div>
+              </>
+            ) : !sortError ? <div className="data-download-modal-loading">读取排序指标中…</div> : null}
+          </div>
+        </div>
+      ) : null}
 
       {indicatorModalOpen ? (
         <div

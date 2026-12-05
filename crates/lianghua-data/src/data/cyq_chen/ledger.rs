@@ -44,17 +44,14 @@ impl ChipInventoryLedger {
         }
         let day = features.observed_days + 1;
         let ages = features.holder_ages.get_or_insert_with(Default::default);
-        if config.strategies.iter().any(|rule| rule.sell_uses_age) && !ages.exact_ages {
+        if config.sell_uses_age && !ages.exact_ages {
             if day > 1 {
                 return Err("AGE规则需要从原模拟起点重建精确年龄账本".into());
             }
             ages.exact_ages = true;
             ages.age_boundaries = config.age_boundaries.clone();
         }
-        if ages.exact_ages
-            && config.strategies.iter().any(|rule| rule.sell_uses_age)
-            && ages.age_boundaries != config.age_boundaries
-        {
+        if ages.exact_ages && config.sell_uses_age && ages.age_boundaries != config.age_boundaries {
             return Err("AGE条件的年龄分组已改变，请从原模拟起点重建筹码".into());
         }
         ages.align(buckets, day)?;
@@ -365,7 +362,7 @@ sell_fallback="proportional"
 name="卖出昨日主力"
 holder="main"
 direction="sell"
-when="C>0"
+when="1"
 bias = 1.0
 [[strategy]]
 name="读取交易前库存"
@@ -394,23 +391,24 @@ bias = 0.25
             &mut state,
         )
         .unwrap();
+        let turnover = super::super::CHEN_NORMAL_TURNOVER;
         let flow = full[0].flow.as_ref().unwrap();
-        assert_close(flow.main_sold, 3.0);
-        assert_close(flow.main_bought, 3.0);
-        assert_close(flow.rule_sold, 3.0);
+        assert_close(flow.main_sold, turnover);
+        assert_close(flow.main_bought, turnover);
+        assert_close(flow.rule_sold, turnover);
         assert_close(flow.fallback_sold, 0.0);
         assert_close(full[0].main_total, 50.0);
-        assert_close(full[1].flow.as_ref().unwrap().main_sold, 3.0);
+        assert_close(full[1].flow.as_ref().unwrap().main_sold, turnover);
         for snapshot in &full {
             assert_close(snapshot.total_chips, 100.0);
             let origin = snapshot.origin.unwrap();
             assert!(origin.initial_main + origin.initial_retail > 0.0);
-            assert!(origin.initial_main + origin.initial_retail <= 97.0 + 1e-8);
+            assert!(origin.initial_main + origin.initial_retail <= 100.0 - turnover + 1e-8);
             let flow = snapshot.flow.as_ref().unwrap();
-            assert_close(flow.main_sold + flow.retail_sold, 3.0);
-            assert_close(flow.main_bought + flow.retail_bought, 3.0);
+            assert_close(flow.main_sold + flow.retail_sold, turnover);
+            assert_close(flow.main_bought + flow.retail_bought, turnover);
             assert!(snapshot.age_summary.as_ref().unwrap().initial_pct > 0.0);
-            assert!(snapshot.age_summary.as_ref().unwrap().initial_pct <= 97.0 + 1e-8);
+            assert!(snapshot.age_summary.as_ref().unwrap().initial_pct <= 100.0 - turnover + 1e-8);
         }
         state
             .validate(

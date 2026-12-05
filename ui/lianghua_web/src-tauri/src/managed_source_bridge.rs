@@ -933,7 +933,7 @@ fn copy_import_file_to_appdata_inner(
 
     let mut open_options = tauri_plugin_fs::OpenOptions::new();
     open_options.read(true);
-    let source_file_path = FilePath::from_str(source_path).map_err(|error| error.to_string())?;
+    let source_file_path = FilePath::from_str(source_path).unwrap();
     let total_bytes = source_file_path
         .clone()
         .into_path()
@@ -1197,8 +1197,7 @@ pub fn export_managed_source_directory_mobile(
 
     let mut open_options = tauri_plugin_fs::OpenOptions::new();
     open_options.write(true).truncate(true).create(true);
-    let destination_file =
-        FilePath::from_str(destination_file).map_err(|error| error.to_string())?;
+    let destination_file = FilePath::from_str(destination_file).unwrap();
     let destination_label = decode_percent_encoded_path(&destination_file.to_string());
     let target_file = app
         .fs()
@@ -1272,8 +1271,7 @@ pub async fn export_managed_source_file(
                 std::fs::File::open(&source_path).map_err(|error| error.to_string())?;
             let mut open_options = tauri_plugin_fs::OpenOptions::new();
             open_options.write(true).truncate(true).create(true);
-            let destination_file =
-                FilePath::from_str(destination_file).map_err(|error| error.to_string())?;
+            let destination_file = FilePath::from_str(destination_file).unwrap();
             let destination_label = decode_percent_encoded_path(&destination_file.to_string());
             let mut target = app
                 .fs()
@@ -1332,8 +1330,7 @@ pub async fn import_managed_source_zip(
 
             let mut open_options = tauri_plugin_fs::OpenOptions::new();
             open_options.read(true);
-            let source_file_path =
-                FilePath::from_str(trimmed_source_path).map_err(|error| error.to_string())?;
+            let source_file_path = FilePath::from_str(trimmed_source_path).unwrap();
             let source_label = source_file_path.to_string();
             let source_file = app
                 .fs()
@@ -2247,8 +2244,7 @@ pub async fn export_managed_strategy_backup_file(
                 std::fs::File::open(&source_path).map_err(|error| error.to_string())?;
             let mut open_options = tauri_plugin_fs::OpenOptions::new();
             open_options.write(true).truncate(true).create(true);
-            let destination_file =
-                FilePath::from_str(destination_file).map_err(|error| error.to_string())?;
+            let destination_file = FilePath::from_str(destination_file).unwrap();
             let destination_label = decode_percent_encoded_path(&destination_file.to_string());
             let mut target = app
                 .fs()
@@ -2307,8 +2303,7 @@ pub async fn export_managed_strategy_bundle(
 
             let mut open_options = tauri_plugin_fs::OpenOptions::new();
             open_options.write(true).truncate(true).create(true);
-            let destination_file =
-                FilePath::from_str(destination_file).map_err(|error| error.to_string())?;
+            let destination_file = FilePath::from_str(destination_file).unwrap();
             let destination_label = decode_percent_encoded_path(&destination_file.to_string());
             let target_file = app
                 .fs()

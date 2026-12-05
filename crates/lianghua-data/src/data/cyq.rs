@@ -191,48 +191,58 @@ pub fn compute_cyq_snapshot(
     if index >= bars.len() {
         return Err(format!("index 越界: {index} >= {}", bars.len()));
     }
-    if config.factor < 2 {
-        return Err("factor 必须 >= 2".to_string());
+    config.validate()?;
+    let start = config.window_start(index);
+    for (index, bar) in bars.iter().enumerate().take(index + 1).skip(start) {
+        bar.validate_at(index)?;
     }
-    if !config.min_accuracy.is_finite() || config.min_accuracy <= 0.0 {
-        return Err("min_accuracy 必须是正数".to_string());
+    Ok(compute_validated_cyq_snapshot(bars, index, config))
+}
+
+impl CyqConfig {
+    fn validate(self) -> Result<(), String> {
+        if self.factor < 2 {
+            return Err("factor 必须 >= 2".to_string());
+        }
+        if !self.min_accuracy.is_finite() || self.min_accuracy <= 0.0 {
+            return Err("min_accuracy 必须是正数".to_string());
+        }
+        Ok(())
     }
 
-    let start = if config.range == 0 {
-        0
-    } else {
-        index.saturating_sub(config.range.saturating_sub(1))
-    };
-    let window = &bars[start..=index];
+    fn window_start(self, index: usize) -> usize {
+        if self.range == 0 {
+            0
+        } else {
+            index.saturating_sub(self.range - 1)
+        }
+    }
+}
 
-    let mut max_price = 0.0;
-    let mut min_price = 0.0;
-    for (window_index, bar) in window.iter().enumerate() {
-        if !bar.high.is_finite()
-            || !bar.low.is_finite()
-            || !bar.open.is_finite()
-            || !bar.close.is_finite()
-            || !bar.turnover_rate.is_finite()
+impl CyqBar {
+    fn validate_at(&self, index: usize) -> Result<(), String> {
+        if !self.high.is_finite()
+            || !self.low.is_finite()
+            || !self.open.is_finite()
+            || !self.close.is_finite()
+            || !self.turnover_rate.is_finite()
         {
-            return Err(format!("第 {} 根K线存在非有限数值", start + window_index));
+            return Err(format!("第 {index} 根K线存在非有限数值"));
         }
-        if bar.high + EPS < bar.low {
-            return Err(format!(
-                "第 {} 根K线的最高价小于最低价",
-                start + window_index
-            ));
+        if self.high + EPS < self.low {
+            return Err(format!("第 {index} 根K线的最高价小于最低价"));
         }
+        Ok(())
+    }
+}
 
-        max_price = if window_index == 0 {
-            bar.high
-        } else {
-            max_price.max(bar.high)
-        };
-        min_price = if window_index == 0 {
-            bar.low
-        } else {
-            min_price.min(bar.low)
-        };
+fn compute_validated_cyq_snapshot(bars: &[CyqBar], index: usize, config: CyqConfig) -> CyqSnapshot {
+    let window = &bars[config.window_start(index)..=index];
+    let mut max_price = window[0].high;
+    let mut min_price = window[0].low;
+    for bar in &window[1..] {
+        max_price = max_price.max(bar.high);
+        min_price = min_price.min(bar.low);
     }
 
     let accuracy = config
@@ -343,7 +353,7 @@ pub fn compute_cyq_snapshot(
         });
     }
 
-    Ok(CyqSnapshot {
+    CyqSnapshot {
         trade_date: bars[index].trade_date.clone(),
         close: round_price(close),
         min_price: round_price(min_price),
@@ -355,26 +365,42 @@ pub fn compute_cyq_snapshot(
         percent_70: build_percent_range(0.7, &chips, total_chips, min_price, accuracy),
         percent_90: build_percent_range(0.9, &chips, total_chips, min_price, accuracy),
         bins,
-    })
+    }
 }
 
 pub fn compute_cyq_snapshots(
     bars: &[CyqBar],
     config: CyqConfig,
 ) -> Result<Vec<CyqSnapshot>, String> {
-    let mut snapshots = Vec::with_capacity(bars.len());
-    for index in 0..bars.len() {
-        snapshots.push(compute_cyq_snapshot(bars, index, config)?);
+    if bars.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(snapshots)
+    config.validate()?;
+    for (index, bar) in bars.iter().enumerate() {
+        bar.validate_at(index)?;
+    }
+    Ok((0..bars.len())
+        .map(|index| compute_validated_cyq_snapshot(bars, index, config))
+        .collect())
 }
 
 pub fn compute_cyq_snapshots_from_row_data(
     row_data: &RowData,
     config: CyqConfig,
 ) -> Result<Vec<CyqSnapshot>, String> {
+    compute_cyq_snapshots_from_row_data_in_range(row_data, config, 0..row_data.trade_dates.len())
+}
+
+pub(super) fn compute_cyq_snapshots_from_row_data_in_range(
+    row_data: &RowData,
+    config: CyqConfig,
+    output: std::ops::Range<usize>,
+) -> Result<Vec<CyqSnapshot>, String> {
     let bars = build_cyq_bars_from_row_data(row_data)?;
-    compute_cyq_snapshots(&bars, config)
+    config.validate()?;
+    Ok(output
+        .map(|index| compute_validated_cyq_snapshot(&bars, index, config))
+        .collect())
 }
 
 #[cfg(test)]

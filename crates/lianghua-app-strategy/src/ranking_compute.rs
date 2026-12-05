@@ -14,7 +14,7 @@ use crate::{
         cyq_db_path, load_trade_date_list, result_db_path,
         scoring_store::{
             ScoreComputeCheckpoint, ScoreComputeParameters, build_rank_tiebreak,
-            read_score_compute_checkpoint,
+            load_ranking_sort_settings, read_score_compute_checkpoint,
         },
         source_db_path,
     },
@@ -707,16 +707,17 @@ pub fn run_ranking_score_calculation(
         ) {
             Ok(profile) => break profile,
             Err(error) => {
-                let rank_write_failed = ["写入场景排名失败:", "写入J值同分总榜排名失败:"]
-                    .iter()
-                    .any(|prefix| {
-                        error.strip_prefix(prefix).is_some_and(|detail| {
-                            detail.starts_with("INTERNAL Error:")
-                                || detail.starts_with(
-                                    "FATAL Error: Failed: database has been invalidated",
-                                )
-                        })
-                    });
+                let rank_write_failed =
+                    ["写入场景排名失败:", "写入总榜排名失败:"]
+                        .iter()
+                        .any(|prefix| {
+                            error.strip_prefix(prefix).is_some_and(|detail| {
+                                detail.starts_with("INTERNAL Error:")
+                                    || detail.starts_with(
+                                        "FATAL Error: Failed: database has been invalidated",
+                                    )
+                            })
+                        });
                 let Some(&delay) = delays.get(retries).filter(|_| rank_write_failed) else {
                     return Err(error);
                 };
@@ -1007,7 +1008,12 @@ pub fn run_ranking_tiebreak_fill(
         .to_str()
         .ok_or_else(|| "原始库路径不是有效 UTF-8".to_string())?;
 
-    let profile = build_rank_tiebreak(result_db_str, source_db_str, "qfq", TieBreakWay::KdjJ)?;
+    let profile = build_rank_tiebreak(
+        result_db_str,
+        source_db_str,
+        "qfq",
+        TieBreakWay::Indicator(load_ranking_sort_settings(&source_path)?),
+    )?;
     let status = get_rank_compute_status_inner(&source_path, strategy_path)?;
     Ok(RankComputeRunResult {
         action: "tiebreak".to_string(),

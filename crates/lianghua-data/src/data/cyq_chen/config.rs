@@ -512,6 +512,7 @@ impl ChipChangeConfig {
         Ok(CompiledChipChangeConfig {
             version: self.version,
             sell_fallback: self.sell_fallback,
+            sell_uses_age: strategies.iter().any(|rule| rule.sell_uses_age),
             strategies,
             sell_rate_fields,
             buy_rate_fields,

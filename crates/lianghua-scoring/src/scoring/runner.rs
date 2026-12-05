@@ -1,6 +1,7 @@
 use lianghua_model::scoring::{
-    CompactRuleScore, SceneBacktestRow, SceneDetails, ScoreBatch, ScoreDetails, ScoreSummary,
-    ScoreWriteMessage, ScoreWriteProfile, TieBreakWay, TrackingScoreState,
+    CompactRuleScore, RankingSortSettings, SceneBacktestRow, SceneDetails, ScoreBatch,
+    ScoreDetails, ScoreSummary, ScoreWriteMessage, ScoreWriteProfile, TieBreakWay,
+    TrackingScoreState,
 };
 use lianghua_model::{DownloadProgress, DownloadProgressCallback};
 use rayon::prelude::*;
@@ -17,8 +18,8 @@ use crate::data::{
     collect_runtime_keys_from_expr_programs, expr_program_uses_runtime_key, result_db_path,
     runtime::row_into_rt,
     scoring_store::{
-        init_result_db, rank_scene_rows, score_compute_checkpoint_matches,
-        write_score_batches_from_channel,
+        init_result_db, load_ranking_sort_settings, rank_scene_rows, ranking_sort_indicators,
+        score_compute_checkpoint_matches, write_score_batches_from_channel,
     },
     source_db_path,
 };
@@ -92,6 +93,7 @@ fn rank_summary_rows_preserving_order(
     rows: &mut [ScoreSummary],
     source_dir: &str,
     adj_type: &str,
+    settings: &RankingSortSettings,
 ) -> Result<(), String> {
     if rows.len() > u32::MAX as usize {
         return Err("评分结果过多，无法构建排名索引".to_string());
@@ -117,8 +119,9 @@ fn rank_summary_rows_preserving_order(
     });
 
     // Batch adjacent dates rather than querying each day and each 512-stock slice.
-    // Keep only requested ties in memory; read source J once per bounded date block.
+    // Keep only requested ties in memory; read the source indicator once per bounded date block.
     let mut conn = None;
+    let column = format!("\"{}\"", settings.indicator.replace('"', "\"\""));
     let mut block_start = 0;
     while block_start < order.len() {
         let mut block_end = block_start;
@@ -160,7 +163,7 @@ fn rank_summary_rows_preserving_order(
                     .ok_or_else(|| "原始库路径不是有效UTF-8".to_string())?;
                 conn = Some(
                     crate::data::open_db_readonly(path)
-                        .map_err(|e| format!("打开原始库读取同分J值失败: {e}"))?,
+                        .map_err(|e| format!("打开原始库读取同分指标失败: {e}"))?,
                 );
             }
             let db = conn.as_ref().expect("connection initialized");
@@ -172,43 +175,43 @@ fn rank_summary_rows_preserving_order(
                     ((row.ts_code.as_str(), row.trade_date.as_str()), index)
                 })
                 .collect::<HashMap<_, _>>();
-            let mut j_values = HashMap::<u32, f64>::new();
-            let mut stmt = db.prepare("SELECT ts_code, trade_date, TRY_CAST(j AS DOUBLE) FROM stock_data WHERE adj_type = ? AND trade_date BETWEEN ? AND ?").map_err(|e| format!("准备同分J值查询失败: {e}"))?;
+            let mut indicator_values = HashMap::<u32, f64>::new();
+            let mut stmt = db.prepare(&format!("SELECT ts_code, trade_date, CAST({column} AS DOUBLE) FROM stock_data WHERE adj_type = ? AND trade_date BETWEEN ? AND ?")).map_err(|e| format!("准备同分指标查询失败: {e}"))?;
             stmt.execute(duckdb::params![
                 adj_type,
                 rows[order[block_start] as usize].trade_date,
                 rows[order[block_end - 1] as usize].trade_date
             ])
-            .map_err(|e| format!("查询同分J值失败: {e}"))?;
+            .map_err(|e| format!("查询同分指标失败: {e}"))?;
             use duckdb::arrow::{
                 array::{Array, Float64Array, StringArray},
                 record_batch::RecordBatch,
             };
-            while let Some(array) = stmt.step().map_err(|e| format!("读取同分J值失败: {e}"))?
+            while let Some(array) = stmt.step().map_err(|e| format!("读取同分指标失败: {e}"))?
             {
                 let batch = RecordBatch::from(&array);
                 let codes = batch
                     .column(0)
                     .as_any()
                     .downcast_ref::<StringArray>()
-                    .ok_or("同分J值股票列不是字符串")?;
+                    .ok_or("同分指标股票列不是字符串")?;
                 let dates = batch
                     .column(1)
                     .as_any()
                     .downcast_ref::<StringArray>()
-                    .ok_or("同分J值日期列不是字符串")?;
+                    .ok_or("同分指标日期列不是字符串")?;
                 let values = batch
                     .column(2)
                     .as_any()
                     .downcast_ref::<Float64Array>()
-                    .ok_or("同分J值不是DOUBLE")?;
+                    .ok_or("同分指标不是DOUBLE")?;
                 for index in 0..batch.num_rows() {
                     if codes.is_null(index) || dates.is_null(index) || values.is_null(index) {
                         continue;
                     }
                     if let Some(&row_id) = requested.get(&(codes.value(index), dates.value(index)))
                     {
-                        j_values.insert(row_id, values.value(index));
+                        indicator_values.insert(row_id, values.value(index));
                     }
                 }
             }
@@ -225,16 +228,23 @@ fn rank_summary_rows_preserving_order(
             }
             groups.into_par_iter().for_each(|group| {
                 group.sort_unstable_by(|left, right| {
-                    let by_j = match (j_values.get(left), j_values.get(right)) {
-                        (Some(a), Some(b)) if a.is_nan() && b.is_nan() => std::cmp::Ordering::Equal,
-                        (Some(a), Some(_)) if a.is_nan() => std::cmp::Ordering::Greater,
-                        (Some(_), Some(b)) if b.is_nan() => std::cmp::Ordering::Less,
-                        (Some(a), Some(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+                    let (first, second) = (indicator_values.get(left), indicator_values.get(right));
+                    let by_indicator = match (first, second) {
+                        (Some(a), Some(b)) => {
+                            let order = a
+                                .partial_cmp(b)
+                                .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()));
+                            if settings.descending {
+                                order.reverse()
+                            } else {
+                                order
+                            }
+                        }
                         (Some(_), None) => std::cmp::Ordering::Less,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
                         (None, None) => std::cmp::Ordering::Equal,
                     };
-                    by_j.then_with(|| {
+                    by_indicator.then_with(|| {
                         rows[*left as usize]
                             .ts_code
                             .cmp(&rows[*right as usize].ts_code)
@@ -781,7 +791,17 @@ pub fn scoring_all_to_db(
     end_date: &str,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
 ) -> Result<ScoringRunProfile, String> {
+    let sort_settings = load_ranking_sort_settings(source_dir)?;
     crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
+    if !ranking_sort_indicators(source_dir)?
+        .iter()
+        .any(|indicator| indicator.eq_ignore_ascii_case(&sort_settings.indicator))
+    {
+        return Err(format!(
+            "原始行情库中没有总榜同分指标 {}，请在计算设置中选择现有指标",
+            sort_settings.indicator
+        ));
+    }
     let total_started_at = time::Instant::now();
     let out_db = result_db_path(source_dir);
     let init_result_db_started_at = time::Instant::now();
@@ -884,7 +904,7 @@ pub fn scoring_all_to_db(
             &db_path,
             Some(&source_db_path),
             &adj_type_owned,
-            TieBreakWay::KdjJ,
+            TieBreakWay::Indicator(sort_settings),
             &start_date_owned,
             &end_date_owned,
             rx,
@@ -1240,7 +1260,12 @@ pub fn scoring_all_to_memory_with_mode(
 
     let mut batch = batch;
     if !batch.summary_rows.is_empty() {
-        rank_summary_rows_preserving_order(&mut batch.summary_rows, source_dir, adj_type)?;
+        rank_summary_rows_preserving_order(
+            &mut batch.summary_rows,
+            source_dir,
+            adj_type,
+            &load_ranking_sort_settings(source_dir)?,
+        )?;
         if !matches!(memory_mode, ScoringMemoryMode::RuleBacktest) {
             batch.summary_rows.sort_unstable_by(|a, b| {
                 a.trade_date
@@ -1381,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn in_memory_rank_matches_production_j_tiebreak_without_reordering_rows() {
+    fn in_memory_rank_matches_production_tiebreak_without_reordering_rows() {
         let directory = std::env::temp_dir().join(format!(
             "lianghua-memory-rank-{}",
             std::time::SystemTime::now()
@@ -1394,6 +1419,12 @@ mod tests {
         source.execute_batch("CREATE TABLE stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, j DOUBLE);
             INSERT INTO stock_data VALUES ('A','20260105','qfq',9),('B','20260105','qfq',1),('C','20260105','qfq',NULL),('D','20260105','qfq',1),('A','20260106','qfq',9),('B','20260106','qfq',1),('A','20260105','hfq',-10)").unwrap();
         source.execute_batch("INSERT INTO stock_data SELECT ts_code, strftime(DATE '2026-02-01' + CAST(i AS INTEGER), '%Y%m%d'), adj_type, j FROM stock_data, range(65) AS days(i) WHERE trade_date='20260105'").unwrap();
+        source
+            .execute_batch(
+                "ALTER TABLE stock_data ADD COLUMN custom_indicator DOUBLE;
+            UPDATE stock_data SET custom_indicator = j * 2",
+            )
+            .unwrap();
         drop(source);
         let mut rows = [
             ("C", "20260105", 5.0),
@@ -1411,7 +1442,13 @@ mod tests {
             rank: None,
         })
         .collect::<Vec<_>>();
-        rank_summary_rows_preserving_order(&mut rows, directory.to_str().unwrap(), "qfq").unwrap();
+        rank_summary_rows_preserving_order(
+            &mut rows,
+            directory.to_str().unwrap(),
+            "qfq",
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(
             rows.iter()
                 .map(|row| (
@@ -1444,7 +1481,21 @@ mod tests {
             .iter()
             .map(|row| (row.ts_code.clone(), row.trade_date.clone(), row.total_score))
             .collect::<Vec<_>>();
-        rank_summary_rows_preserving_order(&mut rows, directory.to_str().unwrap(), "qfq").unwrap();
+        let source_dir = directory.to_str().unwrap();
+        let settings = RankingSortSettings {
+            indicator: "custom_indicator".into(),
+            descending: true,
+        };
+        crate::data::scoring_store::save_ranking_sort_settings(source_dir, &settings).unwrap();
+        assert_eq!(load_ranking_sort_settings(source_dir).unwrap(), settings);
+        rank_summary_rows_preserving_order(&mut rows, source_dir, "qfq", &settings).unwrap();
+        assert_eq!(
+            rows[..6]
+                .iter()
+                .map(|row| row.rank.unwrap())
+                .collect::<Vec<_>>(),
+            [4, 1, 2, 3, 1, 2],
+        );
         assert!(rows.iter().zip(&original_order).all(|(row, original)| (
             &row.ts_code,
             &row.trade_date,
@@ -1472,7 +1523,7 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "qfq",
-            TieBreakWay::KdjJ,
+            TieBreakWay::Indicator(settings),
         )
         .unwrap();
         let saved = duckdb::Connection::open(&result_path).unwrap();

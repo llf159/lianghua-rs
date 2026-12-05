@@ -108,12 +108,6 @@ pub(super) fn sanitize_buckets(buckets: &mut [ChipBucket]) -> Result<(), String>
         {
             return Err("筹码分桶出现非有限数值".to_string());
         }
-        if bucket.main_chip < 0.0 && bucket.main_chip.abs() <= EPS {
-            bucket.main_chip = 0.0;
-        }
-        if bucket.retail_chip < 0.0 && bucket.retail_chip.abs() <= EPS {
-            bucket.retail_chip = 0.0;
-        }
         if bucket.main_chip.abs() <= EPS {
             bucket.main_chip = 0.0;
         }

@@ -1,5 +1,6 @@
 use std::{
-    fs::create_dir_all,
+    fs::{self, create_dir_all},
+    io::Write,
     path::Path,
     sync::{Arc, mpsc::Receiver},
     time,
@@ -17,8 +18,8 @@ use duckdb::{
     params,
 };
 use lianghua_model::scoring::{
-    RankTiebreakProfile, SceneDetails, ScoreDetails, ScoreSummary, ScoreWriteMessage,
-    ScoreWriteProfile, TieBreakWay,
+    RankTiebreakProfile, RankingSortSettings, SceneDetails, ScoreDetails, ScoreSummary,
+    ScoreWriteMessage, ScoreWriteProfile, TieBreakWay,
 };
 use lianghua_model::{DownloadProgress, DownloadProgressCallback};
 
@@ -330,52 +331,101 @@ fn descending_rank_score(left: Option<f64>, right: Option<f64>) -> std::cmp::Ord
     }
 }
 
-pub(crate) fn build_tiebreak_rank_sql(tie_break: TieBreakWay, adj_type: &str) -> String {
-    match tie_break {
-        TieBreakWay::TsCode => r#"
-            UPDATE score_summary AS s
-            SET rank = r.new_rank
-            FROM (
-                SELECT
-                    ts_code,
-                    trade_date,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY trade_date
-                        ORDER BY total_score DESC, ts_code ASC
-                    ) AS new_rank
-                FROM score_summary
-            ) AS r
-            WHERE s.ts_code = r.ts_code
-              AND s.trade_date = r.trade_date
-            "#
-        .to_string(),
-        TieBreakWay::KdjJ => format!(
-            r#"
-                UPDATE score_summary AS s
-                SET rank = r.new_rank
-                FROM (
-                    SELECT
-                        s.ts_code,
-                        s.trade_date,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY s.trade_date
-                            ORDER BY
-                                s.total_score DESC,
-                                src.j ASC NULLS LAST,
-                                s.ts_code ASC
-                        ) AS new_rank
-                    FROM score_summary AS s
-                    LEFT JOIN src_db.stock_data AS src
-                      ON s.ts_code = src.ts_code
-                     AND s.trade_date = src.trade_date
-                     AND src.adj_type = '{}'
-                ) AS r
-                WHERE s.ts_code = r.ts_code
-                  AND s.trade_date = r.trade_date
-                "#,
-            adj_type.replace("'", "''")
-        ),
+pub fn load_ranking_sort_settings(source_dir: &str) -> Result<RankingSortSettings, String> {
+    match fs::read(Path::new(source_dir).join("ranking_sort.json")) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("读取总榜排序设置失败:{e}"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(RankingSortSettings::default())
+        }
+        Err(error) => Err(format!("读取总榜排序设置失败:{error}")),
     }
+}
+
+pub fn ranking_sort_indicators(source_dir: &str) -> Result<Vec<String>, String> {
+    let path = super::source_db_path(source_dir);
+    let conn = super::open_db_readonly(path.to_str().ok_or("原始库路径不是有效UTF-8")?)
+        .map_err(|e| format!("打开原始库读取排序指标失败:{e}"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT column_name FROM duckdb_columns()
+             WHERE schema_name = 'main' AND table_name = 'stock_data'
+               AND regexp_matches(data_type, '^(U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?|FLOAT|DOUBLE|REAL|DECIMAL.*|BIGNUM)$')
+             ORDER BY column_name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+pub fn save_ranking_sort_settings(
+    source_dir: &str,
+    settings: &RankingSortSettings,
+) -> Result<(), String> {
+    if !ranking_sort_indicators(source_dir)?.contains(&settings.indicator) {
+        return Err(format!("原始行情库中没有数值指标 {}", settings.indicator));
+    }
+    let directory = Path::new(source_dir);
+    let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut temp, settings).map_err(|e| e.to_string())?;
+    temp.flush().map_err(|e| e.to_string())?;
+    temp.persist(directory.join("ranking_sort.json"))
+        .map_err(|e| format!("保存总榜排序设置失败:{e}"))?;
+    Ok(())
+}
+
+fn ranked_summary_select(
+    table: &str,
+    tie_break: &TieBreakWay,
+    adj_type: &str,
+    date_filter: &str,
+) -> String {
+    let Some((indicator, descending)) = tie_break.indicator_order() else {
+        return format!(
+            "SELECT ts_code, trade_date, total_score,
+                 CAST(ROW_NUMBER() OVER (
+                     PARTITION BY trade_date ORDER BY total_score DESC, ts_code ASC
+                 ) AS INTEGER) AS rank
+             FROM {table}"
+        );
+    };
+    let column = format!("\"{}\"", indicator.replace('"', "\"\""));
+    let direction = if descending { "DESC" } else { "ASC" };
+    format!(
+        "WITH tied_scores AS (
+             SELECT trade_date, total_score FROM {table}
+             GROUP BY trade_date, total_score HAVING COUNT(*) > 1
+         )
+         SELECT st.ts_code, st.trade_date, st.total_score,
+             CAST(ROW_NUMBER() OVER (
+                 PARTITION BY st.trade_date
+                 ORDER BY st.total_score DESC, CAST(src.{column} AS DOUBLE) {direction} NULLS LAST, st.ts_code ASC
+             ) AS INTEGER) AS rank
+         FROM {table} AS st
+         LEFT JOIN tied_scores AS tied
+           ON st.trade_date = tied.trade_date AND st.total_score = tied.total_score
+         LEFT JOIN src_db.stock_data AS src
+           ON tied.trade_date = src.trade_date AND st.ts_code = src.ts_code
+          AND src.adj_type = {adj_type} {date_filter}"
+    )
+}
+
+pub(crate) fn build_tiebreak_rank_sql(tie_break: TieBreakWay, adj_type: &str) -> String {
+    let ranked = ranked_summary_select(
+        SCORE_SUMMARY_TABLE,
+        &tie_break,
+        &duckdb_string_literal(adj_type),
+        "",
+    );
+    format!(
+        "UPDATE score_summary AS s SET rank = r.rank
+         FROM ({ranked}) AS r
+         WHERE s.ts_code = r.ts_code AND s.trade_date = r.trade_date
+           AND s.rank IS DISTINCT FROM r.rank"
+    )
 }
 
 pub fn build_rank_tiebreak(
@@ -391,7 +441,8 @@ pub fn build_rank_tiebreak(
     })
     .map_err(|e| format!("结果库连接失败:{e}"))?;
 
-    if let TieBreakWay::KdjJ = tie_break {
+    let uses_indicator = tie_break.indicator_order().is_some();
+    if uses_indicator {
         let attach_started_at = time::Instant::now();
         let attach_sql = format!(
             "ATTACH {} AS src_db (READ_ONLY)",
@@ -408,7 +459,7 @@ pub fn build_rank_tiebreak(
         .map_err(|e| format!("补rank失败:{e}"))?;
     profile.update_rank_ms = update_started_at.elapsed().as_millis() as u64;
 
-    if let TieBreakWay::KdjJ = tie_break {
+    if uses_indicator {
         let detach_started_at = time::Instant::now();
         let _ = conn.execute("DETACH src_db", []);
         profile.detach_source_db_ms = Some(detach_started_at.elapsed().as_millis() as u64);
@@ -445,7 +496,7 @@ mod tests {
         assert!(ts_code_sql.contains("total_score DESC, ts_code ASC"));
 
         let kdj_sql = build_tiebreak_rank_sql(TieBreakWay::KdjJ, "q'f'q");
-        assert!(kdj_sql.contains("src.j ASC NULLS LAST"));
+        assert!(kdj_sql.contains("CAST(src.\"j\" AS DOUBLE) ASC NULLS LAST"));
         assert!(kdj_sql.contains("src.adj_type = 'q''f''q'"));
     }
 
@@ -1749,9 +1800,9 @@ pub fn write_score_batches_from_channel(
     })(&conn, start_date, end_date)?;
 
     let mut source_db_attached = false;
-    if let TieBreakWay::KdjJ = tie_break {
+    if tie_break.indicator_order().is_some() {
         let source_db_path =
-            source_db_path.ok_or_else(|| "J值同分排名需要原始库路径".to_string())?;
+            source_db_path.ok_or_else(|| "指标同分排序需要原始库路径".to_string())?;
         let attach_started_at = time::Instant::now();
         let attach_sql = format!(
             "ATTACH {} AS src_db (READ_ONLY)",
@@ -2152,64 +2203,31 @@ pub fn write_score_batches_from_channel(
             &mut conn,
             progress_cb,
             "score_summary_rank",
-            "正在计算总榜排名（含 J 值同分排序）。",
+            "正在计算总榜排名和同分排序。",
             |conn| {
                 let tx = conn
                     .transaction()
                     .map_err(|e| format!("创建数据库事务失败:{e}"))?;
-                (|tx: &Transaction<'_>,
-                  tie_break: TieBreakWay,
-                  adj_type: &str|
-                 -> Result<(), String> {
-                    match tie_break {
-                        TieBreakWay::TsCode => {
-                            let sql = format!(
-                                r#"
-                INSERT INTO {SCORE_SUMMARY_SHADOW_TABLE} (ts_code, trade_date, total_score, rank)
-                SELECT
-                    ts_code,
-                    trade_date,
-                    total_score,
-                    CAST(
-                        ROW_NUMBER() OVER (
-                            PARTITION BY trade_date
-                            ORDER BY total_score DESC, ts_code ASC
-                        ) AS INTEGER
-                    ) AS rank
-                FROM {SCORE_SUMMARY_STAGE_TABLE}
-                "#
-                            );
-                            tx.execute(&sql, [])
-                                .map_err(|e| format!("写入总榜排名失败:{e}"))?;
-                        }
-                        TieBreakWay::KdjJ => {
-                            let sql = format!(
-                                r#"
-                INSERT INTO {SCORE_SUMMARY_SHADOW_TABLE} (ts_code, trade_date, total_score, rank)
-                SELECT
-                    st.ts_code,
-                    st.trade_date,
-                    st.total_score,
-                    CAST(
-                        ROW_NUMBER() OVER (
-                            PARTITION BY st.trade_date
-                            ORDER BY st.total_score DESC, src.j ASC NULLS LAST, st.ts_code ASC
-                        ) AS INTEGER
-                    ) AS rank
-                FROM {SCORE_SUMMARY_STAGE_TABLE} AS st
-                LEFT JOIN src_db.stock_data AS src
-                  ON st.ts_code = src.ts_code
-                 AND st.trade_date = src.trade_date
-                 AND src.adj_type = ?
-                 AND src.trade_date >= ? AND src.trade_date <= ?
-                "#
-                            );
-                            tx.execute(&sql, params![adj_type, start_date, end_date])
-                                .map_err(|e| format!("写入J值同分总榜排名失败:{e}"))?;
-                        }
-                    }
-                    Ok(())
-                })(&tx, tie_break, adj_type)?;
+                let (adj_type_sql, date_filter) = if tie_break.indicator_order().is_some() {
+                    ("?", "AND src.trade_date >= ? AND src.trade_date <= ?")
+                } else {
+                    ("", "")
+                };
+                let ranked = ranked_summary_select(
+                    SCORE_SUMMARY_STAGE_TABLE,
+                    &tie_break,
+                    adj_type_sql,
+                    date_filter,
+                );
+                let sql = format!(
+                    "INSERT INTO {SCORE_SUMMARY_SHADOW_TABLE} (ts_code, trade_date, total_score, rank) {ranked}"
+                );
+                if tie_break.indicator_order().is_some() {
+                    tx.execute(&sql, params![adj_type, start_date, end_date])
+                } else {
+                    tx.execute(&sql, [])
+                }
+                .map_err(|e| format!("写入总榜排名失败:{e}"))?;
                 tx.commit().map_err(|e| format!("提交总榜排名失败:{e}"))
             },
         )?;

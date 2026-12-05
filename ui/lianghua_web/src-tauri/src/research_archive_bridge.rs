@@ -182,10 +182,7 @@ pub async fn export_research_archive(
                 options.write(true).truncate(true).create(true);
                 let mut target = app
                     .fs()
-                    .open(
-                        FilePath::from_str(&destination).map_err(|e| e.to_string())?,
-                        options,
-                    )
+                    .open(FilePath::from_str(&destination).unwrap(), options)
                     .map_err(|e| e.to_string())?;
                 let mut source = std::fs::File::open(path).map_err(|e| e.to_string())?;
                 std::io::copy(&mut source, &mut target).map_err(|e| e.to_string())?;
@@ -215,10 +212,7 @@ pub async fn import_research_archive(
         options.read(true);
         let file = app
             .fs()
-            .open(
-                FilePath::from_str(&package_path).map_err(|e| e.to_string())?,
-                options,
-            )
+            .open(FilePath::from_str(&package_path).unwrap(), options)
             .map_err(|e| e.to_string())?;
         lianghua_app_strategy::research_archive::import_research_archive(&source_path, file)
     })

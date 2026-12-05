@@ -132,6 +132,19 @@ fn query_tiebreak_j_map(
     source_conn: &Connection,
     trade_date: &str,
 ) -> Result<HashMap<String, Option<f64>>, String> {
+    let has_j: bool = source_conn
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM duckdb_columns()
+                WHERE schema_name = 'main' AND table_name = 'stock_data' AND lower(column_name) = 'j'
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("检查 KDJ J 字段失败: {e}"))?;
+    if !has_j {
+        return Ok(HashMap::new());
+    }
     let mut stmt = source_conn
         .prepare(
             r#"
@@ -140,19 +153,19 @@ fn query_tiebreak_j_map(
             WHERE trade_date = ? AND adj_type = ?
             "#,
         )
-        .map_err(|e| format!("预编译同分排序J失败: {e}"))?;
+        .map_err(|e| format!("预编译 KDJ J 查询失败: {e}"))?;
     let mut rows = stmt
         .query(params![trade_date, DEFAULT_ADJ_TYPE])
-        .map_err(|e| format!("查询同分排序J失败: {e}"))?;
+        .map_err(|e| format!("查询 KDJ J 失败: {e}"))?;
 
     let mut out = HashMap::new();
-    while let Some(row) = rows.next().map_err(|e| format!("读取同分排序J失败: {e}"))? {
+    while let Some(row) = rows.next().map_err(|e| format!("读取 KDJ J 失败: {e}"))? {
         let ts_code: String = row
             .get(0)
-            .map_err(|e| format!("读取同分排序J代码失败: {e}"))?;
+            .map_err(|e| format!("读取 KDJ J 股票代码失败: {e}"))?;
         let j_value: Option<f64> = row
             .get(1)
-            .map_err(|e| format!("读取同分排序J字段失败: {e}"))?;
+            .map_err(|e| format!("读取 KDJ J 字段失败: {e}"))?;
         out.insert(ts_code, j_value);
     }
 

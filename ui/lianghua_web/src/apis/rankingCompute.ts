@@ -216,3 +216,17 @@ export async function runCyqChenCompute(
 export async function runRankingTiebreakFill(sourcePath: string, strategyPath?: string) {
   return invoke<RankingComputeRunResult>('run_ranking_tiebreak_fill', { sourcePath, strategyPath })
 }
+
+
+export type RankingSortSettings = {
+  indicator: string
+  descending: boolean
+}
+
+export async function getRankingSortSettings(sourcePath: string) {
+  return invoke<[RankingSortSettings, string[]]>('get_ranking_sort_settings', { sourcePath })
+}
+
+export async function saveRankingSortSettings(sourcePath: string, settings: RankingSortSettings) {
+  return invoke<void>('save_ranking_sort_settings', { sourcePath, settings })
+}

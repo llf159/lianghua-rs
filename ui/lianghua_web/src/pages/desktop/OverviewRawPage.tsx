@@ -103,7 +103,7 @@ const COLUMN_CONFIG: Record<string, ColumnConfig> = {
   total_score: { label: "总分", order: 60, width: 84 },
   post_rank_return_pct: { label: "至今涨幅(%)", order: 65, width: 118 },
   ref_rank: { label: "参考日排名", order: 66, width: 110 },
-  tiebreak_j: { label: "同分排序J", order: 70, width: 96 },
+  tiebreak_j: { label: "KDJ J", order: 70, width: 96 },
   trade_date: { label: "排名日期", width: 110 },
   ref_date: { label: "参考日", width: 110 },
   concept: {

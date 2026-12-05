@@ -403,3 +403,8 @@
     flex-direction: column;
   }
 }
+
+
+.ranking-sort-modal {
+  width: min(100%, 540px);
+}

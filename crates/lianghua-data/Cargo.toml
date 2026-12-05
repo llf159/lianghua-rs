@@ -17,6 +17,7 @@ chrono = "0.4.45"
 rand = "0.9.5"
 
 serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
+tempfile = "3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"

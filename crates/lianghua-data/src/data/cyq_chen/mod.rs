@@ -147,6 +147,7 @@ pub struct CompiledChipChangeConfig {
     sell_rate_fields: [bool; 4],
     buy_rate_fields: [bool; 4],
     age_boundaries: Option<Vec<usize>>,
+    sell_uses_age: bool,
     sell_uses_point_rates: bool,
     uses_main_cost_history: bool,
     uses_main_known_history: bool,

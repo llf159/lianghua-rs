@@ -50,7 +50,7 @@ pub(super) fn apply_sell_for_day(
         return Ok((0.0, 0.0));
     }
 
-    if chip_config.strategies.iter().any(|rule| rule.sell_uses_age)
+    if chip_config.sell_uses_age
         && holder_ages
             .as_ref()
             .is_none_or(|(ages, _)| !ages.exact_ages)
