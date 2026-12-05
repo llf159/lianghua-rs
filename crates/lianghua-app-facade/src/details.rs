@@ -2068,7 +2068,7 @@ pub fn get_stock_detail_cyq(
                 .prepare(
                     r#"
             SELECT trade_date, close, min_price, max_price, main_total, retail_total,
-                   total_chips, total_profit_ratio, total_trapped_ratio, main_avg_cost,
+                   main_total + retail_total AS total_chips, total_profit_ratio, total_trapped_ratio, main_avg_cost,
                    chip_peak_price,
                    percent_70_price_low, percent_70_price_high, percent_70_concentration,
                    percent_90_price_low, percent_90_price_high, percent_90_concentration,
@@ -2694,16 +2694,16 @@ mod tests {
             r#"
             INSERT INTO cyq_chen_snapshot
                 (ts_code, trade_date, adj_type, close, min_price, max_price,
-                 main_total, retail_total, total_chips)
+                 main_total, retail_total)
             SELECT '000001.SZ', strftime(DATE '2025-01-01' + i::INTEGER, '%Y%m%d'),
-                   'qfq', 10, 9, 11, 20, 10, 30 FROM range(400) t(i);
+                   'qfq', 10, 9, 11, 20, 10 FROM range(400) t(i);
             INSERT INTO cyq_chen_bin
             SELECT ts_code, trade_date, adj_type, i::INTEGER, 9 + i, 8.5 + i, 9.5 + i,
                    10, 5, 15 FROM cyq_chen_snapshot CROSS JOIN range(2) t(i);
             ATTACH '{}' AS legacy;
             CREATE TABLE legacy.cyq_snapshot AS
             SELECT ts_code, trade_date, adj_type, 1::BIGINT AS factor, close,
-                   min_price, max_price, total_chips, total_profit_ratio AS benefit_part,
+                   min_price, max_price, main_total + retail_total AS total_chips, total_profit_ratio AS benefit_part,
                    percent_70_price_low, percent_70_price_high, percent_70_concentration,
                    percent_90_price_low, percent_90_price_high, percent_90_concentration
             FROM cyq_chen_snapshot;

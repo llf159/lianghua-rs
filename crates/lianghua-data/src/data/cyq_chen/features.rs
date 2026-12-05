@@ -377,6 +377,7 @@ impl ChenChipFeatureState {
                     known_ge20_pct: (self.observed_days >= 21)
                         .then_some(masses[2..5].iter().sum::<f64>() / mass * 100.0),
                     initial_pct: masses[5] / mass * 100.0,
+                    holder_age_pcts: snapshot.holder_age_pcts,
                 });
         snapshot.feature_version = Some(self.version);
         snapshot.feature_days = Some(self.observed_days);

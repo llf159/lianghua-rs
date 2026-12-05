@@ -71,6 +71,21 @@ fn used_cyq_chen_fields(used_keys: &HashSet<String>) -> Vec<(&'static str, &'sta
         .collect()
 }
 
+fn cyq_chen_field_available(runtime_key: &str, db_col: &str, columns: &HashSet<String>) -> bool {
+    if runtime_key.starts_with("CYQ_AGE_")
+        || runtime_key.starts_with("CYQ_MAIN_AGE_")
+        || runtime_key.starts_with("CYQ_RETAIL_AGE_")
+    {
+        columns.contains("age_summary")
+    } else if runtime_key == "CYQ_RULE_SOLD" {
+        ["main_sold", "retail_sold", "fallback_sold"]
+            .iter()
+            .all(|name| columns.contains(*name))
+    } else {
+        columns.contains(db_col)
+    }
+}
+
 fn insert_empty_cyq_chen_fields(row_data: &mut RowData, fields: &[(&str, &str)]) {
     let len = row_data.trade_dates.len();
     for (runtime_key, _) in fields {
@@ -172,13 +187,9 @@ impl CyqChenFieldInjector {
             .iter()
             .copied()
             .filter(|(runtime_key, db_col)| {
-                existing_columns.contains(&db_col.to_ascii_lowercase())
+                cyq_chen_field_available(runtime_key, db_col, &existing_columns)
                     && (!matches!(*runtime_key, "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20")
                         || (feature_current && existing_columns.contains("feature_version")))
-                    && (!(runtime_key.starts_with("CYQ_AGE_")
-                        || runtime_key.starts_with("CYQ_MAIN_AGE_")
-                        || runtime_key.starts_with("CYQ_RETAIL_AGE_"))
-                        || existing_columns.contains("age_summary_version"))
             })
             .collect::<Vec<_>>();
         if available_fields.is_empty() {
@@ -198,10 +209,22 @@ impl CyqChenFieldInjector {
             "CASE WHEN snap.feature_version = {} THEN TRY_CAST(snap.\"{db_col}\" AS DOUBLE) ELSE NULL END AS \"{db_col}\"",
             crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
         ),
-        "CYQ_AGE_NEW5" | "CYQ_AGE_KNOWN_GE20" | "CYQ_AGE_INITIAL" | "CYQ_MAIN_AGE_NEW5" | "CYQ_MAIN_AGE_KNOWN_GE20" | "CYQ_MAIN_AGE_INITIAL" | "CYQ_RETAIL_AGE_NEW5" | "CYQ_RETAIL_AGE_KNOWN_GE20" | "CYQ_RETAIL_AGE_INITIAL" => format!(
-            "CASE WHEN snap.age_summary_version = {} THEN TRY_CAST(snap.\"{db_col}\" AS DOUBLE) ELSE NULL END AS \"{db_col}\"",
-            crate::data::cyq_chen::CYQ_CHEN_AGE_SUMMARY_VERSION
-        ),
+        "CYQ_AGE_NEW5" | "CYQ_AGE_KNOWN_GE20" | "CYQ_AGE_INITIAL" | "CYQ_MAIN_AGE_NEW5" | "CYQ_MAIN_AGE_KNOWN_GE20" | "CYQ_MAIN_AGE_INITIAL" | "CYQ_RETAIL_AGE_NEW5" | "CYQ_RETAIL_AGE_KNOWN_GE20" | "CYQ_RETAIL_AGE_INITIAL" => {
+            let path = match runtime_key {
+                "CYQ_AGE_NEW5" => "$.new5Pct",
+                "CYQ_AGE_KNOWN_GE20" => "$.knownGe20Pct",
+                "CYQ_AGE_INITIAL" => "$.initialPct",
+                "CYQ_MAIN_AGE_NEW5" => "$.holderAgePcts[0][0]",
+                "CYQ_MAIN_AGE_KNOWN_GE20" => "$.holderAgePcts[0][1]",
+                "CYQ_MAIN_AGE_INITIAL" => "$.holderAgePcts[0][2]",
+                "CYQ_RETAIL_AGE_NEW5" => "$.holderAgePcts[1][0]",
+                "CYQ_RETAIL_AGE_KNOWN_GE20" => "$.holderAgePcts[1][1]",
+                "CYQ_RETAIL_AGE_INITIAL" => "$.holderAgePcts[1][2]",
+                _ => unreachable!(),
+            };
+            format!("CASE WHEN TRY_CAST(json_extract_string(TRY_CAST(snap.age_summary AS JSON), '$.version') AS INTEGER) = {} THEN TRY_CAST(json_extract_string(TRY_CAST(snap.age_summary AS JSON), '{path}') AS DOUBLE) ELSE NULL END AS \"{db_col}\"", crate::data::cyq_chen::CYQ_CHEN_AGE_SUMMARY_VERSION)
+        },
+        "CYQ_RULE_SOLD" => format!("snap.main_sold + snap.retail_sold - snap.fallback_sold AS \"{db_col}\""),
         "CYQ_MPR" => format!(
             "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), {}) AS \"{db_col}\"",
             cyq_chen_main_profit_ratio_expr()
@@ -527,7 +550,7 @@ pub fn preview_optional_cyq_chen_injection_warnings(
                 .iter()
                 .filter(|(runtime_key, db_col)| {
                     !matches!(*runtime_key, "CYQ_MPR" | "CYQ_MTR")
-                        && !columns.contains(&db_col.to_ascii_lowercase())
+                        && !cyq_chen_field_available(runtime_key, db_col, &columns)
                 })
                 .map(|(runtime_key, _)| *runtime_key)
                 .collect::<Vec<_>>();

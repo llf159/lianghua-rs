@@ -279,6 +279,9 @@ pub struct ChenChipAgeSummary {
     pub new5_pct: Option<f64>,
     pub known_ge20_pct: Option<f64>,
     pub initial_pct: f64,
+    /// Main/retail closing percentages: new 0–4, known 20+, initial unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_age_pcts: Option<[[Option<f64>; 3]; 2]>,
 }
 
 /// Actual daily transfers in the model, in shares out of 100; reclassification is not trading.

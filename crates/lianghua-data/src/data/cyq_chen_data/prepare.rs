@@ -29,7 +29,6 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_max_price: Vec<f64>,
     snapshot_main_total: Vec<f64>,
     snapshot_retail_total: Vec<f64>,
-    snapshot_total_chips: Vec<f64>,
     snapshot_total_profit_ratio: Vec<f64>,
     snapshot_total_trapped_ratio: Vec<f64>,
     snapshot_main_avg_cost: Vec<f64>,
@@ -48,21 +47,10 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_feature_days: Int32Builder,
     snapshot_unknown_trapped: Float64Builder,
     snapshot_age_summary: StringBuilder,
-    snapshot_age_summary_version: Int32Builder,
-    snapshot_age_new5: Float64Builder,
-    snapshot_age_known_ge20: Float64Builder,
-    snapshot_age_initial: Float64Builder,
-    snapshot_main_age_new5: Float64Builder,
-    snapshot_main_age_known_ge20: Float64Builder,
-    snapshot_main_age_initial: Float64Builder,
-    snapshot_retail_age_new5: Float64Builder,
-    snapshot_retail_age_known_ge20: Float64Builder,
-    snapshot_retail_age_initial: Float64Builder,
     snapshot_main_bought: Float64Builder,
     snapshot_main_sold: Float64Builder,
     snapshot_retail_bought: Float64Builder,
     snapshot_retail_sold: Float64Builder,
-    snapshot_rule_sold: Float64Builder,
     snapshot_fallback_sold: Float64Builder,
 
     bin_ts_code: StringBuilder,
@@ -107,7 +95,6 @@ impl CyqChenBatchBuilder {
             snapshot_max_price: Vec::with_capacity(snapshot_capacity),
             snapshot_main_total: Vec::with_capacity(snapshot_capacity),
             snapshot_retail_total: Vec::with_capacity(snapshot_capacity),
-            snapshot_total_chips: Vec::with_capacity(snapshot_capacity),
             snapshot_total_profit_ratio: Vec::with_capacity(snapshot_capacity),
             snapshot_total_trapped_ratio: Vec::with_capacity(snapshot_capacity),
             snapshot_main_avg_cost: Vec::with_capacity(snapshot_capacity),
@@ -129,21 +116,10 @@ impl CyqChenBatchBuilder {
                 snapshot_capacity,
                 snapshot_capacity.saturating_mul(512),
             ),
-            snapshot_age_summary_version: Int32Builder::with_capacity(snapshot_capacity),
-            snapshot_age_new5: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_age_known_ge20: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_age_initial: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_main_age_new5: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_main_age_known_ge20: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_main_age_initial: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_retail_age_new5: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_retail_age_known_ge20: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_retail_age_initial: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_main_bought: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_main_sold: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_retail_bought: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_retail_sold: Float64Builder::with_capacity(snapshot_capacity),
-            snapshot_rule_sold: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_fallback_sold: Float64Builder::with_capacity(snapshot_capacity),
 
             bin_ts_code: StringBuilder::with_capacity(bin_capacity, bin_capacity.saturating_mul(9)),
@@ -184,7 +160,6 @@ impl CyqChenBatchBuilder {
         self.snapshot_max_price.push(snapshot.max_price);
         self.snapshot_main_total.push(snapshot.main_total);
         self.snapshot_retail_total.push(snapshot.retail_total);
-        self.snapshot_total_chips.push(snapshot.total_chips);
         self.snapshot_total_profit_ratio
             .push(snapshot.total_profit_ratio);
         self.snapshot_total_trapped_ratio
@@ -225,54 +200,6 @@ impl CyqChenBatchBuilder {
                 .transpose()
                 .map_err(|e| e.to_string())?,
         );
-        self.snapshot_age_summary_version
-            .append_option(snapshot.age_summary.as_ref().map(|age| age.version as i32));
-        self.snapshot_age_new5
-            .append_option(snapshot.age_summary.as_ref().and_then(|age| age.new5_pct));
-        self.snapshot_age_known_ge20.append_option(
-            snapshot
-                .age_summary
-                .as_ref()
-                .and_then(|age| age.known_ge20_pct),
-        );
-        self.snapshot_age_initial
-            .append_option(snapshot.age_summary.as_ref().map(|age| age.initial_pct));
-        self.snapshot_main_age_new5.append_option(
-            snapshot
-                .holder_age_pcts
-                .as_ref()
-                .and_then(|ages| ages[0][0]),
-        );
-        self.snapshot_main_age_known_ge20.append_option(
-            snapshot
-                .holder_age_pcts
-                .as_ref()
-                .and_then(|ages| ages[0][1]),
-        );
-        self.snapshot_main_age_initial.append_option(
-            snapshot
-                .holder_age_pcts
-                .as_ref()
-                .and_then(|ages| ages[0][2]),
-        );
-        self.snapshot_retail_age_new5.append_option(
-            snapshot
-                .holder_age_pcts
-                .as_ref()
-                .and_then(|ages| ages[1][0]),
-        );
-        self.snapshot_retail_age_known_ge20.append_option(
-            snapshot
-                .holder_age_pcts
-                .as_ref()
-                .and_then(|ages| ages[1][1]),
-        );
-        self.snapshot_retail_age_initial.append_option(
-            snapshot
-                .holder_age_pcts
-                .as_ref()
-                .and_then(|ages| ages[1][2]),
-        );
         self.snapshot_main_bought
             .append_option(snapshot.flow.as_ref().map(|flow| flow.main_bought));
         self.snapshot_main_sold
@@ -281,8 +208,6 @@ impl CyqChenBatchBuilder {
             .append_option(snapshot.flow.as_ref().map(|flow| flow.retail_bought));
         self.snapshot_retail_sold
             .append_option(snapshot.flow.as_ref().map(|flow| flow.retail_sold));
-        self.snapshot_rule_sold
-            .append_option(snapshot.flow.as_ref().map(|flow| flow.rule_sold));
         self.snapshot_fallback_sold
             .append_option(snapshot.flow.as_ref().map(|flow| flow.fallback_sold));
         for bin in snapshot.bins {
@@ -341,7 +266,6 @@ impl CyqChenBatchBuilder {
                 Field::new("max_price", DataType::Float64, false),
                 Field::new("main_total", DataType::Float64, false),
                 Field::new("retail_total", DataType::Float64, false),
-                Field::new("total_chips", DataType::Float64, false),
                 Field::new("total_profit_ratio", DataType::Float64, false),
                 Field::new("total_trapped_ratio", DataType::Float64, false),
                 Field::new("main_avg_cost", DataType::Float64, false),
@@ -360,21 +284,10 @@ impl CyqChenBatchBuilder {
                 Field::new("feature_days", DataType::Int32, true),
                 Field::new("unknown_trapped", DataType::Float64, true),
                 Field::new("age_summary", DataType::Utf8, true),
-                Field::new("age_summary_version", DataType::Int32, true),
-                Field::new("age_new5", DataType::Float64, true),
-                Field::new("age_known_ge20", DataType::Float64, true),
-                Field::new("age_initial", DataType::Float64, true),
-                Field::new("main_age_new5", DataType::Float64, true),
-                Field::new("main_age_known_ge20", DataType::Float64, true),
-                Field::new("main_age_initial", DataType::Float64, true),
-                Field::new("retail_age_new5", DataType::Float64, true),
-                Field::new("retail_age_known_ge20", DataType::Float64, true),
-                Field::new("retail_age_initial", DataType::Float64, true),
                 Field::new("main_bought", DataType::Float64, true),
                 Field::new("main_sold", DataType::Float64, true),
                 Field::new("retail_bought", DataType::Float64, true),
                 Field::new("retail_sold", DataType::Float64, true),
-                Field::new("rule_sold", DataType::Float64, true),
                 Field::new("fallback_sold", DataType::Float64, true),
             ]);
             Some(
@@ -391,7 +304,6 @@ impl CyqChenBatchBuilder {
                         Arc::new(Float64Array::from(self.snapshot_max_price)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_main_total)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_retail_total)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.snapshot_total_chips)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_total_profit_ratio)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_total_trapped_ratio)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_main_avg_cost)) as ArrayRef,
@@ -416,21 +328,10 @@ impl CyqChenBatchBuilder {
                         Arc::new(self.snapshot_feature_days.finish()) as ArrayRef,
                         Arc::new(self.snapshot_unknown_trapped.finish()) as ArrayRef,
                         Arc::new(self.snapshot_age_summary.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_age_summary_version.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_age_new5.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_age_known_ge20.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_age_initial.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_main_age_new5.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_main_age_known_ge20.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_main_age_initial.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_retail_age_new5.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_retail_age_known_ge20.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_retail_age_initial.finish()) as ArrayRef,
                         Arc::new(self.snapshot_main_bought.finish()) as ArrayRef,
                         Arc::new(self.snapshot_main_sold.finish()) as ArrayRef,
                         Arc::new(self.snapshot_retail_bought.finish()) as ArrayRef,
                         Arc::new(self.snapshot_retail_sold.finish()) as ArrayRef,
-                        Arc::new(self.snapshot_rule_sold.finish()) as ArrayRef,
                         Arc::new(self.snapshot_fallback_sold.finish()) as ArrayRef,
                     ],
                 )

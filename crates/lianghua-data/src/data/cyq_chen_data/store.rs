@@ -44,7 +44,6 @@ pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
             max_price DOUBLE,
             main_total DOUBLE,
             retail_total DOUBLE,
-            total_chips DOUBLE,
             total_profit_ratio DOUBLE,
             total_trapped_ratio DOUBLE,
             main_avg_cost DOUBLE,
@@ -111,21 +110,10 @@ pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
             ("feature_days", "INTEGER"),
             ("unknown_trapped", "DOUBLE"),
             ("age_summary", "VARCHAR"),
-            ("age_summary_version", "INTEGER"),
-            ("age_new5", "DOUBLE"),
-            ("age_known_ge20", "DOUBLE"),
-            ("age_initial", "DOUBLE"),
-            ("main_age_new5", "DOUBLE"),
-            ("main_age_known_ge20", "DOUBLE"),
-            ("main_age_initial", "DOUBLE"),
-            ("retail_age_new5", "DOUBLE"),
-            ("retail_age_known_ge20", "DOUBLE"),
-            ("retail_age_initial", "DOUBLE"),
             ("main_bought", "DOUBLE"),
             ("main_sold", "DOUBLE"),
             ("retail_bought", "DOUBLE"),
             ("retail_sold", "DOUBLE"),
-            ("rule_sold", "DOUBLE"),
             ("fallback_sold", "DOUBLE"),
         ] {
             let exists = conn
@@ -751,35 +739,79 @@ mod tests {
     }
 
     #[test]
-    fn age_columns_migrate_without_filling_legacy_rows() {
+    fn snapshot_ages_use_json_and_derived_fields() {
         let source_dir = unique_temp_source_dir();
         fs::create_dir_all(&source_dir).unwrap();
-        let path = source_dir.join("legacy.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE cyq_chen_snapshot(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR,
-            warmup_days INTEGER, bucket_pct DOUBLE, close DOUBLE, min_price DOUBLE, max_price DOUBLE,
-            main_total DOUBLE, retail_total DOUBLE, total_chips DOUBLE);
-            INSERT INTO cyq_chen_snapshot(ts_code, trade_date) VALUES('000001.SZ', '20240102');").unwrap();
-        drop(conn);
+        let path = source_dir.join("cyq_chen.db");
         super::init_cyq_chen_db(&path).unwrap();
-        let conn = Connection::open(&path).unwrap();
-        let legacy: (Option<String>, Option<u32>, Option<f64>) = conn
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO cyq_chen_snapshot(ts_code, trade_date, adj_type)
+            VALUES ('000001.SZ','20240102','qfq')",
+            [],
+        )
+        .unwrap();
+        let json = r#"{"version":1,"tradeDate":"20240103","observedDays":21,
+            "clock":"quoteUpdates","model":"mixedProportionalSurvival","totalMass":100,
+            "masses":[16,12,58,0,0,14],"new5Pct":16,"knownGe20Pct":58,"initialPct":14,
+            "holderAgePcts":[[10,70,20],[20,50,10]]}"#;
+        conn.execute(
+            "INSERT INTO cyq_chen_snapshot(ts_code, trade_date, adj_type, main_total, retail_total,
+            age_summary, main_sold, retail_sold, fallback_sold) VALUES
+            ('000001.SZ','20240103','qfq',40,60,?,1.2,0.8,0.3)",
+            [json],
+        )
+        .unwrap();
+        let removed: i64 = conn
             .query_row(
-                "SELECT age_summary, age_summary_version, age_new5 FROM cyq_chen_snapshot",
+                "SELECT COUNT(*) FROM information_schema.columns
+            WHERE table_name='cyq_chen_snapshot' AND column_name IN ('total_chips','rule_sold',
+            'age_summary_version','age_new5','age_known_ge20','age_initial',
+            'main_age_new5','main_age_known_ge20','main_age_initial',
+            'retail_age_new5','retail_age_known_ge20','retail_age_initial')",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(legacy, (None, None, None));
-        let process: (Option<f64>, Option<f64>, Option<f64>) = conn
-            .query_row(
-                "SELECT main_age_new5, retail_age_known_ge20, main_bought FROM cyq_chen_snapshot",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(process, (None, None, None));
+        assert_eq!(removed, 0);
+        conn.execute(
+            "UPDATE cyq_chen_snapshot SET feature_version=?",
+            [crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION],
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        super::write_cyq_chen_meta(&tx, super::ChenChipConfig::default(), "test").unwrap();
+        tx.commit().unwrap();
         drop(conn);
+        let keys = [
+            "CYQ_AGE_NEW5",
+            "CYQ_MAIN_AGE_NEW5",
+            "CYQ_RETAIL_AGE_KNOWN_GE20",
+            "CYQ_RULE_SOLD",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut row = crate::data::RowData {
+            trade_dates: vec!["20240102".into(), "20240103".into()],
+            cols: Default::default(),
+        };
+        let warnings = crate::data::chip_fields::inject_optional_cyq_chen_fields(
+            &mut row,
+            source_dir.to_str().unwrap(),
+            "000001.SZ",
+            &keys,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for (key, expected) in [
+            ("CYQ_AGE_NEW5", 16.0),
+            ("CYQ_MAIN_AGE_NEW5", 10.0),
+            ("CYQ_RETAIL_AGE_KNOWN_GE20", 50.0),
+            ("CYQ_RULE_SOLD", 1.7),
+        ] {
+            assert_eq!(row.cols[key][0], None);
+            assert!((row.cols[key][1].unwrap() - expected).abs() < 1e-10);
+        }
         fs::remove_dir_all(source_dir).unwrap();
     }
 
