@@ -1753,6 +1753,8 @@ impl IndsData {
                             | "S_RANK"
                             | "ZHANG"
                             | "BOARD_ID"
+                            | "INDUSTRY_ID"
+                            | "CONCEPT_ID"
                     ))
             {
                 return Err(format!("跨股票指标{name}不能覆盖基础输入字段"));

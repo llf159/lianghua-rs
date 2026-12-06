@@ -202,6 +202,7 @@ pub fn impl_expr_warmup(
                 | ExpressionFunction::Ma
                 | ExpressionFunction::Sum
                 | ExpressionFunction::Std
+                | ExpressionFunction::MddRet
                 | ExpressionFunction::Count
                 | ExpressionFunction::Exist
                 | ExpressionFunction::Lrank
@@ -425,6 +426,7 @@ pub fn impl_expr_warmup(
                 | ExpressionFunction::CsVar
                 | ExpressionFunction::CsQuantile
                 | ExpressionFunction::CsRank
+                | ExpressionFunction::CsGroupRank
                 | ExpressionFunction::CsZscore
                 | ExpressionFunction::CsCorr
                 | ExpressionFunction::CsSpearman

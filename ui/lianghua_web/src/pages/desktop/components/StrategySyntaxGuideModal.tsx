@@ -33,11 +33,13 @@ type SyntaxGuideDynamicFunction = {
 const SYNTAX_GUIDE_CROSS_SECTION_FUNCTIONS: SyntaxGuideFunction[] = [
   { name: 'CS_MEAN / CS_SUM / CS_COUNT / CS_MIN / CS_MAX / CS_MEDIAN / CS_STD / CS_VAR', signature: 'CS_MEAN(x[, filter[, group]])，其余同形', returns: '每日共享值或组内各股值', description: '只用于市场／横截面指标。按同一天的股票统计，filter筛选、数值group分组；忽略无效x，STD/VAR使用样本口径。COUNT统计有效值数量。', example: 'MA(CS_MEAN(PCT_CHG, LISTED_DAYS>=60), 5)' },
   { name: 'CS_RANK / CS_ZSCORE', signature: 'CS_RANK(x[, filter[, group]])', returns: '每日各股值', description: '全市场或组内百分位排名／样本标准差标准化。RANK从小到大，平均并列名次除以样本数；不等同于时间窗口GRANK/LRANK。', example: 'CS_RANK(SUM(PCT_CHG,10), LISTED_DAYS>=60)' },
+  { name: 'CS_GROUP_RANK', signature: 'CS_GROUP_RANK(group_value, filter, group)', returns: '每日各组成员值', description: '各组参与一次排名，返回平均并列名次除以有效组数。同组group_value应一致，可先用CS_MEAN或CS_MEDIAN计算；三个参数均必填。', example: 'G:=CS_MEAN(PCT_CHG,LISTED_DAYS>=60,CONCEPT_ID); CS_GROUP_RANK(G,LISTED_DAYS>=60,CONCEPT_ID)' },
   { name: 'CS_CORR / CS_SPEARMAN / CS_WMEAN', signature: 'CS_CORR(x,y[, filter[, group]])；CS_WMEAN(x,weight[, filter[, group]])', returns: '每日共享值或组内各股值', description: 'Pearson相关、平均并列秩相关、非负权重加权均值；数据成对有效才参与。', example: 'CS_SPEARMAN(PCT_CHG, AMOUNT/REF(MA(AMOUNT,20),1))' },
   { name: 'CS_QUANTILE / CS_TOPSHARE', signature: 'CS_QUANTILE(x,q[, filter[, group]])；CS_TOPSHARE(x,q[, filter[, group]])', returns: '每日共享值或组内各股值', description: 'q为[0,1]常数：线性插值分位数／最大ceil(q×样本数)项的合计占比。TOPSHARE要求非负x。', example: 'CS_TOPSHARE(AMOUNT,0.1,LISTED_DAYS>=60)' },
 ]
 
 const SYNTAX_GUIDE_FUNCTIONS: SyntaxGuideFunction[] = [
+  { name: 'MDD_RET', signature: 'MDD_RET(r, n)', returns: '最大回撤百分比', description: '输入日收益百分比和正整数常量窗口，沿复利路径计算最大回撤，包含窗口起点。窗口不足或含缺值时为空。', example: 'MDD_RET(PCT_CHG,20)；[-10,10]的两日最大回撤为10' },
   { name: 'LN / EXP / SQRT / ISVALID / NULL', signature: 'LN(x)、EXP(x)、SQRT(x)、ISVALID(x)、NULL()', returns: '数值', description: '自然对数、指数、平方根、有效值检测和显式空值；数学定义域错误或溢出为空。', example: 'IF(ISVALID(C), LN(C), NULL())' },
   { name: 'ABS', signature: 'ABS(x)', returns: '数值序列', description: '取绝对值。', example: '输入 [-2, 3] -> 输出 [2, 3]' },
   { name: 'MAX', signature: 'MAX(a, b)', returns: '数值序列', description: '逐项取较大值。', example: 'a=[1,5], b=[2,3] -> [2,5]' },

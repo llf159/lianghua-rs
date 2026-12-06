@@ -226,7 +226,8 @@ pub fn preview_managed_source_dataset(
                 .collect::<HashSet<_>>();
             columns.retain(|name| !names.contains(&name.to_ascii_uppercase()));
             if crate::data::panel::has_values(&conn)? {
-                panel_signature = crate::data::panel::config_signature(&definitions)?;
+                panel_signature =
+                    crate::data::panel::config_signature(source_path_str, &definitions)?;
                 panel_fields = definitions
                     .into_iter()
                     .filter(|field| field.scope == crate::data::IndicatorScope::CrossSection)
@@ -278,7 +279,7 @@ pub fn preview_managed_source_dataset(
             conn = crate::data::open_db_readonly(db_path_str)
                 .map_err(|error| format!("打开 stock_data.db 失败: {error}"))?;
             let definitions = crate::data::panel::definitions(source_path_str)?;
-            let signature = crate::data::panel::config_signature(&definitions)?;
+            let signature = crate::data::panel::config_signature(source_path_str, &definitions)?;
             let market_fields = definitions
                 .iter()
                 .filter(|field| field.scope == crate::data::IndicatorScope::Market)
@@ -1170,7 +1171,8 @@ prec=2
         )
         .unwrap();
         let definitions = crate::data::panel::definitions(source.to_str().unwrap()).unwrap();
-        let signature = crate::data::panel::config_signature(&definitions).unwrap();
+        let signature =
+            crate::data::panel::config_signature(source.to_str().unwrap(), &definitions).unwrap();
         let conn = duckdb::Connection::open(source.join("stock_data.db")).unwrap();
         conn.execute_batch(
             "CREATE TABLE indicator_panel_state(id INTEGER, version INTEGER, signature VARCHAR, dirty_from VARCHAR);

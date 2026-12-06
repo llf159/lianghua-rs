@@ -63,6 +63,7 @@ pub fn is_cross_section_function(name: &str) -> bool {
             | "CS_VAR"
             | "CS_QUANTILE"
             | "CS_RANK"
+            | "CS_GROUP_RANK"
             | "CS_ZSCORE"
             | "CS_CORR"
             | "CS_SPEARMAN"
@@ -195,6 +196,9 @@ impl<S: PanelSource> PanelRuntime<S> {
     }
 
     fn aggregate(&mut self, name: &str, args: &[Expr]) -> Result<PanelValue, String> {
+        if name == "CS_GROUP_RANK" && args.len() != 3 {
+            return Err("CS_GROUP_RANK需要三个参数：组统计值、纳入条件、分组键".into());
+        }
         let paired = matches!(name, "CS_CORR" | "CS_SPEARMAN" | "CS_WMEAN");
         let parameter = matches!(name, "CS_QUANTILE" | "CS_TOPSHARE");
         let required = if paired || parameter { 2 } else { 1 };
@@ -261,6 +265,36 @@ impl<S: PanelSource> PanelRuntime<S> {
                     0
                 };
                 groups.entry(key).or_default().push((stock, x, y));
+            }
+            if name == "CS_GROUP_RANK" {
+                let members_by_group = groups.values().collect::<Vec<_>>();
+                let mut group_values = Vec::with_capacity(members_by_group.len());
+                for members in &members_by_group {
+                    let min = members
+                        .iter()
+                        .map(|member| member.1)
+                        .reduce(f64::min)
+                        .unwrap();
+                    let max = members
+                        .iter()
+                        .map(|member| member.1)
+                        .reduce(f64::max)
+                        .unwrap();
+                    if max - min >= 1e-12 {
+                        return Err(
+                            "CS_GROUP_RANK同组统计值存在差异，请先使用CS_MEAN或CS_MEDIAN等组统计"
+                                .into(),
+                        );
+                    }
+                    group_values.push(min);
+                }
+                let ranks = cross_section_ranks(&group_values);
+                for (members, rank) in members_by_group.iter().zip(ranks) {
+                    for member in members.iter() {
+                        stocks[member.0][day] = rank / members_by_group.len() as f64;
+                    }
+                }
+                continue;
             }
             for members in groups.values() {
                 let mean = if matches!(name, "CS_MEAN" | "CS_VAR" | "CS_STD" | "CS_ZSCORE") {
@@ -386,7 +420,9 @@ mod tests {
     use super::*;
     use crate::expr::validation::parse_expression_program;
 
-    struct Source;
+    struct Source {
+        stocks: usize,
+    }
 
     impl PanelSource for Source {
         fn eval_stock(
@@ -397,7 +433,7 @@ mod tests {
             panic!("a prepared panel identifier must not run through stock evaluation")
         }
         fn stock_count(&self) -> usize {
-            2
+            self.stocks
         }
         fn date_count(&self) -> usize {
             2
@@ -410,7 +446,7 @@ mod tests {
     #[test]
     fn panel_identifiers_share_storage_and_aggregates_skip_stock_evaluation() {
         let input = Arc::new(vec![vec![1., f64::NAN], vec![3., 2.]]);
-        let mut rt = PanelRuntime::new(Source);
+        let mut rt = PanelRuntime::new(Source { stocks: 2 });
         rt.vars
             .insert("X".into(), PanelValue::Stocks(input.clone()));
         let value = rt
@@ -444,5 +480,55 @@ mod tests {
         assert_eq!(repeated.at(0, 1), Some(4.));
         assert!(!rt.vars.keys().any(|key| key.starts_with("__EXPR_CACHE_")));
         assert!(!rt.vars.keys().any(|key| key.starts_with("__CS_INTERNAL_")));
+    }
+
+    #[test]
+    fn new_market_operators_rank_groups_once() {
+        let mut rt = PanelRuntime::new(Source { stocks: 6 });
+        rt.vars.insert(
+            "X".into(),
+            PanelValue::Stocks(Arc::new(vec![
+                vec![1., 2.],
+                vec![1., 2.],
+                vec![1., 2.],
+                vec![2., 2.],
+                vec![3., 2.],
+                vec![99., 99.],
+            ])),
+        );
+        rt.vars.insert(
+            "G".into(),
+            PanelValue::Stocks(Arc::new(vec![
+                vec![1.; 2],
+                vec![1.; 2],
+                vec![1.; 2],
+                vec![2.; 2],
+                vec![3.; 2],
+                vec![f64::NAN; 2],
+            ])),
+        );
+        let result = rt
+            .eval_program(&parse_expression_program("CS_GROUP_RANK(X,1,G)").unwrap())
+            .unwrap();
+        for stock in 0..3 {
+            assert_eq!(result.at(stock, 0), Some(1. / 3.));
+        }
+        assert_eq!(result.at(3, 0), Some(2. / 3.));
+        assert_eq!(result.at(4, 0), Some(1.));
+        assert_eq!(result.at(5, 0), None);
+        assert_eq!(result.at(0, 1), Some(2. / 3.));
+        assert!(
+            rt.eval_program(&parse_expression_program("CS_GROUP_RANK(X,1)").unwrap())
+                .is_err()
+        );
+        let PanelValue::Stocks(values) = rt.vars.get_mut("X").unwrap() else {
+            unreachable!()
+        };
+        Arc::make_mut(values)[0][0] = 2.;
+        assert!(
+            rt.eval_program(&parse_expression_program("CS_GROUP_RANK(X,1,G)").unwrap())
+                .unwrap_err()
+                .contains("同组统计值")
+        );
     }
 }

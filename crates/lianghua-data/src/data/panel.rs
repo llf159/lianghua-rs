@@ -70,6 +70,16 @@ pub fn validate_definitions(defs: &[IndData]) -> Result<(), String> {
             ));
         }
         if def.scope == IndicatorScope::Stock
+            && expression_input_identifiers(&program)
+                .iter()
+                .any(|key| matches!(key.as_str(), "INDUSTRY_ID" | "CONCEPT_ID"))
+        {
+            return Err(format!(
+                "指标{}使用分类分组输入，请选择市场或横截面范围",
+                def.name
+            ));
+        }
+        if def.scope == IndicatorScope::Stock
             && program.item.iter().any(|s| match s {
                 Stmt::Expr(e) | Stmt::Assign { value: e, .. } => uses_context(e, false),
             })
@@ -140,7 +150,63 @@ fn uses_context(expr: &Expr, recursive: bool) -> bool {
     }
 }
 
-pub fn config_signature(definitions: &[IndData]) -> Result<String, String> {
+fn load_group_labels(
+    source: &str,
+    definitions: &[IndData],
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let mut inputs = HashSet::new();
+    for def in definitions
+        .iter()
+        .filter(|def| def.scope != IndicatorScope::Stock)
+    {
+        inputs.extend(expression_input_identifiers(
+            &parse_expression_program(&def.expr).map_err(|e| e.msg)?,
+        ));
+    }
+    let mut groups = BTreeMap::new();
+    for (key, path, column) in [
+        ("INDUSTRY_ID", stock_list_path(source), "industry"),
+        (
+            "CONCEPT_ID",
+            super::ths_concepts_path(source),
+            "most_related_concept",
+        ),
+    ] {
+        if !inputs.contains(key) {
+            continue;
+        }
+        let labels = groups.entry(key.to_string()).or_insert_with(BTreeMap::new);
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("读取分组资料{}失败:{error}", path.display())),
+        };
+        let mut reader = csv::Reader::from_reader(file);
+        let headers = reader.headers().map_err(|e| e.to_string())?.clone();
+        let Some(code) = headers.iter().position(|name| name.trim() == "ts_code") else {
+            continue;
+        };
+        let Some(value) = headers.iter().position(|name| name.trim() == column) else {
+            continue;
+        };
+        for row in reader.records() {
+            let row = row.map_err(|e| format!("解析分组资料{}失败:{e}", path.display()))?;
+            let code = row.get(code).unwrap_or_default().trim();
+            let label = row.get(value).unwrap_or_default().trim();
+            if !code.is_empty() && !label.is_empty() {
+                labels.insert(code.to_string(), label.to_string());
+            }
+        }
+    }
+    Ok(groups)
+}
+
+pub fn config_signature(source: &str, definitions: &[IndData]) -> Result<String, String> {
+    let groups = load_group_labels(source, definitions)?;
+    if !groups.is_empty() {
+        return serde_json::to_string(&("panel-v2-groups-v1", definitions, groups))
+            .map_err(|e| e.to_string());
+    }
     // Invalidate results produced before index invalidation and assignment
     // warmup were fixed, even when the user's formulas have not changed.
     serde_json::to_string(&("panel-v2", definitions)).map_err(|e| e.to_string())
@@ -216,7 +282,7 @@ pub fn load_values(
     if !has_values(conn)? {
         return Ok(HashMap::new());
     }
-    let signature = config_signature(&definitions(source)?)?;
+    let signature = config_signature(source, &definitions(source)?)?;
     let names = fields
         .iter()
         .map(|s| format!("'{}'", s.replace('\'', "''")))
@@ -346,6 +412,7 @@ struct Source {
     stocks: Vec<String>,
     presence: Vec<Vec<bool>>,
     listed: BTreeMap<String, usize>,
+    group_keys: HashMap<String, HashMap<String, f64>>,
     cached_inputs: HashMap<String, PanelValue>,
 }
 
@@ -481,7 +548,10 @@ impl PanelSource for Source {
             .filter(|k| {
                 !vars.contains_key(*k)
                     && !self.cached_inputs.contains_key(*k)
-                    && !matches!(k.as_str(), "SESSION" | "LISTED_DAYS")
+                    && !matches!(
+                        k.as_str(),
+                        "SESSION" | "LISTED_DAYS" | "INDUSTRY_ID" | "CONCEPT_ID"
+                    )
             })
             .cloned()
             .collect::<HashSet<_>>();
@@ -553,6 +623,11 @@ impl PanelSource for Source {
                 if let Some(value) = vars.get(key) {
                     rt.vars
                         .insert(key.clone(), value.runtime_value(stock, &all_days));
+                } else if let Some(groups) = self.group_keys.get(key) {
+                    rt.vars.insert(
+                        key.clone(),
+                        Value::NumSeries(vec![groups.get(code).copied(); self.dates.len()]),
+                    );
                 } else if let Some(value) = self.cached_inputs.get(key) {
                     let mut series = value.runtime_value(stock, &all_days);
                     // Raw index inputs used to be injected only on this
@@ -638,7 +713,7 @@ fn refresh_inner(
         return Ok(0);
     }
     conn.execute_batch("CREATE TABLE IF NOT EXISTS indicator_panel_values(name VARCHAR,ts_code VARCHAR,trade_date VARCHAR,value DOUBLE,PRIMARY KEY(name,ts_code,trade_date)); CREATE TABLE IF NOT EXISTS indicator_panel_sessions(trade_date VARCHAR PRIMARY KEY); CREATE TABLE IF NOT EXISTS indicator_panel_state(id INTEGER PRIMARY KEY,version INTEGER,signature VARCHAR,dirty_from VARCHAR,listing_json VARCHAR,calendar_json VARCHAR); INSERT INTO indicator_panel_state VALUES(1,1,'',NULL,'{}','[]') ON CONFLICT DO NOTHING;").map_err(|e|e.to_string())?;
-    let signature = config_signature(&defs)?;
+    let signature = config_signature(source, &defs)?;
     if panel_defs.is_empty() {
         conn.execute_batch("BEGIN;DELETE FROM indicator_panel_values;DELETE FROM indicator_panel_sessions;DROP TABLE IF EXISTS market_environment;DROP TABLE IF EXISTS market_environment_state;COMMIT;").map_err(|e|e.to_string())?;
         return Ok(0);
@@ -806,7 +881,10 @@ fn refresh_inner(
         }
         raw_inputs.extend(inputs.into_iter().filter(|key| {
             !panel_names.contains(key.as_str())
-                && !matches!(key.as_str(), "SESSION" | "LISTED_DAYS")
+                && !matches!(
+                    key.as_str(),
+                    "SESSION" | "LISTED_DAYS" | "INDUSTRY_ID" | "CONCEPT_ID"
+                )
         }));
     }
     let reader = DataReader::new_inner(
@@ -932,6 +1010,26 @@ fn refresh_inner(
         stocks,
         presence,
         cached_inputs: HashMap::new(),
+        group_keys: load_group_labels(source, &defs)?
+            .into_iter()
+            .map(|(key, labels)| {
+                let names = labels
+                    .values()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| (name, (i + 1) as f64))
+                    .collect::<HashMap<_, _>>();
+                (
+                    key,
+                    labels
+                        .into_iter()
+                        .map(|(code, name)| (code, names[&name]))
+                        .collect(),
+                )
+            })
+            .collect(),
         listed: listing
             .iter()
             .map(|(k, v)| {
@@ -1132,6 +1230,111 @@ mod tests {
     use lianghua_model::AdjType;
 
     #[test]
+    fn optional_classification_inputs_join_by_stock_code() {
+        let path =
+            std::env::temp_dir().join(format!("panel-classification-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let source = path.to_str().unwrap();
+        std::fs::write(
+            path.join("trade_calendar.csv"),
+            "cal_date\n20240102\n20240103\n",
+        )
+        .unwrap();
+        std::fs::write(stock_list_path(source), "industry,list_date,ts_code\n银行,20000101,B\n半导体,20000101,C\n,20000101,D\n 银行 ,20000101,A\n").unwrap();
+        std::fs::write(super::super::ths_concepts_path(source), "ts_code,name,concepts,most_related_concept\nC,C,机器人,人工智能\nA,A,机器人, 人工智能 \nD,D,机器人,\nB,B,人工智能,机器人\n").unwrap();
+        std::fs::write(
+            ind_toml_path(source),
+            r#"version=1
+[[ind]]
+name="BY_INDUSTRY"
+scope="cross_section"
+expr="CS_MEAN(PCT_CHG,1,INDUSTRY_ID)"
+prec=6
+[[ind]]
+name="BY_CONCEPT"
+scope="cross_section"
+expr="CS_MEAN(PCT_CHG,1,CONCEPT_ID)"
+prec=6
+[[ind]]
+name="MEAN_ALL"
+scope="market"
+expr="CS_MEAN(PCT_CHG)"
+prec=6
+[[ind]]
+name="GROUP_COVERAGE"
+scope="market"
+expr="CS_MEAN(ISVALID(CONCEPT_ID))"
+prec=6
+"#,
+        )
+        .unwrap();
+        init_stock_data_db(super::super::source_db_path(source).to_str().unwrap()).unwrap();
+        let conn = Connection::open(super::super::source_db_path(source)).unwrap();
+        conn.execute_batch("INSERT INTO stock_data(ts_code,trade_date,adj_type,pct_chg) VALUES ('A','20240102','qfq',2),('B','20240102','qfq',4),('C','20240102','qfq',-3),('D','20240102','qfq',9),('B','20240103','qfq',4),('C','20240103','qfq',-3),('D','20240103','qfq',9)").unwrap();
+        assert_eq!(refresh(&conn, source, false).unwrap(), 2);
+        for (name, code, day, expected) in [
+            ("BY_INDUSTRY", "A", "20240102", Some(3.)),
+            ("BY_INDUSTRY", "B", "20240102", Some(3.)),
+            ("BY_INDUSTRY", "C", "20240102", Some(-3.)),
+            ("BY_INDUSTRY", "D", "20240102", None),
+            ("BY_CONCEPT", "A", "20240102", Some(-0.5)),
+            ("BY_CONCEPT", "C", "20240102", Some(-0.5)),
+            ("BY_CONCEPT", "B", "20240102", Some(4.)),
+            ("BY_CONCEPT", "D", "20240102", None),
+            ("BY_INDUSTRY", "B", "20240103", Some(4.)),
+            ("BY_CONCEPT", "C", "20240103", Some(-3.)),
+            ("MEAN_ALL", "", "20240102", Some(3.)),
+            ("GROUP_COVERAGE", "", "20240102", Some(0.75)),
+        ] {
+            let value: Option<f64> = conn.query_row(
+                "SELECT value FROM indicator_panel_values WHERE name=? AND ts_code=? AND trade_date=?",
+                params![name, code, day], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(value, expected, "{name}/{code}/{day}");
+        }
+        assert_eq!(refresh(&conn, source, false).unwrap(), 0);
+        std::fs::remove_file(super::super::ths_concepts_path(source)).unwrap();
+        assert!(
+            load_values(
+                &conn,
+                source,
+                &["BY_CONCEPT".into()],
+                &["A".into()],
+                "20240102",
+                "20240103"
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(refresh(&conn, source, false).unwrap(), 2);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(value) FROM indicator_panel_values WHERE name='BY_CONCEPT'",
+                [],
+                |row| row.get::<_, usize>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(conn.query_row("SELECT value FROM indicator_panel_values WHERE name='MEAN_ALL' AND trade_date='20240102'", [], |row| row.get::<_, f64>(0)).unwrap(), 3.);
+        // A missing column has the same empty-input semantics as a missing file.
+        std::fs::write(
+            super::super::ths_concepts_path(source),
+            "ts_code,name,concepts\nA,A,人工智能\n",
+        )
+        .unwrap();
+        std::fs::write(
+            stock_list_path(source),
+            "ts_code,list_date\nA,20000101\nB,20000101\nC,20000101\nD,20000101\n",
+        )
+        .unwrap();
+        assert_eq!(refresh(&conn, source, false).unwrap(), 2);
+        assert_eq!(conn.query_row("SELECT count(value) FROM indicator_panel_values WHERE name IN ('BY_CONCEPT','BY_INDUSTRY')", [], |row| row.get::<_, usize>(0)).unwrap(), 0);
+        drop(conn);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn configured_panel_functions_persistence_and_repair() {
         let path = std::env::temp_dir().join(format!(
             "panel-{}-{}",
@@ -1254,6 +1457,7 @@ prec=12
                 stocks: vec!["A".into()],
                 presence: vec![vec![true; 20]],
                 listed: BTreeMap::new(),
+                group_keys: HashMap::new(),
                 cached_inputs: HashMap::new(),
             };
             cached.cache_inputs(&inputs).unwrap();
@@ -1556,7 +1760,7 @@ prec=12
         conn.execute_batch("CREATE TABLE indicator_panel_values(name VARCHAR, ts_code VARCHAR, trade_date VARCHAR, value DOUBLE); CREATE TABLE indicator_panel_sessions(trade_date VARCHAR); CREATE TABLE indicator_panel_state(id INTEGER, version INTEGER, signature VARCHAR, dirty_from VARCHAR); INSERT INTO indicator_panel_sessions VALUES ('20240102'),('20240103'),('20240104'); INSERT INTO indicator_panel_values VALUES ('MKT_IS5','','20240102',1.0),('MKT_IS5','','20240103',2.0),('MKT_IS5','','20240104',3.0);").unwrap();
         conn.execute(
             "INSERT INTO indicator_panel_state VALUES(1,1,?,NULL)",
-            [config_signature(&definitions(source).unwrap()).unwrap()],
+            [config_signature(source, &definitions(source).unwrap()).unwrap()],
         )
         .unwrap();
         let mut row = RowData {

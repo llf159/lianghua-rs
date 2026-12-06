@@ -1612,6 +1612,7 @@ define_expression_functions! {
     CsVar => "CS_VAR",
     CsQuantile => "CS_QUANTILE",
     CsRank => "CS_RANK",
+    CsGroupRank => "CS_GROUP_RANK",
     CsZscore => "CS_ZSCORE",
     CsCorr => "CS_CORR",
     CsSpearman => "CS_SPEARMAN",
@@ -1641,6 +1642,7 @@ define_expression_functions! {
     Sum => "SUM",
     Sumd => "SUMD",
     Std => "STD",
+    MddRet => "MDD_RET",
     Stdd => "STDD",
     If => "IF",
     Cross => "CROSS",
@@ -1659,6 +1661,51 @@ define_expression_functions! {
     Lrankd => "LRANKD",
     Get => "GET",
     Getd => "GETD",
+}
+
+#[cfg(test)]
+#[test]
+fn new_market_operators_drawdown_includes_window_start() {
+    use super::validation::{estimate_expression_warmup, parse_expression_program};
+    let program = parse_expression_program("MDD_RET(R,2)").unwrap();
+    assert_eq!(estimate_expression_warmup(&program).unwrap(), 1);
+    for (input, expected) in [
+        (vec![Some(-10.), Some(10.)], Some(10.)),
+        (vec![Some(10.), Some(-5.)], Some(5.)),
+        (vec![Some(10.), Some(5.)], Some(0.)),
+        (vec![Some(-100.), Some(10.)], Some(100.)),
+        (vec![Some(10.), None], None),
+        (vec![Some(-101.), Some(10.)], None),
+    ] {
+        let mut rt = Runtime::default();
+        rt.vars.insert("R".into(), Value::NumSeries(input));
+        let value = rt
+            .eval_program(&program)
+            .unwrap()
+            .into_num_series(2)
+            .unwrap();
+        assert_eq!(value[0], None);
+        match (value[1], expected) {
+            (Some(actual), Some(expected)) => assert!((actual - expected).abs() < 1e-10),
+            (None, None) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut rt = Runtime::default();
+    rt.vars.insert(
+        "R".into(),
+        Value::NumSeries(vec![Some(10.), Some(-5.), Some(1.)]),
+    );
+    let result = rt
+        .eval_program(&parse_expression_program("MDD_RET(R,3)").unwrap())
+        .unwrap()
+        .into_num_series(3)
+        .unwrap();
+    assert!((result[2].unwrap() - 5.).abs() < 1e-10);
+    assert!(
+        rt.eval_program(&parse_expression_program("MDD_RET(R,0)").unwrap())
+            .is_err()
+    );
 }
 
 pub fn supported_expression_functions() -> impl ExactSizeIterator<Item = &'static str> {
@@ -1769,6 +1816,7 @@ impl Runtime {
             | ExpressionFunction::CsVar
             | ExpressionFunction::CsQuantile
             | ExpressionFunction::CsRank
+            | ExpressionFunction::CsGroupRank
             | ExpressionFunction::CsZscore
             | ExpressionFunction::CsCorr
             | ExpressionFunction::CsSpearman
@@ -1796,6 +1844,48 @@ impl Runtime {
             ExpressionFunction::Sum => self.impl_sum(args),
             ExpressionFunction::Sumd => self.impl_window_sumd(args, false),
             ExpressionFunction::Std => self.impl_std(args),
+            ExpressionFunction::MddRet => {
+                if args.len() != 2 {
+                    return Err(EvalErr {
+                        msg: "MDD_RET需要两个参数：日收益百分比、窗口长度".into(),
+                    });
+                }
+                let values = self.eval_expr(&args[0])?;
+                let period = Value::as_num(&self.eval_expr(&args[1])?)?;
+                if !period.is_finite()
+                    || period < 1.
+                    || period.fract() != 0.
+                    || period > usize::MAX as f64
+                {
+                    return Err(EvalErr {
+                        msg: "MDD_RET窗口长度应为正整数常量".into(),
+                    });
+                }
+                let period = period as usize;
+                let values = Value::as_num_series(&values, Value::len_of(&values))?;
+                let mut out = vec![None; values.len()];
+                for end in period.saturating_sub(1)..values.len() {
+                    let mut nav = 1_f64;
+                    let mut peak = 1_f64;
+                    let mut drawdown = 0_f64;
+                    let mut valid = true;
+                    for value in &values[end + 1 - period..=end] {
+                        let Some(ret) = value.filter(|ret| ret.is_finite() && *ret >= -100.) else {
+                            valid = false;
+                            break;
+                        };
+                        nav *= 1. + ret / 100.;
+                        if !nav.is_finite() {
+                            valid = false;
+                            break;
+                        }
+                        peak = peak.max(nav);
+                        drawdown = drawdown.max((peak - nav) / peak);
+                    }
+                    out[end] = valid.then_some(drawdown * 100.);
+                }
+                Ok(Value::NumSeries(out))
+            }
             ExpressionFunction::Stdd => self.impl_stdd(args),
             ExpressionFunction::If => self.impl_if(args),
             ExpressionFunction::Cross => self.impl_cross(args),
