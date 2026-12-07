@@ -258,6 +258,9 @@ pub struct ChenChipSnapshot {
     pub main_profit_ratio: f64,
     pub main_trapped_ratio: f64,
     pub main_avg_cost: f64,
+    pub main_known_total: Option<f64>,
+    pub main_cost_gap: Option<f64>,
+    pub upper_cost_burden: Option<f64>,
     pub chip_peak_price: f64,
     pub percent_70: ChenChipPercentRange,
     pub percent_90: ChenChipPercentRange,
@@ -348,6 +351,9 @@ pub fn round_chen_chip_snapshot(snapshot: &mut ChenChipSnapshot) {
         round_chen_chip_value(snapshot.main_trapped_ratio)
     };
     snapshot.main_avg_cost = round_chen_chip_value(snapshot.main_avg_cost);
+    snapshot.main_known_total = snapshot.main_known_total.map(round_chen_chip_value);
+    snapshot.main_cost_gap = snapshot.main_cost_gap.map(round_chen_chip_value);
+    snapshot.upper_cost_burden = snapshot.upper_cost_burden.map(round_chen_chip_value);
     snapshot.chip_peak_price = round_chen_chip_value(snapshot.chip_peak_price);
     round_chen_chip_percent_range(&mut snapshot.percent_70);
     round_chen_chip_percent_range(&mut snapshot.percent_90);

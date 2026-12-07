@@ -27,7 +27,7 @@ pub(super) const CYQ_CHEN_SNAPSHOT_TABLE: &str = "cyq_chen_snapshot";
 pub(super) const CYQ_CHEN_BIN_TABLE: &str = "cyq_chen_bin";
 pub(super) const CYQ_CHEN_META_TABLE: &str = "cyq_chen_meta";
 pub(super) const DEFAULT_ADJ_TYPE: &str = "qfq";
-pub(super) const CYQ_CHEN_SCHEMA_VERSION: &str = "7";
+pub(super) const CYQ_CHEN_SCHEMA_VERSION: &str = "8";
 
 // 在任务边界取样，避免运行中频繁收缩队列或修改共享数据库设置。
 #[derive(Clone, Copy)]

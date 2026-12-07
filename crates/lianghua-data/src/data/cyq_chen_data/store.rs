@@ -115,6 +115,9 @@ pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
             ("retail_bought", "DOUBLE"),
             ("retail_sold", "DOUBLE"),
             ("fallback_sold", "DOUBLE"),
+            ("main_known_total", "DOUBLE"),
+            ("main_cost_gap", "DOUBLE"),
+            ("upper_cost_burden", "DOUBLE"),
         ] {
             let exists = conn
                 .query_row(

@@ -286,15 +286,35 @@ pub(super) fn build_snapshot(
         .map(|bucket| bucket.price_high)
         .ok_or_else(|| "价格分桶为空，无法输出快照".to_string())?;
 
-    Ok(ChenChipSnapshot {
-        origin: buckets
+    let origin = buckets
+        .iter()
+        .try_fold(super::ChenChipOrigin::default(), |mut total, bucket| {
+            let origin = bucket.origin?;
+            total.initial_main += origin.initial_main;
+            total.initial_retail += origin.initial_retail;
+            Some(total)
+        });
+    let main_known_total = origin
+        .map(|origin| finite_value((main_total - origin.initial_main).max(0.0)))
+        .transpose()?;
+    let main_cost_gap = if main_avg_cost > EPS && bar.close.is_finite() {
+        Some(finite_value(100.0 * (bar.close / main_avg_cost - 1.0))?)
+    } else {
+        None
+    };
+    let upper_cost_burden = if bar.close > EPS && bar.close.is_finite() {
+        let burden = buckets
             .iter()
-            .try_fold(super::ChenChipOrigin::default(), |mut total, bucket| {
-                let origin = bucket.origin?;
-                total.initial_main += origin.initial_main;
-                total.initial_retail += origin.initial_retail;
-                Some(total)
-            }),
+            .filter(|bucket| bucket.price() > bar.close + EPS)
+            .map(|bucket| bucket.total_chip() * bucket.price() / bar.close)
+            .sum::<f64>();
+        Some(finite_value(burden)?)
+    } else {
+        None
+    };
+
+    Ok(ChenChipSnapshot {
+        origin,
         flow: None,
         trap_coef: None,
         real_loss20: None,
@@ -315,6 +335,9 @@ pub(super) fn build_snapshot(
         main_profit_ratio: finite_value(round_ratio(main_profit_ratio))?,
         main_trapped_ratio: finite_value(round_ratio(main_trapped_ratio))?,
         main_avg_cost: finite_value(main_avg_cost)?,
+        main_known_total,
+        main_cost_gap,
+        upper_cost_burden,
         chip_peak_price: finite_value(chip_peak_price)?,
         percent_70: build_percent_range(0.7, buckets, total_chips),
         percent_90: build_percent_range(0.9, buckets, total_chips),

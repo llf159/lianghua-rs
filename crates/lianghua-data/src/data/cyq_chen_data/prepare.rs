@@ -52,6 +52,9 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_retail_bought: Float64Builder,
     snapshot_retail_sold: Float64Builder,
     snapshot_fallback_sold: Float64Builder,
+    snapshot_main_known_total: Float64Builder,
+    snapshot_main_cost_gap: Float64Builder,
+    snapshot_upper_cost_burden: Float64Builder,
 
     bin_ts_code: StringBuilder,
     bin_trade_date: StringBuilder,
@@ -121,6 +124,9 @@ impl CyqChenBatchBuilder {
             snapshot_retail_bought: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_retail_sold: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_fallback_sold: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_main_known_total: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_main_cost_gap: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_upper_cost_burden: Float64Builder::with_capacity(snapshot_capacity),
 
             bin_ts_code: StringBuilder::with_capacity(bin_capacity, bin_capacity.saturating_mul(9)),
             bin_trade_date: StringBuilder::with_capacity(
@@ -210,6 +216,12 @@ impl CyqChenBatchBuilder {
             .append_option(snapshot.flow.as_ref().map(|flow| flow.retail_sold));
         self.snapshot_fallback_sold
             .append_option(snapshot.flow.as_ref().map(|flow| flow.fallback_sold));
+        self.snapshot_main_known_total
+            .append_option(snapshot.main_known_total);
+        self.snapshot_main_cost_gap
+            .append_option(snapshot.main_cost_gap);
+        self.snapshot_upper_cost_burden
+            .append_option(snapshot.upper_cost_burden);
         for bin in snapshot.bins {
             self.bin_ts_code.append_value(&ts_code);
             self.bin_trade_date.append_value(&trade_date);
@@ -289,6 +301,9 @@ impl CyqChenBatchBuilder {
                 Field::new("retail_bought", DataType::Float64, true),
                 Field::new("retail_sold", DataType::Float64, true),
                 Field::new("fallback_sold", DataType::Float64, true),
+                Field::new("main_known_total", DataType::Float64, true),
+                Field::new("main_cost_gap", DataType::Float64, true),
+                Field::new("upper_cost_burden", DataType::Float64, true),
             ]);
             Some(
                 RecordBatch::try_new(
@@ -333,6 +348,9 @@ impl CyqChenBatchBuilder {
                         Arc::new(self.snapshot_retail_bought.finish()) as ArrayRef,
                         Arc::new(self.snapshot_retail_sold.finish()) as ArrayRef,
                         Arc::new(self.snapshot_fallback_sold.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_main_known_total.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_main_cost_gap.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_upper_cost_burden.finish()) as ArrayRef,
                     ],
                 )
                 .map_err(|e| format!("创建cyq_chen_snapshot批次失败:{e}"))?,
