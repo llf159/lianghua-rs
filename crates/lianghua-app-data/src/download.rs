@@ -234,6 +234,12 @@ pub struct StockDataIndicatorColumnsRebuildRunInput {
     pub source_path: String,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelIndicatorsRebuildRunInput {
+    pub source_path: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataDownloadSummary {
@@ -396,6 +402,13 @@ pub struct PreparedStockDataIndicatorColumnsDeleteRun {
 
 #[derive(Clone)]
 pub struct PreparedStockDataIndicatorColumnsRebuildRun {
+    pub source_path: String,
+    pub action: String,
+    pub action_label: String,
+}
+
+#[derive(Clone)]
+pub struct PreparedPanelIndicatorsRebuildRun {
     pub source_path: String,
     pub action: String,
     pub action_label: String,
@@ -1602,6 +1615,29 @@ pub fn prepare_stock_data_indicator_columns_rebuild_run(
     })
 }
 
+pub fn prepare_panel_indicators_rebuild_run(
+    input: PanelIndicatorsRebuildRunInput,
+) -> Result<PreparedPanelIndicatorsRebuildRun, String> {
+    let source_path = input.source_path.trim().to_string();
+    if source_path.is_empty() {
+        return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
+    }
+
+    let status = get_data_download_status(&source_path)?;
+    if !status.source_db.exists || status.source_db.row_count == 0 {
+        return Err("原始库不存在或为空，请先完成 qfq 行情下载。".to_string());
+    }
+
+    ensure_default_indicator_manage_file(&source_path)?;
+    crate::data::panel::definitions(&source_path)?;
+
+    Ok(PreparedPanelIndicatorsRebuildRun {
+        source_path,
+        action: "rebuild-panel-indicators".to_string(),
+        action_label: "市场指标重算".to_string(),
+    })
+}
+
 pub fn run_prepared_data_download(
     prepared: &PreparedDataDownloadRun,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
@@ -2531,6 +2567,62 @@ pub fn run_prepared_stock_data_indicator_columns_rebuild(
             failed_items: Vec::new(),
         },
         completion_details: vec![format!("跨股票指标已补算{panel_days}个交易日。")],
+        status,
+    })
+}
+
+pub fn run_prepared_panel_indicators_rebuild(
+    prepared: &PreparedPanelIndicatorsRebuildRun,
+    progress_cb: Option<&DownloadProgressCallback<'_>>,
+) -> Result<DataDownloadRunResult, String> {
+    ensure_stock_data_ready_for_derived(&prepared.source_path)?;
+    ensure_default_indicator_manage_file(&prepared.source_path)?;
+    let conn = open_source_db_conn(&prepared.source_path)?;
+
+    if let Some(cb) = progress_cb {
+        cb(DownloadProgress {
+            phase: "panel_indicators".into(),
+            finished: 0,
+            total: 1,
+            current_label: None,
+            message: "开始单独重算市场/横截面指标（不动行情、指数及逐股指标列）。".into(),
+        });
+    }
+
+    let report_panel = |finished: usize, total: usize, name: &str| {
+        if let Some(cb) = progress_cb {
+            cb(DownloadProgress {
+                phase: "panel_indicators".into(),
+                finished,
+                total,
+                current_label: Some(name.to_string()),
+                message: format!("市场/横截面指标 {finished}/{total}：{name}"),
+            });
+        }
+    };
+
+    let panel_days = crate::data::panel::refresh_with_progress(
+        &conn,
+        &prepared.source_path,
+        true,
+        Some(&report_panel),
+    )?;
+    let status = get_data_download_status(&prepared.source_path)?;
+
+    Ok(DataDownloadRunResult {
+        action: prepared.action.clone(),
+        action_label: prepared.action_label.clone(),
+        elapsed_ms: 0,
+        summary: DataDownloadSummary {
+            success_count: panel_days as u64,
+            failed_count: 0,
+            saved_rows: 0,
+            concept_performance_rows: 0,
+            failed_items: Vec::new(),
+        },
+        completion_details: vec![format!(
+            "市场/横截面指标已重算 {panel_days} 个交易日，未修改行情、指数及逐股指标列。"
+        )],
         status,
     })
 }

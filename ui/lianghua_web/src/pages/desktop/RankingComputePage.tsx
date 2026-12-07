@@ -9,6 +9,7 @@ import {
 import {
   getIndicatorManagePage,
   listenDataDownloadProgress,
+  runPanelIndicatorsRebuild,
   runStockDataIndicatorColumnsDelete,
   runStockDataIndicatorColumnsRebuild,
   saveIndicatorManagePage,
@@ -79,6 +80,7 @@ type BusyAction =
   | 'deleting-cyq-chen-db'
   | 'discarding-cyq-chen-rebuild'
   | 'indicator-running'
+  | 'panel-indicator-running'
 type IndicatorEditorMode = 'create' | 'edit'
 type FeedbackSlot = 'status' | 'rank' | 'similarityRank' | 'otherData' | 'cyq' | 'cyqChen' | 'indicatorTask'
 type CardFeedback = Record<FeedbackSlot, { notice: string; error: string }>
@@ -308,6 +310,14 @@ function getProgressWorkflow(action: string | null | undefined) {
           phases: ['panel_indicators'],
         },
       ] as ProgressWorkflowStep[]
+    case 'rebuild-panel-indicators':
+      return [
+        {
+          key: 'market_indicators',
+          label: '市场指标',
+          phases: ['panel_indicators'],
+        },
+      ] as ProgressWorkflowStep[]
     case 'cyq':
       return ['compute_cyq'] as string[]
     case 'cyq-chen':
@@ -415,9 +425,10 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
   const sourcePath = status?.sourcePath?.trim() ?? ''
   const isBusy = busyAction !== 'idle'
-  const showIndicatorProgress = busyAction === 'indicator-running'
+  const showIndicatorProgress =
+    busyAction === 'indicator-running' || busyAction === 'panel-indicator-running'
   const showComputeProgress =
-    busyAction === 'indicator-running' ||
+    showIndicatorProgress ||
     busyAction === 'cyq-computing' ||
     busyAction === 'cyq-chen-computing' ||
     busyAction === 'recomputing-cyq-chen-db'
@@ -1013,8 +1024,11 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     }
   }
 
-  async function runIndicatorTask(executor: (downloadId: string) => Promise<DataDownloadRunResult>) {
-    setBusyAction('indicator-running')
+  async function runIndicatorTask(
+    executor: (downloadId: string) => Promise<DataDownloadRunResult>,
+    runningAction: 'indicator-running' | 'panel-indicator-running' = 'indicator-running',
+  ) {
+    setBusyAction(runningAction)
     clearFeedback('indicatorTask')
     setProgress(null)
 
@@ -1031,6 +1045,11 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         setFeedbackNotice(
           'indicatorTask',
           `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}；补算 ${result.summary.successCount} 组，回写 ${result.summary.savedRows} 行。`,
+        )
+      } else if (result.action === 'rebuild-panel-indicators') {
+        setFeedbackNotice(
+          'indicatorTask',
+          `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}；重算 ${result.summary.successCount} 个交易日，行情、指数及逐股指标列未改动。`,
         )
       } else {
         setFeedbackNotice('indicatorTask', `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}。`)
@@ -1072,6 +1091,22 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         downloadId,
         sourcePath,
       }),
+    )
+  }
+
+  async function onRunPanelIndicatorsRebuild() {
+    if (!sourcePath) {
+      setFeedbackError('indicatorTask', '当前数据目录为空，请先到数据管理页确认目录。')
+      return
+    }
+
+    await runIndicatorTask(
+      (downloadId) =>
+        runPanelIndicatorsRebuild({
+          downloadId,
+          sourcePath,
+        }),
+      'panel-indicator-running',
     )
   }
 
@@ -2276,7 +2311,10 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           <div className="ranking-compute-summary-item">
             <span>行情数据指标列维护</span>
             <strong>ind.toml + stock_data 指标列</strong>
-            <small>管理指标配置，并清空或补算行情指标列。</small>
+            <small>
+              补算会按当前指标配置，使用本地已有行情重算并覆盖全历史指标，包括个股、市场和横截面指标；已有指标也会重算，可直接补算，无需先清空。
+              也可单独重算市场/横截面指标，保持本地行情、指数及逐股指标列不变。
+            </small>
           </div>
         </div>
 
@@ -2297,6 +2335,15 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             disabled={isBusy || sourcePath === ''}
           >
             清空指标列
+          </button>
+
+          <button
+            className="ranking-compute-secondary-btn"
+            type="button"
+            onClick={() => void onRunPanelIndicatorsRebuild()}
+            disabled={isBusy || sourcePath === ''}
+          >
+            {busyAction === 'panel-indicator-running' ? '重算中...' : '重算市场指标'}
           </button>
 
           <button

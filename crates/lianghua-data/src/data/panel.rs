@@ -905,7 +905,7 @@ fn refresh_inner(
     if let Some(cb) = progress {
         cb(
             0,
-            panel_defs.len() + 1,
+            panel_defs.len(),
             &format!(
                 "输出{}~{}；读取{}~{}（含预热）",
                 start, last, dates[0], last
@@ -1045,14 +1045,14 @@ fn refresh_inner(
             .collect(),
     };
     if let Some(cb) = progress {
-        cb(0, panel_defs.len() + 1, "准备共享行情输入");
+        cb(0, panel_defs.len(), "准备共享行情输入");
     }
     let input_started = std::time::Instant::now();
     source_data.cache_inputs(&raw_inputs)?;
     if let Some(cb) = progress {
         cb(
             0,
-            panel_defs.len() + 1,
+            panel_defs.len(),
             &format!(
                 "输入准备{:.3}秒；共享缓存{}个字段",
                 input_started.elapsed().as_secs_f64(),
@@ -1094,7 +1094,7 @@ fn refresh_inner(
         for (index, def) in panel_defs.iter().enumerate() {
             lianghua_model::task::checkpoint()?;
             if let Some(cb) = progress {
-                cb(index, count + 1, &def.name);
+                cb(index, count, &def.name);
             }
             let published = rt.vars.clone();
             let mut value = rt
@@ -1129,7 +1129,7 @@ fn refresh_inner(
                 }
             }
             if let Some(cb) = progress {
-                cb(index, count + 1, &format!("保存{}", def.name));
+                cb(index, count, &format!("保存{}", def.name));
             }
             let stock_count = if def.scope == IndicatorScope::Market {
                 1
@@ -1190,7 +1190,7 @@ fn refresh_inner(
                 rt.vars.insert(def.name.clone(), value);
             }
             if let Some(cb) = progress {
-                cb(index + 1, count + 1, &def.name);
+                cb(index + 1, count, &def.name);
             }
         }
         conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
@@ -1215,7 +1215,7 @@ fn refresh_inner(
     })();
     let rows = bulk.checkpoint_and_finish(conn, write_result)?;
     if let Some(cb) = progress {
-        cb(panel_defs.len() + 1, panel_defs.len() + 1, "完成");
+        cb(panel_defs.len(), panel_defs.len(), "完成");
     }
     Ok(rows)
 }

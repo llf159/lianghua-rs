@@ -216,6 +216,12 @@ export type StockDataIndicatorColumnsRebuildRequest = {
   sourcePath: string
 }
 
+export type PanelIndicatorsRebuildRequest = {
+  downloadId: string
+  taskGroup?: string
+  sourcePath: string
+}
+
 export type DataDownloadSummary = {
   successCount: number
   failedCount: number
@@ -304,6 +310,10 @@ export async function runStockDataIndicatorColumnsRebuild(
   request: StockDataIndicatorColumnsRebuildRequest,
 ) {
   return invoke<DataDownloadRunResult>('run_stock_data_indicator_columns_rebuild', { request })
+}
+
+export async function runPanelIndicatorsRebuild(request: PanelIndicatorsRebuildRequest) {
+  return invoke<DataDownloadRunResult>('run_panel_indicators_rebuild', { request })
 }
 
 export async function getIndicatorManagePage(sourcePath: string) {
