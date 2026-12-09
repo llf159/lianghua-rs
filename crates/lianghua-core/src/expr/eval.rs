@@ -924,15 +924,15 @@ impl Runtime {
         let len_r = Value::len_of(&r);
         let len = len_cond.max(len_l).max(len_r);
 
-        let b_series = Value::as_truth_series(&cond, len)?;
-        let l_series = Value::as_num_series(&l, len)?;
-        let r_series = Value::as_num_series(&r, len)?;
+        let b_series = TruthOperand::from_value(&cond, len)?;
+        let l_series = NumOperand::from_value(&l, len)?;
+        let r_series = NumOperand::from_value(&r, len)?;
         let mut out = Vec::with_capacity(len);
 
         for i in 0..len {
-            out.push(match b_series[i] {
-                Truth::True => l_series[i],
-                Truth::False => r_series[i],
+            out.push(match b_series.get(i) {
+                Truth::True => l_series.get(i),
+                Truth::False => r_series.get(i),
                 Truth::Unknown => None,
             });
         }
@@ -1517,18 +1517,18 @@ impl Runtime {
         let ori_n = Value::as_num(&self.eval_expr(&args[2])?)?;
         let std_n = { if ori_n as i64 <= 0 { 1 } else { ori_n as usize } };
         let mut out = Vec::with_capacity(len);
+        let mut last_non_false: Option<usize> = None;
 
         for i in 0..len {
             let start = i.saturating_sub(std_n);
-            let mut last = None;
-            for j in start..i {
-                match cond_series[j] {
-                    Truth::True => last = v_series[j],
-                    Truth::Unknown => last = None,
-                    Truth::False => {}
-                }
+            let value = match last_non_false {
+                Some(j) if j >= start && cond_series[j] == Truth::True => v_series[j],
+                _ => None,
+            };
+            out.push(value);
+            if cond_series[i] != Truth::False {
+                last_non_false = Some(i);
             }
-            out.push(last);
         }
 
         Ok(Value::NumSeries(out))
@@ -1552,22 +1552,23 @@ impl Runtime {
         let max_period = self.dynamic_limit(&args[3], "GETD")?;
         let period_series = self.dynamic_period_series(period, len, max_period, 1)?;
         let mut out = Vec::with_capacity(len);
+        let mut last_non_false: Option<usize> = None;
 
         for i in 0..len {
-            let Some(period) = period_series[i] else {
-                out.push(None);
-                continue;
-            };
-            let start = i.saturating_sub(period);
-            let mut last = None;
-            for j in start..i {
-                match cond_series[j] {
-                    Truth::True => last = v_series[j],
-                    Truth::Unknown => last = None,
-                    Truth::False => {}
+            let value = match period_series[i] {
+                Some(period) => {
+                    let start = i.saturating_sub(period);
+                    match last_non_false {
+                        Some(j) if j >= start && cond_series[j] == Truth::True => v_series[j],
+                        _ => None,
+                    }
                 }
+                None => None,
+            };
+            out.push(value);
+            if cond_series[i] != Truth::False {
+                last_non_false = Some(i);
             }
-            out.push(last);
         }
 
         Ok(Value::NumSeries(out))
@@ -1585,7 +1586,17 @@ macro_rules! define_expression_functions {
             const ALL: &'static [Self] = &[$(Self::$variant),+];
 
             pub(crate) fn parse(name: &str) -> Option<Self> {
-                match name.trim().to_ascii_uppercase().as_str() {
+                let trimmed = name.trim();
+                let bytes = trimmed.as_bytes();
+                if bytes.len() > 32 || !bytes.is_ascii() {
+                    return None;
+                }
+                let mut buf = [0u8; 32];
+                for (dst, &src) in buf.iter_mut().zip(bytes) {
+                    *dst = src.to_ascii_uppercase();
+                }
+                let upper = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+                match upper {
                     $($name => Some(Self::$variant),)+
                     _ => None,
                 }
@@ -1746,10 +1757,9 @@ impl Runtime {
     }
 
     fn eval_call(&mut self, name: &str, args: &[Expr]) -> Result<Value, EvalErr> {
-        let fn_name = name.to_ascii_uppercase();
-        let Some(function) = ExpressionFunction::parse(&fn_name) else {
+        let Some(function) = ExpressionFunction::parse(name) else {
             return Err(EvalErr {
-                msg: format!("未定义函数:{fn_name:?}"),
+                msg: format!("未定义函数:{:?}", name.to_ascii_uppercase()),
             });
         };
         match function {
@@ -1768,7 +1778,7 @@ impl Runtime {
                 }
                 if args.len() != 1 {
                     return Err(EvalErr {
-                        msg: format!("{fn_name}需要一个参数"),
+                        msg: format!("{}需要一个参数", function.name()),
                     });
                 }
                 let value = self.eval_expr(&args[0])?;
@@ -1822,7 +1832,7 @@ impl Runtime {
             | ExpressionFunction::CsSpearman
             | ExpressionFunction::CsWmean
             | ExpressionFunction::CsTopshare => Err(EvalErr {
-                msg: format!("{fn_name}需要全市场上下文，请在指标管理中选择市场或横截面范围后补算"),
+                msg: format!("{}需要全市场上下文，请在指标管理中选择市场或横截面范围后补算", function.name()),
             }),
             ExpressionFunction::Abs => self.impl_abs(args),
             ExpressionFunction::Max => self.impl_max(args),
@@ -1973,32 +1983,29 @@ impl Runtime {
         }
         let len = Value::len_of(&lhs).max(Value::len_of(&rhs));
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            let left = Value::as_truth_series(&lhs, len)?;
-            let right = Value::as_truth_series(&rhs, len)?;
+            let left = TruthOperand::from_value(&lhs, len)?;
+            let right = TruthOperand::from_value(&rhs, len)?;
+            let is_and = matches!(op, BinaryOp::And);
             return Ok(Value::BoolSeries(
-                left.iter()
-                    .zip(right.iter())
-                    .map(|(lhs, rhs)| {
-                        if matches!(op, BinaryOp::And) {
-                            lhs.and(*rhs)
-                        } else {
-                            lhs.or(*rhs)
-                        }
+                (0..len)
+                    .map(|i| {
+                        let (l, r) = (left.get(i), right.get(i));
+                        if is_and { l.and(r) } else { l.or(r) }
                     })
                     .collect(),
             ));
         }
-        let left = Value::as_num_series(&lhs, len)?;
-        let right = Value::as_num_series(&rhs, len)?;
+        let left = NumOperand::from_value(&lhs, len)?;
+        let right = NumOperand::from_value(&rhs, len)?;
         // Dispatch once for the whole series rather than once per element.
         macro_rules! numeric_series {
             ($calculate:expr) => {
                 Value::NumSeries(
-                    left.iter()
-                        .zip(right.iter())
-                        .map(|(a, b)| {
-                            a.filter(|v| v.is_finite())
-                                .zip(b.filter(|v| v.is_finite()))
+                    (0..len)
+                        .map(|i| {
+                            left.get(i)
+                                .filter(|v| v.is_finite())
+                                .zip(right.get(i).filter(|v| v.is_finite()))
                                 .map(|(a, b)| ($calculate)(a, b))
                                 .filter(|v| v.is_finite())
                         })
@@ -2009,11 +2016,11 @@ impl Runtime {
         macro_rules! comparison_series {
             ($compare:expr) => {
                 Value::BoolSeries(
-                    left.iter()
-                        .zip(right.iter())
-                        .map(|(a, b)| {
-                            a.filter(|v| v.is_finite())
-                                .zip(b.filter(|v| v.is_finite()))
+                    (0..len)
+                        .map(|i| {
+                            left.get(i)
+                                .filter(|v| v.is_finite())
+                                .zip(right.get(i).filter(|v| v.is_finite()))
                                 .map(|(a, b)| Truth::from(($compare)(a, b)))
                                 .unwrap_or(Truth::Unknown)
                         })
@@ -2391,6 +2398,94 @@ impl Value {
                     .map(Truth::from_num)
                     .collect(),
             )),
+        }
+    }
+}
+
+enum NumOperand<'a> {
+    Scalar(Option<f64>),
+    Series(&'a [Option<f64>]),
+    BoolSeries(&'a [Truth]),
+}
+
+impl<'a> NumOperand<'a> {
+    fn from_value(v: &'a Value, len: usize) -> Result<Self, EvalErr> {
+        match v {
+            Value::Num(n) => Ok(Self::Scalar(Some(*n))),
+            Value::Bool(b) => Ok(Self::Scalar(b.as_num())),
+            Value::NumSeries(ns) => Self::checked_series(ns.as_slice(), len),
+            Value::SharedNumSeries(ns) => Self::checked_series(ns.as_slice(), len),
+            Value::NumWindow { values, range } => Self::checked_series(&values[range.clone()], len),
+            Value::BoolSeries(bs) => {
+                if bs.len() != len {
+                    return Err(EvalErr {
+                        msg: "布尔序列长度不对".to_string(),
+                    });
+                }
+                Ok(Self::BoolSeries(bs.as_slice()))
+            }
+        }
+    }
+
+    fn checked_series(series: &'a [Option<f64>], len: usize) -> Result<Self, EvalErr> {
+        if series.len() != len {
+            return Err(EvalErr {
+                msg: "数值序列长度不对".to_string(),
+            });
+        }
+        Ok(Self::Series(series))
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> Option<f64> {
+        match self {
+            Self::Scalar(v) => *v,
+            Self::Series(s) => s[i],
+            Self::BoolSeries(bs) => bs[i].as_num(),
+        }
+    }
+}
+
+enum TruthOperand<'a> {
+    Scalar(Truth),
+    Series(&'a [Truth]),
+    NumSeries(&'a [Option<f64>]),
+}
+
+impl<'a> TruthOperand<'a> {
+    fn from_value(v: &'a Value, len: usize) -> Result<Self, EvalErr> {
+        match v {
+            Value::Num(n) => Ok(Self::Scalar(Truth::from_num(Some(*n)))),
+            Value::Bool(b) => Ok(Self::Scalar(*b)),
+            Value::BoolSeries(bs) => {
+                if bs.len() != len {
+                    return Err(EvalErr {
+                        msg: "布尔序列长度不对".into(),
+                    });
+                }
+                Ok(Self::Series(bs.as_slice()))
+            }
+            Value::NumSeries(ns) => Self::checked_num(ns.as_slice(), len),
+            Value::SharedNumSeries(ns) => Self::checked_num(ns.as_slice(), len),
+            Value::NumWindow { values, range } => Self::checked_num(&values[range.clone()], len),
+        }
+    }
+
+    fn checked_num(series: &'a [Option<f64>], len: usize) -> Result<Self, EvalErr> {
+        if series.len() != len {
+            return Err(EvalErr {
+                msg: "数值序列长度不对".to_string(),
+            });
+        }
+        Ok(Self::NumSeries(series))
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> Truth {
+        match self {
+            Self::Scalar(t) => *t,
+            Self::Series(s) => s[i],
+            Self::NumSeries(ns) => Truth::from_num(ns[i]),
         }
     }
 }

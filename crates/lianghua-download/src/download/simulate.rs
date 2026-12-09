@@ -300,11 +300,13 @@ mod tests {
                 .expect("simulate runtime");
 
         let close_series = match runtime.vars.get("C") {
-            Some(Value::NumSeries(series)) => series.clone(),
+            Some(Value::NumSeries(series)) => series.as_slice(),
+            Some(Value::SharedNumSeries(series)) => series.as_slice(),
             _ => panic!("missing close series"),
         };
         let volume_series = match runtime.vars.get("V") {
-            Some(Value::NumSeries(series)) => series.clone(),
+            Some(Value::NumSeries(series)) => series.as_slice(),
+            Some(Value::SharedNumSeries(series)) => series.as_slice(),
             _ => panic!("missing volume series"),
         };
 

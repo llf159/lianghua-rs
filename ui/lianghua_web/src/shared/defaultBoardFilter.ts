@@ -22,10 +22,6 @@ export function normalizeDefaultBoardFilter(
 }
 
 export function readStoredDefaultBoardFilter() {
-  if (typeof window === 'undefined') {
-    return DEFAULT_BOARD_FILTER_DEFAULT
-  }
-
   return normalizeDefaultBoardFilter(
     window.localStorage.getItem(DEFAULT_BOARD_FILTER_STORAGE_KEY),
   )
@@ -33,8 +29,6 @@ export function readStoredDefaultBoardFilter() {
 
 export function writeStoredDefaultBoardFilter(nextValue: DefaultBoardFilter) {
   const normalizedValue = normalizeDefaultBoardFilter(nextValue)
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(DEFAULT_BOARD_FILTER_STORAGE_KEY, normalizedValue)
-  }
+  window.localStorage.setItem(DEFAULT_BOARD_FILTER_STORAGE_KEY, normalizedValue)
   return normalizedValue
 }

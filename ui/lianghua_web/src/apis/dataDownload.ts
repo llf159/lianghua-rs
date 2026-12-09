@@ -16,10 +16,6 @@ export function readStoredDragonTigerDownloadSettings(): StoredDragonTigerDownlo
     retryTimes: 3,
     limitCallsPerMin: 190,
   }
-  if (typeof window === 'undefined') {
-    return fallback
-  }
-
   try {
     const raw = window.localStorage.getItem(DATA_DOWNLOAD_DRAFT_STORAGE_KEY)
     if (!raw) {

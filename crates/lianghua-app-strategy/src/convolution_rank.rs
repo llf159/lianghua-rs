@@ -59,13 +59,7 @@ pub struct ConvolutionRankComputeResult {
     pub trade_dates: usize,
 }
 
-fn open_result_conn(source_path: &str) -> Result<Connection, String> {
-    let result_db = result_db_path(source_path);
-    let result_db_str = result_db
-        .to_str()
-        .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
-    Connection::open(result_db_str).map_err(|e| format!("打开结果库失败: {e}"))
-}
+use lianghua_app_shared::open_result_conn;
 
 fn load_recent_trade_dates(
     conn: &Connection,

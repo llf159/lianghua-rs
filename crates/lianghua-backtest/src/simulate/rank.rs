@@ -641,30 +641,21 @@ fn calc_rank_layer_metrics_with_lookup(
                     return None;
                 }
 
-                let top_k_daily_points = (|trade_date: &str,
-                                           day_samples: &[&RuleLayerSamplePoint],
-                                           rank_lookup: Option<&RankLayerLookup>|
-                 -> Vec<(usize, RankTopKDailyPoint)> {
-                    let mut top_k_order =
-                        day_samples.iter().copied().enumerate().collect::<Vec<_>>();
+                let db_ranks: Vec<Option<i64>> = day_samples
+                    .iter()
+                    .map(|sample| sample_database_rank(trade_date, sample, rank_lookup))
+                    .collect();
+
+                let top_k_daily_points = {
+                    let mut top_k_order = day_samples
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .collect::<Vec<_>>();
                     let compare =
                         |left: &(usize, &RuleLayerSamplePoint),
                          right: &(usize, &RuleLayerSamplePoint)| {
-                            let left_rank = rank_lookup.and_then(|lookup| {
-                                lookup
-                                    .sample_ranks
-                                    .get(&left.1.ts_code)
-                                    .and_then(|rows| rows.get(trade_date))
-                                    .copied()
-                            });
-                            let right_rank = rank_lookup.and_then(|lookup| {
-                                lookup
-                                    .sample_ranks
-                                    .get(&right.1.ts_code)
-                                    .and_then(|rows| rows.get(trade_date))
-                                    .copied()
-                            });
-                            match (left_rank, right_rank) {
+                            match (db_ranks[left.0], db_ranks[right.0]) {
                                 (Some(a), Some(b)) => a.cmp(&b).then_with(|| left.0.cmp(&right.0)),
                                 (Some(_), None) => std::cmp::Ordering::Less,
                                 (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -710,8 +701,8 @@ fn calc_rank_layer_metrics_with_lookup(
                                 },
                             ))
                         })
-                        .collect()
-                })(trade_date, &day_samples, rank_lookup);
+                        .collect::<Vec<_>>()
+                };
 
                 let mut ordered = day_samples
                     .iter()
@@ -727,11 +718,7 @@ fn calc_rank_layer_metrics_with_lookup(
                             if config.layer_method != RankLayerMethod::SampleCount {
                                 return std::cmp::Ordering::Equal;
                             }
-                            let left_rank =
-                                sample_database_rank(trade_date, day_samples[left.0], rank_lookup);
-                            let right_rank =
-                                sample_database_rank(trade_date, day_samples[right.0], rank_lookup);
-                            right_rank.cmp(&left_rank)
+                            db_ranks[right.0].cmp(&db_ranks[left.0])
                         })
                         .then_with(|| left.0.cmp(&right.0))
                 });
@@ -1372,89 +1359,7 @@ fn build_score_summary_data_from_rows(
     (out, lookup)
 }
 
-fn mean(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    Some(values.iter().sum::<f64>() / values.len() as f64)
-}
-
-pub(super) fn sample_std(values: &[f64]) -> Option<f64> {
-    if values.len() < 2 {
-        return None;
-    }
-    let avg = mean(values)?;
-    let var = values
-        .iter()
-        .map(|v| {
-            let delta = *v - avg;
-            delta * delta
-        })
-        .sum::<f64>()
-        / (values.len() as f64 - 1.0);
-    Some(var.sqrt())
-}
-
-pub(super) fn spearman_corr(x: &[f64], y: &[f64]) -> Option<f64> {
-    if x.len() != y.len() || x.len() < 2 {
-        return None;
-    }
-    let xr = average_ranks(x);
-    let yr = average_ranks(y);
-    pearson_corr(&xr, &yr)
-}
-
-fn average_ranks(values: &[f64]) -> Vec<f64> {
-    let mut indexed = values.iter().copied().enumerate().collect::<Vec<_>>();
-    indexed.sort_by(|left, right| {
-        left.1
-            .partial_cmp(&right.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut ranks = vec![0.0; values.len()];
-    let mut index = 0usize;
-    while index < indexed.len() {
-        let mut next = index + 1;
-        while next < indexed.len() && (indexed[next].1 - indexed[index].1).abs() < EPS {
-            next += 1;
-        }
-
-        let avg_rank = (index + 1 + next) as f64 / 2.0;
-        for item in &indexed[index..next] {
-            ranks[item.0] = avg_rank;
-        }
-        index = next;
-    }
-
-    ranks
-}
-
-fn pearson_corr(x: &[f64], y: &[f64]) -> Option<f64> {
-    if x.len() != y.len() || x.len() < 2 {
-        return None;
-    }
-
-    let mean_x = mean(x)?;
-    let mean_y = mean(y)?;
-    let mut covariance = 0.0;
-    let mut variance_x = 0.0;
-    let mut variance_y = 0.0;
-
-    for (vx, vy) in x.iter().zip(y.iter()) {
-        let dx = *vx - mean_x;
-        let dy = *vy - mean_y;
-        covariance += dx * dy;
-        variance_x += dx * dx;
-        variance_y += dy * dy;
-    }
-
-    if variance_x <= EPS || variance_y <= EPS {
-        return None;
-    }
-
-    Some(covariance / (variance_x.sqrt() * variance_y.sqrt()))
-}
+pub(super) use super::fp_utils::{mean, sample_std, spearman_corr};
 
 #[cfg(test)]
 mod tests {

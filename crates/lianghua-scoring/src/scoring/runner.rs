@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::mpsc::{channel, sync_channel},
-    sync::{Arc, Mutex},
+    sync::Mutex,
     thread, time,
 };
 
@@ -40,7 +40,6 @@ use crate::scoring::{
 };
 
 use super::tracking::ScoringTrackingPlan;
-use lianghua_core::expr::eval::Value;
 
 fn emit_scoring_progress(
     progress_cb: Option<&DownloadProgressCallback<'_>>,
@@ -284,13 +283,6 @@ fn scoring_single_core(
 > {
     let trade_dates = std::mem::take(&mut row_data.trade_dates);
     let mut rt = row_into_rt(row_data)?;
-    if !tracking.is_empty() {
-        for value in rt.vars.values_mut() {
-            if let Value::NumSeries(series) = value {
-                *value = Value::SharedNumSeries(Arc::new(std::mem::take(series)));
-            }
-        }
-    }
 
     let keep_from = trade_dates
         .binary_search_by(|d| d.as_str().cmp(score_start_date))
@@ -427,14 +419,6 @@ fn scoring_uses_similarity_rank(rules_cache: &[CachedRule]) -> bool {
         .iter()
         .flat_map(CachedRule::expression_programs)
         .any(|program| expr_program_uses_runtime_key(program, "S_RANK"))
-}
-
-fn collect_scoring_used_cyq_chen_runtime_keys(rules_cache: &[CachedRule]) -> HashSet<String> {
-    let programs = rules_cache
-        .iter()
-        .flat_map(CachedRule::expression_programs)
-        .collect::<Vec<_>>();
-    collect_used_cyq_chen_runtime_keys(&programs)
 }
 
 #[cfg(test)]
@@ -590,13 +574,12 @@ pub fn preview_scoring_runtime_warnings(
     let rules_cache = cache_rule_build(source_dir, strategy_path)?;
     let tracking = ScoringTrackingPlan::load(source_dir, strategy_path, end_date)?;
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
-    let mut used_cyq_chen_keys = collect_scoring_used_cyq_chen_runtime_keys(&rules_cache);
     let programs = rules_cache
         .iter()
         .flat_map(CachedRule::expression_programs)
         .chain(tracking.expressions())
         .collect::<Vec<_>>();
-    used_cyq_chen_keys.extend(collect_used_cyq_chen_runtime_keys(&programs));
+    let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
     ensure_expression_dependencies_ready(
         source_dir,
         &programs,
@@ -823,13 +806,12 @@ pub fn scoring_all_to_db(
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
     let query_start_date = calc_query_start_date(source_dir, warmup_need, start_date)?;
     let need_rows = calc_query_need_rows(source_dir, warmup_need, start_date, end_date)?;
-    let mut used_cyq_chen_keys = collect_scoring_used_cyq_chen_runtime_keys(&rules_cache);
     let programs = rules_cache
         .iter()
         .flat_map(CachedRule::expression_programs)
         .chain(tracking.expressions())
         .collect::<Vec<_>>();
-    used_cyq_chen_keys.extend(collect_used_cyq_chen_runtime_keys(&programs));
+    let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
     ensure_expression_dependencies_ready(
         source_dir,
         &programs,
@@ -1142,13 +1124,12 @@ pub fn scoring_all_to_memory_with_mode(
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
     let query_start_date = calc_query_start_date(source_dir, warmup_need, start_date)?;
     let need_rows = calc_query_need_rows(source_dir, warmup_need, start_date, end_date)?;
-    let mut used_cyq_chen_keys = collect_scoring_used_cyq_chen_runtime_keys(&rules_cache);
     let programs = rules_cache
         .iter()
         .flat_map(CachedRule::expression_programs)
         .chain(tracking.expressions())
         .collect::<Vec<_>>();
-    used_cyq_chen_keys.extend(collect_used_cyq_chen_runtime_keys(&programs));
+    let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
     ensure_expression_dependencies_ready(
         source_dir,
         &programs,
@@ -1314,13 +1295,12 @@ pub fn scoring_single_period(
     let warmup_need = tracking.warmup_need(warmup_rows_estimate(source_dir, strategy_path)?)?;
     let query_start_date = calc_query_start_date(source_dir, warmup_need, start_date)?;
     let need_rows = calc_query_need_rows(source_dir, warmup_need, start_date, end_date)?;
-    let mut used_cyq_chen_keys = collect_scoring_used_cyq_chen_runtime_keys(&rules_cache);
     let programs = rules_cache
         .iter()
         .flat_map(CachedRule::expression_programs)
         .chain(tracking.expressions())
         .collect::<Vec<_>>();
-    used_cyq_chen_keys.extend(collect_used_cyq_chen_runtime_keys(&programs));
+    let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
     ensure_expression_dependencies_ready(
         source_dir,
         &programs,

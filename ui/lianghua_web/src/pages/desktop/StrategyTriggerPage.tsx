@@ -1923,7 +1923,7 @@ function StrategyDetailModal({
 export default function StrategyTriggerPage() {
   const persistedState = useMemo(() => {
     const parsed = readJsonStorage<Partial<PersistedStrategyTriggerState>>(
-      typeof window === "undefined" ? null : window.sessionStorage,
+      window.sessionStorage,
       STRATEGY_TRIGGER_STATE_KEY,
     );
     if (!parsed || typeof parsed !== "object") {
@@ -2022,7 +2022,7 @@ export default function StrategyTriggerPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === "undefined" ? null : window.sessionStorage,
+      window.sessionStorage,
       STRATEGY_TRIGGER_STATE_KEY,
       {
         sourcePath,

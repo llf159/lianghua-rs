@@ -51,12 +51,10 @@ struct IndicatorCacheEntry {
 static INDICATOR_CACHE: OnceLock<Mutex<MemoryCache<String, IndicatorCacheEntry>>> = OnceLock::new();
 
 fn round_series(mut series: Vec<Option<f64>>, scale: usize) -> Vec<Option<f64>> {
+    let factor = 10_f64.powi(scale as i32);
     for value in &mut series {
         if let Some(number) = value {
-            *number = (|value: f64, scale: usize| -> f64 {
-                let factor = 10_f64.powi(scale as i32);
-                (value * factor).round() / factor
-            })(*number, scale);
+            *number = (*number * factor).round() / factor;
         }
     }
     series

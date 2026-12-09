@@ -483,7 +483,7 @@ pub(super) fn calc_efficiency_ratio_map(
     out
 }
 
-pub(super) fn shrink_stock_series_cache(
+pub(crate) fn shrink_stock_series_cache(
     cache: &mut HashMap<String, HashMap<String, DailyReturnPoint>>,
 ) {
     for series in cache.values_mut() {
@@ -492,7 +492,7 @@ pub(super) fn shrink_stock_series_cache(
     cache.shrink_to_fit();
 }
 
-pub(super) fn load_pct_chg_series_cache_for_ts_codes(
+pub(crate) fn load_pct_chg_series_cache_for_ts_codes(
     conn: &Connection,
     ts_codes: &[String],
     adj_type: &str,
@@ -572,7 +572,35 @@ pub(super) fn load_pct_chg_series_cache_for_ts_codes(
     Ok(out)
 }
 
-pub(super) fn build_concept_series_cache(
+fn build_factor_series_cache(
+    source_dir: &str,
+    ts_codes: &[String],
+    factor_map: &HashMap<String, String>,
+    start_date: &str,
+    end_date: &str,
+    enabled: bool,
+    loader: fn(&str, &[String], &str, &str) -> Result<HashMap<String, HashMap<String, f64>>, String>,
+) -> Result<HashMap<String, HashMap<String, f64>>, String> {
+    if !enabled {
+        return Ok(HashMap::new());
+    }
+
+    let names = ts_codes
+        .iter()
+        .filter_map(|ts_code| {
+            factor_map
+                .get(ts_code)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    loader(source_dir, &names, start_date.trim(), end_date.trim())
+}
+
+pub(crate) fn build_concept_series_cache(
     source_dir: &str,
     ts_codes: &[String],
     concept_map: &HashMap<String, String>,
@@ -580,26 +608,18 @@ pub(super) fn build_concept_series_cache(
     end_date: &str,
     enabled: bool,
 ) -> Result<HashMap<String, HashMap<String, f64>>, String> {
-    if !enabled {
-        return Ok(HashMap::new());
-    }
-
-    let mut names = HashSet::new();
-    for ts_code in ts_codes {
-        if let Some(name) = concept_map
-            .get(ts_code)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            names.insert(name.to_string());
-        }
-    }
-
-    let names = names.into_iter().collect::<Vec<_>>();
-    load_concept_trend_series_map(source_dir, &names, start_date.trim(), end_date.trim())
+    build_factor_series_cache(
+        source_dir,
+        ts_codes,
+        concept_map,
+        start_date,
+        end_date,
+        enabled,
+        load_concept_trend_series_map,
+    )
 }
 
-pub(super) fn build_industry_series_cache(
+pub(crate) fn build_industry_series_cache(
     source_dir: &str,
     ts_codes: &[String],
     industry_map: &HashMap<String, String>,
@@ -607,23 +627,15 @@ pub(super) fn build_industry_series_cache(
     end_date: &str,
     enabled: bool,
 ) -> Result<HashMap<String, HashMap<String, f64>>, String> {
-    if !enabled {
-        return Ok(HashMap::new());
-    }
-
-    let mut names = HashSet::new();
-    for ts_code in ts_codes {
-        if let Some(name) = industry_map
-            .get(ts_code)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            names.insert(name.to_string());
-        }
-    }
-
-    let names = names.into_iter().collect::<Vec<_>>();
-    load_industry_trend_series_map(source_dir, &names, start_date.trim(), end_date.trim())
+    build_factor_series_cache(
+        source_dir,
+        ts_codes,
+        industry_map,
+        start_date,
+        end_date,
+        enabled,
+        load_industry_trend_series_map,
+    )
 }
 
 #[cfg(test)]

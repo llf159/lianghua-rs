@@ -51,12 +51,7 @@ fn report(app: &tauri::AppHandle, id: &str, message: &str) {
     );
 }
 
-async fn begin(
-    app: tauri::AppHandle,
-    id: String,
-    source: String,
-    lane: &'static str,
-) -> Result<Arc<Session>, String> {
+fn validate_task_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 128
         || !id
@@ -65,6 +60,16 @@ async fn begin(
     {
         return Err("任务编号无效".into());
     }
+    Ok(())
+}
+
+async fn begin(
+    app: tauri::AppHandle,
+    id: String,
+    source: String,
+    lane: &'static str,
+) -> Result<Arc<Session>, String> {
+    validate_task_id(&id)?;
     let source = fs::canonicalize(source).map_err(|e| e.to_string())?;
     let (sender, receiver) = mpsc::channel();
     let session = Arc::new(Session {
@@ -280,14 +285,9 @@ pub async fn run_in_lane<T: Send + 'static>(
         session.control.clone()
     };
     if grouped {
-        if id.is_empty()
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if let Err(err) = validate_task_id(&id) {
             session.busy.store(false, Ordering::SeqCst);
-            return Err("任务编号无效".into());
+            return Err(err);
         }
         let mut entries = ENTRIES.get_or_init(Default::default).lock().unwrap();
         if entries.contains_key(&id) {

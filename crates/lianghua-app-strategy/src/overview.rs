@@ -1,7 +1,7 @@
 use duckdb::{Connection, params};
 use serde::Serialize;
 
-use crate::{data::result_db_path, utils::utils::board_category};
+use crate::utils::utils::board_category;
 use lianghua_app_shared::{build_concepts_map, build_name_map, build_total_mv_map, filter_mv};
 
 const BOARD_ST: &str = "ST";
@@ -32,13 +32,7 @@ pub struct SceneOverviewPageData {
     pub resolved_rank_date: Option<String>,
 }
 
-fn open_result_conn(source_path: &str) -> Result<Connection, String> {
-    let result_db = result_db_path(source_path);
-    let result_db_str = result_db
-        .to_str()
-        .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
-    Connection::open(result_db_str).map_err(|e| format!("打开结果库失败: {e}"))
-}
+use lianghua_app_shared::open_result_conn;
 
 fn resolve_trade_date(conn: &Connection, trade_date: Option<String>) -> Result<String, String> {
     if let Some(d) = trade_date {

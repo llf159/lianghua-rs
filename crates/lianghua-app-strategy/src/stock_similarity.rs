@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use duckdb::{Connection, params, params_from_iter};
 use serde::Serialize;
 
-use crate::data::result_db_path;
 
 use lianghua_app_shared::{
     build_concepts_map, build_industry_map, build_name_map, canonical_ts_code, resolve_trade_date,
@@ -95,13 +94,7 @@ fn split_match_items(value: &str) -> Vec<String> {
     }
 }
 
-fn open_result_conn(source_path: &str) -> Result<Connection, String> {
-    let result_db = result_db_path(source_path);
-    let result_db_str = result_db
-        .to_str()
-        .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
-    Connection::open(result_db_str).map_err(|e| format!("打开结果库失败: {e}"))
-}
+use lianghua_app_shared::open_result_conn;
 
 fn push_unique(values: &mut Vec<String>, value: String) {
     if !values.iter().any(|existing| existing == &value) {

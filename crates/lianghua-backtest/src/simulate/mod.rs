@@ -466,49 +466,34 @@ pub(super) fn calc_stock_residual_returns_from_loaded_series(
 
     let use_concept = input.concept_beta.abs() > f64::EPSILON;
     let use_industry = input.industry_beta.abs() > f64::EPSILON;
-    let index_close_series = index_series
+    let concept_use_index = use_concept && input.concept.trim().is_empty();
+    let concept_map: Option<&HashMap<String, f64>> = if use_concept && !concept_use_index {
+        match factor_series.concept_series {
+            Some(series) if !series.is_empty() => Some(series),
+            _ => return Ok(Vec::new()),
+        }
+    } else {
+        None
+    };
+
+    let industry_use_index = use_industry && input.industry.trim().is_empty();
+    let industry_map: Option<&HashMap<String, f64>> = if use_industry && !industry_use_index {
+        match factor_series.industry_series {
+            Some(series) if !series.is_empty() => Some(series),
+            _ => return Ok(Vec::new()),
+        }
+    } else {
+        None
+    };
+
+    let mut stock_entries = stock_series
         .iter()
-        .map(|(trade_date, point)| (trade_date.clone(), point.close_pct))
-        .collect::<HashMap<_, _>>();
+        .map(|(trade_date, point)| (trade_date.as_str(), *point))
+        .collect::<Vec<_>>();
+    stock_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-    let concept_map: Option<&HashMap<String, f64>> = if use_concept {
-        if input.concept.trim().is_empty() {
-            Some(&index_close_series)
-        } else if let Some(series) = factor_series.concept_series {
-            if series.is_empty() {
-                return Ok(Vec::new());
-            }
-            Some(series)
-        } else {
-            return Ok(Vec::new());
-        }
-    } else {
-        None
-    };
-
-    let industry_map: Option<&HashMap<String, f64>> = if use_industry {
-        if input.industry.trim().is_empty() {
-            Some(&index_close_series)
-        } else if let Some(series) = factor_series.industry_series {
-            if series.is_empty() {
-                return Ok(Vec::new());
-            }
-            Some(series)
-        } else {
-            return Ok(Vec::new());
-        }
-    } else {
-        None
-    };
-
-    let mut trade_dates = stock_series.keys().map(String::as_str).collect::<Vec<_>>();
-    trade_dates.sort_unstable();
-
-    let mut points = Vec::with_capacity(trade_dates.len());
-    for trade_date in trade_dates {
-        let Some(stock_return) = stock_series.get(trade_date).copied() else {
-            continue;
-        };
+    let mut points = Vec::with_capacity(stock_entries.len());
+    for (trade_date, stock_return) in stock_entries {
         let Some(index_return) = index_series.get(trade_date).copied() else {
             continue;
         };
@@ -516,25 +501,29 @@ pub(super) fn calc_stock_residual_returns_from_loaded_series(
         let index_pct = index_return.close_pct;
 
         let concept_pct = if use_concept {
-            let Some(series) = concept_map else {
-                continue;
-            };
-            let Some(value) = series.get(trade_date).copied() else {
-                continue;
-            };
-            value
+            if concept_use_index {
+                index_pct
+            } else {
+                let Some(value) = concept_map.and_then(|series| series.get(trade_date).copied())
+                else {
+                    continue;
+                };
+                value
+            }
         } else {
             0.0
         };
 
         let industry_pct = if use_industry {
-            let Some(series) = industry_map else {
-                continue;
-            };
-            let Some(value) = series.get(trade_date).copied() else {
-                continue;
-            };
-            value
+            if industry_use_index {
+                index_pct
+            } else {
+                let Some(value) = industry_map.and_then(|series| series.get(trade_date).copied())
+                else {
+                    continue;
+                };
+                value
+            }
         } else {
             0.0
         };

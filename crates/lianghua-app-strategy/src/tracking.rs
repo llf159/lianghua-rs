@@ -3,17 +3,14 @@ use std::{
     fs,
     hash::{Hash, Hasher},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use lianghua_core::{
-    expr::eval::Value,
-    tracking::{
-        TrackExpression, TrackState,
-        independent::{TrackDefinition, TrackProgram},
-        value_at,
-    },
+use lianghua_core::tracking::{
+    TrackExpression, TrackState,
+    independent::{TrackDefinition, TrackProgram},
+    value_at,
 };
 use serde::{Deserialize, Serialize};
 
@@ -401,12 +398,7 @@ pub fn run_strategy_tracking(
         warnings.extend(chips.inject(&mut row, &code));
         similarity.inject(&mut row, &code)?;
         let dates = row.trade_dates.clone();
-        let mut rt = data::runtime::row_into_rt(row)?;
-        for value in rt.vars.values_mut() {
-            if let Value::NumSeries(series) = value {
-                *value = Value::SharedNumSeries(Arc::new(std::mem::take(series)));
-            }
-        }
+        let rt = data::runtime::row_into_rt(row)?;
         let signature = {
             let mut hash = DefaultHasher::new();
             calendar.hash(&mut hash);
@@ -464,6 +456,7 @@ pub fn run_strategy_tracking(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lianghua_core::expr::eval::Value;
 
     #[test]
     fn independent_tracking_scores_scenes_resume_and_replay_revised_inputs() {

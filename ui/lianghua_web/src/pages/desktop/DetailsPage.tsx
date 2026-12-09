@@ -140,9 +140,6 @@ const DETAIL_NAV_LONG_PRESS_MS = 600;
 const DETAIL_NAV_LONG_PRESS_TOUCH_MS = 320;
 
 function waitForNextPaint() {
-  if (typeof window === "undefined") {
-    return Promise.resolve();
-  }
   return new Promise<void>((resolve) => {
     window.requestAnimationFrame(() => resolve());
   });
@@ -2727,10 +2724,6 @@ export default function DetailsPage({
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-
     const updateStrategyLayoutMode = () => {
       const grid = strategyGridRef.current;
       const gridWidth =

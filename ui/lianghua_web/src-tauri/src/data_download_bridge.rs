@@ -3,15 +3,18 @@ use std::time::Instant;
 use lianghua_app_data::download::{
     get_data_download_status as core_get_data_download_status,
     get_indicator_manage_page as core_get_indicator_manage_page,
+    prepare_company_fundamentals_download_run as core_prepare_company_fundamentals_download_run,
     prepare_concept_most_related_repair_run as core_prepare_concept_most_related_repair_run,
     prepare_concept_performance_repair_run as core_prepare_concept_performance_repair_run,
     prepare_data_download_run as core_prepare_data_download_run,
     prepare_dragon_tiger_download_run as core_prepare_dragon_tiger_download_run,
     prepare_missing_stock_repair_run as core_prepare_missing_stock_repair_run,
     prepare_panel_indicators_rebuild_run as core_prepare_panel_indicators_rebuild_run,
+    prepare_shareholder_count_download_run as core_prepare_shareholder_count_download_run,
     prepare_stock_data_indicator_columns_delete_run as core_prepare_stock_data_indicator_columns_delete_run,
     prepare_stock_data_indicator_columns_rebuild_run as core_prepare_stock_data_indicator_columns_rebuild_run,
     prepare_ths_concept_download_run as core_prepare_ths_concept_download_run,
+    run_prepared_company_download as core_run_prepared_company_download,
     run_prepared_concept_most_related_repair as core_run_prepared_concept_most_related_repair,
     run_prepared_concept_performance_repair as core_run_prepared_concept_performance_repair,
     run_prepared_data_download as core_run_prepared_data_download,
@@ -22,6 +25,7 @@ use lianghua_app_data::download::{
     run_prepared_stock_data_indicator_columns_rebuild as core_run_prepared_stock_data_indicator_columns_rebuild,
     run_prepared_ths_concept_download as core_run_prepared_ths_concept_download,
     save_indicator_manage_page as core_save_indicator_manage_page,
+    CompanyDownloadRunInput as CoreCompanyDownloadRunInput,
     ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
     ConceptPerformanceRepairRunInput as CoreConceptPerformanceRepairRunInput,
     DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
@@ -29,16 +33,10 @@ use lianghua_app_data::download::{
     IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
     MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
     PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
+    PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
     StockDataIndicatorColumnsDeleteRunInput as CoreStockDataIndicatorColumnsDeleteRunInput,
     StockDataIndicatorColumnsRebuildRunInput as CoreStockDataIndicatorColumnsRebuildRunInput,
     ThsConceptDownloadRunInput as CoreThsConceptDownloadRunInput,
-};
-use lianghua_app_data::download::{
-    prepare_company_fundamentals_download_run as core_prepare_company_fundamentals_download_run,
-    prepare_shareholder_count_download_run as core_prepare_shareholder_count_download_run,
-    run_prepared_company_download as core_run_prepared_company_download,
-    CompanyDownloadRunInput as CoreCompanyDownloadRunInput,
-    PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
 };
 use lianghua_download::download::runner::DownloadProgress as CoreDownloadProgress;
 use serde::{Deserialize, Serialize};
@@ -125,43 +123,7 @@ pub struct ThsConceptDownloadRequest {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ConceptPerformanceRepairRequest {
-    download_id: String,
-    #[serde(default)]
-    task_group: Option<String>,
-    source_path: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConceptMostRelatedRepairRequest {
-    download_id: String,
-    #[serde(default)]
-    task_group: Option<String>,
-    source_path: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StockDataIndicatorColumnsDeleteRequest {
-    download_id: String,
-    #[serde(default)]
-    task_group: Option<String>,
-    source_path: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StockDataIndicatorColumnsRebuildRequest {
-    download_id: String,
-    #[serde(default)]
-    task_group: Option<String>,
-    source_path: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PanelIndicatorsRebuildRequest {
+pub struct SourceTaskRequest {
     download_id: String,
     #[serde(default)]
     task_group: Option<String>,
@@ -225,6 +187,114 @@ fn format_completion_detail_tail(details: &[String]) -> String {
     }
 }
 
+type ProgressCallback = dyn Fn(CoreDownloadProgress) + Send + Sync;
+
+#[allow(clippy::too_many_arguments)]
+async fn run_managed_download_task<P, Prepare, Run, FormatDone>(
+    app: tauri::AppHandle,
+    download_id: String,
+    source_path: String,
+    task_group: Option<String>,
+    lane: &'static str,
+    started_suffix: &'static str,
+    prepare: Prepare,
+    run: Run,
+    format_done: FormatDone,
+) -> Result<DataDownloadRunResult, String>
+where
+    P: Send + 'static,
+    Prepare: FnOnce() -> Result<(String, String, P), String> + Send + 'static,
+    Run: FnOnce(&P, &ProgressCallback) -> Result<DataDownloadRunResult, String> + Send + 'static,
+    FormatDone: FnOnce(&str, &DataDownloadRunResult) -> (u64, String) + Send + 'static,
+{
+    crate::task_control::run_in_lane(
+        app.clone(),
+        download_id.clone(),
+        source_path,
+        task_group,
+        lane,
+        move || {
+            let (action, action_label, prepared) = prepare()?;
+            emit_data_download_event(
+                &app,
+                DataDownloadEventPayload {
+                    download_id: download_id.clone(),
+                    phase: "started".to_string(),
+                    action: action.clone(),
+                    action_label: action_label.clone(),
+                    elapsed_ms: 0,
+                    finished: 0,
+                    total: 0,
+                    current_label: None,
+                    message: format!("{action_label} {started_suffix}"),
+                },
+            );
+
+            let started_at = Instant::now();
+            let progress_app = app.clone();
+            let progress_download_id = download_id.clone();
+            let progress_action = action.clone();
+            let progress_action_label = action_label.clone();
+            let progress_cb = move |progress: CoreDownloadProgress| {
+                emit_core_download_progress(
+                    &progress_app,
+                    &progress_download_id,
+                    &progress_action,
+                    &progress_action_label,
+                    started_at.elapsed().as_millis() as u64,
+                    progress,
+                );
+            };
+
+            let result = run(&prepared, &progress_cb).map(|mut run_result| {
+                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
+                run_result
+            });
+
+            match &result {
+                Ok(run_result) => {
+                    let (count, message) = format_done(&action_label, run_result);
+                    emit_data_download_event(
+                        &app,
+                        DataDownloadEventPayload {
+                            download_id,
+                            phase: "completed".to_string(),
+                            action,
+                            action_label,
+                            elapsed_ms: run_result.elapsed_ms,
+                            finished: count,
+                            total: count,
+                            current_label: None,
+                            message,
+                        },
+                    );
+                }
+                Err(error) => emit_data_download_event(
+                    &app,
+                    DataDownloadEventPayload {
+                        download_id,
+                        phase: "failed".to_string(),
+                        action,
+                        action_label: action_label.clone(),
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                        finished: 0,
+                        total: 0,
+                        current_label: None,
+                        message: format!("{action_label} 失败: {error}"),
+                    },
+                ),
+            }
+
+            result
+        },
+    )
+    .await
+}
+
+fn total_processed(run_result: &DataDownloadRunResult) -> u64 {
+    run_result.summary.success_count + run_result.summary.failed_count
+}
+
 #[tauri::command]
 pub fn get_data_download_status(source_path: String) -> Result<DataDownloadStatus, String> {
     let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
@@ -255,105 +325,28 @@ pub fn save_indicator_manage_page(
 #[tauri::command]
 pub async fn run_stock_data_indicator_columns_delete(
     app: tauri::AppHandle,
-    request: StockDataIndicatorColumnsDeleteRequest,
+    request: SourceTaskRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备删除行情指标列。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_stock_data_indicator_columns_delete_run(
-                    CoreStockDataIndicatorColumnsDeleteRunInput {
-                        source_path: request.source_path,
-                    },
-                )?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备删除行情指标列。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result = core_run_prepared_stock_data_indicator_columns_delete(
-                    &prepared,
-                    Some(&progress_cb),
-                )?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，共删除 {} 列。",
-                            action_label, run_result.summary.success_count
-                        ),
-                    },
-                ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            let p = core_prepare_stock_data_indicator_columns_delete_run(
+                CoreStockDataIndicatorColumnsDeleteRunInput { source_path },
+            )?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_stock_data_indicator_columns_delete(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!("{label} 已完成，共删除 {} 列。", r.summary.success_count),
+            )
         },
     )
     .await
@@ -362,107 +355,31 @@ pub async fn run_stock_data_indicator_columns_delete(
 #[tauri::command]
 pub async fn run_stock_data_indicator_columns_rebuild(
     app: tauri::AppHandle,
-    request: StockDataIndicatorColumnsRebuildRequest,
+    request: SourceTaskRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备补算行情指标列。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_stock_data_indicator_columns_rebuild_run(
-                    CoreStockDataIndicatorColumnsRebuildRunInput {
-                        source_path: request.source_path,
-                    },
-                )?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备补算行情指标列。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result = core_run_prepared_stock_data_indicator_columns_rebuild(
-                    &prepared,
-                    Some(&progress_cb),
-                )?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，共补算 {} 组，回写 {} 行。",
-                            action_label,
-                            run_result.summary.success_count,
-                            run_result.summary.saved_rows
-                        ),
-                    },
+            let p = core_prepare_stock_data_indicator_columns_rebuild_run(
+                CoreStockDataIndicatorColumnsRebuildRunInput { source_path },
+            )?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_stock_data_indicator_columns_rebuild(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!(
+                    "{label} 已完成，共补算 {} 组，回写 {} 行。",
+                    r.summary.success_count, r.summary.saved_rows
                 ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            )
         },
     )
     .await
@@ -471,101 +388,28 @@ pub async fn run_stock_data_indicator_columns_rebuild(
 #[tauri::command]
 pub async fn run_panel_indicators_rebuild(
     app: tauri::AppHandle,
-    request: PanelIndicatorsRebuildRequest,
+    request: SourceTaskRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备单独重算市场/横截面指标。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = core_prepare_panel_indicators_rebuild_run(
-                CorePanelIndicatorsRebuildRunInput {
-                    source_path: request.source_path,
-                },
-            )?;
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备单独重算市场/横截面指标。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_panel_indicators_rebuild(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，共重算 {} 个交易日。",
-                            action_label, run_result.summary.success_count
-                        ),
-                    },
-                ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            let p = core_prepare_panel_indicators_rebuild_run(CorePanelIndicatorsRebuildRunInput {
+                source_path,
+            })?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_panel_indicators_rebuild(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!("{label} 已完成，共重算 {} 个交易日。", r.summary.success_count),
+            )
         },
     )
     .await
@@ -576,112 +420,41 @@ pub async fn run_data_download(
     app: tauri::AppHandle,
     request: DataDownloadRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备执行下载。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_data_download_run(CoreDataDownloadRunInput {
-                    source_path: request.source_path,
-                    token: request.token,
-                    start_date: request.start_date,
-                    end_date: request.end_date,
-                    threads: request.threads,
-                    retry_times: request.retry_times,
-                    limit_calls_per_min: request.limit_calls_per_min,
-                    include_turnover: request.include_turnover,
-                    allow_stale_stock_list: request.allow_stale_stock_list,
-                    allow_cyq_chen_strategy_rebuild: request.allow_cyq_chen_strategy_rebuild,
-                    chip_model: request.chip_model,
-                })?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备执行下载。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_data_download(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，成功 {} 只，失败 {} 只{}。",
-                            action_label,
-                            run_result.summary.success_count,
-                            run_result.summary.failed_count,
-                            format_completion_detail_tail(&run_result.completion_details)
-                        ),
-                    },
+            let p = core_prepare_data_download_run(CoreDataDownloadRunInput {
+                source_path,
+                token: request.token,
+                start_date: request.start_date,
+                end_date: request.end_date,
+                threads: request.threads,
+                retry_times: request.retry_times,
+                limit_calls_per_min: request.limit_calls_per_min,
+                include_turnover: request.include_turnover,
+                allow_stale_stock_list: request.allow_stale_stock_list,
+                allow_cyq_chen_strategy_rebuild: request.allow_cyq_chen_strategy_rebuild,
+                chip_model: request.chip_model,
+            })?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_data_download(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!(
+                    "{label} 已完成，成功 {} 只，失败 {} 只{}。",
+                    r.summary.success_count,
+                    r.summary.failed_count,
+                    format_completion_detail_tail(&r.completion_details)
                 ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            )
         },
     )
     .await
@@ -692,106 +465,36 @@ pub async fn run_dragon_tiger_download(
     app: tauri::AppHandle,
     request: DragonTigerDownloadRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备执行下载。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_dragon_tiger_download_run(CoreDragonTigerDownloadRunInput {
-                    source_path: request.source_path,
-                    token: request.token,
-                    start_date: request.start_date,
-                    end_date: request.end_date,
-                    retry_times: request.retry_times,
-                    limit_calls_per_min: request.limit_calls_per_min,
-                })?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备执行下载。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_dragon_tiger_download(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count,
-                        total: run_result.summary.success_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，同步 {} 个交易日，写入 {} 行{}。",
-                            action_label,
-                            run_result.summary.success_count,
-                            run_result.summary.saved_rows,
-                            format_completion_detail_tail(&run_result.completion_details)
-                        ),
-                    },
+            let p = core_prepare_dragon_tiger_download_run(CoreDragonTigerDownloadRunInput {
+                source_path,
+                token: request.token,
+                start_date: request.start_date,
+                end_date: request.end_date,
+                retry_times: request.retry_times,
+                limit_calls_per_min: request.limit_calls_per_min,
+            })?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_dragon_tiger_download(p, Some(cb)),
+        |label, r| {
+            (
+                r.summary.success_count,
+                format!(
+                    "{label} 已完成，同步 {} 个交易日，写入 {} 行{}。",
+                    r.summary.success_count,
+                    r.summary.saved_rows,
+                    format_completion_detail_tail(&r.completion_details)
                 ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            )
         },
     )
     .await
@@ -803,110 +506,38 @@ async fn run_company_download_task(
     lane: &'static str,
     prepare: fn(CoreCompanyDownloadRunInput) -> Result<CorePreparedCompanyDownloadRun, String>,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run_in_lane(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
         lane,
+        "已启动，正在准备执行下载。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                prepare(CoreCompanyDownloadRunInput {
-                    source_path: request.source_path,
-                    token: request.token,
-                    start_date: request.start_date,
-                    end_date: request.end_date,
-                    threads: request.threads,
-                    retry_times: request.retry_times,
-                    limit_calls_per_min: request.limit_calls_per_min,
-                    refresh_quarters: request.refresh_quarters,
-                })?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备执行下载。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_company_download(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，同步 {} 只股票，写入 {} 行{}。",
-                            action_label,
-                            run_result.summary.success_count,
-                            run_result.summary.saved_rows,
-                            format_completion_detail_tail(&run_result.completion_details)
-                        ),
-                    },
+            let p = prepare(CoreCompanyDownloadRunInput {
+                source_path,
+                token: request.token,
+                start_date: request.start_date,
+                end_date: request.end_date,
+                threads: request.threads,
+                retry_times: request.retry_times,
+                limit_calls_per_min: request.limit_calls_per_min,
+                refresh_quarters: request.refresh_quarters,
+            })?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_company_download(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!(
+                    "{label} 已完成，同步 {} 只股票，写入 {} 行{}。",
+                    r.summary.success_count,
+                    r.summary.saved_rows,
+                    format_completion_detail_tail(&r.completion_details)
                 ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            )
         },
     )
     .await
@@ -943,103 +574,28 @@ pub async fn run_shareholder_count_download(
 #[tauri::command]
 pub async fn run_concept_most_related_repair(
     app: tauri::AppHandle,
-    request: ConceptMostRelatedRepairRequest,
+    request: SourceTaskRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备补算最相关概念。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_concept_most_related_repair_run(
-                    CoreConceptMostRelatedRepairRunInput {
-                        source_path: request.source_path,
-                    },
-                )?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备补算最相关概念。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_concept_most_related_repair(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，更新 {} 行。",
-                            action_label, run_result.summary.saved_rows
-                        ),
-                    },
-                ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            let p = core_prepare_concept_most_related_repair_run(
+                CoreConceptMostRelatedRepairRunInput { source_path },
+            )?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_concept_most_related_repair(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!("{label} 已完成，更新 {} 行。", r.summary.saved_rows),
+            )
         },
     )
     .await
@@ -1050,106 +606,34 @@ pub async fn run_missing_stock_repair(
     app: tauri::AppHandle,
     request: MissingStockRepairRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备缺失股票补全。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_missing_stock_repair_run(CoreMissingStockRepairRunInput {
-                    source_path: request.source_path,
-                    token: request.token,
-                    threads: request.threads,
-                    retry_times: request.retry_times,
-                    limit_calls_per_min: request.limit_calls_per_min,
-                    include_turnover: request.include_turnover,
-                })?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备缺失股票补全。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_missing_stock_repair(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，成功 {} 只，失败 {} 只。",
-                            action_label,
-                            run_result.summary.success_count,
-                            run_result.summary.failed_count
-                        ),
-                    },
+            let p = core_prepare_missing_stock_repair_run(CoreMissingStockRepairRunInput {
+                source_path,
+                token: request.token,
+                threads: request.threads,
+                retry_times: request.retry_times,
+                limit_calls_per_min: request.limit_calls_per_min,
+                include_turnover: request.include_turnover,
+            })?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_missing_stock_repair(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!(
+                    "{label} 已完成，成功 {} 只，失败 {} 只。",
+                    r.summary.success_count, r.summary.failed_count
                 ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            )
         },
     )
     .await
@@ -1160,106 +644,34 @@ pub async fn run_ths_concept_download(
     app: tauri::AppHandle,
     request: ThsConceptDownloadRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备概念数据下载。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_ths_concept_download_run(CoreThsConceptDownloadRunInput {
-                    source_path: request.source_path,
-                    retry_enabled: request.retry_enabled,
-                    retry_times: request.retry_times,
-                    retry_interval_secs: request.retry_interval_secs,
-                    concurrent_enabled: request.concurrent_enabled,
-                    worker_threads: request.worker_threads,
-                })?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备概念数据下载。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_ths_concept_download(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，成功 {} 只，失败 {} 只。",
-                            action_label,
-                            run_result.summary.success_count,
-                            run_result.summary.failed_count
-                        ),
-                    },
+            let p = core_prepare_ths_concept_download_run(CoreThsConceptDownloadRunInput {
+                source_path,
+                retry_enabled: request.retry_enabled,
+                retry_times: request.retry_times,
+                retry_interval_secs: request.retry_interval_secs,
+                concurrent_enabled: request.concurrent_enabled,
+                worker_threads: request.worker_threads,
+            })?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_ths_concept_download(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!(
+                    "{label} 已完成，成功 {} 只，失败 {} 只。",
+                    r.summary.success_count, r.summary.failed_count
                 ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            )
         },
     )
     .await
@@ -1268,101 +680,28 @@ pub async fn run_ths_concept_download(
 #[tauri::command]
 pub async fn run_concept_performance_repair(
     app: tauri::AppHandle,
-    request: ConceptPerformanceRepairRequest,
+    request: SourceTaskRequest,
 ) -> Result<DataDownloadRunResult, String> {
-    crate::task_control::run(
-        app.clone(),
-        request.download_id.clone(),
-        request.source_path.clone(),
-        request.task_group.clone(),
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在准备补全概念表现库。",
         move || {
-            let download_id = request.download_id.trim().to_string();
-            if download_id.is_empty() {
-                return Err("download_id 不能为空".to_string());
-            }
-
-            let prepared = {
-                core_prepare_concept_performance_repair_run(CoreConceptPerformanceRepairRunInput {
-                    source_path: request.source_path,
-                })?
-            };
-            let action = prepared.action.clone();
-            let action_label = prepared.action_label.clone();
-            emit_data_download_event(
-                &app,
-                DataDownloadEventPayload {
-                    download_id: download_id.clone(),
-                    phase: "started".to_string(),
-                    action: action.clone(),
-                    action_label: action_label.clone(),
-                    elapsed_ms: 0,
-                    finished: 0,
-                    total: 0,
-                    current_label: None,
-                    message: format!("{action_label} 已启动，正在准备补全概念表现库。"),
-                },
-            );
-
-            let started_at = Instant::now();
-            let result = (|| -> Result<DataDownloadRunResult, String> {
-                let progress_app = app.clone();
-                let progress_download_id = download_id.clone();
-                let progress_action = action.clone();
-                let progress_action_label = action_label.clone();
-                let progress_started_at = started_at;
-                let progress_cb = move |progress: CoreDownloadProgress| {
-                    emit_core_download_progress(
-                        &progress_app,
-                        progress_download_id.as_str(),
-                        progress_action.as_str(),
-                        progress_action_label.as_str(),
-                        progress_started_at.elapsed().as_millis() as u64,
-                        progress,
-                    );
-                };
-
-                let mut run_result =
-                    core_run_prepared_concept_performance_repair(&prepared, Some(&progress_cb))?;
-                run_result.elapsed_ms = started_at.elapsed().as_millis() as u64;
-                Ok(run_result)
-            })();
-
-            match &result {
-                Ok(run_result) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "completed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: run_result.elapsed_ms,
-                        finished: run_result.summary.success_count
-                            + run_result.summary.failed_count,
-                        total: run_result.summary.success_count + run_result.summary.failed_count,
-                        current_label: None,
-                        message: format!(
-                            "{} 已完成，写入 {} 行。",
-                            action_label, run_result.summary.saved_rows
-                        ),
-                    },
-                ),
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id: download_id.clone(),
-                        phase: "failed".to_string(),
-                        action: action.clone(),
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{} 失败: {}", action_label, error),
-                    },
-                ),
-            }
-
-            result
+            let p = core_prepare_concept_performance_repair_run(
+                CoreConceptPerformanceRepairRunInput { source_path },
+            )?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_concept_performance_repair(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!("{label} 已完成，写入 {} 行。", r.summary.saved_rows),
+            )
         },
     )
     .await
@@ -1389,9 +728,6 @@ pub async fn repair_database_issues(
     task_group: Option<String>,
     request: lianghua_app_data::integrity::DatabaseRepairInput,
 ) -> Result<DataDownloadRunResult, String> {
-    if download_id.trim().is_empty() {
-        return Err("download_id 不能为空".to_string());
-    }
     crate::task_control::run(
         app.clone(),
         download_id.clone(),

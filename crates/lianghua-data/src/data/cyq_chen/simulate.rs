@@ -303,8 +303,10 @@ pub(super) fn apply_sell_for_day(
                 );
             }
             let history = &sell_bias_cache[&cache_key];
-            for (key, value) in &history.expression_caches {
-                set_runtime_value(bucket_runtime, key, value.clone());
+            if !history.tail_triggers.is_empty() {
+                for (key, value) in &history.expression_caches {
+                    set_runtime_value(bucket_runtime, key, value.clone());
+                }
             }
             let (mut main, mut retail) = history.biases[day_index];
             for (strategy_index, triggers) in &history.tail_triggers {

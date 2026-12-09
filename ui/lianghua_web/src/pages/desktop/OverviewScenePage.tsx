@@ -136,7 +136,7 @@ function isSortableColumn(key: VisibleColumn) {
 export default function OverviewScenePage() {
   const { excludedConcepts, excludeStBoard } = useConceptExclusions()
   const persistedState = useMemo(() => {
-    const storage = typeof window === 'undefined' ? null : window.sessionStorage
+    const storage = window.sessionStorage
     const parsed = readJsonStorage<Partial<PersistedSceneOverviewState>>(storage, OVERVIEW_PAGE_STATE_KEY)
     const filterState = readJsonStorage<Partial<PersistedSceneOverviewFilterState>>(
       storage,
@@ -323,7 +323,7 @@ export default function OverviewScenePage() {
   }, [boardFilter, excludeStBoard])
 
   useEffect(() => {
-    writeJsonStorage(typeof window === 'undefined' ? null : window.sessionStorage, OVERVIEW_PAGE_FILTER_STATE_KEY, {
+    writeJsonStorage(window.sessionStorage, OVERVIEW_PAGE_FILTER_STATE_KEY, {
       sourcePath,
       rankDateInput,
       limitInput,
@@ -348,7 +348,7 @@ export default function OverviewScenePage() {
   ])
 
   useEffect(() => {
-    writeJsonStorage(typeof window === 'undefined' ? null : window.sessionStorage, OVERVIEW_PAGE_RESULT_STATE_KEY, {
+    writeJsonStorage(window.sessionStorage, OVERVIEW_PAGE_RESULT_STATE_KEY, {
       rows,
       dateOptions,
       lastConfig,

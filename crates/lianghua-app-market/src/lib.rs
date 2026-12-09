@@ -14,6 +14,15 @@ mod daily_baseline;
 mod scene_stage;
 pub mod volume_ratio;
 
+pub(crate) fn calc_return_pct(price: Option<f64>, base: Option<f64>) -> Option<f64> {
+    match (price, base) {
+        (Some(price), Some(base)) if price.is_finite() && base.is_finite() && base > 0.0 => {
+            Some((price / base - 1.0) * 100.0)
+        }
+        _ => None,
+    }
+}
+
 // 监控只读排名；未计算的结果用连接内空表表示，不创建磁盘结果库。
 fn open_monitor_result_conn(source_path: &str) -> Result<duckdb::Connection, String> {
     let result_db = data::result_db_path(source_path);

@@ -434,6 +434,8 @@ pub(super) fn build_rule_layer_runtime_cache_from_universe_rows(
             trade_date,
             score_offset: day_group_id * stock_count,
             samples: Vec::with_capacity(sample_capacities[day_group_id]),
+            residual_ranks: Vec::new(),
+            market_avg_residual_return: None,
         })
         .collect::<Vec<_>>();
 
@@ -494,6 +496,7 @@ pub(super) fn build_rule_layer_runtime_cache_from_universe_rows(
     for (day_group_id, group) in day_groups.iter_mut().enumerate() {
         group.samples.shrink_to_fit();
         group.score_offset = day_group_id * stock_count;
+        group.finalize_residual_stats();
         day_group_ids.insert(group.trade_date.to_string(), day_group_id);
     }
     day_groups.shrink_to_fit();
@@ -595,8 +598,12 @@ pub(super) fn ts_code_allowed(allowed_ts_codes: Option<&HashSet<String>>, ts_cod
     let Some(allowed_ts_codes) = allowed_ts_codes else {
         return true;
     };
-    let normalized = ts_code.trim().to_ascii_uppercase();
-    allowed_ts_codes.contains(normalized.as_str())
+    let trimmed = ts_code.trim();
+    if allowed_ts_codes.contains(trimmed) {
+        return true;
+    }
+    trimmed.bytes().any(|b| b.is_ascii_lowercase())
+        && allowed_ts_codes.contains(trimmed.to_ascii_uppercase().as_str())
 }
 
 pub(super) fn filter_universe_rows_by_ts_codes(

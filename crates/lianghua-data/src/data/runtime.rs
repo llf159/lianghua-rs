@@ -27,9 +27,5 @@ pub(crate) fn columns_to_shared_rt(
 }
 
 pub fn row_into_rt(row_data: RowData) -> Result<Runtime, String> {
-    let mut runtime = Runtime::default();
-    for (name, column) in row_data.cols {
-        runtime.vars.insert(name, Value::NumSeries(column));
-    }
-    Ok(runtime)
+    Ok(columns_to_shared_rt(row_data.cols))
 }

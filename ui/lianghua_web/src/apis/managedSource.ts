@@ -919,8 +919,8 @@ export async function exportManagedCacheData() {
   const backup: ManagedSourceCacheBackup = {
     version: 1,
     exportedAt: new Date().toISOString(),
-    localStorage: snapshotStorage(typeof window === 'undefined' ? null : window.localStorage),
-    sessionStorage: snapshotStorage(typeof window === 'undefined' ? null : window.sessionStorage),
+    localStorage: snapshotStorage(window.localStorage),
+    sessionStorage: snapshotStorage(window.sessionStorage),
   }
 
   const targetPath = await save({
@@ -987,11 +987,11 @@ export async function importManagedCacheData() {
       : {}
 
   const localStorageCount = applyStorageSnapshot(
-    typeof window === 'undefined' ? null : window.localStorage,
+    window.localStorage,
     localStoragePayload,
   )
   const sessionStorageCount = applyStorageSnapshot(
-    typeof window === 'undefined' ? null : window.sessionStorage,
+    window.sessionStorage,
     sessionStoragePayload,
   )
 

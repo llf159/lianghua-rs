@@ -1645,59 +1645,14 @@ pub fn build_daily_basic_with_basiccol(
 pub fn build_market_basic_map(
     rows: Vec<DailyBasicRow>,
 ) -> Result<HashMap<String, DailyBasicRow>, String> {
-    let mut map = HashMap::with_capacity(rows.len());
-
-    for row in rows {
-        if map.contains_key(&row.ts_code) {
-            return Err(format!("daily_basic 出现重复 ts_code: {}", row.ts_code));
-        }
-
-        map.insert(row.ts_code.clone(), row);
-    }
-
-    Ok(map)
+    build_daily_basic_map(rows)
 }
 
 pub fn build_market_basic_with_basiccol(
     bar_rows: Vec<BarRow>,
     basic_map: &HashMap<String, DailyBasicRow>,
 ) -> Result<Vec<ProBarRow>, String> {
-    let mut out = Vec::with_capacity(bar_rows.len());
-
-    for bar in bar_rows {
-        let (turnover_rate, volume_ratio) = match basic_map.get(&bar.ts_code) {
-            Some(basic) => {
-                if basic.trade_date != bar.trade_date {
-                    return Err(format!(
-                        "ts_code={} 的 daily_basic trade_date 不匹配: {} != {}",
-                        bar.ts_code, basic.trade_date, bar.trade_date
-                    ));
-                }
-
-                (basic.turnover_rate, basic.volume_ratio)
-            }
-            None => (None, None),
-        };
-
-        out.push(ProBarRow {
-            ts_code: bar.ts_code,
-            trade_date: bar.trade_date,
-            open: bar.open,
-            high: bar.high,
-            low: bar.low,
-            close: bar.close,
-            pre_close: bar.pre_close,
-            change: bar.change,
-            pct_chg: bar.pct_chg,
-            vol: bar.vol,
-            amount: bar.amount,
-            turnover_rate,
-            volume_ratio,
-            moneyflow: None,
-        });
-    }
-
-    Ok(out)
+    build_daily_basic_with_basiccol(bar_rows, basic_map)
 }
 
 // 输入为同一股票的升序日线；逆序推进使连续异常复用已修复的后续报价。

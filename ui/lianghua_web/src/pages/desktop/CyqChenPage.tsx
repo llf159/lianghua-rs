@@ -55,7 +55,7 @@ function readCyqChenDraft(): CyqChenTestDraft {
     bucketPctInput: "1",
   };
   const parsed = readJsonStorage<Partial<CyqChenTestDraft>>(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     CYQ_CHEN_DRAFT_STORAGE_KEY,
   );
   if (!parsed) {
@@ -249,7 +249,7 @@ export default function CyqChenPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === "undefined" ? null : window.localStorage,
+      window.localStorage,
       CYQ_CHEN_DRAFT_STORAGE_KEY,
       {
         tsCodeInput,

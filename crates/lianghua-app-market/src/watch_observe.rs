@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::{
-    data::{load_trade_date_list, result_db_path, source_db_path},
+    data::load_trade_date_list,
     realtime::{RealtimeFetchMeta, fetch_realtime_quote_map},
 };
 use lianghua_app_shared::{
@@ -69,21 +69,7 @@ struct LatestSnapshot {
     daily_3d_base_close: Option<f64>,
 }
 
-fn open_result_conn(source_path: &str) -> Result<Connection, String> {
-    let result_db = result_db_path(source_path);
-    let result_db_str = result_db
-        .to_str()
-        .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
-    Connection::open(result_db_str).map_err(|e| format!("打开结果库失败: {e}"))
-}
-
-fn open_source_conn(source_path: &str) -> Result<Connection, String> {
-    let source_db = source_db_path(source_path);
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "原始库路径不是有效UTF-8".to_string())?;
-    crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败: {e}"))
-}
+use lianghua_app_shared::{open_result_conn, open_source_conn};
 
 pub fn resolve_watch_date_for_clock(
     trade_dates: &[String],
@@ -298,14 +284,7 @@ fn query_latest_snapshot_map(
     Ok(out)
 }
 
-fn calc_return_pct(price: Option<f64>, base: Option<f64>) -> Option<f64> {
-    match (price, base) {
-        (Some(price), Some(base)) if price.is_finite() && base.is_finite() && base > 0.0 => {
-            Some((price / base - 1.0) * 100.0)
-        }
-        _ => None,
-    }
-}
+use crate::calc_return_pct;
 
 fn query_post_watch_open_map(
     source_conn: &Connection,

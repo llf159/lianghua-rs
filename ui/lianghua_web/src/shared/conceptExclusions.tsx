@@ -49,10 +49,6 @@ function normalizeConceptList(values: readonly string[]) {
 }
 
 function readStoredConceptExclusions() {
-  if (typeof window === 'undefined') {
-    return []
-  }
-
   const storedValue = readJsonStorage<unknown>(window.localStorage, CONCEPT_EXCLUSION_STORAGE_KEY)
   if (!Array.isArray(storedValue)) {
     return []
@@ -62,10 +58,6 @@ function readStoredConceptExclusions() {
 }
 
 function writeStoredConceptExclusions(nextConcepts: readonly string[]) {
-  if (typeof window === 'undefined') {
-    return
-  }
-
   const normalizedValues = normalizeConceptList(nextConcepts)
   if (normalizedValues.length === 0) {
     window.localStorage.removeItem(CONCEPT_EXCLUSION_STORAGE_KEY)
@@ -76,19 +68,11 @@ function writeStoredConceptExclusions(nextConcepts: readonly string[]) {
 }
 
 function readStoredExcludeStBoard() {
-  if (typeof window === 'undefined') {
-    return false
-  }
-
   const storedValue = readJsonStorage<unknown>(window.localStorage, EXCLUDE_ST_BOARD_STORAGE_KEY)
   return storedValue === true
 }
 
 function writeStoredExcludeStBoard(nextValue: boolean) {
-  if (typeof window === 'undefined') {
-    return
-  }
-
   if (!nextValue) {
     window.localStorage.removeItem(EXCLUDE_ST_BOARD_STORAGE_KEY)
     return

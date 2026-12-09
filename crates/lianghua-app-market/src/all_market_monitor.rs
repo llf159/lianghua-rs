@@ -422,14 +422,7 @@ fn other_sort_daily_value_cache()
     OTHER_SORT_DAILY_VALUE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn calc_return_pct(price: Option<f64>, base: Option<f64>) -> Option<f64> {
-    match (price, base) {
-        (Some(price), Some(base)) if price.is_finite() && base.is_finite() && base > 0.0 => {
-            Some((price / base - 1.0) * 100.0)
-        }
-        _ => None,
-    }
-}
+use crate::calc_return_pct;
 
 fn normalize_quote_trade_date(raw: &str) -> Option<String> {
     let digits: String = raw.chars().filter(|ch| ch.is_ascii_digit()).collect();
@@ -437,15 +430,6 @@ fn normalize_quote_trade_date(raw: &str) -> Option<String> {
         Some(digits)
     } else {
         None
-    }
-}
-
-fn freeze_runtime_series(rt: &mut Runtime) {
-    for value in rt.vars.values_mut() {
-        if let Value::NumSeries(series) = value {
-            let owned = std::mem::take(series);
-            *value = Value::SharedNumSeries(Arc::new(owned));
-        }
     }
 }
 
@@ -1476,7 +1460,7 @@ pub fn get_all_market_monitor_snapshot(
                         Err(error) => return Some(vec![format!("{}: {}", row.ts_code, error)]),
                     };
                     let series_len = row_data.trade_dates.len();
-                    let mut runtime = match row_into_rt(row_data) {
+                    let runtime = match row_into_rt(row_data) {
                         Ok(runtime) => runtime,
                         Err(error) => {
                             return Some(vec![format!(
@@ -1485,7 +1469,6 @@ pub fn get_all_market_monitor_snapshot(
                             )]);
                         }
                     };
-                    freeze_runtime_series(&mut runtime);
                     let mut warnings = Vec::new();
                     for (id, template) in &ready_templates {
                         let hit = (|| -> Result<bool, String> {
@@ -1598,7 +1581,7 @@ pub fn get_all_market_monitor_snapshot(
                                 row_data.cols.insert(name, series);
                             }
                         }
-                        let mut runtime =
+                        let runtime =
                             match row_data.validate().and_then(|_| row_into_rt(row_data)) {
                                 Ok(runtime) => runtime,
                                 Err(error) => {
@@ -1608,7 +1591,6 @@ pub fn get_all_market_monitor_snapshot(
                                     )));
                                 }
                             };
-                        freeze_runtime_series(&mut runtime);
                         Some(
                             eval_other_sort_value(&runtime, &compiled.ast)
                                 .map(|value| (stock.ts_code.clone(), value))
@@ -1674,13 +1656,12 @@ pub fn get_all_market_monitor_snapshot(
                     Ok(row_data) => row_data,
                     Err(error) => return Some(Err(format!("{}: {}", row.ts_code, error))),
                 };
-                let mut runtime = match row_into_rt(row_data) {
+                let runtime = match row_into_rt(row_data) {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         return Some(Err(format!("{}: runtime 构建失败: {}", row.ts_code, error)));
                     }
                 };
-                freeze_runtime_series(&mut runtime);
                 Some(
                     eval_other_sort_value(&runtime, &compiled.ast)
                         .map(|value| (row_index, value))

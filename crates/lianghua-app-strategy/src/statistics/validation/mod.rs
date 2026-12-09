@@ -4,7 +4,6 @@ pub(super) mod similarity;
 pub(super) mod walk_forward;
 
 use crate::data::DataReader;
-use crate::data::RuleStage;
 use crate::data::RuleTag;
 use crate::data::ScopeWay;
 use crate::data::ScoreRule;
@@ -475,19 +474,16 @@ pub fn run_rule_expression_validation(
         };
 
         if let Some(stage_raw) = manual_strategy.and_then(|strategy| strategy.stage.as_deref()) {
-            if !stage_raw.trim().is_empty() {
-                let _ = (|stage_raw: &str| -> Result<RuleStage, String> {
-                    match stage_raw.trim().to_ascii_lowercase().as_str() {
-                        "base" => Ok(RuleStage::Base),
-                        "trigger" => Ok(RuleStage::Trigger),
-                        "confirm" => Ok(RuleStage::Confirm),
-                        "risk" => Ok(RuleStage::Risk),
-                        "fail" => Ok(RuleStage::Fail),
-                        _ => Err(format!(
-                            "stage 不支持: {stage_raw}，仅支持 base/trigger/confirm/risk/fail"
-                        )),
-                    }
-                })(stage_raw)?;
+            let stage_norm = stage_raw.trim().to_ascii_lowercase();
+            if !stage_norm.is_empty()
+                && !matches!(
+                    stage_norm.as_str(),
+                    "base" | "trigger" | "confirm" | "risk" | "fail"
+                )
+            {
+                return Err(format!(
+                    "stage 不支持: {stage_raw}，仅支持 base/trigger/confirm/risk/fail"
+                ));
             }
         }
 

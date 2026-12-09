@@ -174,6 +174,23 @@ fn append_rows_to_table(
         .appender_with_columns(table_name, &resolved_column_refs)
         .map_err(|e| format!("创建 {table_name} Appender失败: {e}"))?;
 
+    let indicator_slices = match indicators {
+        Some(indicators) => indicator_names
+            .iter()
+            .map(|name| {
+                indicators
+                    .get(name)
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| format!("缺少指标{name}的数据"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+
+    let param_capacity = STOCK_DATA_KEY_COLUMN_DEFS.len()
+        + STOCK_DATA_RUNTIME_FIELDS.len()
+        + indicator_slices.len();
+
     for (row_idx, row) in rows.iter().enumerate() {
         let runtime_values = STOCK_DATA_RUNTIME_FIELDS.map(|field| {
             let value = (field.value_from_row)(row);
@@ -183,25 +200,15 @@ fn append_rows_to_table(
             }
         });
 
-        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(
-            STOCK_DATA_KEY_COLUMN_DEFS.len()
-                + STOCK_DATA_RUNTIME_FIELDS.len()
-                + indicator_names.len(),
-        );
+        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(param_capacity);
         params.push(&row.ts_code);
         params.push(&row.trade_date);
         params.push(&adj_type);
         for value in &runtime_values {
             params.push(value);
         }
-
-        if let Some(indicators) = indicators {
-            for name in &indicator_names {
-                let series = indicators
-                    .get(name)
-                    .ok_or_else(|| format!("缺少指标{name}的数据"))?;
-                params.push(&series[row_idx]);
-            }
+        for series in &indicator_slices {
+            params.push(&series[row_idx]);
         }
 
         appender.append_row(params.as_slice()).map_err(|e| {

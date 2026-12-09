@@ -3450,12 +3450,11 @@ function DetailChart({
   const [detailCyqLoading, setDetailCyqLoading] = useState(false);
   const [detailCyqError, setDetailCyqError] = useState("");
 
-  const [chartLayoutWidth, setChartLayoutWidth] = useState(() =>
-    typeof window === "undefined" ? CHART_VIEWBOX_WIDTH : window.innerWidth,
+  const [chartLayoutWidth, setChartLayoutWidth] = useState(
+    () => window.innerWidth,
   );
   const [chartLandscape, setChartLandscape] = useState(
-    () =>
-      typeof window !== "undefined" && window.innerWidth > window.innerHeight,
+    () => window.innerWidth > window.innerHeight,
   );
   const [chartMainWidthRatio, setChartMainWidthRatio] = useState(() =>
     readStoredChartMainWidthRatio(),
@@ -4173,10 +4172,6 @@ function DetailChart({
   ]);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-
     const updateChartLayoutWidth = () => {
       const cardWidth = chartCardRef.current?.getBoundingClientRect().width;
       const nextWidth =
@@ -4208,10 +4203,6 @@ function DetailChart({
   }, [chartCardRef]);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-
     const onStorage = (event: StorageEvent) => {
       if (
         event.key === null ||

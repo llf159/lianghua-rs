@@ -10,18 +10,12 @@ use super::{
     BacktestSampleEligibility, DEFAULT_BACKTEST_MIN_LISTED_TRADE_DAYS, DailyReturnPoint,
     ResidualFactorSeriesRefs, ResidualReturnInput, build_backtest_sample_eligibility,
     build_forward_backtest_residual_map, calc_stock_residual_returns_from_loaded_series,
-    stock_data_has_open_close,
 };
 use crate::{
-    data::{
-        concept_performance_data::{load_concept_trend_series_map, load_industry_trend_series_map},
-        load_stock_list, load_ths_concepts_named_map, result_db_path,
-    },
+    data::{load_stock_list, load_ths_concepts_named_map, result_db_path},
     scoring_model::SceneBacktestRow,
     simulate::fp_utils::{EPS, calc_newey_west_t_value, mean, sample_std, spearman_corr},
 };
-
-const PCT_CHG_BATCH_SIZE: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct SceneLayerConfig {
@@ -474,43 +468,47 @@ pub fn calc_scene_layer_metrics(
             continue;
         }
 
-        let mut state_group: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        let mut state_scores = Vec::new();
-        let mut residuals = Vec::new();
+        let mut state_group: BTreeMap<std::borrow::Cow<'static, str>, (f64, usize)> =
+            BTreeMap::new();
+        let mut state_scores = Vec::with_capacity(day_samples.len());
+        let mut residuals = Vec::with_capacity(day_samples.len());
 
         for sample in day_samples {
-            let state = (|state: &str| -> String {
-                let s = state.trim().to_ascii_lowercase();
-                if s.is_empty() {
-                    return "unknown".to_string();
-                }
-                s
-            })(&sample.scene_state);
-            state_group
-                .entry(state.clone())
-                .or_default()
-                .push(sample.residual_return);
-
+            let trimmed = sample.scene_state.trim();
+            let state: std::borrow::Cow<'static, str> = if trimmed.is_empty() {
+                std::borrow::Cow::Borrowed("unknown")
+            } else if trimmed.eq_ignore_ascii_case("fail") {
+                std::borrow::Cow::Borrowed("fail")
+            } else if trimmed.eq_ignore_ascii_case("observe") {
+                std::borrow::Cow::Borrowed("observe")
+            } else if trimmed.eq_ignore_ascii_case("trigger") {
+                std::borrow::Cow::Borrowed("trigger")
+            } else if trimmed.eq_ignore_ascii_case("confirm") {
+                std::borrow::Cow::Borrowed("confirm")
+            } else {
+                std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+            };
             state_scores.push(state_rank(&state) as f64);
             residuals.push(sample.residual_return);
+            let entry = state_group.entry(state).or_insert((0.0, 0));
+            entry.0 += sample.residual_return;
+            entry.1 += 1;
         }
 
-        let mut state_avg_residual_returns = Vec::new();
-        for (state, values) in state_group {
-            if let Some(avg) = mean(&values) {
-                state_avg_residual_returns.push((state, avg));
-            }
-        }
+        let state_avg_residual_returns: Vec<(String, f64)> = state_group
+            .into_iter()
+            .filter(|(_, (_, count))| *count > 0)
+            .map(|(state, (sum, count))| (state.into_owned(), sum / count as f64))
+            .collect();
 
         let top_bottom_spread = if state_avg_residual_returns.len() >= 2 {
-            let mut ordered = state_avg_residual_returns.clone();
-            ordered.sort_by(|a, b| {
+            let cmp = |a: &&(String, f64), b: &&(String, f64)| {
                 state_rank(&a.0)
                     .cmp(&state_rank(&b.0))
                     .then_with(|| a.0.cmp(&b.0))
-            });
-            let low = ordered.first().map(|(_, v)| *v);
-            let high = ordered.last().map(|(_, v)| *v);
+            };
+            let low = state_avg_residual_returns.iter().min_by(cmp).map(|(_, v)| *v);
+            let high = state_avg_residual_returns.iter().max_by(cmp).map(|(_, v)| *v);
             match (low, high) {
                 (Some(l), Some(h)) => Some(h - l),
                 _ => None,
@@ -817,146 +815,10 @@ fn build_residual_map_for_ts_code(
     Ok(residual_map)
 }
 
-fn shrink_stock_series_cache(cache: &mut HashMap<String, HashMap<String, DailyReturnPoint>>) {
-    for series in cache.values_mut() {
-        series.shrink_to_fit();
-    }
-    cache.shrink_to_fit();
-}
-
-fn load_pct_chg_series_cache_for_ts_codes(
-    conn: &Connection,
-    ts_codes: &[String],
-    adj_type: &str,
-    start_date: &str,
-    end_date: &str,
-) -> Result<HashMap<String, HashMap<String, DailyReturnPoint>>, String> {
-    if ts_codes.is_empty() {
-        return Ok(HashMap::new());
-    }
-    if !stock_data_has_open_close(conn)? {
-        return Err(
-            "stock_data 缺少 open/close 列，无法按次日开盘后的可成交区间回测；请重新同步行情数据"
-                .to_string(),
-        );
-    }
-
-    let mut out =
-        HashMap::<String, HashMap<String, DailyReturnPoint>>::with_capacity(ts_codes.len());
-    for chunk in ts_codes.chunks(PCT_CHG_BATCH_SIZE) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            r#"
-            SELECT
-                ts_code,
-                trade_date,
-                TRY_CAST(pct_chg AS DOUBLE),
-                TRY_CAST(open AS DOUBLE), TRY_CAST(close AS DOUBLE)
-            FROM stock_data
-            WHERE adj_type = ?
-              AND ts_code IN ({placeholders})
-              AND trade_date >= ?
-              AND trade_date <= ?
-            ORDER BY ts_code ASC, trade_date ASC
-            "#
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("预编译批量涨跌幅查询失败:{e}"))?;
-        let query_params = std::iter::once(adj_type.trim())
-            .chain(chunk.iter().map(|ts_code| ts_code.trim()))
-            .chain(std::iter::once(start_date.trim()))
-            .chain(std::iter::once(end_date.trim()));
-        let mut rows = stmt
-            .query(params_from_iter(query_params))
-            .map_err(|e| format!("查询批量涨跌幅失败:{e}"))?;
-
-        while let Some(row) = rows.next().map_err(|e| format!("读取批量涨跌幅失败:{e}"))? {
-            let ts_code: String = row.get(0).map_err(|e| format!("读取ts_code失败:{e}"))?;
-            let trade_date: String = row.get(1).map_err(|e| format!("读取trade_date失败:{e}"))?;
-            let pct: Option<f64> = row.get(2).map_err(|e| format!("读取pct_chg失败:{e}"))?;
-            let open: Option<f64> = row.get(3).map_err(|e| format!("读取open失败:{e}"))?;
-            let close: Option<f64> = row.get(4).map_err(|e| format!("读取close失败:{e}"))?;
-
-            let Some(close_pct) = pct.filter(|value| value.is_finite()) else {
-                continue;
-            };
-            let Some(open_pct) = open
-                .filter(|value| value.is_finite() && value.abs() > EPS)
-                .zip(close.filter(|value| value.is_finite()))
-                .map(|(open, close)| (close / open - 1.0) * 100.0)
-                .filter(|value| value.is_finite())
-            else {
-                continue;
-            };
-            out.entry(ts_code).or_default().insert(
-                trade_date,
-                DailyReturnPoint {
-                    close_pct,
-                    open_pct,
-                },
-            );
-        }
-    }
-
-    Ok(out)
-}
-
-fn build_concept_series_cache(
-    source_dir: &str,
-    ts_codes: &[String],
-    concept_map: &HashMap<String, String>,
-    start_date: &str,
-    end_date: &str,
-    enabled: bool,
-) -> Result<HashMap<String, HashMap<String, f64>>, String> {
-    if !enabled {
-        return Ok(HashMap::new());
-    }
-
-    let mut names = HashSet::new();
-    for ts_code in ts_codes {
-        if let Some(name) = concept_map
-            .get(ts_code)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            names.insert(name.to_string());
-        }
-    }
-
-    let names = names.into_iter().collect::<Vec<_>>();
-    load_concept_trend_series_map(source_dir, &names, start_date.trim(), end_date.trim())
-}
-
-fn build_industry_series_cache(
-    source_dir: &str,
-    ts_codes: &[String],
-    industry_map: &HashMap<String, String>,
-    start_date: &str,
-    end_date: &str,
-    enabled: bool,
-) -> Result<HashMap<String, HashMap<String, f64>>, String> {
-    if !enabled {
-        return Ok(HashMap::new());
-    }
-
-    let mut names = HashSet::new();
-    for ts_code in ts_codes {
-        if let Some(name) = industry_map
-            .get(ts_code)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-        {
-            names.insert(name.to_string());
-        }
-    }
-
-    let names = names.into_iter().collect::<Vec<_>>();
-    load_industry_trend_series_map(source_dir, &names, start_date.trim(), end_date.trim())
-}
+use super::rule::residual::{
+    build_concept_series_cache, build_industry_series_cache,
+    load_pct_chg_series_cache_for_ts_codes, shrink_stock_series_cache,
+};
 
 fn state_rank(state: &str) -> i32 {
     match state {

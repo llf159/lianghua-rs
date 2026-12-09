@@ -2029,6 +2029,7 @@ fn inject_runtime_rank_score_series(
 fn runtime_num_series<'a>(runtime: &'a Runtime, name: &str) -> Result<&'a [Option<f64>], String> {
     match runtime.vars.get(name) {
         Some(Value::NumSeries(series)) => Ok(series.as_slice()),
+        Some(Value::SharedNumSeries(series)) => Ok(series.as_slice()),
         Some(_) => Err(format!("{name} 不是数值序列")),
         None => Err(format!("缺少{name}序列")),
     }
@@ -2037,6 +2038,7 @@ fn runtime_num_series<'a>(runtime: &'a Runtime, name: &str) -> Result<&'a [Optio
 fn runtime_num_series_optional<'a>(runtime: &'a Runtime, name: &str) -> Option<&'a [Option<f64>]> {
     match runtime.vars.get(name) {
         Some(Value::NumSeries(series)) => Some(series.as_slice()),
+        Some(Value::SharedNumSeries(series)) => Some(series.as_slice()),
         _ => None,
     }
 }
@@ -2050,8 +2052,10 @@ fn set_runtime_num_series_value(
     let Some(series_value) = runtime.vars.get_mut(name) else {
         return Err(format!("缺少{name}序列"));
     };
-    let Value::NumSeries(series) = series_value else {
-        return Err(format!("{name} 不是数值序列"));
+    let series = match series_value {
+        Value::NumSeries(series) => series,
+        Value::SharedNumSeries(series) => std::sync::Arc::make_mut(series),
+        _ => return Err(format!("{name} 不是数值序列")),
     };
     let Some(slot) = series.get_mut(index) else {
         return Err(format!("{name} 序列索引越界"));

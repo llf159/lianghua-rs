@@ -1,4 +1,6 @@
 import { useTaskControl } from '../../shared/taskControl'
+import { formatTradeDate, inputDateToCompact } from '../../shared/tradeDate'
+import { formatElapsedMs } from '../../shared/dataTaskProgressUtils'
 import { forwardRef, useDeferredValue, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import {
@@ -143,34 +145,6 @@ function compactDateToInput(value: string | null | undefined) {
   }
 
   return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`
-}
-
-function inputDateToCompact(value: string) {
-  return value.replaceAll('-', '').trim()
-}
-
-function formatTradeDate(value: string | null | undefined) {
-  if (!value) {
-    return '--'
-  }
-
-  if (/^\d{8}$/.test(value)) {
-    return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`
-  }
-
-  return value
-}
-
-function formatElapsedMs(value: number) {
-  if (!Number.isFinite(value) || value < 0) {
-    return '--'
-  }
-
-  if (value < 1000) {
-    return `${Math.round(value)} ms`
-  }
-
-  return `${(value / 1000).toFixed(value >= 10_000 ? 1 : 2)} s`
 }
 
 function describeDbRange(range: RankComputeDbRange | null | undefined) {

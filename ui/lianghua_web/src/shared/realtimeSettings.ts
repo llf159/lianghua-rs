@@ -12,10 +12,6 @@ export function getRealtimeQuoteProviderLabel(value: RealtimeQuoteProvider) {
 }
 
 export function readStoredRealtimeQuoteProvider(): RealtimeQuoteProvider {
-  if (typeof window === 'undefined') {
-    return DEFAULT_REALTIME_QUOTE_PROVIDER
-  }
-
   return normalizeRealtimeQuoteProvider(
     window.localStorage.getItem(REALTIME_QUOTE_PROVIDER_STORAGE_KEY),
   )
@@ -23,8 +19,6 @@ export function readStoredRealtimeQuoteProvider(): RealtimeQuoteProvider {
 
 export function writeStoredRealtimeQuoteProvider(value: RealtimeQuoteProvider) {
   const normalized = normalizeRealtimeQuoteProvider(value)
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(REALTIME_QUOTE_PROVIDER_STORAGE_KEY, normalized)
-  }
+  window.localStorage.setItem(REALTIME_QUOTE_PROVIDER_STORAGE_KEY, normalized)
   return normalized
 }

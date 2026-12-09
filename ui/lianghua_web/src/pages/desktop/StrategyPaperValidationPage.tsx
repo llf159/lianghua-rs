@@ -1759,7 +1759,7 @@ export default function StrategyPaperValidationPage() {
   }, [sourcePath, researchRun, initializing])
   const [templates, setTemplates] = useState<StrategyPaperValidationTemplate[]>(() => {
     const parsed = readJsonStorage<unknown>(
-      typeof window === 'undefined' ? null : window.localStorage,
+      window.localStorage,
       STRATEGY_PAPER_VALIDATION_TEMPLATE_STORAGE_KEY,
     )
     if (!Array.isArray(parsed)) {
@@ -1869,7 +1869,7 @@ export default function StrategyPaperValidationPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === 'undefined' ? null : window.localStorage,
+      window.localStorage,
       STRATEGY_PAPER_VALIDATION_TEMPLATE_STORAGE_KEY,
       templates,
     )

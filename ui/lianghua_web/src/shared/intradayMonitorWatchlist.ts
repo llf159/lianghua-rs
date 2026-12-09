@@ -21,7 +21,7 @@ export function normalizeIntradayMonitorWatchlistCodes(codes: string[]) {
 
 export function readStoredIntradayMonitorWatchlist() {
   const parsed = readJsonStorage<unknown>(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     INTRADAY_MONITOR_WATCHLIST_STORAGE_KEY,
   );
   if (!Array.isArray(parsed)) return [];
@@ -33,7 +33,7 @@ export function readStoredIntradayMonitorWatchlist() {
 export function writeStoredIntradayMonitorWatchlist(codes: string[]) {
   const normalized = normalizeIntradayMonitorWatchlistCodes(codes);
   writeJsonStorage(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     INTRADAY_MONITOR_WATCHLIST_STORAGE_KEY,
     normalized,
   );

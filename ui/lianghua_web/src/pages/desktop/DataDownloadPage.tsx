@@ -25,6 +25,7 @@ import DatabaseIntegrityPanel from './components/DatabaseIntegrityPanel'
 import { runRankingScoreCalculation } from '../../apis/rankingCompute'
 import {
   calcProgressPercent,
+  formatElapsedMs,
   formatProgressEstimate,
   getCurrentObjectText,
   getPhaseStep,
@@ -37,6 +38,7 @@ import {
   useProgressTiming,
 } from '../../shared/dataTaskProgressUtils'
 import ConfirmDialog from '../../shared/ConfirmDialog'
+import { formatTradeDate, inputDateToCompact } from '../../shared/tradeDate'
 import { readStoredDetailCyqModel } from '../../shared/chartSettings'
 import { readJsonStorage, writeJsonStorage } from '../../shared/storage'
 import './css/DataDownloadPage.css'
@@ -76,34 +78,6 @@ function parseStaleStockListConfirmMessage(error: unknown) {
   }
 
   return message.slice(markerIndex + STALE_STOCK_LIST_CONFIRM_REQUIRED_PREFIX.length).trim()
-}
-
-function formatTradeDate(value: string | null | undefined) {
-  if (!value) {
-    return '--'
-  }
-
-  if (/^\d{8}$/.test(value)) {
-    return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`
-  }
-
-  return value
-}
-
-function inputDateToCompact(value: string) {
-  return value.replaceAll('-', '').trim()
-}
-
-function formatElapsedMs(value: number) {
-  if (!Number.isFinite(value) || value < 0) {
-    return '--'
-  }
-
-  if (value < 1000) {
-    return `${Math.round(value)} ms`
-  }
-
-  return `${(value / 1000).toFixed(value >= 10_000 ? 1 : 2)} s`
 }
 
 function formatPhaseLabel(phase: string | null | undefined) {
@@ -458,7 +432,7 @@ function readDraft(): DataDownloadDraft {
     thsConceptWorkerThreads: 4,
   }
 
-  const parsed = readJsonStorage<Partial<DataDownloadDraft>>(typeof window === 'undefined' ? null : window.localStorage, DATA_DOWNLOAD_DRAFT_STORAGE_KEY)
+  const parsed = readJsonStorage<Partial<DataDownloadDraft>>(window.localStorage, DATA_DOWNLOAD_DRAFT_STORAGE_KEY)
   if (!parsed) {
     return fallback
   }
@@ -754,7 +728,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   }, [busyAction])
 
   useEffect(() => {
-    writeJsonStorage(typeof window === 'undefined' ? null : window.localStorage, DATA_DOWNLOAD_DRAFT_STORAGE_KEY, {
+    writeJsonStorage(window.localStorage, DATA_DOWNLOAD_DRAFT_STORAGE_KEY, {
       token,
       startDate: startDateInput,
       endDate: endDateInput,

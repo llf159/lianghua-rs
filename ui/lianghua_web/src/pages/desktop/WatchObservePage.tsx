@@ -106,9 +106,6 @@ function getPercentClassName(value: number | null) {
 }
 
 function waitForNextPaint() {
-  if (typeof window === "undefined") {
-    return Promise.resolve();
-  }
   return new Promise<void>((resolve) => {
     window.requestAnimationFrame(() => resolve());
   });
@@ -118,7 +115,7 @@ export default function WatchObservePage() {
   const { excludedConcepts } = useConceptExclusions();
   const persistedState = useMemo(() => {
     const parsed = readJsonStorage<Partial<PersistedWatchObserveState>>(
-      typeof window === "undefined" ? null : window.sessionStorage,
+      window.sessionStorage,
       WATCH_OBSERVE_STATE_KEY,
     );
     if (!parsed || typeof parsed !== "object") {
@@ -347,7 +344,7 @@ export default function WatchObservePage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === "undefined" ? null : window.sessionStorage,
+      window.sessionStorage,
       WATCH_OBSERVE_STATE_KEY,
       {
         rows,

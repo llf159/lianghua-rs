@@ -101,7 +101,7 @@ export default function ExpressionStockPickPage() {
   const { sourcePath, tradeDateOptions, latestTradeDate, optionsLoading } = useStockPickOutletContext()
   const { excludeStBoard } = useConceptExclusions()
   const persistedState = useMemo(() => {
-    const storage = typeof window === 'undefined' ? null : window.sessionStorage
+    const storage = window.sessionStorage
     const parsed = readJsonStorage<LegacyPersistedExpressionStockPickState>(
       storage,
       EXPRESSION_STOCK_PICK_STATE_KEY,
@@ -157,7 +157,7 @@ export default function ExpressionStockPickPage() {
   }, [])
   const persistedTemplates = useMemo(() => {
     const parsed = readJsonStorage<unknown>(
-      typeof window === 'undefined' ? null : window.localStorage,
+      window.localStorage,
       EXPRESSION_STOCK_PICK_TEMPLATE_STORAGE_KEY,
     )
     if (!Array.isArray(parsed)) {
@@ -211,7 +211,7 @@ export default function ExpressionStockPickPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === 'undefined' ? null : window.sessionStorage,
+      window.sessionStorage,
       EXPRESSION_STOCK_PICK_FILTER_STATE_KEY,
       {
         board,
@@ -227,7 +227,7 @@ export default function ExpressionStockPickPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === 'undefined' ? null : window.sessionStorage,
+      window.sessionStorage,
       EXPRESSION_STOCK_PICK_RESULT_STATE_KEY,
       {
         rows,
@@ -239,7 +239,7 @@ export default function ExpressionStockPickPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === 'undefined' ? null : window.localStorage,
+      window.localStorage,
       EXPRESSION_STOCK_PICK_TEMPLATE_STORAGE_KEY,
       templates,
     )

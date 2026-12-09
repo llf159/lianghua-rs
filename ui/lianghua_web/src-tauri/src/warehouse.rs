@@ -249,17 +249,11 @@ fn move_source_directory(
 
 #[tauri::command]
 pub fn get_warehouse_root(app: tauri::AppHandle) -> Result<String, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
     Ok(warehouse_root(&app)?.display().to_string())
 }
 
 #[tauri::command]
 pub fn set_warehouse_root(app: tauri::AppHandle, path: String) -> Result<String, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("empty warehouse root".into());

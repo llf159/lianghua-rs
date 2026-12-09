@@ -6,23 +6,10 @@ import {
   readWatchObserveRowsFromCache,
   upsertWatchObserveRow as upsertCachedWatchObserveRow,
   writeWatchObserveRowsToCache,
+  type WatchObserveRow,
 } from '../shared/watchObserve'
 
-export type WatchObserveRow = {
-  tsCode: string
-  name: string
-  latestClose: number | null
-  latestChangePct: number | null
-  volumeRatio: number | null
-  return3dPct: number | null
-  watchDate: string
-  postWatchReturnPct: number | null
-  todayRank: number | null
-  sceneMarker: string | null
-  tag: string
-  concept: string
-  markedDate: string | null
-}
+export type { WatchObserveRow }
 
 export type WatchObserveSnapshotData = {
   mode: 'realtime'

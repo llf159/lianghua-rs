@@ -144,10 +144,6 @@ function parseWatchRows(raw: string) {
 }
 
 export function readWatchObserveRowsFromCache() {
-  if (typeof window === 'undefined') {
-    return []
-  }
-
   const raw = window.localStorage.getItem(WATCH_CACHE_WRITE_KEY)
   if (!raw) {
     return []
@@ -157,10 +153,6 @@ export function readWatchObserveRowsFromCache() {
 }
 
 export function writeWatchObserveRowsToCache(rows: WatchObserveRow[]) {
-  if (typeof window === 'undefined') {
-    return
-  }
-
   const payload = rows.map((row) => ({
     ts_code: row.tsCode,
     name: row.name || undefined,

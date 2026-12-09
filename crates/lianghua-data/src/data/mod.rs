@@ -862,7 +862,37 @@ impl DataReader {
                 )
             })?;
 
-            let mut result: HashMap<String, RowData> = HashMap::new();
+            let col_count = self.cols_table.len();
+            let mut raw_rows: HashMap<String, (Vec<String>, Vec<Vec<Option<f64>>>)> =
+                HashMap::with_capacity(ts_codes.len());
+            let mut current_code = String::new();
+            let mut current_dates: Vec<String> = Vec::new();
+            let mut current_cols: Vec<Vec<Option<f64>>> = Vec::new();
+
+            let flush_current =
+                |code: &mut String,
+                 dates: &mut Vec<String>,
+                 cols: &mut Vec<Vec<Option<f64>>>,
+                 target: &mut HashMap<String, (Vec<String>, Vec<Vec<Option<f64>>>)>| {
+                    if code.is_empty() {
+                        return;
+                    }
+                    let moved_code = std::mem::take(code);
+                    let moved_dates = std::mem::take(dates);
+                    let moved_cols = std::mem::take(cols);
+                    match target.get_mut(&moved_code) {
+                        Some((existing_dates, existing_cols)) => {
+                            existing_dates.extend(moved_dates);
+                            for (dst, src) in existing_cols.iter_mut().zip(moved_cols) {
+                                dst.extend(src);
+                            }
+                        }
+                        None => {
+                            target.insert(moved_code, (moved_dates, moved_cols));
+                        }
+                    }
+                };
+
             // SQL above fixes numeric columns to DOUBLE; decode each Arrow column
             // once per batch rather than redispatching types for every cell.
             while let Some(array) = stmt
@@ -880,7 +910,7 @@ impl DataReader {
                     .as_any()
                     .downcast_ref::<StringArray>()
                     .ok_or("批量查询trade_date不是字符串")?;
-                let numeric = (0..self.cols_table.len())
+                let numeric = (0..col_count)
                     .map(|index| {
                         batch
                             .column(index + 2)
@@ -893,27 +923,42 @@ impl DataReader {
                     if codes.is_null(index) || dates.is_null(index) {
                         return Err("批量行情的股票代码或交易日为空".into());
                     }
-                    let entry = result
-                        .entry(codes.value(index).to_string())
-                        .or_insert_with(|| RowData {
-                            trade_dates: Vec::new(),
-                            cols: self
-                                .cols_table
-                                .iter()
-                                .map(|(_, key)| (key.clone(), Vec::new()))
-                                .collect(),
-                        });
-                    entry.trade_dates.push(dates.value(index).to_string());
-                    for ((_, key), column) in self.cols_table.iter().zip(&numeric) {
-                        entry
-                            .cols
-                            .get_mut(key)
-                            .expect("selected column")
-                            .push((!column.is_null(index)).then(|| column.value(index)));
+                    let code = codes.value(index);
+                    if code != current_code {
+                        flush_current(
+                            &mut current_code,
+                            &mut current_dates,
+                            &mut current_cols,
+                            &mut raw_rows,
+                        );
+                        current_code.push_str(code);
+                        current_cols = (0..col_count).map(|_| Vec::new()).collect();
+                    }
+                    current_dates.push(dates.value(index).to_string());
+                    for (col_vec, column) in current_cols.iter_mut().zip(&numeric) {
+                        col_vec.push((!column.is_null(index)).then(|| column.value(index)));
                     }
                 }
             }
+            flush_current(
+                &mut current_code,
+                &mut current_dates,
+                &mut current_cols,
+                &mut raw_rows,
+            );
             drop(stmt);
+            let result: HashMap<String, RowData> = raw_rows
+                .into_iter()
+                .map(|(code, (trade_dates, col_vecs))| {
+                    let cols = self
+                        .cols_table
+                        .iter()
+                        .zip(col_vecs)
+                        .map(|((_, key), values)| (key.clone(), values))
+                        .collect();
+                    (code, RowData { trade_dates, cols })
+                })
+                .collect();
             Ok(result)
         })?;
 
@@ -1137,21 +1182,31 @@ impl DataReader {
     }
 
     fn inject_panel(&self, ts_code: &str, row: &mut RowData) -> Result<(), String> {
-        panel::inject_fields(
-            &self.conn,
-            &self.source_dir,
-            ts_code,
-            row,
-            &self.runtime_panel_fields.iter().cloned().collect(),
-        )
+        if self.runtime_panel_fields.is_empty() {
+            return Ok(());
+        }
+        if let (Some(start), Some(end)) = (row.trade_dates.first(), row.trade_dates.last()) {
+            let values = panel::load_values(
+                &self.conn,
+                &self.source_dir,
+                &self.runtime_panel_fields,
+                &[ts_code.to_string()],
+                start,
+                end,
+            )?;
+            panel::inject_values(row, ts_code, &self.runtime_panel_fields, &values);
+        }
+        Ok(())
     }
 
     fn inject_estimated_market_cap(&self, row_data: &mut RowData) -> Result<(), String> {
+        let amount_col = row_data.cols.get("AMOUNT").map(Vec::as_slice);
+        let tor_col = row_data.cols.get("TOR").map(Vec::as_slice);
         let series = (0..row_data.trade_dates.len())
             .map(|index| {
                 extras::estimate_market_cap(
-                    row_data.cols.get("AMOUNT").and_then(|v| v[index]),
-                    row_data.cols.get("TOR").and_then(|v| v[index]),
+                    amount_col.and_then(|v| v[index]),
+                    tor_col.and_then(|v| v[index]),
                 )
             })
             .collect();
@@ -1197,6 +1252,7 @@ impl DataReader {
         if !self.inject_tor_r {
             return;
         }
+        let tor_col = row.cols.get("TOR").map(Vec::as_slice);
         let mut next = 0;
         let mut latest: Option<&(String, String, Option<f64>)> = None;
         let values = row
@@ -1217,7 +1273,7 @@ impl DataReader {
                     }
                 }
                 let ratio = latest?.2?;
-                let tor = row.cols.get("TOR")?.get(index).copied().flatten()?;
+                let tor = tor_col?.get(index).copied().flatten()?;
                 (ratio.is_finite()
                     && (0.0..100.0).contains(&ratio)
                     && tor.is_finite()

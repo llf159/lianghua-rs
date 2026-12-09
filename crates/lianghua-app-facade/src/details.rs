@@ -422,21 +422,7 @@ fn detail_csv_number(row: &csv::StringRecord, index: usize) -> Option<f64> {
     row.get(index)?.trim().parse::<f64>().ok()
 }
 
-fn open_result_conn(source_path: &str) -> Result<Connection, String> {
-    let result_db = result_db_path(source_path);
-    let result_db_str = result_db
-        .to_str()
-        .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
-    Connection::open(result_db_str).map_err(|e| format!("打开结果库失败: {e}"))
-}
-
-fn open_source_conn(source_path: &str) -> Result<Connection, String> {
-    let source_db = source_db_path(source_path);
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "原始库路径不是有效UTF-8".to_string())?;
-    crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败: {e}"))
-}
+use lianghua_app_shared::{open_result_conn, open_source_conn};
 
 fn cyq_table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
     let count = conn
@@ -790,56 +776,21 @@ fn inject_chart_indicator_extra_runtime_fields(
         inject_stock_extra_fields(row_data, ts_code, is_st, None)?;
     }
     if input_fields.contains("RANK") || input_fields.contains("SCORE") {
-        (|row_data: &mut RowData, source_path: &str, ts_code: &str| -> Result<(), String> {
-            let len = row_data.trade_dates.len();
-            let mut rank_series = vec![None; len];
-            let mut score_series = vec![None; len];
-            if len == 0 {
-                row_data.cols.insert("RANK".to_string(), rank_series);
-                row_data.cols.insert("SCORE".to_string(), score_series);
-                return row_data.validate();
-            }
-
-            let Some(start_date) = row_data.trade_dates.first() else {
-                row_data.cols.insert("RANK".to_string(), rank_series);
-                row_data.cols.insert("SCORE".to_string(), score_series);
-                return row_data.validate();
-            };
-            let Some(end_date) = row_data.trade_dates.last() else {
-                row_data.cols.insert("RANK".to_string(), rank_series);
-                row_data.cols.insert("SCORE".to_string(), score_series);
-                return row_data.validate();
-            };
-            let rank_map = (|source_path: &str,
-                             ts_code: &str,
-                             start_date: &str,
-                             end_date: &str|
-             -> HashMap<String, ChartIndicatorRankScoreValues> {
-                let result_db = result_db_path(source_path);
-                if !result_db.exists() {
-                    return HashMap::new();
-                }
-
-                let Some(result_db_str) = result_db.to_str() else {
-                    return HashMap::new();
-                };
-                let Ok(conn) = Connection::open(result_db_str) else {
-                    return HashMap::new();
-                };
-                let Ok(mut stmt) = conn.prepare(
-                    r#"
-        SELECT trade_date, rank, total_score
-        FROM score_summary
-        WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
-        "#,
-                ) else {
-                    return HashMap::new();
-                };
-                let Ok(mut rows) = stmt.query(params![ts_code, start_date, end_date]) else {
-                    return HashMap::new();
-                };
-
-                let mut out = HashMap::new();
+        let len = row_data.trade_dates.len();
+        let mut rank_series = vec![None; len];
+        let mut score_series = vec![None; len];
+        if let (Some(start_date), Some(end_date)) =
+            (row_data.trade_dates.first(), row_data.trade_dates.last())
+        {
+            let result_db = result_db_path(source_path);
+            if result_db.exists()
+                && let Ok(conn) = open_result_conn(source_path)
+                && let Ok(mut stmt) = conn.prepare(
+                    "SELECT trade_date, rank, total_score FROM score_summary WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?",
+                )
+                && let Ok(mut rows) = stmt.query(params![ts_code, start_date, end_date])
+            {
+                let mut rank_map = HashMap::new();
                 while let Ok(Some(row)) = rows.next() {
                     let Ok(trade_date) = row.get::<_, String>(0) else {
                         continue;
@@ -850,21 +801,18 @@ fn inject_chart_indicator_extra_runtime_fields(
                         .flatten()
                         .map(|value| value as f64);
                     let score = row.get::<_, Option<f64>>(2).ok().flatten();
-                    out.insert(trade_date, ChartIndicatorRankScoreValues { rank, score });
+                    rank_map.insert(trade_date, ChartIndicatorRankScoreValues { rank, score });
                 }
-                out
-            })(source_path, ts_code, start_date, end_date);
-            for (index, trade_date) in row_data.trade_dates.iter().enumerate() {
-                if let Some(values) = rank_map.get(trade_date) {
-                    rank_series[index] = values.rank;
-                    score_series[index] = values.score;
+                for (index, trade_date) in row_data.trade_dates.iter().enumerate() {
+                    if let Some(values) = rank_map.get(trade_date) {
+                        rank_series[index] = values.rank;
+                        score_series[index] = values.score;
+                    }
                 }
             }
-
-            row_data.cols.insert("RANK".to_string(), rank_series);
-            row_data.cols.insert("SCORE".to_string(), score_series);
-            row_data.validate()
-        })(row_data, source_path, ts_code)?;
+        }
+        row_data.cols.insert("RANK".to_string(), rank_series);
+        row_data.cols.insert("SCORE".to_string(), score_series);
     }
     if input_fields.contains("S_RANK") {
         SimilarityRankFieldInjector::new(source_path, true).inject(row_data, ts_code)?;

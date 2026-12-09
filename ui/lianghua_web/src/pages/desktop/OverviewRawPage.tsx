@@ -229,7 +229,7 @@ export default function OverviewRawPage() {
   const { excludedConcepts, excludeStBoard } = useConceptExclusions();
   const persistedState = useMemo(() => {
     const storage =
-      typeof window === "undefined" ? null : window.sessionStorage;
+      window.sessionStorage;
     const parsed = readJsonStorage<Partial<PersistedOverviewState>>(
       storage,
       OVERVIEW_PAGE_STATE_KEY,
@@ -447,7 +447,7 @@ export default function OverviewRawPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === "undefined" ? null : window.sessionStorage,
+      window.sessionStorage,
       OVERVIEW_PAGE_FILTER_STATE_KEY,
       {
         sourcePath,
@@ -476,7 +476,7 @@ export default function OverviewRawPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === "undefined" ? null : window.sessionStorage,
+      window.sessionStorage,
       OVERVIEW_PAGE_RESULT_STATE_KEY,
       {
         rows,

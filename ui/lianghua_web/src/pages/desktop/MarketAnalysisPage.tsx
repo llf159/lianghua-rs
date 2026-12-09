@@ -165,7 +165,7 @@ function readMarketAnalysisParamsDraft(): MarketAnalysisParamsDraft {
     carryInterval: true,
   };
   const parsed = readJsonStorage<Partial<MarketAnalysisParamsDraft>>(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     MARKET_ANALYSIS_PARAMS_STORAGE_KEY,
   );
   if (!parsed) {
@@ -242,7 +242,7 @@ export default function MarketAnalysisPage() {
   }, [excludeStBoard, selectedBoard]);
 
   useEffect(() => {
-    writeJsonStorage(typeof window === "undefined" ? null : window.localStorage, MARKET_ANALYSIS_PARAMS_STORAGE_KEY, {
+    writeJsonStorage(window.localStorage, MARKET_ANALYSIS_PARAMS_STORAGE_KEY, {
       lookbackPeriod,
       stockRankLimit,
       subIntervalPeriod,

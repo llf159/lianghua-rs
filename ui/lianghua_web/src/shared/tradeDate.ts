@@ -45,3 +45,19 @@ export function normalizeDateValue(value: unknown) {
 
   return text
 }
+
+export function formatTradeDate(value: string | null | undefined) {
+  if (!value) {
+    return '--'
+  }
+
+  if (/^\d{8}$/.test(value)) {
+    return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`
+  }
+
+  return value
+}
+
+export function inputDateToCompact(value: string) {
+  return value.replaceAll('-', '').trim()
+}

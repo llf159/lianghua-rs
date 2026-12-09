@@ -500,6 +500,12 @@ pub(super) struct DayGroupsFoldAccum {
     triggered_samples: Vec<RuleLayerSamplePoint>,
     daily_score_layers: Vec<RuleLayerDailyScoreLayers>,
     return_distribution_counts: [usize; 7],
+    scratch_rule_scores: Vec<f64>,
+    scratch_residuals: Vec<f64>,
+    scratch_triggered_residuals: Vec<f64>,
+    scratch_triggered_er_changes: Vec<f64>,
+    scratch_ordered: Vec<(usize, f64)>,
+    scratch_score_ranks: Vec<f64>,
 }
 
 impl DayGroupsFoldAccum {
@@ -513,27 +519,10 @@ impl DayGroupsFoldAccum {
     ) {
         let collect_metrics = collect_options.metrics;
         let collect_validation_details = collect_options.validation_details;
-        let cap = day_group.samples.len();
-        let mut rule_scores: Vec<f64> = if collect_metrics {
-            Vec::with_capacity(cap)
-        } else {
-            Vec::new()
-        };
-        let mut residuals: Vec<f64> = if collect_metrics {
-            Vec::with_capacity(cap)
-        } else {
-            Vec::new()
-        };
-        let mut triggered_residuals: Vec<f64> = if collect_metrics {
-            Vec::with_capacity(cap)
-        } else {
-            Vec::new()
-        };
-        let mut triggered_er_changes: Vec<f64> = if collect_metrics {
-            Vec::with_capacity(cap)
-        } else {
-            Vec::new()
-        };
+        self.scratch_rule_scores.clear();
+        self.scratch_residuals.clear();
+        self.scratch_triggered_residuals.clear();
+        self.scratch_triggered_er_changes.clear();
 
         for sample in &day_group.samples {
             let triggered_score = triggered_scores
@@ -541,40 +530,35 @@ impl DayGroupsFoldAccum {
             let rule_score = triggered_score.unwrap_or(0.0);
 
             if collect_metrics {
-                rule_scores.push(rule_score);
-                residuals.push(sample.residual_return);
+                self.scratch_rule_scores.push(rule_score);
+                self.scratch_residuals.push(sample.residual_return);
             }
 
             if let Some(rule_score) = triggered_score {
                 if collect_metrics {
-                    triggered_residuals.push(sample.residual_return);
+                    self.scratch_triggered_residuals.push(sample.residual_return);
                     if sample.er_change.is_finite() {
-                        triggered_er_changes.push(sample.er_change);
+                        self.scratch_triggered_er_changes.push(sample.er_change);
                     }
                 }
 
-                if collect_validation_details
-                    && let Some(bucket_index) = (|residual_return: f64| -> Option<usize> {
-                        if !residual_return.is_finite() {
-                            return None;
-                        }
-                        Some(if residual_return <= -10.0 {
-                            0
-                        } else if residual_return <= -5.0 {
-                            1
-                        } else if residual_return <= -2.0 {
-                            2
-                        } else if residual_return <= 2.0 {
-                            3
-                        } else if residual_return <= 5.0 {
-                            4
-                        } else if residual_return <= 10.0 {
-                            5
-                        } else {
-                            6
-                        })
-                    })(sample.residual_return)
-                {
+                if collect_validation_details && sample.residual_return.is_finite() {
+                    let r = sample.residual_return;
+                    let bucket_index = if r <= -10.0 {
+                        0
+                    } else if r <= -5.0 {
+                        1
+                    } else if r <= -2.0 {
+                        2
+                    } else if r <= 2.0 {
+                        3
+                    } else if r <= 5.0 {
+                        4
+                    } else if r <= 10.0 {
+                        5
+                    } else {
+                        6
+                    };
                     self.return_distribution_counts[bucket_index] += 1;
                 }
 
@@ -600,20 +584,72 @@ impl DayGroupsFoldAccum {
             }
         }
 
-        if collect_metrics && triggered_residuals.len() >= config.min_samples_per_day {
-            let avg_rule_score = mean(&rule_scores);
-            let avg_residual_return = mean(&triggered_residuals);
-            let market_avg_residual_return = mean(&residuals);
+        if collect_metrics && self.scratch_triggered_residuals.len() >= config.min_samples_per_day {
+            let rule_scores = &self.scratch_rule_scores;
+            let residuals = &self.scratch_residuals;
+            let avg_rule_score = mean(rule_scores);
+            let avg_residual_return = mean(&self.scratch_triggered_residuals);
+            let market_avg_residual_return = day_group.market_avg_residual_return;
             let avg_excess_residual_return = match (avg_residual_return, market_avg_residual_return)
             {
                 (Some(triggered_avg), Some(market_avg)) => Some(triggered_avg - market_avg),
                 _ => None,
             };
-            let score_weighted_residual_return =
-                calc_score_weighted_return(&rule_scores, &residuals);
-            let day_profit_loss_sums = calc_profit_loss_sums(&triggered_residuals);
-            let top_bottom_spread = calc_top_bottom_spread(&rule_scores, &residuals);
-            let ic = spearman_corr(&rule_scores, &residuals);
+            let score_weighted_residual_return = calc_score_weighted_return(rule_scores, residuals);
+            let day_profit_loss_sums = calc_profit_loss_sums(&self.scratch_triggered_residuals);
+
+            // Sort rule_scores once and reuse for top-bottom spread, Spearman IC, and validation score layers.
+            self.scratch_ordered.clear();
+            self.scratch_ordered
+                .extend(rule_scores.iter().copied().enumerate());
+            self.scratch_ordered.sort_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let ordered = &self.scratch_ordered;
+
+            let top_bottom_spread = if ordered.len() >= 2
+                && (ordered[ordered.len() - 1].1 - ordered[0].1).abs() >= EPS
+            {
+                let half = ordered.len() / 2;
+                let low_sum: f64 = ordered
+                    .iter()
+                    .take(half)
+                    .map(|(idx, _)| residuals[*idx])
+                    .sum();
+                let high_sum: f64 = ordered
+                    .iter()
+                    .rev()
+                    .take(half)
+                    .map(|(idx, _)| residuals[*idx])
+                    .sum();
+                Some(high_sum / half as f64 - low_sum / half as f64)
+            } else {
+                None
+            };
+
+            let ic = if ordered.len() >= 2 && day_group.residual_ranks.len() == ordered.len() {
+                self.scratch_score_ranks.resize(ordered.len(), 0.0);
+                let mut i = 0usize;
+                while i < ordered.len() {
+                    let mut j = i + 1;
+                    while j < ordered.len() && (ordered[j].1 - ordered[i].1).abs() < EPS {
+                        j += 1;
+                    }
+                    let avg_rank = (i + 1 + j) as f64 / 2.0;
+                    for &(idx, _) in &ordered[i..j] {
+                        self.scratch_score_ranks[idx] = avg_rank;
+                    }
+                    i = j;
+                }
+                crate::simulate::fp_utils::pearson_corr(
+                    &self.scratch_score_ranks,
+                    &day_group.residual_ranks,
+                )
+            } else {
+                None
+            };
 
             if let Some(value) = avg_residual_return {
                 self.avg_residual_values.push(value);
@@ -621,7 +657,8 @@ impl DayGroupsFoldAccum {
             if let Some(value) = avg_excess_residual_return {
                 self.avg_excess_residual_values.push(value);
             }
-            self.er_change_values.extend(triggered_er_changes);
+            self.er_change_values
+                .extend(self.scratch_triggered_er_changes.iter().copied());
             self.profit_loss_sums.merge(day_profit_loss_sums);
             if let Some(spread) = top_bottom_spread {
                 self.spread_values.push(spread);
@@ -640,50 +677,34 @@ impl DayGroupsFoldAccum {
                 ic,
             });
             if collect_validation_details {
-                self.daily_score_layers.push((|trade_date: &str,
-                                               rule_scores: &[f64],
-                                               residuals: &[f64]|
-                 -> RuleLayerDailyScoreLayers {
-                    let mut ordered = rule_scores
-                        .iter()
-                        .zip(residuals)
-                        .map(|(score, residual_return)| {
-                            let score = if score.abs() < EPS { 0.0 } else { *score };
-                            (score, *residual_return)
-                        })
-                        .collect::<Vec<_>>();
-                    ordered.sort_by(|left, right| {
-                        left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal)
-                    });
-
-                    let mut groups = Vec::new();
-                    let mut index = 0usize;
+                let mut groups = Vec::new();
+                let mut index = 0usize;
+                while index < ordered.len() {
+                    let raw_score = ordered[index].1;
+                    let score = if raw_score.abs() < EPS { 0.0 } else { raw_score };
+                    let score_bits = score.to_bits();
+                    let mut residual_sum = 0.0;
+                    let mut sample_count = 0usize;
                     while index < ordered.len() {
-                        let score = ordered[index].0;
-                        let score_bits = score.to_bits();
-                        let mut residual_sum = 0.0;
-                        let mut sample_count = 0usize;
-                        while index < ordered.len() && ordered[index].0.to_bits() == score_bits {
-                            residual_sum += ordered[index].1;
-                            sample_count += 1;
-                            index += 1;
+                        let next_raw = ordered[index].1;
+                        let next_score = if next_raw.abs() < EPS { 0.0 } else { next_raw };
+                        if next_score.to_bits() != score_bits {
+                            break;
                         }
-                        groups.push(RuleLayerDailyScoreGroup {
-                            score,
-                            sample_count,
-                            avg_residual_return: residual_sum / sample_count as f64,
-                        });
+                        residual_sum += residuals[ordered[index].0];
+                        sample_count += 1;
+                        index += 1;
                     }
-
-                    RuleLayerDailyScoreLayers {
-                        trade_date: trade_date.to_string(),
-                        groups,
-                    }
-                })(
-                    day_group.trade_date.as_ref(),
-                    &rule_scores,
-                    &residuals,
-                ));
+                    groups.push(RuleLayerDailyScoreGroup {
+                        score,
+                        sample_count,
+                        avg_residual_return: residual_sum / sample_count as f64,
+                    });
+                }
+                self.daily_score_layers.push(RuleLayerDailyScoreLayers {
+                    trade_date: day_group.trade_date.to_string(),
+                    groups,
+                });
             }
         }
     }
@@ -754,11 +775,11 @@ pub(super) fn build_rule_day_groups(
                 current_samples.shrink_to_fit();
                 let day_group_id = day_groups.len();
                 day_group_ids.insert(current_trade_date.to_string(), day_group_id);
-                day_groups.push(RuleDayGroup {
-                    trade_date: current_trade_date,
-                    score_offset: day_group_id * stock_count,
-                    samples: std::mem::take(&mut current_samples),
-                });
+                day_groups.push(RuleDayGroup::new(
+                    current_trade_date,
+                    day_group_id * stock_count,
+                    std::mem::take(&mut current_samples),
+                ));
             }
             current_trade_date = Arc::from(row.trade_date.as_str());
         }
@@ -779,11 +800,11 @@ pub(super) fn build_rule_day_groups(
         current_samples.shrink_to_fit();
         let day_group_id = day_groups.len();
         day_group_ids.insert(current_trade_date.to_string(), day_group_id);
-        day_groups.push(RuleDayGroup {
-            trade_date: current_trade_date,
-            score_offset: day_group_id * stock_count,
-            samples: current_samples,
-        });
+        day_groups.push(RuleDayGroup::new(
+            current_trade_date,
+            day_group_id * stock_count,
+            current_samples,
+        ));
     }
 
     day_groups.shrink_to_fit();
@@ -830,21 +851,21 @@ mod tests {
     fn average_er_change_is_weighted_by_triggered_samples() {
         let runtime_cache = RuleLayerRuntimeCache {
             day_groups: vec![
-                RuleDayGroup {
-                    trade_date: Arc::from("d0"),
-                    score_offset: 0,
-                    samples: vec![RuleDayBaseSample {
+                RuleDayGroup::new(
+                    Arc::from("d0"),
+                    0,
+                    vec![RuleDayBaseSample {
                         entry_date: 0,
                         label_end_date: 0,
                         ts_code_id: 0,
                         residual_return: 1.0,
                         er_change: 1.0,
                     }],
-                },
-                RuleDayGroup {
-                    trade_date: Arc::from("d1"),
-                    score_offset: 2,
-                    samples: vec![
+                ),
+                RuleDayGroup::new(
+                    Arc::from("d1"),
+                    2,
+                    vec![
                         RuleDayBaseSample {
                             entry_date: 0,
                             label_end_date: 0,
@@ -860,7 +881,7 @@ mod tests {
                             er_change: 0.0,
                         },
                     ],
-                },
+                ),
             ],
             ts_codes: vec![Arc::from("a"), Arc::from("b")],
             ts_code_ids: HashMap::from([("a".to_string(), 0), ("b".to_string(), 1)]),

@@ -65,10 +65,6 @@ function normalizeSettings(raw: Partial<BacktestHighlightSettings> | null | unde
 }
 
 export function readStoredBacktestHighlightSettings() {
-  if (typeof window === 'undefined') {
-    return defaultBacktestHighlightSettings()
-  }
-
   try {
     const rawText = window.localStorage.getItem(BACKTEST_HIGHLIGHT_SETTINGS_STORAGE_KEY)
     if (!rawText) {
@@ -82,10 +78,6 @@ export function readStoredBacktestHighlightSettings() {
 }
 
 export function writeStoredBacktestHighlightSettings(settings: BacktestHighlightSettings) {
-  if (typeof window === 'undefined') {
-    return
-  }
-
   const normalized = normalizeSettings(settings)
   window.localStorage.setItem(
     BACKTEST_HIGHLIGHT_SETTINGS_STORAGE_KEY,

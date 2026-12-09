@@ -193,78 +193,51 @@ fn unique_sorted_options(values: impl IntoIterator<Item = String>) -> Vec<String
 pub fn get_stock_pick_options(source_path: &str) -> Result<StockPickOptionsData, String> {
     let trade_date_options = load_trade_date_options(source_path)?;
     let latest_trade_date = trade_date_options.last().cloned();
-    let score_trade_date_options = (|source_path: &str| -> Result<Vec<String>, String> {
+    let score_trade_date_options = {
         let result_db = result_db_path(source_path);
         if !result_db.exists() {
-            return Ok(Vec::new());
-        }
+            Vec::new()
+        } else {
+            let result_db_str = result_db
+                .to_str()
+                .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
+            let conn = crate::data::open_db_readonly(result_db_str)
+                .map_err(|e| format!("打开结果库失败: {e}"))?;
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT trade_date FROM score_summary ORDER BY trade_date ASC")
+                .map_err(|e| format!("预编译评分交易日查询失败: {e}"))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| format!("读取评分交易日失败: {e}"))?;
 
-        let result_db_str = result_db
-            .to_str()
-            .ok_or_else(|| "结果库路径不是有效UTF-8".to_string())?;
-        let conn = crate::data::open_db_readonly(result_db_str)
-            .map_err(|e| format!("打开结果库失败: {e}"))?;
-        let mut stmt = conn
-            .prepare(
-                r#"
-            SELECT DISTINCT trade_date
-            FROM score_summary
-            ORDER BY trade_date ASC
-            "#,
-            )
-            .map_err(|e| format!("预编译评分交易日查询失败: {e}"))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("读取评分交易日失败: {e}"))?;
-
-        let mut out = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("读取评分交易日行失败: {e}"))?
-        {
-            let trade_date: String = row
-                .get(0)
-                .map_err(|e| format!("读取评分交易日字段失败: {e}"))?;
-            out.push(trade_date);
-        }
-        Ok(out)
-    })(source_path)?;
-    let latest_score_trade_date = score_trade_date_options.last().cloned();
-    let concept_options = (|source_path: &str| -> Result<Vec<String>, String> {
-        let rows = load_ths_concepts_list(source_path)?;
-        let mut items = Vec::new();
-        let mut seen = HashSet::new();
-        for cols in rows {
-            let Some(value) = cols.get(2) else {
-                continue;
-            };
-            for item in split_concept_items(value) {
-                if seen.insert(item.clone()) {
-                    items.push(item);
-                }
+            let mut out = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| format!("读取评分交易日行失败: {e}"))?
+            {
+                let trade_date: String = row
+                    .get(0)
+                    .map_err(|e| format!("读取评分交易日字段失败: {e}"))?;
+                out.push(trade_date);
             }
+            out
         }
-        items.sort();
-        Ok(items)
-    })(source_path)?;
-    let area_options = (|source_path: &str| -> Result<Vec<String>, String> {
-        Ok(unique_sorted_options(
-            build_area_map(source_path)?
-                .into_values()
-                .collect::<Vec<_>>(),
-        ))
-    })(source_path)?;
-    let industry_options = (|source_path: &str| -> Result<Vec<String>, String> {
-        Ok(unique_sorted_options(
-            build_industry_map(source_path)?
-                .into_values()
-                .collect::<Vec<_>>(),
-        ))
-    })(source_path)?;
-    let strategy_options = (|source_path: &str| -> Result<Vec<String>, String> {
-        let rules = ScoreRule::load_rules(source_path)?;
-        Ok(rules.into_iter().map(|rule| rule.name).collect())
-    })(source_path)?;
+    };
+    let latest_score_trade_date = score_trade_date_options.last().cloned();
+    let mut concept_options = load_ths_concepts_list(source_path)?
+        .into_iter()
+        .filter_map(|cols| cols.get(2).cloned())
+        .flat_map(|value| split_concept_items(&value))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    concept_options.sort();
+    let area_options = unique_sorted_options(build_area_map(source_path)?.into_values());
+    let industry_options = unique_sorted_options(build_industry_map(source_path)?.into_values());
+    let strategy_options = ScoreRule::load_rules(source_path)?
+        .into_iter()
+        .map(|rule| rule.name)
+        .collect();
 
     Ok(StockPickOptionsData {
         trade_date_options,

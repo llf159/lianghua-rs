@@ -226,8 +226,8 @@ export default function SceneLayerBacktestPage({ mode = "overall" }: { mode?: "o
   const [parallelBatchSize, setParallelBatchSize] = useState(storedCommonParams.parallelBatchSize);
   const [totalMvMin, setTotalMvMin] = useState(storedCommonParams.totalMvMin);
   const [totalMvMax, setTotalMvMax] = useState(storedCommonParams.totalMvMax);
-  const [rankMarketValueBoundaries, setRankMarketValueBoundaries] = useState(() =>
-    typeof window === "undefined" ? "50, 200" : window.localStorage.getItem("lh_rank_market_value_boundaries") ?? "50, 200",
+  const [rankMarketValueBoundaries, setRankMarketValueBoundaries] = useState(
+    () => window.localStorage.getItem("lh_rank_market_value_boundaries") ?? "50, 200",
   );
   const [rankLayerCount, setRankLayerCount] = useState(storedCommonParams.rankLayerCount);
   const [rankLayerMethod, setRankLayerMethod] = useState<RankLayerMethod>(

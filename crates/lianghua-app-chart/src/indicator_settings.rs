@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
@@ -77,15 +77,16 @@ pub fn get_chart_indicator_settings(
         }),
         Err(error) => {
             let fallback_config = default_chart_indicator_config();
-            let summary = (|source_path: &str,
-                            config: &ChartIndicatorConfig|
-             -> Result<ChartIndicatorSettingsSummary, String> {
-                summarize_chart_indicator_config_with_columns(
-                    source_path,
-                    config,
-                    load_stock_data_columns_if_available(source_path)?,
-                )
-            })(&source_path, &fallback_config)?;
+            let panel_fields = crate::data::panel::configured_fields(&source_path)?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>();
+            let summary = summarize_chart_indicator_config_with_columns(
+                &source_path,
+                &fallback_config,
+                load_stock_data_columns_if_available(&source_path)?,
+                panel_fields,
+            )?;
             Ok(ChartIndicatorSettingsPayload {
                 source_path,
                 file_path: config_path.display().to_string(),
@@ -147,16 +148,17 @@ fn parse_and_compile_chart_indicator_settings(
     text: &str,
 ) -> Result<(ChartIndicatorConfig, ChartIndicatorSettingsSummary), String> {
     let config = parse_chart_indicator_config(text)?;
+    let panel_fields = crate::data::panel::configured_fields(source_path)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
     let mut db_columns = load_stock_data_columns_if_available(source_path)?;
     if let Some(columns) = &mut db_columns {
-        columns.extend(
-            crate::data::panel::configured_fields(source_path)?
-                .into_iter()
-                .map(|(name, _)| name),
-        );
+        columns.extend(panel_fields.iter().cloned());
     }
     compile_chart_indicator_config(&config, db_columns.as_ref())?;
-    let summary = summarize_chart_indicator_config_with_columns(source_path, &config, db_columns)?;
+    let summary =
+        summarize_chart_indicator_config_with_columns(source_path, &config, db_columns, panel_fields)?;
     Ok((config, summary))
 }
 
@@ -164,6 +166,7 @@ fn summarize_chart_indicator_config_with_columns(
     source_path: &str,
     config: &ChartIndicatorConfig,
     db_columns: Option<HashSet<String>>,
+    panel_fields: Vec<String>,
 ) -> Result<ChartIndicatorSettingsSummary, String> {
     let panel_count = config.panels.len();
     let series_count = config
@@ -182,32 +185,28 @@ fn summarize_chart_indicator_config_with_columns(
         .map(|panel| panel.tooltips.len())
         .sum::<usize>();
     let mut database_indicator_columns = match db_columns {
-        Some(columns) => (|columns: HashSet<String>| -> Vec<String> {
-            let mut indicator_columns = columns
-                .into_iter()
-                .filter(|name| {
-                    !(&[
-                        "ts_code",
-                        "trade_date",
-                        "open",
-                        "high",
-                        "low",
-                        "close",
-                        "pre_close",
-                        "change",
-                        "pct_chg",
-                        "vol",
-                        "amount",
-                        "tor",
-                        "adj_type",
-                    ])
-                        .iter()
-                        .any(|base| name.eq_ignore_ascii_case(base))
-                })
-                .collect::<Vec<_>>();
-            indicator_columns.sort();
-            indicator_columns
-        })(columns),
+        Some(columns) => columns
+            .into_iter()
+            .filter(|name| {
+                ![
+                    "ts_code",
+                    "trade_date",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "pre_close",
+                    "change",
+                    "pct_chg",
+                    "vol",
+                    "amount",
+                    "tor",
+                    "adj_type",
+                ]
+                .iter()
+                .any(|base| name.eq_ignore_ascii_case(base))
+            })
+            .collect::<Vec<_>>(),
         None => {
             let db_path = source_db_path(source_path);
             if db_path.exists() {
@@ -216,11 +215,7 @@ fn summarize_chart_indicator_config_with_columns(
             Vec::new()
         }
     };
-    database_indicator_columns.extend(
-        crate::data::panel::configured_fields(source_path)?
-            .into_iter()
-            .map(|(name, _)| name),
-    );
+    database_indicator_columns.extend(panel_fields);
     database_indicator_columns.extend(
         crate::data::chip_fields::cyq_chen_runtime_key_names()
             .into_iter()
@@ -481,11 +476,8 @@ fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
     fs::create_dir_all(parent)
         .map_err(|error| format!("创建图表指标配置目录失败: {}, {error}", parent.display()))?;
 
-    let tmp_path = (|path: &Path| -> PathBuf {
-        let mut tmp_path = path.to_path_buf();
-        tmp_path.set_extension("toml.tmp");
-        tmp_path
-    })(path);
+    let mut tmp_path = path.to_path_buf();
+    tmp_path.set_extension("toml.tmp");
     fs::write(&tmp_path, text).map_err(|error| {
         format!(
             "写入图表指标配置临时文件失败: {}, {error}",

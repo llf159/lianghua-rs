@@ -355,15 +355,6 @@ pub(in crate::statistics) fn build_validation_triggered_scores_for_combos(
                         .binary_search_by(|date| date.as_str().cmp(start_date))
                         .unwrap_or_else(|index| index);
                     let mut runtime = row_into_rt(row_data)?;
-                    if combos.iter().any(|combo| combo.tracking.is_some()) {
-                        for value in runtime.vars.values_mut() {
-                            if let Value::NumSeries(series) = value {
-                                *value = Value::SharedNumSeries(std::sync::Arc::new(
-                                    std::mem::take(series),
-                                ));
-                            }
-                        }
-                    }
                     let mut replayed =
                         HashMap::<String, Vec<(Vec<f64>, Vec<bool>, Vec<bool>)>>::new();
                     let restore_values = combos

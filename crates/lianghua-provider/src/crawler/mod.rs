@@ -80,10 +80,9 @@ fn ts_code_to_sina_code(ts_code: &str) -> Result<String, String> {
             return Err(format!("股票代码部分不是6位数字: {ts_code}"));
         }
 
-        let _ = match market {
-            "sh" | "sz" | "bj" => {}
-            _ => return Err(format!("暂不支持的市场后缀: {market}")),
-        };
+        if !matches!(market, "sh" | "sz" | "bj") {
+            return Err(format!("暂不支持的市场后缀: {market}"));
+        }
 
         return Ok(format!("{market}{code}"));
     } else {
@@ -161,20 +160,36 @@ fn sina_list_build(ts_codes: &[String], batch_size: usize) -> Result<Vec<String>
 }
 
 fn tencent_list_build(ts_codes: &[String], batch_size: usize) -> Result<Vec<String>, String> {
-    if batch_size == 0 {
-        return Err("batch_size不能为0".to_string());
-    }
+    sina_list_build(ts_codes, batch_size)
+}
 
-    let mut symbols = Vec::with_capacity(ts_codes.len());
-    for ts_code in ts_codes {
-        symbols.push(ts_code_to_tencent_code(ts_code)?);
-    }
+fn fetch_gbk_realtime_data(
+    http: &reqwest::blocking::Client,
+    url: String,
+    referer: &str,
+    provider_name: &str,
+) -> Result<String, String> {
+    let response = http
+        .get(url)
+        .header("Accept", "*/*")
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("Connection", "keep-alive")
+        .header("Referer", referer)
+        .header("User-Agent", "Mozilla/5.0")
+        .send()
+        .map_err(|e| format!("请求{provider_name}失败: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("{provider_name}实时行情返回HTTP错误: {e}"))?;
 
-    let mut batches = Vec::new();
-    for chunk in symbols.chunks(batch_size) {
-        batches.push(chunk.join(","));
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("读取{provider_name}响应字节失败: {e}"))?;
+
+    let (text, _, had_err) = GBK.decode(&bytes);
+    if had_err {
+        return Err(format!("{provider_name}响应按GBK解码时出现乱码"));
     }
-    Ok(batches)
+    Ok(text.into_owned())
 }
 
 fn sina_realtime_url(list: &str) -> String {
@@ -189,54 +204,19 @@ fn fetch_sina_real_time_data(
     http: &reqwest::blocking::Client,
     list: &str,
 ) -> Result<String, String> {
-    let response = http
-        .get(sina_realtime_url(list))
-        .header("Accept", "*/*")
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .header("Connection", "keep-alive")
-        .header("Referer", "https://finance.sina.com.cn")
-        .header("User-Agent", "Mozilla/5.0")
-        .send()
-        .map_err(|e| format!("请求新浪失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("新浪实时行情返回HTTP错误: {e}"))?;
-
-    let bytes = response
-        .bytes()
-        .map_err(|e| format!("读取新浪响应字节失败: {e}"))?;
-
-    let (text, _, had_err) = GBK.decode(&bytes);
-    if had_err {
-        return Err("新浪响应按GBK解码时出现乱码".to_string());
-    }
-    Ok(text.into_owned())
+    fetch_gbk_realtime_data(
+        http,
+        sina_realtime_url(list),
+        "https://finance.sina.com.cn",
+        "新浪",
+    )
 }
 
 fn fetch_tencent_real_time_data(
     http: &reqwest::blocking::Client,
     list: &str,
 ) -> Result<String, String> {
-    let response = http
-        .get(tencent_realtime_url(list))
-        .header("Accept", "*/*")
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .header("Connection", "keep-alive")
-        .header("Referer", "https://gu.qq.com")
-        .header("User-Agent", "Mozilla/5.0")
-        .send()
-        .map_err(|e| format!("请求腾讯失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("腾讯实时行情返回HTTP错误: {e}"))?;
-
-    let bytes = response
-        .bytes()
-        .map_err(|e| format!("读取腾讯响应字节失败: {e}"))?;
-
-    let (text, _, had_err) = GBK.decode(&bytes);
-    if had_err {
-        return Err("腾讯响应按GBK解码时出现乱码".to_string());
-    }
-    Ok(text.into_owned())
+    fetch_gbk_realtime_data(http, tencent_realtime_url(list), "https://gu.qq.com", "腾讯")
 }
 
 fn parse_tencent_datetime(raw: &str) -> Result<(String, String), String> {

@@ -78,7 +78,7 @@ export function readStoredBacktestCommonParams(): BacktestCommonParamsDraft {
       ruleBoardFilter?: (typeof STOCK_PICK_BOARD_OPTIONS)[number];
     }
   >(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     BACKTEST_COMMON_PARAMS_STORAGE_KEY,
   );
   const indexTsCode = normalizeStoredString(parsed?.indexTsCode, DEFAULT_BACKTEST_COMMON_PARAMS.indexTsCode);
@@ -138,7 +138,7 @@ export function writeStoredBacktestCommonParams(value: BacktestCommonParamsDraft
     backtestBoardFilter: value.backtestBoardFilter,
   };
   writeJsonStorage(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     BACKTEST_COMMON_PARAMS_STORAGE_KEY,
     storedValue,
   );

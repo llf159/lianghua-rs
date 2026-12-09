@@ -63,7 +63,7 @@ export default function ConceptStockPickPage() {
   } = useStockPickOutletContext()
   const { excludedConcepts, excludeStBoard } = useConceptExclusions()
   const persistedState = useMemo(() => {
-    const storage = typeof window === 'undefined' ? null : window.sessionStorage
+    const storage = window.sessionStorage
     const parsed = readJsonStorage<Partial<PersistedConceptStockPickState>>(
       storage,
       CONCEPT_STOCK_PICK_STATE_KEY,
@@ -211,7 +211,7 @@ export default function ConceptStockPickPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === 'undefined' ? null : window.sessionStorage,
+      window.sessionStorage,
       CONCEPT_STOCK_PICK_FILTER_STATE_KEY,
       {
         board,
@@ -246,7 +246,7 @@ export default function ConceptStockPickPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === 'undefined' ? null : window.sessionStorage,
+      window.sessionStorage,
       CONCEPT_STOCK_PICK_RESULT_STATE_KEY,
       {
         rows,

@@ -12,7 +12,7 @@ use crate::{
     crawler::{SinaQuote, TencentQuote},
     data::{
         DataReader, RowData, RuntimeKeyCollectOptions, collect_runtime_keys_from_expr_programs,
-        expr_program_uses_runtime_key, runtime::row_into_rt, source_db_path,
+        expr_program_uses_runtime_key, runtime::row_into_rt,
     },
     download::ind_calc::{
         IndsCache, cache_ind_build, calc_inds_with_cache_lossy, warmup_ind_estimate,
@@ -271,13 +271,7 @@ fn query_rank_trade_date_options_from_conn(
     Ok(out)
 }
 
-fn open_source_conn(source_path: &str) -> Result<Connection, String> {
-    let source_db = source_db_path(source_path);
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "原始库路径不是有效UTF-8".to_string())?;
-    crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败: {e}"))
-}
+use lianghua_app_shared::open_source_conn;
 
 fn load_return_5d_context_map(
     conn: &Connection,
@@ -345,14 +339,7 @@ fn load_return_5d_context_map(
     Ok(out)
 }
 
-fn calc_return_pct(price: Option<f64>, base: Option<f64>) -> Option<f64> {
-    match (price, base) {
-        (Some(price), Some(base)) if price.is_finite() && base.is_finite() && base > 0.0 => {
-            Some((price / base - 1.0) * 100.0)
-        }
-        _ => None,
-    }
-}
+use crate::calc_return_pct;
 
 fn hydrate_intraday_monitor_rows_from_shared_context(
     source_path: &str,

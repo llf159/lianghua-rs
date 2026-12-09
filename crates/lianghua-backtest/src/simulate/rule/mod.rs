@@ -1,6 +1,6 @@
 mod cache;
 mod metrics;
-mod residual;
+pub(crate) mod residual;
 use crate::simulate::rule::cache::{
     build_triggered_score_maps_from_detail_rows, ts_code_allowed, validate_rule_common_input,
 };
@@ -235,6 +235,47 @@ pub(super) struct RuleDayGroup {
     trade_date: Arc<str>,
     score_offset: usize,
     samples: Vec<RuleDayBaseSample>,
+    residual_ranks: Vec<f64>,
+    market_avg_residual_return: Option<f64>,
+}
+
+impl RuleDayGroup {
+    #[cfg(test)]
+    pub(super) fn new(
+        trade_date: Arc<str>,
+        score_offset: usize,
+        samples: Vec<RuleDayBaseSample>,
+    ) -> Self {
+        let mut group = Self {
+            trade_date,
+            score_offset,
+            samples,
+            residual_ranks: Vec::new(),
+            market_avg_residual_return: None,
+        };
+        group.finalize_residual_stats();
+        group
+    }
+
+    pub(super) fn finalize_residual_stats(&mut self) {
+        if self.samples.is_empty() {
+            self.residual_ranks.clear();
+            self.market_avg_residual_return = None;
+            return;
+        }
+        let residuals = self
+            .samples
+            .iter()
+            .map(|sample| sample.residual_return)
+            .collect::<Vec<_>>();
+        self.market_avg_residual_return = crate::simulate::fp_utils::mean(&residuals);
+        self.residual_ranks = if residuals.len() >= 2 {
+            crate::simulate::fp_utils::average_ranks(&residuals)
+        } else {
+            Vec::new()
+        };
+        self.residual_ranks.shrink_to_fit();
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1286,12 +1327,20 @@ where
         .iter()
         .map(|rule_name| requested_rule_ids.get(rule_name.as_str()).copied())
         .collect::<Vec<_>>();
+    let summary_flat_indices = score_summary_rows
+        .iter()
+        .map(|summary| {
+            let ts_code_id = *runtime_cache.ts_code_ids.get(&summary.ts_code)?;
+            let day_group_id = *runtime_cache.day_group_ids.get(&summary.trade_date)?;
+            Some(runtime_cache.day_groups[day_group_id].score_offset + ts_code_id as usize)
+        })
+        .collect::<Vec<_>>();
     let mut indexed_scores_by_rule = (0..rule_names.len())
         .map(|_| Vec::<(usize, f64)>::new())
         .collect::<Vec<_>>();
     for row in compact_rule_rows {
-        let (Some(summary), Some(Some(rule_id))) = (
-            score_summary_rows.get(row.summary_index as usize),
+        let (Some(Some(flat_index)), Some(Some(rule_id))) = (
+            summary_flat_indices.get(row.summary_index as usize),
             scoring_to_requested.get(row.rule_id as usize),
         ) else {
             continue;
@@ -1299,14 +1348,7 @@ where
         if !row.rule_score.is_finite() {
             continue;
         }
-        let (Some(&ts_code_id), Some(&day_group_id)) = (
-            runtime_cache.ts_code_ids.get(&summary.ts_code),
-            runtime_cache.day_group_ids.get(&summary.trade_date),
-        ) else {
-            continue;
-        };
-        let flat_index = runtime_cache.day_groups[day_group_id].score_offset + ts_code_id as usize;
-        indexed_scores_by_rule[*rule_id].push((flat_index, row.rule_score));
+        indexed_scores_by_rule[*rule_id].push((*flat_index, row.rule_score));
     }
 
     compute_validation_from_indexed_scores(

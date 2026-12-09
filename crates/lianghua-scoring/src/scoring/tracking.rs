@@ -7,11 +7,10 @@ use std::{
 };
 
 use lianghua_core::{
-    expr::eval::Runtime,
+    expr::eval::{Runtime, Value},
     tracking::{
         TrackExpression, TrackState,
         independent::{TrackDefinition, TrackProgram},
-        value_at,
     },
 };
 use lianghua_model::scoring::TrackingScoreState;
@@ -242,20 +241,72 @@ impl ScoringTrackingPlan {
         )
     }
 
-    fn signature(&self, rt: &Runtime, dates: &[String], end: &str) -> u64 {
+    fn signature_with_sorted_vars(
+        &self,
+        sorted_vars: &[(&String, &Value)],
+        dates: &[String],
+        end: &str,
+    ) -> u64 {
         let mut hash = DefaultHasher::new();
         let sessions = self.calendar.partition_point(|date| date.as_str() <= end);
         self.calendar[..sessions].hash(&mut hash);
         let count = dates.partition_point(|date| date.as_str() <= end);
         dates[..count].hash(&mut hash);
-        let mut keys = rt.vars.keys().collect::<Vec<_>>();
-        keys.sort();
-        for key in keys {
+        for &(key, value) in sorted_vars {
             key.hash(&mut hash);
-            for day in 0..count {
-                value_at(&rt.vars[key], day)
-                    .map(f64::to_bits)
-                    .hash(&mut hash);
+            match value {
+                Value::NumSeries(series) => {
+                    let prefix = count.min(series.len());
+                    for &v in &series[..prefix] {
+                        v.filter(|x| x.is_finite()).map(f64::to_bits).hash(&mut hash);
+                    }
+                    for _ in prefix..count {
+                        None::<u64>.hash(&mut hash);
+                    }
+                }
+                Value::SharedNumSeries(series) => {
+                    let prefix = count.min(series.len());
+                    for &v in &series[..prefix] {
+                        v.filter(|x| x.is_finite()).map(f64::to_bits).hash(&mut hash);
+                    }
+                    for _ in prefix..count {
+                        None::<u64>.hash(&mut hash);
+                    }
+                }
+                Value::NumWindow { values, range } => {
+                    let slice = &values[range.clone()];
+                    let prefix = count.min(slice.len());
+                    for &v in &slice[..prefix] {
+                        v.filter(|x| x.is_finite()).map(f64::to_bits).hash(&mut hash);
+                    }
+                    for _ in prefix..count {
+                        None::<u64>.hash(&mut hash);
+                    }
+                }
+                Value::BoolSeries(series) => {
+                    let prefix = count.min(series.len());
+                    for &v in &series[..prefix] {
+                        v.as_num()
+                            .filter(|x| x.is_finite())
+                            .map(f64::to_bits)
+                            .hash(&mut hash);
+                    }
+                    for _ in prefix..count {
+                        None::<u64>.hash(&mut hash);
+                    }
+                }
+                Value::Num(v) => {
+                    let bits = v.is_finite().then(|| v.to_bits());
+                    for _ in 0..count {
+                        bits.hash(&mut hash);
+                    }
+                }
+                Value::Bool(v) => {
+                    let bits = v.as_num().filter(|x| x.is_finite()).map(f64::to_bits);
+                    for _ in 0..count {
+                        bits.hash(&mut hash);
+                    }
+                }
             }
         }
         hash.finish()
@@ -277,14 +328,23 @@ impl ScoringTrackingPlan {
         let Some(as_of) = self.calendar.last() else {
             return Ok(Vec::new());
         };
+        let mut sorted_vars: Option<Vec<(&String, &Value)>> = None;
         let resumed = self.checkpoints.get(code).filter(|(date, checkpoint)| {
-            date.as_str() < start
+            if !(date.as_str() < start
                 && self.calendar.binary_search(date).is_ok()
-                && checkpoint.signature == self.signature(rt, dates, date)
                 && self
                     .tracks
                     .iter()
-                    .all(|(definition, _)| checkpoint.states.contains_key(&definition.id))
+                    .all(|(definition, _)| checkpoint.states.contains_key(&definition.id)))
+            {
+                return false;
+            }
+            let vars = sorted_vars.get_or_insert_with(|| {
+                let mut vars = rt.vars.iter().collect::<Vec<_>>();
+                vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                vars
+            });
+            checkpoint.signature == self.signature_with_sorted_vars(vars, dates, date)
         });
         let mut states = BTreeMap::new();
         for (definition, program) in &self.tracks {
@@ -311,7 +371,12 @@ impl ScoringTrackingPlan {
         if !save_checkpoint {
             return Ok(Vec::new());
         }
-        let signature = self.signature(rt, dates, as_of);
+        let vars = sorted_vars.get_or_insert_with(|| {
+            let mut vars = rt.vars.iter().collect::<Vec<_>>();
+            vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            vars
+        });
+        let signature = self.signature_with_sorted_vars(vars, dates, as_of);
         let checkpoint = RankingTrackCheckpoint {
             computed_at: self.computed_at,
             resumed: resumed.is_some(),

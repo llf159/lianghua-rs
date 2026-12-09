@@ -641,19 +641,15 @@ pub fn normalize_eastmoney_intraday_text(raw: &str, ts_code: &str) -> Result<Str
         let mut low = f64::INFINITY;
         let mut latest = 0.0;
         for row in rows {
-            let fields_row = row
-                .as_str()
-                .ok_or("东财分时行不是文本")?
-                .split(',')
-                .collect::<Vec<_>>();
+            let raw = row.as_str().ok_or("东财分时行不是文本")?;
+            let fields_row = raw.split(',').collect::<Vec<_>>();
             let (_, time) = fields_row[0]
                 .split_once(' ')
                 .ok_or("东财分时时间格式错误")?;
             if time > "15:00" {
                 continue;
             }
-            let close =
-                parse_non_negative_f64(fields_row[2], "price", row.as_str().unwrap_or_default())?;
+            let close = parse_non_negative_f64(fields_row[2], "price", raw)?;
             if time <= "09:30" {
                 open = Some(close);
             }

@@ -140,7 +140,7 @@ function normalizeTemplate(input: unknown): IntradayMonitorTemplate | null {
 
 function readStoredTemplates() {
   const parsed = readJsonStorage<unknown>(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     INTRADAY_MONITOR_TEMPLATE_STORAGE_KEY,
   );
   if (!Array.isArray(parsed)) return [];
@@ -303,7 +303,7 @@ function readLocalStorageTemplateDisplayMode(): TemplateDisplayMode {
 
 function readLocalStorageSideListVisible() {
   const parsed = readJsonStorage<unknown>(
-    typeof window === "undefined" ? null : window.localStorage,
+    window.localStorage,
     LS_KEY_SIDE_LIST_VISIBLE,
   );
   if (typeof parsed === "boolean") {
@@ -901,7 +901,7 @@ export default function AllMarketMonitorPage() {
       );
       forceProcessLatestRef.current = true;
       writeJsonStorage(
-        typeof window === "undefined" ? null : window.localStorage,
+        window.localStorage,
         INTRADAY_MONITOR_TEMPLATE_STORAGE_KEY,
         nextTemplates,
       );
@@ -1035,7 +1035,7 @@ export default function AllMarketMonitorPage() {
 
   useEffect(() => {
     writeJsonStorage(
-      typeof window === "undefined" ? null : window.localStorage,
+      window.localStorage,
       LS_KEY_SIDE_LIST_VISIBLE,
       sideListVisible,
     );

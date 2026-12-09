@@ -268,6 +268,56 @@ pub fn invalidate_new_dates(conn: &Connection, start: &str) -> Result<(), String
 
 pub type PanelValues = HashMap<String, HashMap<String, HashMap<String, Option<f64>>>>;
 
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), modified))
+}
+
+#[derive(PartialEq, Eq)]
+struct PanelSignatureKey {
+    ind_toml: String,
+    stock_list: Option<(u64, u128)>,
+    concepts: Option<(u64, u128)>,
+}
+
+fn cached_config_signature(source: &str) -> Result<std::sync::Arc<String>, String> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (PanelSignatureKey, std::sync::Arc<String>)>>,
+    > = std::sync::OnceLock::new();
+
+    let ind_path = ind_toml_path(source);
+    let ind_toml = if ind_path.exists() {
+        std::fs::read_to_string(&ind_path).map_err(|e| format!("读取ind.toml失败:{e}"))?
+    } else {
+        String::new()
+    };
+    let key = PanelSignatureKey {
+        ind_toml,
+        stock_list: file_stamp(&stock_list_path(source)),
+        concepts: file_stamp(&super::ths_concepts_path(source)),
+    };
+
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, cached_sig)) = guard.get(source)
+        && *cached_key == key
+    {
+        return Ok(cached_sig.clone());
+    }
+
+    let sig = std::sync::Arc::new(config_signature(source, &definitions(source)?)?);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(source.to_string(), (key, sig.clone()));
+    }
+    Ok(sig)
+}
+
 pub fn load_values(
     conn: &Connection,
     source: &str,
@@ -282,7 +332,7 @@ pub fn load_values(
     if !has_values(conn)? {
         return Ok(HashMap::new());
     }
-    let signature = config_signature(source, &definitions(source)?)?;
+    let signature = cached_config_signature(source)?;
     let names = fields
         .iter()
         .map(|s| format!("'{}'", s.replace('\'', "''")))
@@ -316,7 +366,7 @@ pub fn load_values(
     };
     super::read_with_retry("读取跨股票指标", || -> Result<_, String> {
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        stmt.execute(params![signature, start, end])
+        stmt.execute(params![signature.as_str(), start, end])
             .map_err(|e| e.to_string())?;
         let mut out = PanelValues::new();
         while let Some(array) = stmt
