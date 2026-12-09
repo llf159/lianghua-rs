@@ -1,6 +1,8 @@
-use super::cyq_chen::CYQ_CHEN_FEATURE_VERSION;
+use super::cyq_chen::{CYQ_CHEN_AGE_SUMMARY_VERSION, CYQ_CHEN_FEATURE_VERSION};
 use super::{RowData, cyq_chen_db_path, load_trade_date_list};
 use crate::expr::parser::Stmts;
+use duckdb::arrow::array::{Array, Float64Array, StringArray};
+use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::{AccessMode, Config, Connection, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
 
@@ -99,10 +101,84 @@ fn insert_empty_cyq_chen_fields(row_data: &mut RowData, fields: &[(&str, &str)])
     }
 }
 
+#[derive(serde::Deserialize)]
+struct AgeSummaryExtract {
+    version: Option<u32>,
+    #[serde(rename = "new5Pct")]
+    new5_pct: Option<f64>,
+    #[serde(rename = "knownGe20Pct")]
+    known_ge20_pct: Option<f64>,
+    #[serde(rename = "initialPct")]
+    initial_pct: Option<f64>,
+    #[serde(rename = "holderAgePcts")]
+    holder_age_pcts: Option<Vec<Vec<Option<f64>>>>,
+}
+
+fn is_cyq_age_runtime_key(runtime_key: &str) -> bool {
+    matches!(
+        runtime_key,
+        "CYQ_AGE_NEW5"
+            | "CYQ_AGE_KNOWN_GE20"
+            | "CYQ_AGE_INITIAL"
+            | "CYQ_MAIN_AGE_NEW5"
+            | "CYQ_MAIN_AGE_KNOWN_GE20"
+            | "CYQ_MAIN_AGE_INITIAL"
+            | "CYQ_RETAIL_AGE_NEW5"
+            | "CYQ_RETAIL_AGE_KNOWN_GE20"
+            | "CYQ_RETAIL_AGE_INITIAL"
+    )
+}
+
+fn apply_age_summary_fields(
+    row_data: &mut RowData,
+    row_index: usize,
+    age_fields: &[&'static str],
+    raw_json: Option<&str>,
+) {
+    let Some(raw) = raw_json else {
+        return;
+    };
+    let Ok(summary) = serde_json::from_str::<AgeSummaryExtract>(raw) else {
+        return;
+    };
+    if summary.version != Some(CYQ_CHEN_AGE_SUMMARY_VERSION) {
+        return;
+    }
+    let holder_pct = |holder: usize, idx: usize| -> Option<f64> {
+        summary
+            .holder_age_pcts
+            .as_ref()?
+            .get(holder)?
+            .get(idx)
+            .copied()
+            .flatten()
+    };
+    for &runtime_key in age_fields {
+        let value = match runtime_key {
+            "CYQ_AGE_NEW5" => summary.new5_pct,
+            "CYQ_AGE_KNOWN_GE20" => summary.known_ge20_pct,
+            "CYQ_AGE_INITIAL" => summary.initial_pct,
+            "CYQ_MAIN_AGE_NEW5" => holder_pct(0, 0),
+            "CYQ_MAIN_AGE_KNOWN_GE20" => holder_pct(0, 1),
+            "CYQ_MAIN_AGE_INITIAL" => holder_pct(0, 2),
+            "CYQ_RETAIL_AGE_NEW5" => holder_pct(1, 0),
+            "CYQ_RETAIL_AGE_KNOWN_GE20" => holder_pct(1, 1),
+            "CYQ_RETAIL_AGE_INITIAL" => holder_pct(1, 2),
+            _ => None,
+        };
+        if let Some(series) = row_data.cols.get_mut(runtime_key) {
+            if let Some(slot) = series.get_mut(row_index) {
+                *slot = value;
+            }
+        }
+    }
+}
+
 pub struct CyqChenFieldInjector {
     conn: Option<Connection>,
     fields: Vec<(&'static str, &'static str)>,
-    available_fields: Vec<(&'static str, &'static str)>,
+    numeric_fields: Vec<(&'static str, &'static str)>,
+    age_fields: Vec<&'static str>,
     select_columns: Option<String>,
     unavailable_warning: Option<String>,
 }
@@ -117,7 +193,8 @@ impl CyqChenFieldInjector {
                 .transpose()
                 .map_err(|e| format!("克隆筹码读取连接失败:{e}"))?,
             fields: self.fields.clone(),
-            available_fields: self.available_fields.clone(),
+            numeric_fields: self.numeric_fields.clone(),
+            age_fields: self.age_fields.clone(),
             select_columns: self.select_columns.clone(),
             unavailable_warning: self.unavailable_warning.clone(),
         })
@@ -129,7 +206,8 @@ impl CyqChenFieldInjector {
             return Self {
                 conn: None,
                 fields,
-                available_fields: Vec::new(),
+                numeric_fields: Vec::new(),
+                age_fields: Vec::new(),
                 select_columns: None,
                 unavailable_warning: None,
             };
@@ -202,52 +280,46 @@ impl CyqChenFieldInjector {
             );
         }
 
-        let select_columns = Some(
-            (|available_fields: &[(&'static str, &'static str)]| -> String {
-                let mut select_cols = vec!["snap.trade_date AS trade_date".to_string()];
-                for (runtime_key, db_col) in available_fields {
-                    select_cols.push((|runtime_key : & str, db_col : & str| -> String {
-    match runtime_key {
-        "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20" => format!(
-            "CASE WHEN snap.feature_version = {} THEN TRY_CAST(snap.\"{db_col}\" AS DOUBLE) ELSE NULL END AS \"{db_col}\"",
-            crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
-        ),
-        "CYQ_AGE_NEW5" | "CYQ_AGE_KNOWN_GE20" | "CYQ_AGE_INITIAL" | "CYQ_MAIN_AGE_NEW5" | "CYQ_MAIN_AGE_KNOWN_GE20" | "CYQ_MAIN_AGE_INITIAL" | "CYQ_RETAIL_AGE_NEW5" | "CYQ_RETAIL_AGE_KNOWN_GE20" | "CYQ_RETAIL_AGE_INITIAL" => {
-            let path = match runtime_key {
-                "CYQ_AGE_NEW5" => "$.new5Pct",
-                "CYQ_AGE_KNOWN_GE20" => "$.knownGe20Pct",
-                "CYQ_AGE_INITIAL" => "$.initialPct",
-                "CYQ_MAIN_AGE_NEW5" => "$.holderAgePcts[0][0]",
-                "CYQ_MAIN_AGE_KNOWN_GE20" => "$.holderAgePcts[0][1]",
-                "CYQ_MAIN_AGE_INITIAL" => "$.holderAgePcts[0][2]",
-                "CYQ_RETAIL_AGE_NEW5" => "$.holderAgePcts[1][0]",
-                "CYQ_RETAIL_AGE_KNOWN_GE20" => "$.holderAgePcts[1][1]",
-                "CYQ_RETAIL_AGE_INITIAL" => "$.holderAgePcts[1][2]",
-                _ => unreachable!(),
-            };
-            format!("CASE WHEN TRY_CAST(json_extract_string(TRY_CAST(snap.age_summary AS JSON), '$.version') AS INTEGER) = {} THEN TRY_CAST(json_extract_string(TRY_CAST(snap.age_summary AS JSON), '{path}') AS DOUBLE) ELSE NULL END AS \"{db_col}\"", crate::data::cyq_chen::CYQ_CHEN_AGE_SUMMARY_VERSION)
-        },
-        "CYQ_RULE_SOLD" => format!("snap.main_sold + snap.retail_sold - snap.fallback_sold AS \"{db_col}\""),
-        "CYQ_MPR" => format!(
-            "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), {}) AS \"{db_col}\"",
-            cyq_chen_main_profit_ratio_expr()
-        ),
-        "CYQ_MTR" => format!(
-            "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), CASE WHEN snap.main_total > 1e-10 THEN 1.0 - ({}) ELSE 0.0 END) AS \"{db_col}\"",
-            cyq_chen_main_profit_ratio_expr()
-        ),
-        _ => format!("TRY_CAST(snap.\"{db_col}\" AS DOUBLE) AS \"{db_col}\""),
-    }
-})(runtime_key, db_col));
-                }
-
-                select_cols.join(", ")
-            })(&available_fields),
-        );
+        let mut numeric_fields = Vec::new();
+        let mut age_fields = Vec::new();
+        for (runtime_key, db_col) in available_fields {
+            if is_cyq_age_runtime_key(runtime_key) {
+                age_fields.push(runtime_key);
+            } else {
+                numeric_fields.push((runtime_key, db_col));
+            }
+        }
+        let select_columns = Some({
+            let mut select_cols = vec!["snap.trade_date AS trade_date".to_string()];
+            for &(runtime_key, db_col) in &numeric_fields {
+                select_cols.push(match runtime_key {
+                    "CYQ_TRAP_COEF" | "CYQ_REAL_LOSS20" => format!(
+                        "CASE WHEN snap.feature_version = {CYQ_CHEN_FEATURE_VERSION} THEN TRY_CAST(snap.\"{db_col}\" AS DOUBLE) ELSE NULL END AS \"{db_col}\""
+                    ),
+                    "CYQ_RULE_SOLD" => format!(
+                        "TRY_CAST(snap.main_sold + snap.retail_sold - snap.fallback_sold AS DOUBLE) AS \"{db_col}\""
+                    ),
+                    "CYQ_MPR" => format!(
+                        "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), {}) AS \"{db_col}\"",
+                        cyq_chen_main_profit_ratio_expr()
+                    ),
+                    "CYQ_MTR" => format!(
+                        "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), CASE WHEN snap.main_total > 1e-10 THEN 1.0 - ({}) ELSE 0.0 END) AS \"{db_col}\"",
+                        cyq_chen_main_profit_ratio_expr()
+                    ),
+                    _ => format!("TRY_CAST(snap.\"{db_col}\" AS DOUBLE) AS \"{db_col}\""),
+                });
+            }
+            if !age_fields.is_empty() {
+                select_cols.push("snap.age_summary AS age_summary".to_string());
+            }
+            select_cols.join(", ")
+        });
         Self {
             conn: Some(conn),
             fields,
-            available_fields,
+            numeric_fields,
+            age_fields,
             select_columns,
             unavailable_warning: None,
         }
@@ -257,7 +329,8 @@ impl CyqChenFieldInjector {
         Self {
             conn: None,
             fields,
-            available_fields: Vec::new(),
+            numeric_fields: Vec::new(),
+            age_fields: Vec::new(),
             select_columns: None,
             unavailable_warning: Some(warning.into()),
         }
@@ -297,7 +370,7 @@ impl CyqChenFieldInjector {
             .trade_dates
             .iter()
             .enumerate()
-            .map(|(index, trade_date)| (trade_date.as_str(), index))
+            .map(|(index, trade_date)| (trade_date.clone(), index))
             .collect::<HashMap<_, _>>();
 
         let mut stmt = match conn.prepare_cached(&sql) {
@@ -308,35 +381,55 @@ impl CyqChenFieldInjector {
                 )];
             }
         };
-        let mut rows = match stmt.query(params![
+        if let Err(error) = stmt.execute(params![
             ts_code,
             DEFAULT_CYQ_CHEN_ADJ_TYPE,
             first_date.as_str(),
             last_date.as_str()
         ]) {
-            Ok(rows) => rows,
-            Err(error) => {
-                return vec![format!(
-                    "查询新筹码字段失败: {error}；新筹码字段已按空值注入。"
-                )];
-            }
-        };
+            return vec![format!(
+                "查询新筹码字段失败: {error}；新筹码字段已按空值注入。"
+            )];
+        }
 
         let mut row_count = 0usize;
-        while let Ok(Some(row)) = rows.next() {
-            let Ok(trade_date) = row.get::<_, String>(0) else {
+        while let Ok(Some(array)) = stmt.step() {
+            let batch = RecordBatch::from(&array);
+            let Some(dates) = batch.column(0).as_any().downcast_ref::<StringArray>() else {
                 continue;
             };
-            let Some(row_index) = date_index.get(trade_date.as_str()).copied() else {
-                continue;
+            let numeric_cols = (0..self.numeric_fields.len())
+                .map(|i| batch.column(i + 1).as_any().downcast_ref::<Float64Array>())
+                .collect::<Vec<_>>();
+            let age_col = if self.age_fields.is_empty() {
+                None
+            } else {
+                batch
+                    .column(self.numeric_fields.len() + 1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
             };
-            row_count += 1;
-            for (field_index, (runtime_key, _)) in self.available_fields.iter().enumerate() {
-                let value = row.get::<_, Option<f64>>(field_index + 1).ok().flatten();
-                if let Some(series) = row_data.cols.get_mut(*runtime_key) {
-                    if let Some(slot) = series.get_mut(row_index) {
-                        *slot = value;
+            for idx in 0..batch.num_rows() {
+                if dates.is_null(idx) {
+                    continue;
+                }
+                let Some(&row_index) = date_index.get(dates.value(idx)) else {
+                    continue;
+                };
+                row_count += 1;
+                for (field_index, &(runtime_key, _)) in self.numeric_fields.iter().enumerate() {
+                    let value = numeric_cols[field_index]
+                        .filter(|col| !col.is_null(idx))
+                        .map(|col| col.value(idx));
+                    if let Some(series) = row_data.cols.get_mut(runtime_key) {
+                        if let Some(slot) = series.get_mut(row_index) {
+                            *slot = value;
+                        }
                     }
+                }
+                if !self.age_fields.is_empty() {
+                    let raw = age_col.filter(|col| !col.is_null(idx)).map(|col| col.value(idx));
+                    apply_age_summary_fields(row_data, row_index, &self.age_fields, raw);
                 }
             }
         }
@@ -407,32 +500,58 @@ impl CyqChenFieldInjector {
                 )];
             }
         };
-        let mut rows = match stmt.query(params_from_iter(query_params.iter())) {
-            Ok(rows) => rows,
-            Err(error) => {
-                return vec![format!(
-                    "批量查询新筹码字段失败: {error}；新筹码字段已按空值注入。"
-                )];
-            }
-        };
-        while let Ok(Some(row)) = rows.next() {
-            let (Ok(ts_code), Ok(trade_date)) = (row.get::<_, String>(0), row.get::<_, String>(1))
-            else {
+        if let Err(error) = stmt.execute(params_from_iter(query_params.iter())) {
+            return vec![format!(
+                "批量查询新筹码字段失败: {error}；新筹码字段已按空值注入。"
+            )];
+        }
+        while let Ok(Some(array)) = stmt.step() {
+            let batch = RecordBatch::from(&array);
+            let (Some(codes), Some(dates)) = (
+                batch.column(0).as_any().downcast_ref::<StringArray>(),
+                batch.column(1).as_any().downcast_ref::<StringArray>(),
+            ) else {
                 continue;
             };
-            let Some((_, row_data)) = stock_index
-                .get(&ts_code)
-                .and_then(|index| stock_rows.get_mut(*index))
-            else {
-                continue;
+            let numeric_cols = (0..self.numeric_fields.len())
+                .map(|i| batch.column(i + 2).as_any().downcast_ref::<Float64Array>())
+                .collect::<Vec<_>>();
+            let age_col = if self.age_fields.is_empty() {
+                None
+            } else {
+                batch
+                    .column(self.numeric_fields.len() + 2)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
             };
-            let Ok(row_index) = row_data.trade_dates.binary_search(&trade_date) else {
-                continue;
-            };
-            for (field_index, (runtime_key, _)) in self.available_fields.iter().enumerate() {
-                let value = row.get::<_, Option<f64>>(field_index + 2).ok().flatten();
-                if let Some(series) = row_data.cols.get_mut(*runtime_key) {
-                    series[row_index] = value;
+            for idx in 0..batch.num_rows() {
+                if codes.is_null(idx) || dates.is_null(idx) {
+                    continue;
+                }
+                let Some((_, row_data)) = stock_index
+                    .get(codes.value(idx))
+                    .and_then(|index| stock_rows.get_mut(*index))
+                else {
+                    continue;
+                };
+                let trade_date = dates.value(idx);
+                let Ok(row_index) = row_data
+                    .trade_dates
+                    .binary_search_by(|d| d.as_str().cmp(trade_date))
+                else {
+                    continue;
+                };
+                for (field_index, &(runtime_key, _)) in self.numeric_fields.iter().enumerate() {
+                    let value = numeric_cols[field_index]
+                        .filter(|col| !col.is_null(idx))
+                        .map(|col| col.value(idx));
+                    if let Some(series) = row_data.cols.get_mut(runtime_key) {
+                        series[row_index] = value;
+                    }
+                }
+                if !self.age_fields.is_empty() {
+                    let raw = age_col.filter(|col| !col.is_null(idx)).map(|col| col.value(idx));
+                    apply_age_summary_fields(row_data, row_index, &self.age_fields, raw);
                 }
             }
         }

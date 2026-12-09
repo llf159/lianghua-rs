@@ -307,8 +307,7 @@ export const StockPickResultTable = memo(function StockPickResultTable({
   const sortDefinitions = useMemo(
     () =>
       ({
-        rank: { value: (row) => row.rank },
-        total_score: { value: (row) => row.total_score },
+        ts_code: { value: (row) => row.ts_code },
         board: { value: (row) => row.board },
       }) satisfies Partial<Record<string, SortDefinition<StockPickRow>>>,
     [],
@@ -349,28 +348,16 @@ export const StockPickResultTable = memo(function StockPickResultTable({
       <table className="stock-pick-table">
         <thead>
           <tr>
-            <th aria-sort={getAriaSort(sortKey === "rank", sortDirection)}>
+            <th aria-sort={getAriaSort(sortKey === "ts_code", sortDirection)}>
               <TableSortButton
-                label="排名"
-                isActive={sortKey === "rank"}
+                label="代码"
+                isActive={sortKey === "ts_code"}
                 direction={sortDirection}
-                onClick={() => onToggleSort("rank")}
-                title="按排名排序"
+                onClick={() => onToggleSort("ts_code")}
+                title="按代码排序"
               />
             </th>
-            <th>代码</th>
             <th>名称</th>
-            <th
-              aria-sort={getAriaSort(sortKey === "total_score", sortDirection)}
-            >
-              <TableSortButton
-                label="总分"
-                isActive={sortKey === "total_score"}
-                direction={sortDirection}
-                onClick={() => onToggleSort("total_score")}
-                title="按总分排序"
-              />
-            </th>
             <th aria-sort={getAriaSort(sortKey === "board", sortDirection)}>
               <TableSortButton
                 label="板块"
@@ -392,7 +379,6 @@ export const StockPickResultTable = memo(function StockPickResultTable({
             );
             return (
               <tr key={`${tradeDate ?? ""}-${row.ts_code}`}>
-                <td>{formatNumber(row.rank, 0)}</td>
                 <td>{row.ts_code}</td>
                 <td>
                   <DetailsLink
@@ -408,7 +394,6 @@ export const StockPickResultTable = memo(function StockPickResultTable({
                     {row.name ?? row.ts_code}
                   </DetailsLink>
                 </td>
-                <td>{formatNumber(row.total_score)}</td>
                 <td>{row.board}</td>
                 <td className="stock-pick-cell-concept">{row.pick_note}</td>
                 <td className="stock-pick-cell-concept">{conceptText}</td>

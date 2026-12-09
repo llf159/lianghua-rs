@@ -8,7 +8,6 @@
 | `lianghua-duckdb` | [AGENTS.md](lianghua-duckdb/AGENTS.md) |
 | `lianghua-data` | [AGENTS.md](lianghua-data/AGENTS.md) |
 | `lianghua-scoring` | [AGENTS.md](lianghua-scoring/AGENTS.md) |
-| `lianghua-backtest` | [AGENTS.md](lianghua-backtest/AGENTS.md) |
 | `lianghua-provider` | [AGENTS.md](lianghua-provider/AGENTS.md) |
 | `lianghua-app-strategy` | [AGENTS.md](lianghua-app-strategy/AGENTS.md) |
 | `lianghua-app-data` | [AGENTS.md](lianghua-app-data/AGENTS.md) |

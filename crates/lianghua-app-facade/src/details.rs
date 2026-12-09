@@ -27,7 +27,7 @@ use crate::{
         stock_list_path, ths_concepts_path,
     },
     download::ind_calc::{cache_ind_build, calc_inds_with_cache},
-    scoring::tools::{SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list},
+    data::tools::{SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list},
     utils::utils::board_category,
 };
 use lianghua_app_chart::indicator::{

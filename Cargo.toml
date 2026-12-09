@@ -14,7 +14,6 @@ members = [
     "crates/lianghua-data",
     "crates/lianghua-download",
     "crates/lianghua-scoring",
-    "crates/lianghua-backtest",
     "crates/lianghua-app-shared",
     "crates/lianghua-app-chart",
     "crates/lianghua-app-expression",
@@ -33,7 +32,6 @@ default-members = [
     "crates/lianghua-data",
     "crates/lianghua-download",
     "crates/lianghua-scoring",
-    "crates/lianghua-backtest",
     "crates/lianghua-app-shared",
     "crates/lianghua-app-chart",
     "crates/lianghua-app-expression",
@@ -44,7 +42,6 @@ default-members = [
 ]
 
 [dependencies]
-lianghua-backtest = { path = "crates/lianghua-backtest" }
 lianghua-data = { path = "crates/lianghua-data" }
 lianghua-model = { path = "crates/lianghua-model" }
 lianghua-scoring = { path = "crates/lianghua-scoring" }

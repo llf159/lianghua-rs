@@ -14,7 +14,6 @@ import "./App.css";
 
 const pages = {
   AllMarketMonitor: lazy(() => import("./pages/desktop/AllMarketMonitorPage")),
-  Backtest: lazy(() => import("./pages/desktop/BacktestPage")),
   ConceptStockPick: lazy(() => import("./pages/desktop/ConceptStockPickPage")),
   CyqChen: lazy(() => import("./pages/desktop/CyqChenPage")),
   DataImport: lazy(() => import("./pages/desktop/DataImportPage")),
@@ -27,12 +26,6 @@ const pages = {
   ExpressionStockPick: lazy(
     () => import("./pages/desktop/ExpressionStockPickPage"),
   ),
-  ExpressionBacktest: lazy(
-    () => import("./pages/desktop/ExpressionBacktestPage"),
-  ),
-  ExpressionValidationSamples: lazy(
-    () => import("./pages/desktop/ExpressionValidationSamplesPage"),
-  ),
   MarketAnalysis: lazy(() => import("./pages/desktop/MarketAnalysisPage")),
   OverviewRaw: lazy(() => import("./pages/desktop/OverviewRawPage")),
   OverviewScene: lazy(() => import("./pages/desktop/OverviewScenePage")),
@@ -40,19 +33,9 @@ const pages = {
     () => import("./pages/desktop/OverviewSimilarityRankingPage"),
   ),
   RankingOverview: lazy(() => import("./pages/desktop/RankingOverviewPage")),
-  StrategyOverallBacktest: lazy(
-    () => import("./pages/desktop/StrategyOverallBacktestPage"),
-  ),
-  SingleStrategyBacktest: lazy(
-    () => import("./pages/desktop/SingleStrategyBacktestPage"),
-  ),
   Settings: lazy(() => import("./pages/desktop/SettingsPage")),
   StockPick: lazy(() => import("./pages/desktop/StockPickPage")),
   StrategyManage: lazy(() => import("./pages/desktop/StrategyManagePage")),
-  StrategyPaperValidation: lazy(
-    () => import("./pages/desktop/StrategyPaperValidationPage"),
-  ),
-  StrategyTrigger: lazy(() => import("./pages/desktop/StrategyTriggerPage")),
   StrategyTriggerSimilarity: lazy(
     () => import("./pages/desktop/StrategyTriggerSimilarityPage"),
   ),
@@ -204,50 +187,6 @@ function AppRoutes() {
               element={<pages.AllMarketMonitor />}
             />
             <Route path="market-analysis" element={<pages.MarketAnalysis />} />
-            <Route path="backtest" element={<pages.Backtest />}>
-              <Route
-                index
-                element={
-                  <Navigate to="/backtest/expression-backtest" replace />
-                }
-              />
-              <Route
-                path="strategy-trigger"
-                element={<pages.StrategyTrigger />}
-              />
-              <Route
-                path="strategy-paper-validation"
-                element={<pages.StrategyPaperValidation />}
-              />
-              <Route
-                path="overall"
-                element={<pages.StrategyOverallBacktest />}
-              />
-              <Route
-                path="single-strategy"
-                element={<pages.SingleStrategyBacktest />}
-              />
-              <Route
-                path="single-strategy/expression-validation-samples"
-                element={<pages.ExpressionValidationSamples />}
-              />
-              <Route
-                path="scene-layer"
-                element={<Navigate to="/backtest/overall" replace />}
-              />
-              <Route
-                path="expression-backtest"
-                element={<pages.ExpressionBacktest />}
-              />
-              <Route
-                path="correlation-orthogonality"
-                element={<Navigate to="/backtest/single-strategy" replace />}
-              />
-              <Route
-                path="market-analysis"
-                element={<Navigate to="/market-analysis" replace />}
-              />
-            </Route>
           </Route>
         </Routes>
       </Suspense>

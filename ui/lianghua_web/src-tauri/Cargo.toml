@@ -17,7 +17,6 @@ tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
 lianghua-model = { path = "../../../crates/lianghua-model" }
-lianghua-backtest = { path = "../../../crates/lianghua-backtest" }
 lianghua-app-chart = { path = "../../../crates/lianghua-app-chart" }
 lianghua-app-data = { path = "../../../crates/lianghua-app-data" }
 lianghua-app-expression = { path = "../../../crates/lianghua-app-expression" }

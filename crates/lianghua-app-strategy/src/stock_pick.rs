@@ -17,7 +17,7 @@ use crate::{
             estimate_expression_warmup, parse_expression_program, validate_expression_functions,
         },
     },
-    scoring::tools::{
+    data::tools::{
         CyqChenFieldInjector, SimilarityRankFieldInjector, calc_query_need_rows,
         calc_query_start_date, collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names,
         inject_stock_extra_fields, load_st_list, load_total_share_map, rt_max_len,
@@ -61,8 +61,6 @@ pub struct StockPickRow {
     pub name: Option<String>,
     pub board: String,
     pub concept: Option<String>,
-    pub rank: Option<i64>,
-    pub total_score: Option<f64>,
     pub latest_trigger_trade_date: Option<String>,
     pub pick_note: String,
 }
@@ -86,12 +84,6 @@ enum ScopeHit {
     Bool(bool),
     Count(usize),
     Recent(Option<usize>),
-}
-
-#[derive(Debug)]
-struct SummaryInfo {
-    rank: Option<i64>,
-    total_score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -365,43 +357,6 @@ pub fn validate_expression_stock_pick_template_expression(
     })
 }
 
-fn load_summary_map(source_path: &str, trade_date: &str) -> HashMap<String, SummaryInfo> {
-    let result_db = result_db_path(source_path);
-    if !result_db.exists() {
-        return HashMap::new();
-    }
-
-    let Some(result_db_str) = result_db.to_str() else {
-        return HashMap::new();
-    };
-    let Ok(conn) = crate::data::open_db_readonly(result_db_str) else {
-        return HashMap::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
-        r#"
-        SELECT ts_code, rank, total_score
-        FROM score_summary
-        WHERE trade_date = ?
-        "#,
-    ) else {
-        return HashMap::new();
-    };
-    let Ok(mut rows) = stmt.query(params![trade_date]) else {
-        return HashMap::new();
-    };
-
-    let mut out = HashMap::new();
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(ts_code) = row.get::<_, String>(0) else {
-            continue;
-        };
-        let rank = row.get::<_, Option<i64>>(1).ok().flatten();
-        let total_score = row.get::<_, Option<f64>>(2).ok().flatten();
-        out.insert(ts_code, SummaryInfo { rank, total_score });
-    }
-    out
-}
-
 fn load_rank_score_series_map(
     source_path: &str,
     start_date: &str,
@@ -595,7 +550,6 @@ pub fn run_expression_stock_pick(
     let name_map = build_name_map(source_path).unwrap_or_default();
     let concept_map = build_concepts_map(source_path).unwrap_or_default();
     let total_share_map = load_total_share_map(source_path).unwrap_or_default();
-    let summary_map = load_summary_map(source_path, &resolved_end_date);
     let rank_score_series_map = if needs_rank_score {
         load_rank_score_series_map(source_path, &query_start_date, &resolved_end_date)
     } else {
@@ -614,43 +568,58 @@ pub fn run_expression_stock_pick(
         CyqChenFieldInjector::new(source_path, &used_cyq_chen_keys),
         SimilarityRankFieldInjector::new(source_path, needs_similarity_rank),
     ));
-    let rows = filtered_ts_codes
-        .par_chunks(256)
-        .map(|ts_group| -> Result<Vec<StockPickRow>, String> {
-            let (worker_reader, cyq_chen_injector, similarity_rank_injector) = {
-                let sources = worker_sources.lock().map_err(|e| e.to_string())?;
-                (
-                    sources.0.try_clone()?,
-                    sources.1.try_clone()?,
-                    sources.2.try_clone()?,
-                )
-            };
-            let mut group_rows = Vec::new();
-
-            for ts_code in ts_group {
-                let mut row_data = worker_reader.load_one_tail_rows(
-                    ts_code,
-                    DEFAULT_ADJ_TYPE,
-                    &resolved_end_date,
-                    need_rows,
-                )?;
-                let _ = cyq_chen_injector.inject(&mut row_data, ts_code);
-                inject_stock_extra_fields(
-                    &mut row_data,
-                    ts_code,
-                    st_list.contains(ts_code),
-                    total_share_map.get(ts_code).copied(),
-                )?;
-                if needs_rank_score {
-                    inject_runtime_rank_score_series(
-                        &mut row_data,
-                        ts_code,
-                        &rank_score_series_map,
+    let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
+    let rows = compute_pool.install(|| {
+        filtered_ts_codes
+            .par_chunks(128)
+            .map_init(
+                || -> Result<_, String> {
+                    let sources = worker_sources.lock().map_err(|e| e.to_string())?;
+                    Ok((
+                        sources.0.try_clone()?,
+                        sources.1.try_clone()?,
+                        sources.2.try_clone()?,
+                    ))
+                },
+                |worker, ts_group| -> Result<Vec<StockPickRow>, String> {
+                    lianghua_model::task::checkpoint()?;
+                    let (worker_reader, cyq_chen_injector, similarity_rank_injector) =
+                        worker.as_ref().map_err(Clone::clone)?;
+                    let mut loaded = worker_reader.load_batch_tail_rows(
+                        ts_group,
+                        DEFAULT_ADJ_TYPE,
+                        &resolved_end_date,
+                        need_rows,
                     )?;
-                }
-                if needs_similarity_rank {
-                    similarity_rank_injector.inject(&mut row_data, ts_code)?;
-                }
+                    let mut stock_rows = ts_group
+                        .iter()
+                        .filter_map(|ts_code| {
+                            loaded
+                                .remove(ts_code)
+                                .map(|row_data| (ts_code.clone(), row_data))
+                        })
+                        .collect::<Vec<_>>();
+                    let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
+                    if needs_similarity_rank {
+                        similarity_rank_injector.inject_batch(&mut stock_rows)?;
+                    }
+                    let mut group_rows = Vec::new();
+
+                    for (ts_code, mut row_data) in stock_rows {
+                        let ts_code = &ts_code;
+                        inject_stock_extra_fields(
+                            &mut row_data,
+                            ts_code,
+                            st_list.contains(ts_code),
+                            total_share_map.get(ts_code).copied(),
+                        )?;
+                        if needs_rank_score {
+                            inject_runtime_rank_score_series(
+                                &mut row_data,
+                                ts_code,
+                                &rank_score_series_map,
+                            )?;
+                        }
                 let trade_dates = row_data.trade_dates.clone();
                 let keep_from = trade_dates
                     .binary_search_by(|d| d.as_str().cmp(&resolved_start_date))
@@ -731,7 +700,6 @@ pub fn run_expression_stock_pick(
                         None
                     })(&trade_dates, keep_from, &bool_series);
 
-                let summary = summary_map.get(ts_code);
                 group_rows.push(StockPickRow {
                     ts_code: ts_code.clone(),
                     name: name_map.get(ts_code).cloned(),
@@ -741,8 +709,6 @@ pub fn run_expression_stock_pick(
                     )
                     .to_string(),
                     concept: concept_map.get(ts_code).cloned(),
-                    rank: summary.and_then(|item| item.rank),
-                    total_score: summary.and_then(|item| item.total_score),
                     latest_trigger_trade_date,
                     pick_note: (|hit: &ScopeHit, scope_way: PickScopeWay| -> String {
                         match (scope_way, hit) {
@@ -765,18 +731,14 @@ pub fn run_expression_stock_pick(
 
             Ok(group_rows)
         })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()
+    })?
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
 
     let mut rows = rows;
-    rows.sort_by(|left, right| match (left.rank, right.rank) {
-        (Some(lv), Some(rv)) => lv.cmp(&rv).then_with(|| left.ts_code.cmp(&right.ts_code)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => left.ts_code.cmp(&right.ts_code),
-    });
+    rows.sort_by(|left, right| left.ts_code.cmp(&right.ts_code));
 
     Ok(StockPickResultData {
         rows,
@@ -843,7 +805,6 @@ pub fn run_concept_stock_pick(
         .filter(|value| !value.is_empty())
         .collect();
     let match_mode = match_mode.trim().to_ascii_uppercase();
-    let summary_map = load_summary_map(source_path, &resolved_trade_date);
     let name_map = build_name_map(source_path).unwrap_or_default();
     let concept_map = build_concepts_map(source_path).unwrap_or_default();
     let area_map = build_area_map(source_path).unwrap_or_default();
@@ -927,7 +888,6 @@ pub fn run_concept_stock_pick(
                 return None;
             }
 
-            let summary = summary_map.get(&ts_code);
             let mut notes = Vec::new();
             if include_concepts.is_empty() {
                 notes.push("概念不限".to_string());
@@ -958,8 +918,6 @@ pub fn run_concept_stock_pick(
                 name: name.clone(),
                 board: board_category(&ts_code, name.as_deref()).to_string(),
                 concept: concept_text,
-                rank: summary.and_then(|item| item.rank),
-                total_score: summary.and_then(|item| item.total_score),
                 latest_trigger_trade_date: Some(resolved_trade_date.clone()),
                 pick_note: if exclude_concepts.is_empty() {
                     pick_note
@@ -970,12 +928,7 @@ pub fn run_concept_stock_pick(
         })
         .collect::<Vec<_>>();
 
-    rows.sort_by(|left, right| match (left.rank, right.rank) {
-        (Some(lv), Some(rv)) => lv.cmp(&rv).then_with(|| left.ts_code.cmp(&right.ts_code)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => left.ts_code.cmp(&right.ts_code),
-    });
+    rows.sort_by(|left, right| left.ts_code.cmp(&right.ts_code));
 
     Ok(StockPickResultData {
         rows,

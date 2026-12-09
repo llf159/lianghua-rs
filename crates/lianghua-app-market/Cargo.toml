@@ -11,7 +11,6 @@ lianghua-core = { path = "../lianghua-core" }
 lianghua-data = { path = "../lianghua-data" }
 lianghua-download = { path = "../lianghua-download" }
 lianghua-provider = { path = "../lianghua-provider" }
-lianghua-scoring = { path = "../lianghua-scoring" }
 chrono = "0.4.45"
 duckdb = { package = "lianghua-duckdb", path = "../lianghua-duckdb", features = ["appender-arrow"] }
 rayon = "1.12.0"

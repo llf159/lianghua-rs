@@ -125,16 +125,12 @@ pub(super) fn write_cyq_chen_maintenance_batches_from_channel(
     repair_ts_codes: Option<&[String]>,
 ) -> Result<(usize, usize), String> {
     let result = (|| -> Result<(usize, usize), String> {
-        let device = lianghua_model::resource::DeviceMemory::current();
-        let mut stage = Connection::open_with_budget(
-            stage_path,
-            duckdb::Config::default(),
-            (device.available / 4).max(256 << 20),
-            1,
-        )
-        .map_err(|e| e.to_string())?;
-        let budget =
-            super::CyqChenWriteBudget::from_available(stage.memory_budget().saturating_mul(4));
+        let stage_config = duckdb::Config::default()
+            .threads(1)
+            .map_err(|e| e.to_string())?;
+        let mut stage =
+            Connection::open_with_flags(stage_path, stage_config).map_err(|e| e.to_string())?;
+        let budget = super::CyqChenWriteBudget::detect();
         stage
             .execute_batch("SET checkpoint_threshold = '256MB'")
             .map_err(|e| e.to_string())?;

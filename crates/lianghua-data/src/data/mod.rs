@@ -18,6 +18,7 @@ pub mod runtime;
 pub use read_retry::read_with_retry;
 pub mod scoring_store;
 pub mod similarity_data;
+pub mod tools;
 pub use similarity_data::{
     SIMILARITY_ALGORITHM_VERSION, attach_similarity_db, similarity_algorithm_is_current,
 };

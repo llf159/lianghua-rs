@@ -1,12 +1,95 @@
 use crate::data::concept_performance_db_path;
 use crate::data::load_stock_list;
 use crate::data::load_ths_concepts_list;
+use crate::data::load_trade_date_list;
 use crate::data::source_db_path;
-use crate::simulate::DEFAULT_BACKTEST_MIN_LISTED_TRADE_DAYS;
-use crate::simulate::build_backtest_sample_eligibility;
+use crate::data::stock_list_path;
 use crate::statistics::universe::{
     get_or_build_board_maps, match_board_filter_with_st, resolve_board_filter, split_board_tags,
 };
+
+const DEFAULT_BACKTEST_MIN_LISTED_TRADE_DAYS: usize = 60;
+
+#[derive(Debug, Clone, Default)]
+struct BacktestSampleEligibility {
+    trade_date_to_index: HashMap<String, usize>,
+    listed_trade_index_by_ts: HashMap<String, usize>,
+    min_listed_trade_days: usize,
+}
+
+impl BacktestSampleEligibility {
+    fn allows_sample(&self, ts_code: &str, trade_date: &str) -> bool {
+        if self.min_listed_trade_days > 0 && !self.trade_date_to_index.contains_key(trade_date) {
+            return false;
+        }
+        if self.min_listed_trade_days == 0 {
+            return true;
+        }
+        let Some(sample_idx) = self.trade_date_to_index.get(trade_date).copied() else {
+            return true;
+        };
+        let Some(listed_idx) = self.listed_trade_index_by_ts.get(ts_code).copied() else {
+            return true;
+        };
+        sample_idx + 1 >= listed_idx + self.min_listed_trade_days
+    }
+}
+
+fn build_backtest_sample_eligibility(
+    source_dir: &str,
+    min_listed_trade_days: usize,
+) -> Result<BacktestSampleEligibility, String> {
+    if min_listed_trade_days == 0 {
+        return Ok(BacktestSampleEligibility::default());
+    }
+    let trade_dates = load_trade_date_list(source_dir)?;
+    let mut trade_date_to_index = HashMap::with_capacity(trade_dates.len());
+    for (index, trade_date) in trade_dates.iter().enumerate() {
+        trade_date_to_index.insert(trade_date.clone(), index);
+    }
+    let stock_list = stock_list_path(source_dir);
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_path(&stock_list)
+        .map_err(|e| format!("打开stock_list.csv失败:路径:{:?},错误:{e}", stock_list))?;
+    let headers = reader
+        .headers()
+        .map_err(|e| format!("读取stock_list.csv表头失败:{e}"))?
+        .iter()
+        .map(|value| value.trim().to_string())
+        .collect::<Vec<_>>();
+    let (Some(ts_code_idx), Some(list_date_idx)) = (
+        headers.iter().position(|h| h.eq_ignore_ascii_case("ts_code")),
+        headers.iter().position(|h| h.eq_ignore_ascii_case("list_date")),
+    ) else {
+        return Ok(BacktestSampleEligibility {
+            trade_date_to_index,
+            listed_trade_index_by_ts: HashMap::new(),
+            min_listed_trade_days,
+        });
+    };
+    let mut listed_trade_index_by_ts = HashMap::new();
+    for row_result in reader.records() {
+        let row = row_result.map_err(|e| format!("解析stock_list.csv失败:{e}"))?;
+        let (Some(ts_code), Some(list_date)) = (
+            row.get(ts_code_idx).map(str::trim).filter(|v| !v.is_empty()),
+            row.get(list_date_idx).map(str::trim).filter(|v| !v.is_empty()),
+        ) else {
+            continue;
+        };
+        let listed_idx = match trade_dates.binary_search_by(|v| v.as_str().cmp(list_date)) {
+            Ok(index) => index,
+            Err(index) if index < trade_dates.len() => index,
+            Err(_) => continue,
+        };
+        listed_trade_index_by_ts.insert(ts_code.to_string(), listed_idx);
+    }
+    Ok(BacktestSampleEligibility {
+        trade_date_to_index,
+        listed_trade_index_by_ts,
+        min_listed_trade_days,
+    })
+}
 use duckdb::Connection;
 use duckdb::params;
 use serde::Serialize;

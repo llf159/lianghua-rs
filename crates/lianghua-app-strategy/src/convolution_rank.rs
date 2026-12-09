@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Instant;
 
 use duckdb::{Connection, params, params_from_iter};
@@ -6,12 +7,167 @@ use serde::Serialize;
 use crate::{
     data::result_db_path,
     scoring_model::ScoreSummary,
-    simulate::rank::{
-        CONVOLUTION_RANK_SCORE_DECIMALS, DEFAULT_CONVOLUTION_KERNEL_NAME, calc_convolution_ranking,
-        default_convolution_kernel,
-    },
     utils::utils::board_category,
 };
+
+const EPS: f64 = 1e-12;
+const DEFAULT_CONVOLUTION_KERNEL_NAME: &str = "H30-L50";
+const DEFAULT_CONVOLUTION_WINDOW: usize = 30;
+const CONVOLUTION_RANK_SCORE_DECIMALS: u32 = 10;
+
+#[inline]
+fn convolution_rank_sort_key(score: f64) -> f64 {
+    let scale = 10_f64.powi(CONVOLUTION_RANK_SCORE_DECIMALS as i32);
+    (score * scale).round()
+}
+
+fn default_convolution_kernel() -> Vec<f64> {
+    let short_weights = [1.0, 0.7, 0.49];
+    let short_sum = short_weights.iter().sum::<f64>();
+    let mut weights = vec![0.5 / DEFAULT_CONVOLUTION_WINDOW as f64; DEFAULT_CONVOLUTION_WINDOW];
+    for (lag, short_weight) in short_weights.iter().enumerate() {
+        weights[lag] += 0.5 * short_weight / short_sum;
+    }
+    weights
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ConvolutionRankRow {
+    pub ts_code: String,
+    pub trade_date: String,
+    pub database_rank: Option<i64>,
+    pub raw_score: f64,
+    pub convolved_score: f64,
+    pub raw_rank: usize,
+    pub convolution_rank: usize,
+    pub rank_change: isize,
+    pub score_history: Vec<f64>,
+}
+
+fn calc_convolution_ranking(
+    score_summary_rows: &[ScoreSummary],
+    target_date: &str,
+    kernel: &[f64],
+) -> Result<Vec<ConvolutionRankRow>, String> {
+    let target_date = target_date.trim();
+    if target_date.is_empty() {
+        return Err("卷积排行榜目标交易日不能为空".to_string());
+    }
+    if kernel.is_empty() {
+        return Err("卷积核不能为空".to_string());
+    }
+    if kernel
+        .iter()
+        .any(|weight| !weight.is_finite() || *weight < 0.0)
+    {
+        return Err("平滑卷积核权重必须是有限的非负数".to_string());
+    }
+    let kernel_sum = kernel.iter().sum::<f64>();
+    if kernel_sum <= EPS {
+        return Err("平滑卷积核权重之和必须大于0".to_string());
+    }
+
+    let mut trade_dates = score_summary_rows
+        .iter()
+        .filter_map(|row| {
+            let trade_date = row.trade_date.trim();
+            (!trade_date.is_empty() && trade_date <= target_date).then_some(trade_date)
+        })
+        .collect::<Vec<_>>();
+    trade_dates.sort_unstable();
+    trade_dates.dedup();
+    if trade_dates.len() < kernel.len() {
+        return Err(format!(
+            "目标日及之前只有{}个交易日，无法计算{}日卷积",
+            trade_dates.len(),
+            kernel.len()
+        ));
+    }
+    let window_dates = &trade_dates[trade_dates.len() - kernel.len()..];
+    if window_dates.last().copied() != Some(target_date) {
+        return Err(format!("目标交易日{target_date}没有评分数据"));
+    }
+
+    let mut scores_by_stock = HashMap::<String, HashMap<&str, (f64, Option<i64>)>>::new();
+    for row in score_summary_rows {
+        let ts_code = row.ts_code.trim();
+        let trade_date = row.trade_date.trim();
+        if ts_code.is_empty()
+            || !row.total_score.is_finite()
+            || trade_date < window_dates[0]
+            || trade_date > target_date
+        {
+            continue;
+        }
+        scores_by_stock
+            .entry(ts_code.to_string())
+            .or_default()
+            .insert(trade_date, (row.total_score, row.rank));
+    }
+
+    let mut ranking = Vec::new();
+    for (ts_code, scores_by_date) in scores_by_stock {
+        let Some(score_history) = window_dates
+            .iter()
+            .map(|trade_date| scores_by_date.get(trade_date).map(|item| item.0))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let raw_score = *score_history.last().expect("非空卷积核对应非空分数窗口");
+        let convolved_score = kernel
+            .iter()
+            .enumerate()
+            .map(|(lag, weight)| weight * score_history[score_history.len() - 1 - lag])
+            .sum::<f64>()
+            / kernel_sum;
+        let database_rank = scores_by_date
+            .get(target_date)
+            .and_then(|item| item.1)
+            .filter(|rank| *rank > 0);
+
+        ranking.push(ConvolutionRankRow {
+            ts_code,
+            trade_date: target_date.to_string(),
+            database_rank,
+            raw_score,
+            convolved_score,
+            raw_rank: 0,
+            convolution_rank: 0,
+            rank_change: 0,
+            score_history,
+        });
+    }
+    if ranking.is_empty() {
+        return Err(format!(
+            "没有股票具备截至{target_date}的完整{}日评分窗口",
+            kernel.len()
+        ));
+    }
+
+    let mut raw_order = (0..ranking.len()).collect::<Vec<_>>();
+    raw_order.sort_by(|left, right| {
+        ranking[*right]
+            .raw_score
+            .total_cmp(&ranking[*left].raw_score)
+            .then_with(|| ranking[*left].ts_code.cmp(&ranking[*right].ts_code))
+    });
+    for (rank_index, row_index) in raw_order.into_iter().enumerate() {
+        ranking[row_index].raw_rank = rank_index + 1;
+    }
+
+    ranking.sort_by(|left, right| {
+        convolution_rank_sort_key(right.convolved_score)
+            .total_cmp(&convolution_rank_sort_key(left.convolved_score))
+            .then_with(|| left.ts_code.cmp(&right.ts_code))
+    });
+    for (rank_index, row) in ranking.iter_mut().enumerate() {
+        row.convolution_rank = rank_index + 1;
+        row.rank_change = row.raw_rank as isize - row.convolution_rank as isize;
+    }
+
+    Ok(ranking)
+}
 use lianghua_app_shared::{
     build_concepts_map, build_name_map, build_total_mv_map, filter_mv, normalize_trade_date,
     resolve_trade_date,
@@ -433,7 +589,7 @@ pub fn get_convolution_rank_page(
     let stored_ranking =
         (|conn: &Connection,
           target_date: &str|
-         -> Result<Option<Vec<crate::simulate::rank::ConvolutionRankRow>>, String> {
+         -> Result<Option<Vec<ConvolutionRankRow>>, String> {
             let table_exists = conn
         .query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'convolution_rank'",
@@ -488,7 +644,7 @@ pub fn get_convolution_rank_page(
                 let rank_change = isize::try_from(rank_change_i64)
                     .map_err(|_| format!("卷积名次变化超出范围: {rank_change_i64}"))?;
 
-                ranking.push(crate::simulate::rank::ConvolutionRankRow {
+                ranking.push(ConvolutionRankRow {
                     ts_code,
                     trade_date: row
                         .get(1)
@@ -528,7 +684,7 @@ pub fn get_convolution_rank_page(
     let exclude_st_board = exclude_st_board.unwrap_or(false);
     let effective_limit = limit.filter(|value| *value > 0).map(|value| value as usize);
 
-    let select_ranking = |ranking: Vec<crate::simulate::rank::ConvolutionRankRow>| {
+    let select_ranking = |ranking: Vec<ConvolutionRankRow>| {
         let mut selected = Vec::new();
         for rank_row in ranking {
             let name = name_map.get(&rank_row.ts_code).cloned().unwrap_or_default();
@@ -558,7 +714,7 @@ pub fn get_convolution_rank_page(
     if loaded_from_store
         && (|conn: &Connection,
              history_trade_dates: &[String],
-             ranking: &mut [crate::simulate::rank::ConvolutionRankRow]|
+             ranking: &mut [ConvolutionRankRow]|
          -> Result<(), String> {
             if ranking.is_empty() {
                 return Ok(());

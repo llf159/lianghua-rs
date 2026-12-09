@@ -501,9 +501,7 @@ impl Source {
             .saturating_mul(inputs.len())
             .saturating_mul(std::mem::size_of::<f64>());
         if inputs.is_empty()
-            || bytes
-                > (lianghua_model::resource::ResourcePlan::detect().bytes / 32).min(512 << 20)
-                    as usize
+            || bytes > (lianghua_model::resource::ResourcePlan::detect().bytes / 32) as usize
         {
             return Ok(());
         }

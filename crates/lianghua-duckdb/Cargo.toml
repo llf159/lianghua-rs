@@ -11,4 +11,6 @@ parquet = ["duckdb/parquet"]
 
 [dependencies]
 duckdb = { version = "~1.20001.0" }
+
+[dev-dependencies]
 lianghua-model = { path = "../lianghua-model" }

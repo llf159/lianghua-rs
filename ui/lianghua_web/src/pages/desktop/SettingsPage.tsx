@@ -52,15 +52,6 @@ import {
   type DefaultBoardFilter,
 } from '../../shared/defaultBoardFilter'
 import {
-  BACKTEST_IC_THRESHOLD_DEFAULT,
-  BACKTEST_IR_THRESHOLD_DEFAULT,
-  BACKTEST_RESIDUAL_THRESHOLD_DEFAULT,
-  BACKTEST_T_THRESHOLD_DEFAULT,
-  readStoredBacktestHighlightSettings,
-  type BacktestHighlightSettings,
-  writeStoredBacktestHighlightSettings,
-} from '../../shared/backtestHighlightSettings'
-import {
   getRealtimeQuoteProviderLabel,
   readStoredRealtimeQuoteProvider,
   writeStoredRealtimeQuoteProvider,
@@ -92,7 +83,6 @@ type SettingsModalType =
   | 'chart-indicator'
   | 'detail-cyq-model'
   | 'details-nav-long-press'
-  | 'backtest-highlight'
   | 'realtime-provider'
   | 'warehouse-root'
   | null
@@ -141,32 +131,6 @@ export default function SettingsPage() {
   const [realtimeQuoteProvider, setRealtimeQuoteProvider] = useState(() => readStoredRealtimeQuoteProvider())
   const [detailsNavLongPressSettingError, setDetailsNavLongPressSettingError] = useState('')
   const [detailsNavLongPressSettingNotice, setDetailsNavLongPressSettingNotice] = useState('')
-  const [backtestHighlightIcThresholdInput, setBacktestHighlightIcThresholdInput] = useState(
-    () => String(readStoredBacktestHighlightSettings().icThreshold),
-  )
-  const [backtestHighlightIrThresholdInput, setBacktestHighlightIrThresholdInput] = useState(
-    () => String(readStoredBacktestHighlightSettings().irThreshold),
-  )
-  const [backtestHighlightTThresholdInput, setBacktestHighlightTThresholdInput] = useState(
-    () => String(readStoredBacktestHighlightSettings().tThreshold),
-  )
-  const [backtestHighlightResidualThresholdInput, setBacktestHighlightResidualThresholdInput] = useState(
-    () => String(readStoredBacktestHighlightSettings().residualThreshold),
-  )
-  const [backtestHighlightIcUseAbs, setBacktestHighlightIcUseAbs] = useState(
-    () => readStoredBacktestHighlightSettings().icUseAbs,
-  )
-  const [backtestHighlightIrUseAbs, setBacktestHighlightIrUseAbs] = useState(
-    () => readStoredBacktestHighlightSettings().irUseAbs,
-  )
-  const [backtestHighlightTUseAbs, setBacktestHighlightTUseAbs] = useState(
-    () => readStoredBacktestHighlightSettings().tUseAbs,
-  )
-  const [backtestHighlightResidualUseAbs, setBacktestHighlightResidualUseAbs] = useState(
-    () => readStoredBacktestHighlightSettings().residualUseAbs,
-  )
-  const [backtestHighlightSettingError, setBacktestHighlightSettingError] = useState('')
-  const [backtestHighlightSettingNotice, setBacktestHighlightSettingNotice] = useState('')
   const [warehouseRoot, setWarehouseRootPath] = useState('')
   const [warehouseTarget, setWarehouseTargetPath] = useState('')
   const [warehouseMoveBusy, setWarehouseMoveBusy] = useState(false)
@@ -182,7 +146,6 @@ export default function SettingsPage() {
   const isChartIndicatorSettingOpen = activeModal === 'chart-indicator'
   const isDetailCyqModelSettingOpen = activeModal === 'detail-cyq-model'
   const isDetailsNavLongPressSettingOpen = activeModal === 'details-nav-long-press'
-  const isBacktestHighlightSettingOpen = activeModal === 'backtest-highlight'
   const isRealtimeProviderSettingOpen = activeModal === 'realtime-provider'
   const isWarehouseRootSettingOpen = activeModal === 'warehouse-root'
 
@@ -338,7 +301,6 @@ export default function SettingsPage() {
   const currentChartMainWidthRatio = readStoredChartMainWidthRatio()
   const currentChartIndicatorWidthRatio = readStoredChartIndicatorWidthRatio()
   const currentDetailsNavLongPressInterval = readStoredDetailsNavLongPressIntervalSeconds()
-  const currentBacktestHighlightSettings = readStoredBacktestHighlightSettings()
   const detailsNavLongPressIntervalPreview = useMemo(() => {
     const parsedValue = Number(detailsNavLongPressIntervalInput.trim())
     if (!Number.isFinite(parsedValue)) {
@@ -402,21 +364,6 @@ export default function SettingsPage() {
     setDetailsNavLongPressIntervalInput(String(readStoredDetailsNavLongPressIntervalSeconds()))
     setDetailsNavLongPressSettingError('')
     setDetailsNavLongPressSettingNotice('')
-  }
-
-  function openBacktestHighlightSetting() {
-    const currentSettings = readStoredBacktestHighlightSettings()
-    setActiveModal('backtest-highlight')
-    setBacktestHighlightIcThresholdInput(String(currentSettings.icThreshold))
-    setBacktestHighlightIrThresholdInput(String(currentSettings.irThreshold))
-    setBacktestHighlightTThresholdInput(String(currentSettings.tThreshold))
-    setBacktestHighlightResidualThresholdInput(String(currentSettings.residualThreshold))
-    setBacktestHighlightIcUseAbs(currentSettings.icUseAbs)
-    setBacktestHighlightIrUseAbs(currentSettings.irUseAbs)
-    setBacktestHighlightTUseAbs(currentSettings.tUseAbs)
-    setBacktestHighlightResidualUseAbs(currentSettings.residualUseAbs)
-    setBacktestHighlightSettingError('')
-    setBacktestHighlightSettingNotice('')
   }
 
   function closeActiveModal() {
@@ -552,51 +499,6 @@ export default function SettingsPage() {
     setRealtimeQuoteProvider(normalizedProvider)
   }
 
-  function onSaveBacktestHighlightSettings() {
-    const parsedIcThreshold = Number(backtestHighlightIcThresholdInput.trim())
-    const parsedIrThreshold = Number(backtestHighlightIrThresholdInput.trim())
-    const parsedTThreshold = Number(backtestHighlightTThresholdInput.trim())
-    const parsedResidualThreshold = Number(backtestHighlightResidualThresholdInput.trim())
-    if (
-      !Number.isFinite(parsedIcThreshold) ||
-      !Number.isFinite(parsedIrThreshold) ||
-      !Number.isFinite(parsedTThreshold) ||
-      !Number.isFinite(parsedResidualThreshold)
-    ) {
-      setBacktestHighlightSettingError('阈值请输入有效数字。')
-      setBacktestHighlightSettingNotice('')
-      return
-    }
-    if (
-      parsedIcThreshold < 0 ||
-      parsedIrThreshold < 0 ||
-      parsedTThreshold < 0 ||
-      parsedResidualThreshold < 0
-    ) {
-      setBacktestHighlightSettingError('阈值必须 >= 0。')
-      setBacktestHighlightSettingNotice('')
-      return
-    }
-
-    const nextSettings: BacktestHighlightSettings = {
-      icThreshold: parsedIcThreshold,
-      icUseAbs: backtestHighlightIcUseAbs,
-      irThreshold: parsedIrThreshold,
-      irUseAbs: backtestHighlightIrUseAbs,
-      tThreshold: parsedTThreshold,
-      tUseAbs: backtestHighlightTUseAbs,
-      residualThreshold: parsedResidualThreshold,
-      residualUseAbs: backtestHighlightResidualUseAbs,
-    }
-    writeStoredBacktestHighlightSettings(nextSettings)
-    setBacktestHighlightIcThresholdInput(String(nextSettings.icThreshold))
-    setBacktestHighlightIrThresholdInput(String(nextSettings.irThreshold))
-    setBacktestHighlightTThresholdInput(String(nextSettings.tThreshold))
-    setBacktestHighlightResidualThresholdInput(String(nextSettings.residualThreshold))
-    setBacktestHighlightSettingError('')
-    setBacktestHighlightSettingNotice('已保存。场景/策略回测页面会按新阈值高亮。')
-  }
-
   function toggleConcept(value: string) {
     setExcludedConcepts(
       excludedConcepts.includes(value)
@@ -716,16 +618,6 @@ export default function SettingsPage() {
               <span>长按详情页上一条/下一条时，按该秒数自动切换。</span>
             </div>
             <span className="settings-list-item-value">{currentDetailsNavLongPressInterval} 秒</span>
-          </button>
-          <h3 className="settings-subtitle-head">研究与回测</h3>
-          <button className="settings-list-item" type="button" onClick={openBacktestHighlightSetting}>
-            <div className="settings-list-item-main">
-              <strong>回测指标高亮阈值</strong>
-              <span>配置残差均值 / IC / IR / t 的阈值，以及是否按绝对值比较。</span>
-            </div>
-            <span className="settings-list-item-value">
-              残差 {currentBacktestHighlightSettings.residualThreshold} · IC {currentBacktestHighlightSettings.icThreshold} · IR {currentBacktestHighlightSettings.irThreshold} · t {currentBacktestHighlightSettings.tThreshold}
-            </span>
           </button>
           <h3 className="settings-subtitle-head">存储与云端</h3>
           <button className="settings-list-item" type="button" onClick={() => setIsCloudSyncSettingsOpen(true)}>
@@ -1071,129 +963,6 @@ export default function SettingsPage() {
                 onClick={() => onSelectRealtimeQuoteProvider('tencent')}
               >
                 腾讯
-              </button>
-            </div>
-          </section>
-        </div>
-      ) : null}
-
-      {isBacktestHighlightSettingOpen ? (
-        <div
-          className="settings-modal-backdrop"
-          role="presentation"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              closeActiveModal()
-            }
-          }}
-        >
-          <section className="settings-modal settings-modal-narrow" role="dialog" aria-modal="true" aria-label="回测高亮阈值设置">
-            <div className="settings-modal-head">
-              <div>
-                <h3 className="settings-subtitle-head">回测高亮阈值</h3>
-                <p className="settings-section-note">
-                  分别设置残差均值 / IC / IR / t 的高亮阈值，并可单独控制是否按绝对值判断。
-                </p>
-              </div>
-              <div className="settings-actions">
-                <button className="settings-secondary-btn" type="button" onClick={closeActiveModal}>
-                  关闭
-                </button>
-              </div>
-            </div>
-
-            <div className="settings-backtest-highlight-grid">
-              <div className="settings-backtest-highlight-item">
-                <label className="settings-field">
-                  <span>残差均值阈值（默认 {BACKTEST_RESIDUAL_THRESHOLD_DEFAULT}）</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={backtestHighlightResidualThresholdInput}
-                    onChange={(event) => setBacktestHighlightResidualThresholdInput(event.target.value)}
-                  />
-                </label>
-                <label className="settings-checkbox-inline">
-                  <input
-                    type="checkbox"
-                    checked={backtestHighlightResidualUseAbs}
-                    onChange={(event) => setBacktestHighlightResidualUseAbs(event.target.checked)}
-                  />
-                  <span>按绝对值比较</span>
-                </label>
-              </div>
-
-              <div className="settings-backtest-highlight-item">
-                <label className="settings-field">
-                  <span>IC 阈值（默认 {BACKTEST_IC_THRESHOLD_DEFAULT}）</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={backtestHighlightIcThresholdInput}
-                    onChange={(event) => setBacktestHighlightIcThresholdInput(event.target.value)}
-                  />
-                </label>
-                <label className="settings-checkbox-inline">
-                  <input
-                    type="checkbox"
-                    checked={backtestHighlightIcUseAbs}
-                    onChange={(event) => setBacktestHighlightIcUseAbs(event.target.checked)}
-                  />
-                  <span>按绝对值比较</span>
-                </label>
-              </div>
-
-              <div className="settings-backtest-highlight-item">
-                <label className="settings-field">
-                  <span>IR 阈值（默认 {BACKTEST_IR_THRESHOLD_DEFAULT}）</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={backtestHighlightIrThresholdInput}
-                    onChange={(event) => setBacktestHighlightIrThresholdInput(event.target.value)}
-                  />
-                </label>
-                <label className="settings-checkbox-inline">
-                  <input
-                    type="checkbox"
-                    checked={backtestHighlightIrUseAbs}
-                    onChange={(event) => setBacktestHighlightIrUseAbs(event.target.checked)}
-                  />
-                  <span>按绝对值比较</span>
-                </label>
-              </div>
-
-              <div className="settings-backtest-highlight-item">
-                <label className="settings-field">
-                  <span>t 阈值（默认 {BACKTEST_T_THRESHOLD_DEFAULT}）</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="any"
-                    value={backtestHighlightTThresholdInput}
-                    onChange={(event) => setBacktestHighlightTThresholdInput(event.target.value)}
-                  />
-                </label>
-                <label className="settings-checkbox-inline">
-                  <input
-                    type="checkbox"
-                    checked={backtestHighlightTUseAbs}
-                    onChange={(event) => setBacktestHighlightTUseAbs(event.target.checked)}
-                  />
-                  <span>按绝对值比较</span>
-                </label>
-              </div>
-            </div>
-
-            {backtestHighlightSettingError ? <div className="settings-error">{backtestHighlightSettingError}</div> : null}
-            {backtestHighlightSettingNotice ? <div className="settings-notice">{backtestHighlightSettingNotice}</div> : null}
-
-            <div className="settings-actions">
-              <button className="settings-primary-btn" type="button" onClick={onSaveBacktestHighlightSettings}>
-                保存
               </button>
             </div>
           </section>

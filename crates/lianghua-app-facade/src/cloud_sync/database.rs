@@ -550,9 +550,8 @@ pub(super) fn import(
             return Err("云端表超过大小限制".into());
         }
         let target = temp.path().join(format!("{table}.parquet"));
-        let mut raw = Vec::new();
-        entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        fs::write(&target, raw).map_err(|e| e.to_string())?;
+        let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
         staging
             .execute_batch(&format!(
                 "CREATE TABLE {table} AS SELECT * FROM read_parquet({})",

@@ -10,8 +10,6 @@ import {
   type CyqChenStrategyPageData,
 } from '../../apis/cyqChen'
 import {
-  editStrategyBacktestConfig,
-  type StrategyBacktestEdit,
   checkStrategyManageSceneDraft,
   checkStrategyManageRuleDraft,
   createStrategyManageScene,
@@ -268,9 +266,8 @@ function splitStrategyCardColumns<T>(items: T[]) {
   return [items.slice(0, splitAt), items.slice(splitAt)]
 }
 
-export default function StrategyManagePage({ view = 'rules', backtest }: {
+export default function StrategyManagePage({ view = 'rules' }: {
   view?: StrategyManageView
-  backtest?: { configuration: string; sourcePath: string; onChange: (configuration: string) => void }
 }) {
   const bulkModalRef = useRef<HTMLDivElement | null>(null)
   const bulkBoardRef = useRef<HTMLDivElement | null>(null)
@@ -509,15 +506,6 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
 
   async function loadPage() {
     try {
-      if (backtest) {
-        const data = (await editStrategyBacktestConfig(backtest.configuration)).page
-        setSourcePath(backtest.sourcePath)
-        setScenes(data.scenes)
-        setRules(data.rules)
-        setTracks(data.tracks)
-        setSelectedSceneName('')
-        return
-      }
       const resolvedSourcePath = await ensureManagedSourcePath()
       const data = await getStrategyManagePage(resolvedSourcePath)
       setSourcePath(resolvedSourcePath)
@@ -575,26 +563,19 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setRules(data.rules ?? [])
     setTracks(data.tracks ?? [])
     setSelectedSceneName((current) => {
-      const nextName = backtest ? current : preferSceneName || current || ''
+      const nextName = preferSceneName || current || ''
       return data.scenes.some((item) => item.name === nextName)
         ? nextName
         : ''
     })
   }
 
-  async function updateBacktest(edit: StrategyBacktestEdit, apply = true) {
-    if (!backtest) throw new Error('回测策略未载入')
-    const next = await editStrategyBacktestConfig(backtest.configuration, edit)
-    if (apply) backtest.onChange(next.configuration)
-    return next.page
-  }
-
   async function onToggleScene(scene: StrategyManageSceneItem) {
     setBusyAction('saving')
     setError('')
     try {
-      applyPageData(backtest ? await updateBacktest({action: 'scene_enabled', name: scene.name, enabled: !scene.enabled}) : await setStrategyManageSceneEnabled(sourcePath, scene.name, !scene.enabled))
-      setNotice(backtest ? '回测策略已更新。' : `${scene.name}已${scene.enabled ? '暂停' : '启用'}；历史榜单和回测请重新运行 Ranking Compute。`)
+      applyPageData(await setStrategyManageSceneEnabled(sourcePath, scene.name, !scene.enabled))
+      setNotice(`${scene.name}已${scene.enabled ? '暂停' : '启用'}；历史榜单请重新运行 Ranking Compute。`)
     } catch (toggleError) {
       setError(`切换场景失败: ${String(toggleError)}`)
     } finally {
@@ -606,9 +587,9 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setBusyAction('saving')
     setError('')
     try {
-      applyPageData(backtest ? await updateBacktest({action: 'rule_enabled', name: rule.name, enabled: !rule.enabled}) : await setStrategyManageRuleEnabled(sourcePath, rule.name, !rule.enabled))
+      applyPageData(await setStrategyManageRuleEnabled(sourcePath, rule.name, !rule.enabled))
       const parentEnabled = scenes.find((scene) => scene.name === rule.scene_name)?.enabled
-      setNotice(backtest ? '回测策略已更新。' : `${rule.name}已${rule.enabled ? '暂停' : '设为启用'}${!rule.enabled && !parentEnabled ? '，当前仍随场景暂停' : ''}；历史榜单和回测请重新运行 Ranking Compute。`)
+      setNotice(`${rule.name}已${rule.enabled ? '暂停' : '设为启用'}${!rule.enabled && !parentEnabled ? '，当前仍随场景暂停' : ''}；历史榜单请重新运行 Ranking Compute。`)
     } catch (toggleError) {
       setError(`切换策略失败: ${String(toggleError)}`)
     } finally {
@@ -905,11 +886,9 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setCheckNotice('')
     try {
       const preparedDraft = buildPreparedDraft(draft)
-      const data = backtest
-        ? await updateBacktest({action: 'rule', original_name: editorMode === 'edit' ? editingOriginalName : undefined, draft: preparedDraft})
-        : editorMode === 'create'
-          ? await createStrategyManageRule(sourcePath, preparedDraft)
-          : await updateStrategyManageRule(sourcePath, editingOriginalName, preparedDraft)
+      const data = editorMode === 'create'
+        ? await createStrategyManageRule(sourcePath, preparedDraft)
+        : await updateStrategyManageRule(sourcePath, editingOriginalName, preparedDraft)
       applyPageData(data, preparedDraft.scene_name)
       setDraft(null)
       setEditingOriginalName('')
@@ -935,9 +914,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setCheckNotice('')
     try {
       const preparedDraft = buildPreparedDraft(draft)
-      const message = backtest
-        ? (await updateBacktest({action: 'rule', original_name: editorMode === 'edit' ? editingOriginalName : undefined, draft: preparedDraft}, false), 'rule 草稿检查通过')
-        : await checkStrategyManageRuleDraft(sourcePath, preparedDraft, editorMode === 'edit' ? editingOriginalName : undefined)
+      const message = await checkStrategyManageRuleDraft(sourcePath, preparedDraft, editorMode === 'edit' ? editingOriginalName : undefined)
       setCheckNotice(message)
       setEditorError('')
     } catch (checkError) {
@@ -972,9 +949,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
       return
     }
     try {
-      const message = backtest
-        ? (await updateBacktest({action: 'scene', original_name: sceneEditorMode === 'edit' ? editingSceneOriginalName : undefined, draft: preparedSceneDraft}, false), 'scene 草稿检查通过')
-        : await checkStrategyManageSceneDraft(sourcePath, preparedSceneDraft, sceneEditorMode === 'edit' ? editingSceneOriginalName : undefined)
+      const message = await checkStrategyManageSceneDraft(sourcePath, preparedSceneDraft, sceneEditorMode === 'edit' ? editingSceneOriginalName : undefined)
       setNotice(message)
       setSceneEditorError('')
     } catch (checkError) {
@@ -984,11 +959,9 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
 
     setBusyAction('saving')
     try {
-      const data = backtest
-        ? await updateBacktest({action: 'scene', original_name: sceneEditorMode === 'edit' ? editingSceneOriginalName : undefined, draft: preparedSceneDraft})
-        : sceneEditorMode === 'create'
-          ? await createStrategyManageScene(sourcePath, preparedSceneDraft)
-          : await updateStrategyManageScene(sourcePath, editingSceneOriginalName, preparedSceneDraft)
+      const data = sceneEditorMode === 'create'
+        ? await createStrategyManageScene(sourcePath, preparedSceneDraft)
+        : await updateStrategyManageScene(sourcePath, editingSceneOriginalName, preparedSceneDraft)
       applyPageData(data)
       setSceneDraft(null)
       setEditingSceneOriginalName('')
@@ -1058,7 +1031,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setBusyAction('deleting')
     setError('')
     try {
-      const data = backtest ? await updateBacktest({action: 'remove_scene', name: deleteSceneTarget.name}) : await removeStrategyManageScene(sourcePath, deleteSceneTarget.name)
+      const data = await removeStrategyManageScene(sourcePath, deleteSceneTarget.name)
       applyPageData(data)
       if (editingSceneOriginalName === deleteSceneTarget.name) {
         setSceneDraft(null)
@@ -1088,7 +1061,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
     setBusyAction('deleting')
     setError('')
     try {
-      const data = backtest ? await updateBacktest({action: 'remove_rules', names: [deleteTarget.name]}) : await removeStrategyManageRules(sourcePath, [deleteTarget.name])
+      const data = await removeStrategyManageRules(sourcePath, [deleteTarget.name])
       applyPageData(data, deleteTarget.scene_name)
       if (editingOriginalName === deleteTarget.name) {
         setDraft(null)
@@ -1200,9 +1173,9 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
   }, [isBulkEditorOpen, refactorScenes.length, refactorRules.length, bulkNewSceneId])
 
   return (
-    <div className={`strategy-manage-page${backtest ? ' is-backtest' : ''}`}>
+    <div className="strategy-manage-page">
       <section className="strategy-manage-card">
-        {!backtest ? <div className="strategy-manage-section-head">
+        <div className="strategy-manage-section-head">
           <div>
             <h2 className="strategy-manage-title">{isChipView ? '筹码变动策略' : '打分策略管理'}</h2>
             <p className="strategy-manage-note">
@@ -1216,17 +1189,17 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
               ? (chipStrategyFileExists ? chipStrategyFilePath : 'chip_change_rule.toml 未落盘')
               : `普通 ${rules.length} 条 · 跟踪 ${tracks.length} 条`}
           </span>
-        </div> : null}
+        </div>
 
         <div className="strategy-manage-toolbar">
           <div className="strategy-manage-toolbar-left">
-            {!backtest ? <button
+            <button
               className="strategy-manage-toolbar-btn strategy-manage-toolbar-btn-accent"
               type="button"
               onClick={() => setIsAssetModalOpen(true)}
             >
               策略资产中心
-            </button> : null}
+            </button>
             {isChipView ? (
               <button
                 className="strategy-manage-toolbar-btn strategy-manage-toolbar-btn-primary"
@@ -1245,20 +1218,20 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
                 >
                   新建 Scene
                 </button>
-                {!backtest ? <button
+                <button
                   className="strategy-manage-toolbar-btn strategy-manage-toolbar-btn-secondary"
                   type="button"
                   onClick={openBulkEditor}
                 >
                   策略整体编辑
-                </button> : null}
+                </button>
               </>
             )}
             {isEditing || chipStrategyDraft ? <span className="strategy-manage-tip">当前有未提交草稿</span> : null}
           </div>
         </div>
 
-        {!backtest ? <div className="strategy-manage-summary">
+        <div className="strategy-manage-summary">
           {isChipView ? (
             <>
               <div className="strategy-manage-summary-item">
@@ -1300,7 +1273,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
 
             </>
           )}
-        </div> : null}
+        </div>
 
         <div className="strategy-manage-filter-grid">
           <label className="strategy-manage-field strategy-manage-field-span-full">
@@ -1425,18 +1398,18 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
             scenes={scenes.map((scene) => scene.name)}
             disabled={busyAction !== 'idle'}
             onSave={async (draft) => {
-              if (backtest) applyPageData(await updateBacktest({ action: 'track', draft }))
-              else { await saveStrategyTrack(sourcePath, draft); applyPageData(await getStrategyManagePage(sourcePath)) }
+              await saveStrategyTrack(sourcePath, draft)
+              applyPageData(await getStrategyManagePage(sourcePath))
             }}
             onRemove={async (id) => {
-              if (backtest) applyPageData(await updateBacktest({ action: 'remove_track', id }))
-              else { await removeStrategyTrack(sourcePath, id); applyPageData(await getStrategyManagePage(sourcePath)) }
+              await removeStrategyTrack(sourcePath, id)
+              applyPageData(await getStrategyManagePage(sourcePath))
             }}
           />
         </details>
       </section>
 
-      {!backtest ? <section className="strategy-manage-card">
+      <section className="strategy-manage-card">
         <div className="strategy-manage-list-head">
           <strong>近期新增</strong>
           <span>策略文件末尾 {recentRules.length} 条 rule</span>
@@ -1487,7 +1460,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
             ))}
           </div>
         )}
-      </section> : null}
+      </section>
         </>
       ) : null}
 
@@ -2335,7 +2308,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
         </div>
       ) : null}
 
-      {!backtest ? <StrategyAssetModal
+      <StrategyAssetModal
         open={isAssetModalOpen}
         sourcePath={sourcePath}
         initialAssetKind={isChipView ? 'chip' : 'rank'}
@@ -2345,7 +2318,7 @@ export default function StrategyManagePage({ view = 'rules', backtest }: {
           setError('')
           void loadPage()
         }}
-      /> : null}
+      />
     </div>
   )
 }

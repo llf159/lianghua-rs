@@ -270,11 +270,18 @@ pub fn maintain_cyq_chen_incremental_if_db_exists(
     }
 
     // 独立只读实例也不参与写实例的块管理；续算状态必须与写线程共享实例。
-    // scope 统一等待计算与写线程结束，再释放主连接。
+    // scope 统一等待检查点扫描、计算与写线程结束，再释放主连接。
     let replay_first_date = std::sync::OnceLock::new();
     let reader_template = std::sync::Mutex::new(reader);
-    let queue_memory = lianghua_model::resource::ByteBudget::new(32, 512 << 20);
+    let queue_memory = lianghua_model::resource::ByteBudget::new(32);
     let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
+    let compute_threads = compute_pool.current_num_threads().max(1);
+    let scan_conn = state_db
+        .lock()
+        .map_err(|_| "新筹码数据库连接锁异常".to_string())?
+        .try_clone()
+        .map_err(|e| format!("克隆新筹码检查点扫描连接失败:{e}"))?;
+    let scan_controls = lianghua_model::task::current_controls();
     let (compute_result, writer_result) = thread::scope(|scope| {
         let (tx, rx) = sync_channel(2 * super::CyqChenWriteBudget::detect().queue_scale);
         let abort_tx = tx.clone();
@@ -294,77 +301,291 @@ pub fn maintain_cyq_chen_incremental_if_db_exists(
             )
         });
 
-        let finished_stock_count = std::sync::atomic::AtomicUsize::new(resumed_stocks);
-        let compute_result = compute_pool.install(|| { cyq_chen_stock_groups(&ts_codes, rayon::current_num_threads())
-            .par_bridge()
-            .try_for_each_init(
-            || -> Result<(DataReader, Connection), String> {
-                let state_conn = state_db
-                    .lock()
-                    .map_err(|_| "新筹码数据库连接锁异常".to_string())?
-                    .try_clone()
-                    .map_err(|e| format!("克隆新筹码状态读取连接失败:{e}"))?;
-                let worker_reader = reader_template.lock()
-                    .map_err(|_| "行情读取模板连接锁异常".to_string())?.try_clone()?;
-                Ok((worker_reader, state_conn))
-            },
-            |worker_reader, ts_group| -> Result<(), String> {
-                lianghua_model::task::checkpoint()?;
-                let (worker_reader, state_conn) = worker_reader.as_ref().map_err(Clone::clone)?;
-                let progress_stock_done = |ts_code: &str| {
-                    if let Some(progress_cb) = progress_cb {
-                        let finished = finished_stock_count
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
-                        progress_cb(DownloadProgress {
-                            phase: "compute_cyq_chen".to_string(),
-                            finished,
-                            total: total_stocks,
-                            current_label: Some(ts_code.to_string()),
-                            message: format!(
-                                "新筹码增量计算中，已计算 {finished} / {} 只股票。",
-                                total_stocks
-                            ),
-                        });
+        // 单流 Arrow 顺序扫描检查点一次，并按连续排序股票组归桶送入计算池：
+        // 既避免多线程并发全表扫检查点 OOM，又保持每组 ts_code 连续以命中行情库 zone-map 裁剪。
+        let (group_tx, group_rx) = sync_channel::<
+            Result<(Vec<String>, std::collections::HashMap<String, (String, String, Option<String>)>), String>,
+        >(compute_threads);
+        let ts_codes_ref = &ts_codes;
+        let buffer_budget =
+            (lianghua_model::resource::ResourcePlan::detect().bytes / 3).max(64 << 20) as usize;
+        let checkpoint_reader_handle = scope.spawn(move || {
+            use duckdb::arrow::array::{Array, LargeStringArray, StringArray};
+            let _active = lianghua_model::task::ActiveTask::enter_isolated(scan_controls);
+            if ts_codes_ref.is_empty() {
+                return;
+            }
+            let planned_groups = cyq_chen_stock_groups(ts_codes_ref, compute_threads)
+                .map(|group| group.to_vec())
+                .collect::<Vec<_>>();
+            let mut group_index_by_code =
+                std::collections::HashMap::with_capacity(ts_codes_ref.len());
+            for (group_idx, group) in planned_groups.iter().enumerate() {
+                for code in group {
+                    group_index_by_code.insert(code.as_str(), group_idx);
+                }
+            }
+            struct GroupBucket {
+                expected: usize,
+                codes: Vec<String>,
+                checkpoints: std::collections::HashMap<String, (String, String, Option<String>)>,
+                bytes: usize,
+            }
+            let mut buckets = planned_groups
+                .iter()
+                .map(|group| GroupBucket {
+                    expected: group.len(),
+                    codes: Vec::new(),
+                    checkpoints: std::collections::HashMap::new(),
+                    bytes: 0,
+                })
+                .collect::<Vec<_>>();
+            let mut remaining = ts_codes_ref.iter().cloned().collect::<HashSet<_>>();
+            let mut buffered_bytes = 0usize;
+            let mut consumer_closed = false;
+
+            let flush_bucket =
+                |bucket: &mut GroupBucket,
+                 remaining: &mut HashSet<String>,
+                 buffered_bytes: &mut usize,
+                 consumer_closed: &mut bool| {
+                    if bucket.codes.is_empty() {
+                        return;
+                    }
+                    *buffered_bytes = buffered_bytes.saturating_sub(bucket.bytes);
+                    bucket.bytes = 0;
+                    for code in &bucket.codes {
+                        remaining.remove(code);
+                    }
+                    let chunk = (
+                        std::mem::take(&mut bucket.codes),
+                        std::mem::take(&mut bucket.checkpoints),
+                    );
+                    if group_tx.send(Ok(chunk)).is_err() {
+                        *consumer_closed = true;
                     }
                 };
-                let checkpoint_recovery = |ts_code: &str, reason: &str| {
-                    if let Some(progress_cb) = progress_cb {
-                        progress_cb(DownloadProgress {
-                            phase: "compute_cyq_chen".into(),
-                            finished: finished_stock_count.load(std::sync::atomic::Ordering::Relaxed),
-                            total: total_stocks,
-                            current_label: Some(ts_code.to_string()),
-                            message: format!("{ts_code} 续算状态不可用，正在从行情重放该股；完成后与本轮增量一起提交。原因: {reason}"),
-                        });
+
+            fn string_at<'a>(col: &'a dyn Array, idx: usize) -> Result<Option<&'a str>, String> {
+                if col.is_null(idx) {
+                    return Ok(None);
+                }
+                if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+                    return Ok(Some(arr.value(idx)));
+                }
+                if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
+                    return Ok(Some(arr.value(idx)));
+                }
+                Err("检查点列不是字符串类型".into())
+            }
+
+            let scan_result = crate::data::read_with_retry("流式读取新筹码续算检查点", || {
+                // 重试时清空尚未交付的桶缓冲，已交付股票已从 remaining 移除。
+                for bucket in &mut buckets {
+                    bucket.codes.clear();
+                    bucket.checkpoints.clear();
+                    bucket.bytes = 0;
+                }
+                buffered_bytes = 0;
+
+                let mut stmt = scan_conn
+                    .prepare(
+                        "SELECT ts_code, trade_date, bins, feature_state FROM cyq_chen_checkpoint WHERE adj_type = ?",
+                    )
+                    .map_err(|e| format!("预编译新筹码检查点流式查询失败: {e}"))?;
+                stmt.execute([DEFAULT_ADJ_TYPE])
+                    .map_err(|e| format!("查询新筹码检查点流失败: {e}"))?;
+                while let Some(array) = stmt
+                    .step()
+                    .map_err(|e| format!("读取新筹码检查点流数据块失败: {e}"))?
+                {
+                    lianghua_model::task::checkpoint()?;
+                    let batch = duckdb::arrow::record_batch::RecordBatch::from(&array);
+                    let codes_col = batch.column(0).as_ref();
+                    let dates_col = batch.column(1).as_ref();
+                    let bins_col = batch.column(2).as_ref();
+                    let features_col = batch.column(3).as_ref();
+                    for idx in 0..batch.num_rows() {
+                        let Some(ts_code) = string_at(codes_col, idx)? else {
+                            continue;
+                        };
+                        if !remaining.contains(ts_code) {
+                            continue;
+                        }
+                        let Some(&group_idx) = group_index_by_code.get(ts_code) else {
+                            continue;
+                        };
+                        let bucket = &mut buckets[group_idx];
+                        if bucket.checkpoints.contains_key(ts_code) {
+                            continue;
+                        }
+                        let trade_date = string_at(dates_col, idx)?
+                            .ok_or_else(|| format!("检查点日期为空, ts_code={ts_code}"))?
+                            .to_string();
+                        let bins = string_at(bins_col, idx)?
+                            .ok_or_else(|| format!("检查点分桶为空, ts_code={ts_code}"))?
+                            .to_string();
+                        let feature_state = string_at(features_col, idx)?.map(str::to_string);
+                        let row_bytes = bins
+                            .len()
+                            .saturating_add(feature_state.as_ref().map_or(0, String::len));
+                        let ts_code_owned = ts_code.to_string();
+                        bucket.codes.push(ts_code_owned.clone());
+                        bucket
+                            .checkpoints
+                            .insert(ts_code_owned, (trade_date, bins, feature_state));
+                        bucket.bytes = bucket.bytes.saturating_add(row_bytes);
+                        buffered_bytes = buffered_bytes.saturating_add(row_bytes);
+
+                        if bucket.codes.len() >= bucket.expected {
+                            flush_bucket(
+                                bucket,
+                                &mut remaining,
+                                &mut buffered_bytes,
+                                &mut consumer_closed,
+                            );
+                            if consumer_closed {
+                                return Ok(());
+                            }
+                        } else if buffered_bytes >= buffer_budget {
+                            if let Some((largest_idx, _)) = buckets
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, b)| !b.codes.is_empty())
+                                .max_by_key(|(_, b)| b.bytes)
+                            {
+                                flush_bucket(
+                                    &mut buckets[largest_idx],
+                                    &mut remaining,
+                                    &mut buffered_bytes,
+                                    &mut consumer_closed,
+                                );
+                                if consumer_closed {
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
-                };
-                compute_prepared_cyq_chen_incremental_stock_group_batch(
-                    worker_reader,
-                    state_conn,
-                    &load_start_date,
-                    &start_date,
-                    &end_date,
-                    &chip_config,
-                    config,
-                    &st_list,
-                    &total_share_map,
-                    ts_group,
-                    Some(&progress_stock_done),
-                    Some(&CyqChenCheckpointRecovery {
-                        source_dir,
-                        first_date: &replay_first_date,
-                        report: &checkpoint_recovery,
-                    }),
-                    &mut |mut batch| {
-                        batch.reserve_memory(&queue_memory)?;
-                        tx.send(CyqChenWriteMessage::PreparedBatch(batch))
-                            .map_err(|e| format!("发送新筹码增量批次失败:{e}"))
-                    },
-                )?;
+                }
+                for bucket in &mut buckets {
+                    flush_bucket(
+                        bucket,
+                        &mut remaining,
+                        &mut buffered_bytes,
+                        &mut consumer_closed,
+                    );
+                    if consumer_closed {
+                        return Ok(());
+                    }
+                }
                 Ok(())
-            },
-        ) });
+            });
+            match scan_result {
+                Ok(()) if !consumer_closed && !remaining.is_empty() => {
+                    let missing = ts_codes_ref
+                        .iter()
+                        .filter(|code| remaining.contains(*code))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for group in cyq_chen_stock_groups(&missing, compute_threads) {
+                        if group_tx
+                            .send(Ok((group.to_vec(), std::collections::HashMap::new())))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(()) => {}
+                Err(err) => {
+                    let _ = group_tx.send(Err(err));
+                }
+            }
+        });
+
+        let finished_stock_count = std::sync::atomic::AtomicUsize::new(resumed_stocks);
+        let compute_result = compute_pool.install(|| {
+            group_rx
+                .into_iter()
+                .par_bridge()
+                .try_for_each_init(
+                    || -> Result<(DataReader, Connection), String> {
+                        let state_conn = state_db
+                            .lock()
+                            .map_err(|_| "新筹码数据库连接锁异常".to_string())?
+                            .try_clone()
+                            .map_err(|e| format!("克隆新筹码状态读取连接失败:{e}"))?;
+                        let worker_reader = reader_template
+                            .lock()
+                            .map_err(|_| "行情读取模板连接锁异常".to_string())?
+                            .try_clone()?;
+                        Ok((worker_reader, state_conn))
+                    },
+                    |worker_reader, item| -> Result<(), String> {
+                        lianghua_model::task::checkpoint()?;
+                        let (ts_group, checkpoints) = item?;
+                        let (worker_reader, state_conn) =
+                            worker_reader.as_ref().map_err(Clone::clone)?;
+                        let progress_stock_done = |ts_code: &str| {
+                            if let Some(progress_cb) = progress_cb {
+                                let finished = finished_stock_count
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                progress_cb(DownloadProgress {
+                                    phase: "compute_cyq_chen".to_string(),
+                                    finished,
+                                    total: total_stocks,
+                                    current_label: Some(ts_code.to_string()),
+                                    message: format!(
+                                        "新筹码增量计算中，已计算 {finished} / {} 只股票。",
+                                        total_stocks
+                                    ),
+                                });
+                            }
+                        };
+                        let checkpoint_recovery = |ts_code: &str, reason: &str| {
+                            if let Some(progress_cb) = progress_cb {
+                                progress_cb(DownloadProgress {
+                                    phase: "compute_cyq_chen".into(),
+                                    finished: finished_stock_count
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                    total: total_stocks,
+                                    current_label: Some(ts_code.to_string()),
+                                    message: format!(
+                                        "{ts_code} 续算状态不可用，正在从行情重放该股；完成后与本轮增量一起提交。原因: {reason}"
+                                    ),
+                                });
+                            }
+                        };
+                        compute_prepared_cyq_chen_incremental_stock_group_batch(
+                            worker_reader,
+                            state_conn,
+                            checkpoints,
+                            &load_start_date,
+                            &start_date,
+                            &end_date,
+                            &chip_config,
+                            config,
+                            &st_list,
+                            &total_share_map,
+                            &ts_group,
+                            Some(&progress_stock_done),
+                            Some(&CyqChenCheckpointRecovery {
+                                source_dir,
+                                first_date: &replay_first_date,
+                                report: &checkpoint_recovery,
+                            }),
+                            &mut |mut batch| {
+                                batch.reserve_memory(&queue_memory)?;
+                                tx.send(CyqChenWriteMessage::PreparedBatch(batch))
+                                    .map_err(|e| format!("发送新筹码增量批次失败:{e}"))
+                            },
+                        )?;
+                        Ok(())
+                    },
+                )
+        });
+        let _ = checkpoint_reader_handle.join();
 
         let compute_result = compute_result.and_then(|()| lianghua_model::task::checkpoint());
         match &compute_result {
@@ -652,7 +873,7 @@ pub fn repair_cyq_chen_stocks_if_db_exists(
         });
     }
 
-    let queue_memory = lianghua_model::resource::ByteBudget::new(32, 512 << 20);
+    let queue_memory = lianghua_model::resource::ByteBudget::new(32);
     let (tx, rx) = sync_channel(2 * super::CyqChenWriteBudget::detect().queue_scale);
     let abort_tx = tx.clone();
     let write_start_date = start_date.clone();
@@ -971,14 +1192,10 @@ pub fn rebuild_cyq_chen_all_with_progress(
         });
     }
 
-    let resources = lianghua_model::resource::ResourcePlan::detect();
-    let compute_threads = resources.workers(resources.cpus, 128 << 20);
     let reader_template = std::sync::Mutex::new(reader);
-    let compute_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(compute_threads)
-        .build()
-        .map_err(|e| format!("创建新筹码计算线程池失败:{e}"))?;
-    let queue_memory = lianghua_model::resource::ByteBudget::new(32, 512 << 20);
+    let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
+    let compute_threads = compute_pool.current_num_threads().max(1);
+    let queue_memory = lianghua_model::resource::ByteBudget::new(32);
     let (tx, rx) = sync_channel(4 * super::CyqChenWriteBudget::detect().queue_scale);
     let abort_tx = tx.clone();
     let written_stocks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(resumed_stocks));
@@ -2036,7 +2253,7 @@ bias = 0.5
             )
             .unwrap();
         let snapshot = snapshots.last().unwrap();
-        let count = 65;
+        let count = 2 * 64 * super::super::CyqChenWriteBudget::detect().queue_scale + 1;
         let stage = source_dir.join(".cyq_chen.db.resume.tmp");
         super::init_cyq_chen_db(&stage).unwrap();
         Connection::open(&stage)

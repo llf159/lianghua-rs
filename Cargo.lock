@@ -91,7 +91,6 @@ dependencies = [
  "lianghua-app-facade",
  "lianghua-app-market",
  "lianghua-app-strategy",
- "lianghua-backtest",
  "lianghua-data",
  "lianghua-download",
  "lianghua-duckdb",
@@ -2576,13 +2575,11 @@ version = "0.3.0"
 dependencies = [
  "chrono",
  "lianghua-app-shared",
- "lianghua-app-strategy",
  "lianghua-core",
  "lianghua-data",
  "lianghua-download",
  "lianghua-duckdb",
  "lianghua-model",
- "lianghua-scoring",
  "rayon",
  "rusqlite",
  "serde",
@@ -2614,7 +2611,6 @@ dependencies = [
  "lianghua-duckdb",
  "lianghua-model",
  "lianghua-provider",
- "lianghua-scoring",
  "reqwest",
  "serde",
  "serde_json",
@@ -2638,7 +2634,6 @@ dependencies = [
  "lianghua-duckdb",
  "lianghua-model",
  "lianghua-provider",
- "lianghua-scoring",
  "rayon",
  "reqwest",
  "rusqlite",
@@ -2662,7 +2657,6 @@ dependencies = [
  "chrono",
  "csv",
  "lianghua-app-shared",
- "lianghua-backtest",
  "lianghua-core",
  "lianghua-data",
  "lianghua-download",
@@ -2675,20 +2669,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "toml 1.1.8+spec-1.1.0",
-]
-
-[[package]]
-name = "lianghua-backtest"
-version = "0.3.0"
-dependencies = [
- "csv",
- "lianghua-data",
- "lianghua-duckdb",
- "lianghua-model",
- "rayon",
- "serde",
 ]
 
 [[package]]
@@ -2768,7 +2749,6 @@ dependencies = [
 name = "lianghua-rs"
 version = "0.3.0"
 dependencies = [
- "lianghua-backtest",
  "lianghua-data",
  "lianghua-duckdb",
  "lianghua-model",

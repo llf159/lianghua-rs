@@ -13,10 +13,7 @@
 - [独立跟踪策略：固定事件、步骤冻结与数值评分](docs/tracking-strategies.md)
 - [坚果云 WebDAV 同步：配置、备份与故障排查](docs/cloud-sync.md)
 - [自定义指标：逐股、市场与横截面](docs/indicator-system.md)
-- [市场环境分析：原始行情、覆盖口径与十个维度](docs/market-environment-analysis.md)
 - [筹码生成与单股测试：四方偏好、年龄批次与行为归因](docs/chip-testing.md)
-
-- [研究回测：实验存档、条件对照、排名增量与交易模拟](docs/research-backtest.md)
 
 ## 工程维护
 

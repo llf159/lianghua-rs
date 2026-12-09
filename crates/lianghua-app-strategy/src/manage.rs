@@ -11,7 +11,7 @@ use crate::expr::eval::Value;
 use crate::expr::validation::{estimate_expression_warmup, expression_input_identifiers};
 use crate::{
     data::{DataReader, RuleStage, SceneDirection, ScoreConfig, score_rule_path},
-    scoring::tools::{
+    data::tools::{
         SimilarityRankFieldInjector, collect_used_cyq_chen_runtime_keys,
         inject_optional_cyq_chen_fields, inject_stock_extra_fields, load_st_list,
         load_total_share_map, rt_max_len,

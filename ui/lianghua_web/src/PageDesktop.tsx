@@ -24,13 +24,6 @@ const strategySubRoutes = [
   { path: "/strategy/cyq-chen", label: "筹码测试" },
 ];
 
-const backtestSubRoutes = [
-  { path: "/backtest/overall", label: "策略整体回测" },
-  { path: "/backtest/single-strategy", label: "单策略回测" },
-  { path: "/backtest/strategy-trigger", label: "策略触发统计" },
-  { path: "/backtest/strategy-paper-validation", label: "策略模拟盘验证" },
-];
-
 const stockPickSubRoutes = [
   { path: "/stock-pick/expression", label: "表达式选股" },
   { path: "/stock-pick/concept", label: "基础信息选股" },
@@ -49,7 +42,6 @@ export default function PageDesktop() {
   const [isStockPickOpen, setIsStockPickOpen] = useState(true);
   const [isRawDataOpen, setIsRawDataOpen] = useState(true);
   const [isStrategyOpen, setIsStrategyOpen] = useState(true);
-  const [isBacktestOpen, setIsBacktestOpen] = useState(true);
   const contentRef = useRef<HTMLElement | null>(null);
   const scrollPositionsRef = useRef(
     new Map<string, { top: number; left: number }>(),
@@ -60,7 +52,6 @@ export default function PageDesktop() {
   const isStrategyActive =
     location.pathname.startsWith("/strategy") ||
     location.pathname === "/cyq-chen";
-  const isBacktestActive = location.pathname.startsWith("/backtest");
 
   useLayoutEffect(() => {
     contentRef.current?.scrollTo({
@@ -226,37 +217,6 @@ export default function PageDesktop() {
             {isRawDataOpen ? (
               <div className="submenu-wrap">
                 {rawDataSubRoutes.map((menuItem) => (
-                  <NavLink
-                    key={menuItem.path}
-                    to={menuItem.path}
-                    className={({ isActive }) =>
-                      isActive ? "submenu-item active" : "submenu-item"
-                    }
-                  >
-                    {menuItem.label}
-                  </NavLink>
-                ))}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="menu-group">
-            <button
-              className={
-                isBacktestActive
-                  ? "menu-item menu-group-toggle active"
-                  : "menu-item menu-group-toggle"
-              }
-              type="button"
-              onClick={() => setIsBacktestOpen((value) => !value)}
-            >
-              <span>统计回测</span>
-              <span>{isBacktestOpen ? "▾" : "▸"}</span>
-            </button>
-
-            {isBacktestOpen ? (
-              <div className="submenu-wrap">
-                {backtestSubRoutes.map((menuItem) => (
                   <NavLink
                     key={menuItem.path}
                     to={menuItem.path}

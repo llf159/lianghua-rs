@@ -16,8 +16,6 @@ export type StockPickRow = {
   name?: string | null
   board: string
   concept?: string | null
-  rank?: number | null
-  total_score?: number | null
   latest_trigger_trade_date?: string | null
   pick_note: string
 }
@@ -32,35 +30,6 @@ export type ExpressionStockPickTemplateValidationData = {
   normalized_expression: string
   warmup_need: number
   message: string
-}
-
-export type AdvancedStockPickRow = {
-  ts_code: string
-  name?: string | null
-  board: string
-  area?: string | null
-  industry?: string | null
-  concept?: string | null
-  rank?: number | null
-  total_score?: number | null
-  adv_hit_cnt: number
-  adv_score_sum: number
-  pos_hit_cnt: number
-  pos_score_sum: number
-  advantage_hits: string
-  companion_hits: string
-  pick_note: string
-}
-
-export type AdvancedStockPickResultData = {
-  rows: AdvancedStockPickRow[]
-  resolved_trade_date?: string | null
-  resolved_method_key: string
-  resolved_method_label: string
-  total_candidate_count: number
-  eligible_candidate_count: number
-  selected_count: number
-  resolved_advantage_rule_names: string[]
 }
 
 export type ExpressionStockPickQuery = {
@@ -88,38 +57,6 @@ export type ConceptStockPickQuery = {
   matchMode: string
 }
 
-export type AdvancedStockPickQuery = {
-  sourcePath: string
-  tradeDate?: string
-  board?: string
-  area?: string
-  industry?: string
-  includeConcepts: string[]
-  excludeConcepts: string[]
-  conceptMatchMode?: string
-  methodKey?: string
-  selectedHorizon?: number
-  strongQuantile?: number
-  advantageRuleMode?: string
-  manualRuleNames?: string[]
-  autoMinSamples2?: number
-  autoMinSamples3?: number
-  autoMinSamples5?: number
-  autoMinSamples10?: number
-  requireWinRateAboveMarket?: boolean
-  minPassHorizons?: number
-  minAdvHits?: number
-  topLimit?: number
-  mixedSortKeys?: string[]
-  rankMax?: number
-  totalScoreMin?: number
-  totalScoreMax?: number
-  totalMvMin?: number
-  totalMvMax?: number
-  circMvMin?: number
-  circMvMax?: number
-}
-
 export async function getStockPickOptions(sourcePath: string) {
   return invoke<StockPickOptionsData>('get_stock_pick_options', { sourcePath })
 }
@@ -140,8 +77,4 @@ export async function validateExpressionStockPickTemplateExpression(
 
 export async function runConceptStockPick(query: ConceptStockPickQuery) {
   return invoke<StockPickResultData>('run_concept_stock_pick', query)
-}
-
-export async function runAdvancedStockPick(query: AdvancedStockPickQuery) {
-  return invoke<AdvancedStockPickResultData>('run_advanced_stock_pick', query)
 }

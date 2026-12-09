@@ -103,16 +103,11 @@ async fn begin(
         );
     }
     let worker = session.clone();
-    let (ready, waiting) = mpsc::sync_channel(1);
+    let (ready, waiting) = mpsc::sync_channel::<Result<(), String>>(1);
     std::thread::spawn(move || {
         let mut initialized = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<TaskState, String> {
-                let _execution = lianghua_app_strategy::research_archive::try_data_execution()
-                    .map_err(|error| {
-                        let _ = ready.send(Err(error.clone()));
-                        error
-                    })?;
                 // 生命周期内阻止云端恢复或移动仓库；普通读取仍可继续。
                 let _source_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
                     .read()

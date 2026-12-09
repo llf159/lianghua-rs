@@ -313,13 +313,11 @@ pub struct ByteBudget {
     released: Condvar,
 }
 impl ByteBudget {
-    pub fn new(divisor: u64, maximum: u64) -> Arc<Self> {
+    pub fn new(divisor: u64) -> Arc<Self> {
         Arc::new(Self {
             // A tiny queue must still make progress. This is a backpressure
             // threshold, not an allocation or a minimum-memory admission test.
-            capacity: (ResourcePlan::detect().bytes / divisor.max(1))
-                .min(maximum)
-                .max(1 << 20),
+            capacity: (ResourcePlan::detect().bytes / divisor.max(1)).max(1 << 20),
             used: Mutex::new(0),
             released: Condvar::new(),
         })
@@ -378,7 +376,7 @@ impl<K: Eq + std::hash::Hash + Clone, V> MemoryCache<K, V> {
         if let Some((_, old_bytes)) = self.entries.remove(&key) {
             self.bytes -= old_bytes;
         }
-        let maximum = (ResourcePlan::detect().bytes / 64).min(128 << 20);
+        let maximum = ResourcePlan::detect().bytes / 64;
         if bytes > maximum {
             return;
         }
@@ -422,10 +420,10 @@ mod tests {
         let control = Arc::new(crate::task::TaskControl::default());
         *control.memory.write().unwrap() = Some(ResourcePlan { bytes: 0, cpus: 1 });
         let _active = crate::task::ActiveTask::enter_isolated(vec![control]);
-        let first = ByteBudget::new(32, 256 << 20);
+        let first = ByteBudget::new(32);
         assert_eq!(first.capacity, 1 << 20);
         let _payload = first.acquire(first.capacity).unwrap();
-        let second = ByteBudget::new(32, 256 << 20);
+        let second = ByteBudget::new(32);
         let _other_payload = second.acquire(second.capacity).unwrap();
         assert_eq!(ResourcePlan::detect().bytes, 0);
     }
@@ -436,7 +434,7 @@ mod tests {
         cache.insert("a", 2, 512);
         assert_eq!(cache.bytes, 512);
         assert_eq!(cache.get(&"a"), Some(&2));
-        let maximum = (ResourcePlan::detect().bytes / 64).min(128 << 20);
+        let maximum = ResourcePlan::detect().bytes / 64;
         cache.insert("b", 3, maximum);
         assert_eq!(cache.bytes, maximum);
         assert!(cache.get(&"a").is_none());

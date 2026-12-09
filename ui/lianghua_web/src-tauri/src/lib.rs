@@ -3,8 +3,6 @@ mod data_download_bridge;
 mod data_source_session;
 mod eastmoney_session;
 mod managed_source_bridge;
-mod rank_comparison_bridge;
-mod research_archive_bridge;
 mod strategy_tracking_bridge;
 mod task_control;
 mod warehouse;
@@ -145,9 +143,6 @@ use {
         run_convolution_rank_compute as core_run_convolution_rank_compute,
         ConvolutionRankComputeResult, ConvolutionRankPageData,
     },
-    strategy::dimension_research::{
-        get_rule_overlap_diagnostics as core_get_rule_overlap_diagnostics, RuleOverlapData,
-    },
     strategy::manage::{
         check_strategy_manage_rule_draft as core_check_strategy_manage_rule_draft,
         check_strategy_manage_scene_draft as core_check_strategy_manage_scene_draft,
@@ -174,13 +169,6 @@ use {
         get_rank_trade_date_options as core_get_rank_trade_date_options, OverviewPageData,
         OverviewRow,
     },
-    strategy::paper_validation::{
-        get_strategy_paper_validation_defaults as core_get_strategy_paper_validation_defaults,
-        run_strategy_paper_validation as core_run_strategy_paper_validation,
-        validate_strategy_paper_validation_template_expressions as core_validate_strategy_paper_validation_template_expressions,
-        StrategyPaperValidationData, StrategyPaperValidationDefaultsData,
-        StrategyPaperValidationTemplateValidationData,
-    },
     strategy::ranking_compute::{
         get_ranking_compute_status as core_get_ranking_compute_status,
         preview_ranking_score_calculation_warnings as core_preview_ranking_score_calculation_warnings,
@@ -193,30 +181,13 @@ use {
         RankComputeRunResult, RankComputeStatus,
     },
     strategy::statistics::{
-        get_cached_rule_layer_backtest_detail as core_get_cached_rule_layer_backtest_detail,
         get_market_analysis as core_get_market_analysis,
         get_market_contribution as core_get_market_contribution,
-        get_market_environment as core_get_market_environment,
-        get_rule_layer_backtest_defaults as core_get_rule_layer_backtest_defaults,
-        get_scene_layer_backtest_defaults as core_get_scene_layer_backtest_defaults,
-        get_scene_statistics_page as core_get_scene_statistics_page,
-        get_strategy_statistics_detail as core_get_strategy_statistics_detail,
-        get_strategy_statistics_page as core_get_strategy_statistics_page,
-        get_strategy_triggered_stocks as core_get_strategy_triggered_stocks,
-        get_validation_core_rule_options as core_get_validation_core_rule_options,
-        run_rank_layer_backtest as core_run_rank_layer_backtest,
-        run_rule_expression_validation as core_run_rule_expression_validation,
-        run_rule_layer_backtest as core_run_rule_layer_backtest,
-        run_scene_layer_backtest as core_run_scene_layer_backtest,
-        run_transient_rank_layer_backtest as core_run_transient_rank_layer_backtest,
-        run_transient_rule_layer_backtest as core_run_transient_rule_layer_backtest,
-        run_transient_scene_layer_backtest as core_run_transient_scene_layer_backtest,
-        MarketAnalysisData, MarketContributionData, MarketEnvironmentData, RankLayerBacktestData,
-        RuleExpressionValidationData, RuleExpressionValidationManualStrategy,
-        RuleLayerBacktestData, RuleLayerBacktestDefaultsData, RuleValidationUnknownConfig,
-        SceneLayerBacktestData, SceneLayerBacktestDefaultsData, SceneStatisticsPageData,
-        StrategyStatisticsDetailData, StrategyStatisticsPageData, TriggeredStockRow,
-        ValidationCoreRuleOption,
+        get_market_panel_config as core_get_market_panel_config,
+        get_market_state_panel as core_get_market_state_panel,
+        reset_market_panel_config as core_reset_market_panel_config,
+        save_market_panel_config as core_save_market_panel_config, MarketAnalysisData,
+        MarketContributionData, MarketPanelConfigData, MarketStatePanelData,
     },
     strategy::stock_pick::{
         get_stock_pick_options as core_get_stock_pick_options, StockPickOptionsData,
@@ -1299,204 +1270,54 @@ async fn run_strategy_trigger_similarity_ranking(
 }
 
 #[tauri::command]
-async fn get_strategy_statistics_page(
-    source_path: String,
-    strategy_name: Option<String>,
-    analysis_trade_date: Option<String>,
-) -> Result<StrategyStatisticsPageData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_strategy_statistics_page(source_path, strategy_name, analysis_trade_date)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn get_strategy_paper_validation_defaults(
-    source_path: String,
-) -> Result<StrategyPaperValidationDefaultsData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_strategy_paper_validation_defaults(&source_path)
-}
-
-#[tauri::command]
-fn validate_strategy_paper_validation_template_expressions(
-    buy_expression: String,
-    sell_expression: String,
-) -> Result<StrategyPaperValidationTemplateValidationData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_validate_strategy_paper_validation_template_expressions(buy_expression, sell_expression)
-}
-
-#[tauri::command]
-async fn run_strategy_paper_validation(
-    source_path: String,
-    start_date: Option<String>,
-    end_date: Option<String>,
-    min_listed_trade_days: Option<usize>,
-    index_ts_code: Option<String>,
-    test_ts_code: Option<String>,
-    board: Option<String>,
-    buy_price_basis: String,
-    slippage_pct: Option<f64>,
-    max_position_count: Option<usize>,
-    buy_selection_mode: Option<String>,
-    buy_expression: String,
-    sell_expression: String,
-    research_selection: Option<lianghua_app_strategy::paper_validation::PaperResearchSelection>,
-    account_settings: Option<lianghua_app_strategy::paper_validation::PaperAccountSettings>,
-) -> Result<StrategyPaperValidationData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _execution=lianghua_app_strategy::research_archive::try_research_execution()?;
-        let _archive_access=lianghua_app_strategy::research_archive::research_archive_lock(&source_path,false)?;
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut configuration=serde_json::json!({"start_date":start_date,"end_date":end_date,"min_listed_trade_days":min_listed_trade_days,"index_ts_code":index_ts_code,"test_ts_code":test_ts_code,"board":board,"buy_price_basis":buy_price_basis,"slippage_pct":slippage_pct,"max_position_count":max_position_count,"buy_selection_mode":buy_selection_mode,"buy_expression":buy_expression,"sell_expression":sell_expression,"research_selection":research_selection,"account_settings":account_settings,"input_manifest":lianghua_app_strategy::research_archive::research_input_manifest(&source_path)?});
-        if let Some(selection)=research_selection.as_ref() {
-            configuration["research_source"]=serde_json::to_value(lianghua_app_strategy::research_archive::read_research_archive(&source_path,&selection.run_id)?).map_err(|e|e.to_string())?;
-        }
-        let journal=lianghua_app_strategy::research_archive::save_research_archive(&source_path,research_selection.as_ref().map(|selection|selection.run_id.clone()),"交易模拟验证".into(),configuration,serde_json::json!({}),"paper_validation","running",None,None)?;
-        let _lease=lianghua_app_strategy::research_archive::ResearchArchiveLease{source_path:source_path.clone(),run_id:journal.run_id.clone()};
-        let mut result={
-            core_run_strategy_paper_validation(
-                &source_path,start_date,end_date,min_listed_trade_days,index_ts_code,test_ts_code,board,buy_price_basis,slippage_pct,max_position_count,buy_selection_mode,buy_expression,sell_expression,research_selection.clone(),account_settings,
-            )
-        };
-        if let Ok(data)=&mut result {data.archive_run_id=Some(journal.run_id.clone());}
-        let status=if result.is_ok(){"completed"}else{"failed"};
-        let payload=match &result{Ok(data)=>serde_json::to_value(data).map_err(|e|e.to_string())?,Err(error)=>serde_json::json!({"error":error})};
-        if result.is_ok() {
-            if let Some(selection)=research_selection.as_ref(){
-                let original=lianghua_app_strategy::research_archive::research_artifact_path(&source_path,&selection.run_id,"members.db")?;
-                let destination=lianghua_app_strategy::research_archive::research_artifact_path(&source_path,&journal.run_id,"members.db")?;
-                std::fs::copy(original,destination).map_err(|e|e.to_string())?;
-            }
-        }
-        lianghua_app_strategy::research_archive::finish_research_archive(&source_path,&journal.run_id,status,None,payload)?;
-        result
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_scene_statistics_page(
-    source_path: String,
-    scene_name: Option<String>,
-    analysis_trade_date: Option<String>,
-) -> Result<SceneStatisticsPageData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_scene_statistics_page(source_path, scene_name, analysis_trade_date)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_strategy_statistics_detail(
-    source_path: String,
-    strategy_name: String,
-    analysis_trade_date: Option<String>,
-) -> Result<StrategyStatisticsDetailData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_strategy_statistics_detail(source_path, strategy_name, analysis_trade_date)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_strategy_triggered_stocks(
-    source_path: String,
-    strategy_name: String,
-    analysis_trade_date: String,
-) -> Result<Vec<TriggeredStockRow>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_strategy_triggered_stocks(source_path, strategy_name, analysis_trade_date)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_rule_overlap_diagnostics(
-    source_path: String,
-    start_date: String,
-    end_date: String,
-    rule_names: Vec<String>,
-) -> Result<RuleOverlapData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_rule_overlap_diagnostics(source_path, start_date, end_date, rule_names)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn get_scene_layer_backtest_defaults(
-    source_path: String,
-) -> Result<SceneLayerBacktestDefaultsData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_scene_layer_backtest_defaults(source_path)
-}
-
-#[tauri::command]
-fn get_rule_layer_backtest_defaults(
-    source_path: String,
-) -> Result<RuleLayerBacktestDefaultsData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_rule_layer_backtest_defaults(source_path)
-}
-
-#[tauri::command]
-async fn get_cached_rule_layer_backtest_detail(
-    source_path: String,
-    rule_name: String,
-) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_cached_rule_layer_backtest_detail(source_path, rule_name)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_market_environment(
+async fn get_market_state_panel(
     source_path: String,
     reference_trade_date: Option<String>,
-) -> Result<MarketEnvironmentData, String> {
+) -> Result<MarketStatePanelData, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        core_get_market_environment(source_path, reference_trade_date)
+        core_get_market_state_panel(source_path, reference_trade_date)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn get_market_panel_config(source_path: String) -> Result<MarketPanelConfigData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        core_get_market_panel_config(source_path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn save_market_panel_config(
+    source_path: String,
+    raw_toml: String,
+) -> Result<MarketPanelConfigData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        core_save_market_panel_config(source_path, raw_toml)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn reset_market_panel_config(source_path: String) -> Result<MarketPanelConfigData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        core_reset_market_panel_config(source_path)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1604,634 +1425,6 @@ async fn get_market_contribution(
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn run_scene_layer_backtest(
-    source_path: String,
-    stock_adj_type: Option<String>,
-    index_ts_code: String,
-    index_beta: Option<f64>,
-    concept_beta: Option<f64>,
-    industry_beta: Option<f64>,
-    start_date: String,
-    end_date: String,
-    min_samples_per_scene_day: Option<usize>,
-    min_listed_trade_days: Option<usize>,
-    backtest_period: Option<usize>,
-    return_metric: Option<lianghua_backtest::simulate::BacktestReturnMetric>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<SceneLayerBacktestData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        {
-            core_run_scene_layer_backtest(
-                source_path,
-                stock_adj_type,
-                index_ts_code,
-                index_beta,
-                concept_beta,
-                industry_beta,
-                start_date,
-                end_date,
-                min_samples_per_scene_day,
-                min_listed_trade_days,
-                backtest_period,
-                return_metric,
-                board,
-                exclude_st_board,
-                total_mv_min,
-                total_mv_max,
-            )
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn run_rule_layer_backtest(
-    source_path: String,
-    stock_adj_type: Option<String>,
-    index_ts_code: String,
-    index_beta: Option<f64>,
-    concept_beta: Option<f64>,
-    industry_beta: Option<f64>,
-    start_date: String,
-    end_date: String,
-    min_samples_per_rule_day: Option<usize>,
-    min_listed_trade_days: Option<usize>,
-    backtest_period: Option<usize>,
-    return_metric: Option<lianghua_backtest::simulate::BacktestReturnMetric>,
-    parallel_batch_size: Option<usize>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<RuleLayerBacktestData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        {
-            core_run_rule_layer_backtest(
-                source_path,
-                stock_adj_type,
-                index_ts_code,
-                index_beta,
-                concept_beta,
-                industry_beta,
-                start_date,
-                end_date,
-                min_samples_per_rule_day,
-                min_listed_trade_days,
-                backtest_period,
-                return_metric,
-                parallel_batch_size,
-                board,
-                exclude_st_board,
-                total_mv_min,
-                total_mv_max,
-            )
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn run_rank_layer_backtest(
-    source_path: String,
-    stock_adj_type: Option<String>,
-    index_ts_code: String,
-    index_beta: Option<f64>,
-    concept_beta: Option<f64>,
-    industry_beta: Option<f64>,
-    start_date: String,
-    end_date: String,
-    min_samples_per_rank_day: Option<usize>,
-    min_listed_trade_days: Option<usize>,
-    backtest_period: Option<usize>,
-    return_metric: Option<lianghua_backtest::simulate::BacktestReturnMetric>,
-    layer_count: Option<usize>,
-    layer_method: Option<String>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    market_value_boundaries: Option<Vec<f64>>,
-) -> Result<RankLayerBacktestData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        {
-            core_run_rank_layer_backtest(
-                source_path,
-                stock_adj_type,
-                index_ts_code,
-                index_beta,
-                concept_beta,
-                industry_beta,
-                start_date,
-                end_date,
-                min_samples_per_rank_day,
-                min_listed_trade_days,
-                backtest_period,
-                return_metric,
-                layer_count,
-                layer_method,
-                board,
-                exclude_st_board,
-                market_value_boundaries,
-            )
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn run_transient_scene_layer_backtest(
-    source_path: String,
-    stock_adj_type: Option<String>,
-    index_ts_code: String,
-    index_beta: Option<f64>,
-    concept_beta: Option<f64>,
-    industry_beta: Option<f64>,
-    start_date: String,
-    end_date: String,
-    min_samples_per_scene_day: Option<usize>,
-    min_listed_trade_days: Option<usize>,
-    backtest_period: Option<usize>,
-    return_metric: Option<lianghua_backtest::simulate::BacktestReturnMetric>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<SceneLayerBacktestData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        {
-            core_run_transient_scene_layer_backtest(
-                source_path,
-                stock_adj_type,
-                index_ts_code,
-                index_beta,
-                concept_beta,
-                industry_beta,
-                start_date,
-                end_date,
-                min_samples_per_scene_day,
-                min_listed_trade_days,
-                backtest_period,
-                return_metric,
-                board,
-                exclude_st_board,
-                total_mv_min,
-                total_mv_max,
-            )
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn run_transient_rule_layer_backtest(
-    source_path: String,
-    stock_adj_type: Option<String>,
-    index_ts_code: String,
-    index_beta: Option<f64>,
-    concept_beta: Option<f64>,
-    industry_beta: Option<f64>,
-    start_date: String,
-    end_date: String,
-    min_samples_per_rule_day: Option<usize>,
-    min_listed_trade_days: Option<usize>,
-    backtest_period: Option<usize>,
-    return_metric: Option<lianghua_backtest::simulate::BacktestReturnMetric>,
-    parallel_batch_size: Option<usize>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<RuleLayerBacktestData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        {
-            core_run_transient_rule_layer_backtest(
-                source_path,
-                stock_adj_type,
-                index_ts_code,
-                index_beta,
-                concept_beta,
-                industry_beta,
-                start_date,
-                end_date,
-                min_samples_per_rule_day,
-                min_listed_trade_days,
-                backtest_period,
-                return_metric,
-                parallel_batch_size,
-                board,
-                exclude_st_board,
-                total_mv_min,
-                total_mv_max,
-            )
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn run_transient_rank_layer_backtest(
-    source_path: String,
-    stock_adj_type: Option<String>,
-    index_ts_code: String,
-    index_beta: Option<f64>,
-    concept_beta: Option<f64>,
-    industry_beta: Option<f64>,
-    start_date: String,
-    end_date: String,
-    min_samples_per_rank_day: Option<usize>,
-    min_listed_trade_days: Option<usize>,
-    backtest_period: Option<usize>,
-    return_metric: Option<lianghua_backtest::simulate::BacktestReturnMetric>,
-    layer_count: Option<usize>,
-    layer_method: Option<String>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    market_value_boundaries: Option<Vec<f64>>,
-) -> Result<RankLayerBacktestData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        {
-            core_run_transient_rank_layer_backtest(
-                source_path,
-                stock_adj_type,
-                index_ts_code,
-                index_beta,
-                concept_beta,
-                industry_beta,
-                start_date,
-                end_date,
-                min_samples_per_rank_day,
-                min_listed_trade_days,
-                backtest_period,
-                return_metric,
-                layer_count,
-                layer_method,
-                board,
-                exclude_st_board,
-                market_value_boundaries,
-            )
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn get_validation_core_rule_options(
-    source_path: String,
-) -> Result<Vec<ValidationCoreRuleOption>, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_validation_core_rule_options(&source_path)
-}
-
-// 0 运行中，1 停止，2 撤回，3 结果提交中；提交与取消原子竞争。
-static EXPRESSION_VALIDATION_TASKS: std::sync::OnceLock<
-    std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicU8>>,
-    >,
-> = std::sync::OnceLock::new();
-
-#[tauri::command]
-fn cancel_rule_expression_validation(task_id: String, rollback: bool) -> Result<(), String> {
-    let tasks = EXPRESSION_VALIDATION_TASKS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| "表达式回测任务锁已损坏")?;
-    tasks
-        .get(&task_id)
-        .ok_or("表达式回测任务已结束或不存在")?
-        .compare_exchange(
-            0,
-            if rollback { 2 } else { 1 },
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        )
-        .map_err(|_| "任务已在停止或进入结果提交阶段")?;
-    Ok(())
-}
-
-#[tauri::command]
-async fn run_rule_expression_validation(
-    app: tauri::AppHandle,
-    task_id: Option<String>,
-    source_path: String,
-    import_rule_name: String,
-    when: Option<String>,
-    scope_way: Option<String>,
-    scope_windows: Option<usize>,
-    stock_adj_type: Option<String>,
-    index_ts_code: String,
-    index_beta: Option<f64>,
-    concept_beta: Option<f64>,
-    industry_beta: Option<f64>,
-    start_date: String,
-    end_date: String,
-    min_samples_per_rule_day: Option<usize>,
-    min_listed_trade_days: Option<usize>,
-    backtest_period: Option<usize>,
-    return_metric: Option<lianghua_backtest::simulate::BacktestReturnMetric>,
-    manual_strategy: Option<RuleExpressionValidationManualStrategy>,
-    unknown_configs: Option<Vec<RuleValidationUnknownConfig>>,
-    sample_limit_per_group: Option<usize>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-    walk_forward_folds: Option<usize>,
-    core_rule_names: Option<Vec<String>>,
-    additional_periods: Option<Vec<usize>>,
-    baseline_diagnostics: Option<bool>,
-    research_grouping: Option<lianghua_app_strategy::research_evidence::ResearchGrouping>,
-    research_statistics: Option<
-        lianghua_backtest::simulate::research_statistics::ResearchStatisticsSettings,
-    >,
-    research_question: Option<String>,
-    research_configuration: Option<serde_json::Value>,
-    parent_run_id: Option<String>,
-    verify_inputs: Option<bool>,
-) -> Result<RuleExpressionValidationData, String> {
-    let task_id = task_id.unwrap_or_default();
-    if task_id.len() > 128 {
-        return Err("表达式回测任务编号无效".to_string());
-    }
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-    if !task_id.is_empty() {
-        let mut tasks = EXPRESSION_VALIDATION_TASKS
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|_| "表达式回测任务锁已损坏")?;
-        if tasks.contains_key(&task_id) {
-            return Err("表达式回测任务编号重复".to_string());
-        }
-        tasks.insert(task_id.clone(), cancelled.clone());
-    }
-    let worker_id = task_id.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let _execution = lianghua_app_strategy::research_archive::try_research_execution()?;
-        let _archive_access =
-            lianghua_app_strategy::research_archive::research_archive_lock(&source_path, false)?;
-        let progress = |phase: &str| -> Result<(), String> {
-            if matches!(cancelled.load(std::sync::atomic::Ordering::SeqCst), 1 | 2) {
-                return Err("表达式回测已取消".to_string());
-            }
-            if !worker_id.is_empty() {
-                let _ = app.emit(
-                    "expression-validation-progress",
-                    serde_json::json!({ "task_id": worker_id, "phase": phase }),
-                );
-            }
-            Ok(())
-        };
-        use lianghua_app_strategy::research_archive::{
-            finish_research_archive, research_artifact_path, research_input_manifest,
-            save_research_archive,
-        };
-        let _cloud_guard = if verify_inputs.unwrap_or(false) {
-            Some(
-                lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-        } else {
-            None
-        };
-        let _read_guard = if _cloud_guard.is_none() {
-            Some(
-                lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-        } else {
-            None
-        };
-        let mut configuration = research_configuration.unwrap_or_else(|| serde_json::json!({}));
-        let journal = save_research_archive(
-            &source_path,
-            parent_run_id,
-            research_question.unwrap_or_default(),
-            configuration.clone(),
-            serde_json::json!({}),
-            "expression_validation",
-            "running",
-            None,
-            None,
-        )?;
-        let _lease = lianghua_app_strategy::research_archive::ResearchArchiveLease {
-            source_path: source_path.clone(),
-            run_id: journal.run_id.clone(),
-        };
-        let output = lianghua_app_strategy::research_evidence::ValidationResearchOutput {
-            baseline_diagnostics: baseline_diagnostics.unwrap_or(true)
-                || core_rule_names
-                    .as_ref()
-                    .is_some_and(|names| names.iter().any(|name| !name.trim().is_empty()))
-                || research_grouping
-                    .as_ref()
-                    .is_some_and(|grouping| !grouping.baseline_score_boundaries.is_empty()),
-            path: research_artifact_path(&source_path, &journal.run_id, "evidence.db")?,
-            grouping: research_grouping.unwrap_or_default(),
-            statistics: research_statistics.unwrap_or_default(),
-        };
-        let result = (|| -> Result<RuleExpressionValidationData, String> {
-            progress("等待仓库可用")?;
-            configuration["input_manifest"] = research_input_manifest(&source_path)?;
-            output.grouping.validate()?;
-            output.statistics.validate()?;
-            let before = if verify_inputs.unwrap_or(false) {
-                lianghua_app_strategy::rank_comparison::comparison_input_digests(
-                    &source_path,
-                    &|| matches!(cancelled.load(std::sync::atomic::Ordering::SeqCst), 1 | 2),
-                )?
-            } else {
-                Vec::new()
-            };
-            let mut periods = vec![backtest_period.unwrap_or(1).max(1)];
-            for period in additional_periods.unwrap_or_default() {
-                if period == 0 || period > 252 {
-                    return Err("评价周期须在1至252个交易日之间".into());
-                }
-                if !periods.contains(&period) {
-                    periods.push(period);
-                }
-            }
-            if periods.len() > 6 {
-                return Err("一次最多比较6个周期".into());
-            }
-            let mut results = Vec::new();
-            for period in periods {
-                progress(&format!("准备{period}日评价"))?;
-                let mut data = {
-                    core_run_rule_expression_validation(
-                        source_path.clone(),
-                        import_rule_name.clone(),
-                        when.clone(),
-                        scope_way.clone(),
-                        scope_windows,
-                        stock_adj_type.clone(),
-                        index_ts_code.clone(),
-                        index_beta,
-                        concept_beta,
-                        industry_beta,
-                        start_date.clone(),
-                        end_date.clone(),
-                        min_samples_per_rule_day,
-                        min_listed_trade_days,
-                        Some(period),
-                        return_metric,
-                        manual_strategy.clone(),
-                        unknown_configs.clone(),
-                        sample_limit_per_group,
-                        board.clone(),
-                        exclude_st_board,
-                        total_mv_min,
-                        total_mv_max,
-                        walk_forward_folds,
-                        core_rule_names.clone(),
-                        Some(&progress),
-                        Some(&output),
-                    )
-                }?;
-                data.membership_saved = false;
-                data.archive_run_id = Some(journal.run_id.clone());
-                data.input_manifest = configuration["input_manifest"].clone();
-                data.input_identity = if verify_inputs.unwrap_or(false) {
-                    "content_checked_not_snapshot"
-                } else {
-                    "unverified"
-                }
-                .into();
-                results.push(data);
-            }
-            if verify_inputs.unwrap_or(false)
-                && before
-                    != lianghua_app_strategy::rank_comparison::comparison_input_digests(
-                        &source_path,
-                        &|| matches!(cancelled.load(std::sync::atomic::Ordering::SeqCst), 1 | 2),
-                    )?
-            {
-                return Err("运行期间输入内容变化，结果不可提交，请重跑".into());
-            }
-            for data in &mut results {
-                for combo in &mut data.combo_results {
-                    let mut dimensions = vec!["all", "board"];
-                    if !output.grouping.market_cap_boundaries.is_empty() {
-                        dimensions.push("market_cap");
-                    }
-                    if !output.grouping.baseline_score_boundaries.is_empty() {
-                        dimensions.push("baseline_score");
-                    }
-                    if !output.grouping.market_metric.is_empty() {
-                        dimensions.push(&output.grouping.market_metric);
-                    }
-                    let mut summaries = Vec::new();
-                    for dimension in dimensions {
-                        progress("汇总分组统计")?;
-                        let query =
-                            lianghua_app_strategy::research_evidence::ResearchEvidenceQuery {
-                                run_id: journal.run_id.clone(),
-                                combo_key: combo.combo_key.clone(),
-                                horizon: data.horizon,
-                                start_date: start_date.clone(),
-                                end_date: end_date.clone(),
-                                dimension: dimension.to_string(),
-                                bucket: None,
-                                state: "all".into(),
-                                offset: 0,
-                                limit: 50,
-                            };
-                        summaries.push(
-                            lianghua_app_strategy::statistics::RuleValidationEvidenceSummary {
-                                dimension: dimension.to_string(),
-                                rows: output.summarize(&query)?,
-                            },
-                        );
-                    }
-                    combo.evidence_summaries = Some(summaries);
-                    combo.daily_metrics.clear();
-                }
-            }
-            std::fs::remove_file(&output.path)
-                .map_err(|error| format!("清理研究中间数据失败: {error}"))?;
-            let wal = output.path.with_extension("db.wal");
-            if wal.is_file() {
-                std::fs::remove_file(wal)
-                    .map_err(|error| format!("清理研究中间日志失败: {error}"))?;
-            }
-            let mut data = results.remove(0);
-            data.additional_periods = results;
-            progress("提交研究汇总与正负样本")?;
-            Ok(data)
-        })();
-        let cancellation = cancelled.swap(3, std::sync::atomic::Ordering::SeqCst);
-        let result = if cancellation == 1 || cancellation == 2 {
-            Err("表达式回测已取消".to_string())
-        } else {
-            result
-        };
-        let status = match &result {
-            Ok(_) => "completed",
-            Err(error) if error == "表达式回测已取消" => "cancelled",
-            Err(_) => "failed",
-        };
-        let payload = match &result {
-            Ok(data) => serde_json::to_value(data).map_err(|e| e.to_string())?,
-            Err(error) => serde_json::json!({"error":error}),
-        };
-        finish_research_archive(
-            &source_path,
-            &journal.run_id,
-            status,
-            Some(configuration),
-            payload,
-        )?;
-        if cancellation == 2 {
-            lianghua_app_strategy::research_archive::delete_research_archive(
-                &source_path,
-                &journal.run_id,
-            )
-            .map_err(|error| format!("任务已停止，但撤回研究存档失败：{error}"))?;
-            return Err("表达式回测已停止并撤回本次研究记录".into());
-        }
-        result
-    })
-    .await
-    .map_err(|error| error.to_string());
-    if !task_id.is_empty() {
-        EXPRESSION_VALIDATION_TASKS
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|_| "表达式回测任务锁已损坏")?
-            .remove(&task_id);
-    }
-    result?
 }
 
 #[tauri::command]
@@ -3612,46 +2805,15 @@ pub fn run() {
             get_strategy_trigger_similarity_ranking_page,
             get_strategy_trigger_similarity_ranking_progress,
             run_strategy_trigger_similarity_ranking,
-            get_strategy_statistics_page,
-            get_strategy_paper_validation_defaults,
-            validate_strategy_paper_validation_template_expressions,
-            run_strategy_paper_validation,
-            get_scene_statistics_page,
-            get_strategy_statistics_detail,
-            get_strategy_triggered_stocks,
-            get_rule_overlap_diagnostics,
-            get_scene_layer_backtest_defaults,
-            get_rule_layer_backtest_defaults,
-            get_cached_rule_layer_backtest_detail,
             get_market_analysis,
-            get_market_environment,
+            get_market_state_panel,
+            get_market_panel_config,
+            save_market_panel_config,
+            reset_market_panel_config,
             get_dragon_tiger_market_data,
             get_dragon_tiger_stock_detail,
             get_dragon_tiger_seat_statistics,
             get_market_contribution,
-            run_rank_layer_backtest,
-            run_scene_layer_backtest,
-            run_rule_layer_backtest,
-            run_transient_rank_layer_backtest,
-            run_transient_scene_layer_backtest,
-            run_transient_rule_layer_backtest,
-            run_rule_expression_validation,
-            cancel_rule_expression_validation,
-            rank_comparison_bridge::read_rank_comparison_baseline,
-            rank_comparison_bridge::edit_strategy_backtest_config,
-            rank_comparison_bridge::run_rank_comparison,
-            rank_comparison_bridge::cancel_rank_comparison,
-            research_archive_bridge::list_research_archives,
-            research_archive_bridge::update_research_archive_metadata,
-            research_archive_bridge::list_research_evidence,
-            research_archive_bridge::summarize_research_evidence,
-            research_archive_bridge::export_research_archive,
-            research_archive_bridge::import_research_archive,
-            research_archive_bridge::save_research_archive,
-            research_archive_bridge::read_research_archive,
-            research_archive_bridge::delete_research_archive,
-            research_archive_bridge::list_rank_comparison_members,
-            get_validation_core_rule_options,
             get_ranking_compute_status,
             preview_ranking_score_calculation_warnings,
             run_ranking_score_calculation,

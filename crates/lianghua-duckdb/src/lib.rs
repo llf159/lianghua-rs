@@ -1,6 +1,5 @@
-//! DuckDB API preserving native defaults; explicit stage budgets reserve no memory.
+//! DuckDB API preserving native defaults without reserving or clamping memory.
 pub use duckdb::*;
-use lianghua_model::resource::DeviceMemory;
 use std::{
     ops::{Deref, DerefMut},
     path::Path,
@@ -9,7 +8,6 @@ use std::{
 #[derive(Debug)]
 pub struct Connection {
     inner: duckdb::Connection,
-    budget: u64,
 }
 
 impl Connection {
@@ -23,46 +21,28 @@ impl Connection {
         Self::open_with_flags(":memory:", config)
     }
     pub fn open_with_flags(path: impl AsRef<Path>, config: Config) -> Result<Self> {
-        // 普通连接沿用原生配置，不能把当前剩余内存再次折算成数据库硬上限。
+        // 完整透传 DuckDB 原生配置，避免人为压低内存上限。
         let inner = duckdb::Connection::open_with_flags(&path, config)?;
-        let (budget, threads) = inner.query_row(
-            "SELECT parse_formatted_bytes(current_setting('memory_limit'))::UBIGINT, current_setting('threads')::BIGINT",
-            [],
-            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
         if std::env::var("LIANGHUA_RESOURCE_PROFILE").as_deref() == Ok("1") {
-            eprintln!(
-                "数据库资源：path={} 缓存={}MiB 线程={}",
-                path.as_ref().display(),
-                budget >> 20,
-                threads
-            );
+            if let Ok((budget, threads)) = inner.query_row(
+                "SELECT parse_formatted_bytes(current_setting('memory_limit'))::UBIGINT, current_setting('threads')::BIGINT",
+                [],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?)),
+            ) {
+                eprintln!(
+                    "数据库资源：path={} 缓存={}MiB 线程={}",
+                    path.as_ref().display(),
+                    budget >> 20,
+                    threads
+                );
+            }
         }
-        Ok(Self { inner, budget })
-    }
-    /// Explicit ceilings are caller policy, not allocations or admission credits.
-    pub fn open_with_budget(
-        path: impl AsRef<Path>,
-        config: Config,
-        memory_bytes: u64,
-        threads: usize,
-    ) -> Result<Self> {
-        let config = config
-            .max_memory(&format!("{}B", memory_bytes))?
-            .threads(threads.clamp(1, DeviceMemory::current().cpus) as i64)?;
-        let mut connection = Self::open_with_flags(path, config)?;
-        // 显式预算无需从格式化的设置值反算，保留调用方提供的精确字节数。
-        connection.budget = memory_bytes;
-        Ok(connection)
+        Ok(Self { inner })
     }
     pub fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             inner: self.inner.try_clone()?,
-            budget: self.budget,
         })
-    }
-    pub fn memory_budget(&self) -> u64 {
-        self.budget
     }
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
         Transaction::new(self)
@@ -164,25 +144,10 @@ mod tests {
                     .unwrap(),
             );
         }
-        // 设置额度不分配对应内存；用高于设备总量的额度证明桥接层不再静默裁剪。
-        let requested = DeviceMemory::current().total.saturating_add(1 << 30);
-        let explicit =
-            Connection::open_with_budget(":memory:", Config::default(), requested, 1).unwrap();
-        assert_eq!(explicit.memory_budget(), requested);
-        assert!(
-            explicit
-                .query_row(
-                    "SELECT parse_formatted_bytes(current_setting('memory_limit'))::UBIGINT",
-                    [],
-                    |r| r.get::<_, u64>(0)
-                )
-                .unwrap()
-                > DeviceMemory::current().total
-        );
     }
     #[test]
     fn full_queue_does_not_block_database_or_task_plans() {
-        let queue = lianghua_model::resource::ByteBudget::new(32, 256 << 20);
+        let queue = lianghua_model::resource::ByteBudget::new(32);
         let _payload = queue.acquire(u64::MAX).unwrap();
         let control = std::sync::Arc::new(lianghua_model::task::TaskControl::default());
         let _task = lianghua_model::resource::TaskMemory::enter(control.clone(), false);
@@ -205,10 +170,9 @@ mod tests {
         );
     }
     #[test]
-    fn clone_keeps_instance_budget_and_transactions_keep_atomicity() {
+    fn clone_shares_instance_and_transactions_keep_atomicity() {
         let mut connection = Connection::open_in_memory().unwrap();
         let cloned = connection.try_clone().unwrap();
-        assert_eq!(connection.memory_budget(), cloned.memory_budget());
         connection
             .execute_batch("CREATE TABLE t(i INTEGER)")
             .unwrap();

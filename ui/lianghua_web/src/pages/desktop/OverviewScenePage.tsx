@@ -21,6 +21,7 @@ import { useRouteScrollRegion } from '../../shared/routeScroll'
 import { readJsonStorage, readStoredSourcePath, writeJsonStorage } from '../../shared/storage'
 import { DEFAULT_DATE_OPTION, normalizeTradeDates, pickDateValue } from '../../shared/tradeDate'
 import StickyHorizontalTable from '../../shared/StickyHorizontalTable'
+import MarketStatePanel from './components/MarketStatePanel'
 import './css/OverviewScenePage.css'
 
 const OVERVIEW_PAGE_STATE_KEY = 'lh_scene_overview_page_state'
@@ -494,6 +495,17 @@ export default function OverviewScenePage() {
 
   return (
     <div className="overview-page">
+      {sourcePathTrimmed ? (
+        <MarketStatePanel
+          sourcePath={sourcePathTrimmed}
+          referenceTradeDate={
+            rankDateInput && rankDateInput !== DEFAULT_DATE_OPTION
+              ? rankDateInput
+              : (lastConfig?.rankDate ?? undefined)
+          }
+        />
+      ) : null}
+
       <section className="overview-card">
         <h2 className="overview-title">场景排名总览</h2>
 

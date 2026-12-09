@@ -2590,6 +2590,13 @@ fn download_pending_all_market_after_basic_data(
             stock_rows.sort_by(|a, b| a.0.cmp(&b.0));
             let finished_stocks = std::sync::atomic::AtomicUsize::new(0);
 
+            let reader_template = std::sync::Mutex::new(DataReader::new_with_optional_tor_r(
+                source_dir,
+                None,
+                inds_cache
+                    .iter()
+                    .any(|ind| ind.input_identifiers.contains("TOR_R")),
+            )?);
             let chunk_results = pool.install(|| {
                 stock_rows
                     .par_chunks(if warmup_need == i64::MAX as usize {
@@ -2597,15 +2604,16 @@ fn download_pending_all_market_after_basic_data(
                     } else {
                         256
                     })
-                    .map(|chunk| -> Result<Vec<PreparedStockDownload>, String> {
-                        let dr = DataReader::new_with_optional_tor_r(
-                            source_dir,
-                            None,
-                            inds_cache
-                                .iter()
-                                .any(|ind| ind.input_identifiers.contains("TOR_R")),
-                        )?;
-                        let reports = dr.load_tor_r_reports(
+                    .map_init(
+                        || {
+                            reader_template
+                                .lock()
+                                .map_err(|_| "行情读取模板连接锁异常".to_string())?
+                                .try_clone()
+                        },
+                        |dr, chunk| -> Result<Vec<PreparedStockDownload>, String> {
+                            let dr = dr.as_ref().map_err(Clone::clone)?;
+                            let reports = dr.load_tor_r_reports(
                             &chunk
                                 .iter()
                                 .map(|(code, _)| code.clone())

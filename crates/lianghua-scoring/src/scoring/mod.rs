@@ -14,7 +14,7 @@ use crate::{
 pub mod result_build;
 pub mod rule_cache;
 pub mod runner;
-pub mod tools;
+pub use crate::data::tools;
 pub mod tracking;
 
 #[derive(Debug, Default)]

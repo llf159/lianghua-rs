@@ -632,6 +632,7 @@ pub fn compute_cyq_chen_stock_group_batch(
 pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
     worker_reader: &DataReader,
     state_conn: &Connection,
+    mut checkpoints: HashMap<String, (String, String, Option<String>)>,
     load_start_date: &str,
     start_date: &str,
     end_date: &str,
@@ -649,39 +650,14 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
         .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
         .max(estimate_chen_chip_expression_warmup(chip_config)?)
         .max(1);
-    // Fetch each group's large checkpoint column once, instead of decoding its storage blocks per stock.
-    let checkpoints = crate::data::read_with_retry("批量读取新筹码续算检查点", || {
-        let mut stmt = state_conn.prepare(&format!(
-            "SELECT ts_code, trade_date, bins, feature_state FROM cyq_chen_checkpoint WHERE adj_type = ? AND ts_code IN ({})",
-            vec!["?"; ts_group.len()].join(",")
-        )).map_err(|e| format!("预编译新筹码检查点批量查询失败: {e}"))?;
-        let rows = stmt
-            .query_map(
-                duckdb::params_from_iter(
-                    std::iter::once(DEFAULT_ADJ_TYPE).chain(ts_group.iter().map(String::as_str)),
-                ),
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        (
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                        ),
-                    ))
-                },
-            )
-            .map_err(|e| format!("批量查询新筹码检查点失败: {e}"))?;
-        rows.collect::<Result<HashMap<_, _>, _>>()
-            .map_err(|e| format!("读取新筹码检查点批次失败: {e}"))
-    })?;
     let mut seen = HashSet::with_capacity(ts_group.len());
     let mut deferred = Vec::new();
     let mut handle_row = |ts_code: String,
                           row: Result<RowData, String>,
                           allow_defer: bool,
                           seen: &mut HashSet<String>,
-                          deferred: &mut Vec<(String, RowData)>|
+                          deferred: &mut Vec<(String, RowData)>,
+                          checkpoints: &mut HashMap<String, (String, String, Option<String>)>|
      -> Result<(), String> {
         seen.insert(ts_code.clone());
         let row = row?;
@@ -706,7 +682,7 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
         let stock_batch = compute_cyq_chen_loaded_stock_batch(
             worker_reader,
             Some(state_conn),
-            Some(&checkpoints),
+            Some(checkpoints),
             start_date,
             end_date,
             chip_config,
@@ -717,6 +693,8 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
             on_stock_done,
             checkpoint_recovery,
         )?;
+        // 单股算完立即释放该股检查点原文，避免随组内剩余股票滞留内存。
+        checkpoints.remove(&ts_code);
         let mut prepared = prepare_cyq_chen_batch_rows(stock_batch, config)?;
         // 无输出股票也必须持久标记，避免下次重复计算。
         prepared.completed_ts_codes = vec![ts_code];
@@ -728,7 +706,7 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
         DEFAULT_ADJ_TYPE,
         load_start_date,
         end_date,
-        |ts_code, row| handle_row(ts_code, row, true, &mut seen, &mut deferred),
+        |ts_code, row| handle_row(ts_code, row, true, &mut seen, &mut deferred, &mut checkpoints),
     )?;
     for ts_code in ts_group {
         if !seen.contains(ts_code) {
@@ -762,7 +740,7 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
         } else {
             Ok(row)
         };
-        handle_row(ts_code, row, false, &mut seen, &mut deferred)?;
+        handle_row(ts_code, row, false, &mut seen, &mut deferred, &mut checkpoints)?;
     }
     Ok(())
 }
@@ -1102,13 +1080,11 @@ pub(super) fn write_cyq_chen_batches_from_channel(
         }
     };
     let device = lianghua_model::resource::DeviceMemory::current();
-    let mut conn = Connection::open_with_budget(
-        db_path,
-        duckdb::Config::default(),
-        (device.available / 4).max(256 << 20),
-        device.cpus.min(8),
-    )
-    .map_err(|e| format!("打开筹码库失败:{e}"))?;
+    let db_config = duckdb::Config::default()
+        .threads(device.cpus.clamp(1, 8) as i64)
+        .map_err(|e| format!("配置筹码库线程失败:{e}"))?;
+    let mut conn = Connection::open_with_flags(db_path, db_config)
+        .map_err(|e| format!("打开筹码库失败:{e}"))?;
     let occupied: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM cyq_chen_snapshot LIMIT 1)
@@ -1134,7 +1110,7 @@ pub(super) fn write_cyq_chen_batches_from_channel(
         return Err("新筹码分批重建只允许写入空临时库，禁止覆盖已有数据".to_string());
     }
     let bulk = crate::data::bulk_write::BulkWriteSettings::apply(&conn)?;
-    let budget = super::CyqChenWriteBudget::from_available(conn.memory_budget().saturating_mul(4));
+    let budget = super::CyqChenWriteBudget::detect();
     drop_cyq_chen_db_indexes(&conn)?;
     conn.register_table_function::<super::bin_write::BinScan>("cyq_chen_bin_input")
         .map_err(|e| format!("注册筹码分桶导入器失败:{e}"))?;

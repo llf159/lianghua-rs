@@ -34,6 +34,7 @@ import {
 import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
 import { readStoredDefaultBoardFilter } from "../../shared/defaultBoardFilter";
 import StickyHorizontalTable from "../../shared/StickyHorizontalTable";
+import MarketStatePanel from "./components/MarketStatePanel";
 import "./css/OverviewScenePage.css";
 
 const OVERVIEW_PAGE_STATE_KEY = "lh_overview_page_state";
@@ -674,6 +675,17 @@ export default function OverviewRawPage() {
 
   return (
     <div className="overview-page">
+      {sourcePathTrimmed ? (
+        <MarketStatePanel
+          sourcePath={sourcePathTrimmed}
+          referenceTradeDate={
+            rankDateInput && rankDateInput !== DEFAULT_DATE_OPTION
+              ? rankDateInput
+              : (lastConfig?.rankDate ?? undefined)
+          }
+        />
+      ) : null}
+
       <section className="overview-card">
         <h2 className="overview-title">原始排名总览</h2>
 

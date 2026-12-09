@@ -1895,7 +1895,8 @@ pub fn write_score_batches_from_channel(
             ))
             .map_err(|e| format!("创建结果库暂存表失败:{e}"))?;
 
-            let transaction_bytes = conn.memory_budget() / 4;
+            let transaction_bytes =
+                (lianghua_model::resource::ResourcePlan::detect().bytes / 4).max(1);
             let mut drained = false;
             let mut finished = false;
             while !drained {
@@ -2194,7 +2195,8 @@ pub fn write_score_batches_from_channel(
             receive_and_append_started_at.elapsed().as_millis() as u64;
         let scene_rank_started_at = time::Instant::now();
         // Estimate 512 bytes per owned Rust key with 4x headroom for reads and the join.
-        let scene_rank_row_budget = (conn.memory_budget() / 2048).max(1);
+        let scene_rank_row_budget =
+            (lianghua_model::resource::ResourcePlan::detect().bytes / 2048).max(1);
         write_scene_rank_batches(&mut conn, scene_rank_row_budget, progress_cb)?;
         profile.scene_rank_ms = scene_rank_started_at.elapsed().as_millis() as u64;
 
