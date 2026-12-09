@@ -176,10 +176,12 @@ pub fn warmup_rows_estimate(
     let mut all_expr_max_need = 0;
 
     for rule in rules {
-        let stmts = parse_expression_program(&rule.score)
-            .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
-        validate_expression_functions(&stmts)?;
-        all_expr_max_need = all_expr_max_need.max(estimate_expression_warmup(&stmts)?);
+        for expr_src in std::iter::once(rule.when.as_str()).chain(rule.fields.values().map(String::as_str)) {
+            let stmts = parse_expression_program(expr_src)
+                .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
+            validate_expression_functions(&stmts)?;
+            all_expr_max_need = all_expr_max_need.max(estimate_expression_warmup(&stmts)?);
+        }
     }
 
     Ok(all_expr_max_need)

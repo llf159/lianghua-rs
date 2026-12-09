@@ -44,17 +44,17 @@ fn main() -> Result<(), String> {
     let conn = Connection::open(result_db_string).map_err(|e| format!("打开结果库失败: {e}"))?;
     let table_exists = conn
         .query_row(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='score_summary'",
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='strategy_triggers'",
             [],
             |row| row.get::<_, i64>(0),
         )
         .map_err(|e| format!("检查结果库表结构失败: {e}"))?;
     if table_exists == 0 {
-        return Err("结果库缺少 score_summary，无法确定一键重算区间".to_string());
+        return Err("结果库缺少 strategy_triggers，无法确定一键重算区间".to_string());
     }
     let (start_date, end_date): (Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT MIN(trade_date), MAX(trade_date) FROM score_summary",
+            "SELECT MIN(trade_date), MAX(trade_date) FROM strategy_triggers",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

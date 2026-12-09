@@ -422,7 +422,7 @@ export default function CloudDataReview({
                   >
                     <legend>
                       {name.endsWith("/score_rule.toml")
-                        ? "打分策略"
+                        ? "机会策略"
                         : "筹码策略"}
                     </legend>
                     <p>

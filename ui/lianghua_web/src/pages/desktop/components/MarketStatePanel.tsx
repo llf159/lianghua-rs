@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  getMarketPanelConfig,
   getMarketStatePanel,
-  resetMarketPanelConfig,
-  saveMarketPanelConfig,
-  type MarketPanelConfigData,
   type MarketStateMetric,
   type MarketStatePanelData,
 } from "../../../apis/strategyTrigger";
+import MarketPanelConfigEditor from "./MarketPanelConfigEditor";
 import "../css/MarketStatePanel.css";
 
 type MarketStatePanelProps = {
   sourcePath: string;
   referenceTradeDate?: string;
+  refreshToken?: number;
+  hideConfigButton?: boolean;
 };
 
 function formatDate(value?: string | null) {
@@ -44,9 +43,7 @@ function getValueToneClass(
   if (value === null || value === undefined || !Number.isFinite(value) || value === 0) {
     return "msp-val-flat";
   }
-  const nonDirectionalUnits = ["组", "倍"];
-  const unit = isDelta ? metric.delta_unit : metric.unit;
-  if (!isDelta && (nonDirectionalUnits.includes(unit) || metric.key.includes("up") || metric.key.includes("keep") || metric.key.includes("dd") || metric.key.includes("vol"))) {
+  if (!isDelta && metric.tone === "neutral") {
     return "msp-val-neutral";
   }
   return value > 0 ? "msp-val-up" : "msp-val-down";
@@ -55,18 +52,14 @@ function getValueToneClass(
 export default function MarketStatePanel({
   sourcePath,
   referenceTradeDate,
+  refreshToken,
+  hideConfigButton = false,
 }: MarketStatePanelProps) {
   const [data, setData] = useState<MarketStatePanelData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState(false);
-
   const [configOpen, setConfigOpen] = useState(false);
-  const [configData, setConfigData] = useState<MarketPanelConfigData | null>(null);
-  const [configDraft, setConfigDraft] = useState("");
-  const [configLoading, setConfigLoading] = useState(false);
-  const [configSaving, setConfigSaving] = useState(false);
-  const [configError, setConfigError] = useState("");
 
   const reqIdRef = useRef(0);
 
@@ -103,63 +96,16 @@ export default function MarketStatePanel({
 
   useEffect(() => {
     void loadPanel();
-  }, [loadPanel]);
-
-  const onOpenConfig = async () => {
-    const trimmed = sourcePath.trim();
-    if (!trimmed) return;
-    setConfigOpen(true);
-    setConfigLoading(true);
-    setConfigError("");
-    try {
-      const cfg = await getMarketPanelConfig(trimmed);
-      setConfigData(cfg);
-      setConfigDraft(cfg.raw_toml);
-    } catch (err) {
-      setConfigError(`读取面板配置失败: ${String(err)}`);
-    } finally {
-      setConfigLoading(false);
-    }
-  };
-
-  const onSaveConfig = async () => {
-    const trimmed = sourcePath.trim();
-    if (!trimmed) return;
-    setConfigSaving(true);
-    setConfigError("");
-    try {
-      const cfg = await saveMarketPanelConfig(trimmed, configDraft);
-      setConfigData(cfg);
-      setConfigDraft(cfg.raw_toml);
-      setConfigOpen(false);
-      await loadPanel();
-    } catch (err) {
-      setConfigError(`保存配置失败: ${String(err)}`);
-    } finally {
-      setConfigSaving(false);
-    }
-  };
-
-  const onResetConfig = async () => {
-    const trimmed = sourcePath.trim();
-    if (!trimmed) return;
-    setConfigSaving(true);
-    setConfigError("");
-    try {
-      const cfg = await resetMarketPanelConfig(trimmed);
-      setConfigData(cfg);
-      setConfigDraft(cfg.raw_toml);
-      await loadPanel();
-    } catch (err) {
-      setConfigError(`恢复默认配置失败: ${String(err)}`);
-    } finally {
-      setConfigSaving(false);
-    }
-  };
+  }, [loadPanel, refreshToken]);
 
   if (!sourcePath.trim()) {
     return null;
   }
+
+  const columns = data?.columns ?? [];
+  const primaryCol = columns.find((col) => col.primary) ?? columns[0] ?? null;
+  const secondaryCols = columns.filter((col) => col.key !== primaryCol?.key);
+  const showDeltaCol = (data?.delta_sessions ?? 0) > 0;
 
   return (
     <section className="msp-card">
@@ -169,13 +115,13 @@ export default function MarketStatePanel({
           <span className="msp-meta-pill">
             分析日 {formatDate(data?.resolved_trade_date)}
           </span>
-          {data?.delta_trade_date ? (
+          {showDeltaCol && data?.delta_trade_date ? (
             <span className="msp-meta-pill msp-meta-muted">
               变化基准 {formatDate(data.delta_trade_date)}（{data.delta_sessions}日）
             </span>
           ) : null}
           <span className="msp-meta-pill msp-meta-muted">
-            {data?.config_source === "custom" ? "自定义配置" : "默认四轴"}
+            {data?.config_source === "custom" ? "自定义配置" : "默认模板"}
           </span>
           {data?.tags.map((tag) => (
             <span
@@ -197,9 +143,11 @@ export default function MarketStatePanel({
               {expanded ? "收起完整明细" : "展开完整明细"}
             </button>
           ) : null}
-          <button type="button" className="msp-btn" onClick={() => void onOpenConfig()}>
-            面板配置
-          </button>
+          {!hideConfigButton ? (
+            <button type="button" className="msp-btn" onClick={() => setConfigOpen(true)}>
+              面板配置
+            </button>
+          ) : null}
           <button
             type="button"
             className="msp-btn"
@@ -236,31 +184,46 @@ export default function MarketStatePanel({
                   </div>
                   <div className="msp-axis-metrics">
                     {visibleMetrics.map((metric) => {
-                      const primary = metric.v10 ?? metric.v20 ?? metric.v5;
-                      const primaryLabel =
-                        metric.v10 !== null ? "10日" : metric.v20 !== null ? "20日" : "5日";
+                      const primaryVal = primaryCol
+                        ? (metric.values[primaryCol.key] ?? null)
+                        : null;
+                      const fallbackCol =
+                        primaryVal !== null
+                          ? primaryCol
+                          : (columns.find((col) => metric.values[col.key] !== null && metric.values[col.key] !== undefined) ?? primaryCol);
+                      const displayVal = fallbackCol
+                        ? (metric.values[fallbackCol.key] ?? null)
+                        : null;
+                      const otherCols =
+                        fallbackCol === primaryCol
+                          ? secondaryCols
+                          : columns.filter((col) => col.key !== fallbackCol?.key);
                       return (
                         <div key={metric.key} className="msp-metric-row">
                           <div className="msp-metric-main">
                             <span className="msp-metric-label">{metric.label}</span>
                             <strong
-                              className={`msp-metric-primary ${getValueToneClass(primary, metric)}`}
+                              className={`msp-metric-primary ${getValueToneClass(displayVal, metric)}`}
                             >
-                              {formatMetricValue(primary, metric.unit, metric.precision)}
+                              {formatMetricValue(displayVal, metric.unit, metric.precision)}
                             </strong>
                           </div>
                           <div className="msp-metric-sub">
-                            <span>
-                              20日 {formatMetricValue(metric.v20, metric.unit, metric.precision)}
-                            </span>
-                            {metric.v5 !== null ? (
-                              <span>
-                                5日 {formatMetricValue(metric.v5, metric.unit, metric.precision)}
-                              </span>
-                            ) : null}
-                            {metric.delta !== null ? (
+                            {otherCols.map((col) => {
+                              const colVal = metric.values[col.key];
+                              if (colVal === null || colVal === undefined) {
+                                return null;
+                              }
+                              return (
+                                <span key={col.key}>
+                                  {col.short_label}{" "}
+                                  {formatMetricValue(colVal, metric.unit, metric.precision)}
+                                </span>
+                              );
+                            })}
+                            {showDeltaCol && metric.delta !== null ? (
                               <span className={getValueToneClass(metric.delta, metric, true)}>
-                                较{data.delta_sessions}日前{" "}
+                                {data.delta_label}{" "}
                                 {formatMetricValue(
                                   metric.delta,
                                   metric.delta_unit,
@@ -268,9 +231,9 @@ export default function MarketStatePanel({
                                   true,
                                 )}
                               </span>
-                            ) : (
-                              <span>主值({primaryLabel})</span>
-                            )}
+                            ) : fallbackCol ? (
+                              <span>{fallbackCol.short_label}</span>
+                            ) : null}
                           </div>
                         </div>
                       );
@@ -294,35 +257,42 @@ export default function MarketStatePanel({
                       <thead>
                         <tr>
                           <th>指标</th>
-                          <th>20日背景</th>
-                          <th>10日运行</th>
-                          <th>5日短期</th>
-                          <th>较{data.delta_sessions}日前</th>
+                          {columns.map((col) => (
+                            <th key={col.key}>{col.label}</th>
+                          ))}
+                          {showDeltaCol ? <th>{data.delta_label}</th> : null}
                         </tr>
                       </thead>
                       <tbody>
                         {group.metrics.map((metric) => (
                           <tr key={metric.key}>
                             <td>{metric.label}</td>
-                            <td className={getValueToneClass(metric.v20, metric)}>
-                              {formatMetricValue(metric.v20, metric.unit, metric.precision)}
-                            </td>
-                            <td className={getValueToneClass(metric.v10, metric)}>
-                              <strong>
-                                {formatMetricValue(metric.v10, metric.unit, metric.precision)}
-                              </strong>
-                            </td>
-                            <td className={getValueToneClass(metric.v5, metric)}>
-                              {formatMetricValue(metric.v5, metric.unit, metric.precision)}
-                            </td>
-                            <td className={getValueToneClass(metric.delta, metric, true)}>
-                              {formatMetricValue(
-                                metric.delta,
-                                metric.delta_unit,
+                            {columns.map((col) => {
+                              const val = metric.values[col.key] ?? null;
+                              const formatted = formatMetricValue(
+                                val,
+                                metric.unit,
                                 metric.precision,
-                                true,
-                              )}
-                            </td>
+                              );
+                              return (
+                                <td
+                                  key={col.key}
+                                  className={getValueToneClass(val, metric)}
+                                >
+                                  {col.primary ? <strong>{formatted}</strong> : formatted}
+                                </td>
+                              );
+                            })}
+                            {showDeltaCol ? (
+                              <td className={getValueToneClass(metric.delta, metric, true)}>
+                                {formatMetricValue(
+                                  metric.delta,
+                                  metric.delta_unit,
+                                  metric.precision,
+                                  true,
+                                )}
+                              </td>
+                            ) : null}
                           </tr>
                         ))}
                       </tbody>
@@ -343,13 +313,11 @@ export default function MarketStatePanel({
           aria-label="市场状态面板配置"
           onClick={() => setConfigOpen(false)}
         >
-          <section className="msp-modal-card" onClick={(e) => e.stopPropagation()}>
+          <section className="msp-modal-card msp-modal-card-wide" onClick={(e) => e.stopPropagation()}>
             <header className="msp-modal-header">
               <div>
-                <h3>市场状态面板配置（market_panel.toml）</h3>
-                <p>
-                  通过 TOML 自由增删分组、绑定 ind.toml 中的 market 指标、编写派生四则表达式与可选状态标签。
-                </p>
+                <h3>市场状态面板配置</h3>
+                <p>可视化管理列定义、分组卡片、指标绑定与状态标签，也可切换原始 TOML。</p>
               </div>
               <button
                 type="button"
@@ -360,58 +328,13 @@ export default function MarketStatePanel({
               </button>
             </header>
 
-            {configError ? (
-              <div className="msp-notice msp-notice-error">{configError}</div>
-            ) : null}
-
-            {configData ? (
-              <div className="msp-config-meta">
-                <span>配置文件：{configData.config_path}</span>
-                <span>
-                  行情库已落库 market 指标：{configData.available_indicators.length} 项
-                </span>
-              </div>
-            ) : null}
-
-            <textarea
-              className="msp-config-editor"
-              value={configDraft}
-              onChange={(e) => setConfigDraft(e.target.value)}
-              disabled={configLoading || configSaving}
-              spellCheck={false}
+            <MarketPanelConfigEditor
+              sourcePath={sourcePath}
+              onSaved={() => {
+                void loadPanel();
+              }}
+              onClose={() => setConfigOpen(false)}
             />
-
-            {configData && configData.available_indicators.length > 0 ? (
-              <details className="msp-available-details">
-                <summary>
-                  查看当前行情库可用的 {configData.available_indicators.length} 项 market 指标名
-                </summary>
-                <div className="msp-available-list">
-                  {configData.available_indicators.map((name) => (
-                    <code key={name}>{name}</code>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            <footer className="msp-modal-footer">
-              <button
-                type="button"
-                className="msp-btn"
-                onClick={() => void onResetConfig()}
-                disabled={configLoading || configSaving}
-              >
-                恢复默认四轴
-              </button>
-              <button
-                type="button"
-                className="msp-btn msp-btn-primary"
-                onClick={() => void onSaveConfig()}
-                disabled={configLoading || configSaving}
-              >
-                {configSaving ? "保存中..." : "保存并生效"}
-              </button>
-            </footer>
           </section>
         </div>
       ) : null}

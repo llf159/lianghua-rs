@@ -1,7 +1,7 @@
 use duckdb::params;
 use lianghua_app_shared::open_source_conn;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,23 @@ pub const MARKET_PANEL_FILE_NAME: &str = "market_panel.toml";
 pub const DEFAULT_MARKET_PANEL_TOML: &str = r#"version = 1
 title = "市场状态分析"
 delta_sessions = 5
+
+# 自由定义数值列（数量、key、表头均可修改；primary = true 的列作为摘要卡主值及默认变化基准）
+[[column]]
+key = "w20"
+label = "20日背景"
+short_label = "20日"
+
+[[column]]
+key = "w10"
+label = "10日运行"
+short_label = "10日"
+primary = true
+
+[[column]]
+key = "w5"
+label = "5日短期"
+short_label = "5日"
 
 # 可选：自定义状态标签（按表达式求值，满足条件时显示在顶部；tone 支持 up / down / neutral）
 # [[tag]]
@@ -29,9 +46,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = true
-w20 = "MKT_ALL_RET20"
-w10 = "MKT_ALL_RET10"
-w5 = "MKT_ALL_RET5"
+tone = "signed"
+values = { w20 = "MKT_ALL_RET20", w10 = "MKT_ALL_RET10", w5 = "MKT_ALL_RET5" }
 
 [[group.metric]]
 key = "all_eff"
@@ -40,9 +56,8 @@ unit = ""
 delta_unit = ""
 precision = 2
 summary = true
-w20 = "MKT_ALL_EFF20"
-w10 = "MKT_D10"
-w5 = "MKT_ALL_EFF5"
+tone = "signed"
+values = { w20 = "MKT_ALL_EFF20", w10 = "MKT_D10", w5 = "MKT_ALL_EFF5" }
 
 [[group.metric]]
 key = "stock_med"
@@ -51,8 +66,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_WIN_MED20"
-w10 = "MKT_WIN_MED10"
+tone = "signed"
+values = { w20 = "MKT_WIN_MED20", w10 = "MKT_WIN_MED10" }
 
 [[group.metric]]
 key = "stock_up"
@@ -61,8 +76,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 1
 summary = true
-w20 = "MKT_WIN_UP_SHARE20"
-w10 = "MKT_WIN_UP_SHARE10"
+tone = "neutral"
+values = { w20 = "MKT_WIN_UP_SHARE20", w10 = "MKT_WIN_UP_SHARE10" }
 
 [[group]]
 key = "size"
@@ -76,9 +91,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_SMALL_RET20"
-w10 = "MKT_SMALL_RET10"
-w5 = "MKT_SMALL_RET5"
+tone = "signed"
+values = { w20 = "MKT_SMALL_RET20", w10 = "MKT_SMALL_RET10", w5 = "MKT_SMALL_RET5" }
 
 [[group.metric]]
 key = "large_ret"
@@ -87,9 +101,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_LARGE_RET20"
-w10 = "MKT_LARGE_RET10"
-w5 = "MKT_LARGE_RET5"
+tone = "signed"
+values = { w20 = "MKT_LARGE_RET20", w10 = "MKT_LARGE_RET10", w5 = "MKT_LARGE_RET5" }
 
 [[group.metric]]
 key = "size_rel_ret"
@@ -98,9 +111,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = true
-w20 = "100 * ((1 + MKT_SMALL_RET20 / 100) / (1 + MKT_LARGE_RET20 / 100) - 1)"
-w10 = "100 * ((1 + MKT_SMALL_RET10 / 100) / (1 + MKT_LARGE_RET10 / 100) - 1)"
-w5 = "100 * ((1 + MKT_SMALL_RET5 / 100) / (1 + MKT_LARGE_RET5 / 100) - 1)"
+tone = "signed"
+values = { w20 = "100 * ((1 + MKT_SMALL_RET20 / 100) / (1 + MKT_LARGE_RET20 / 100) - 1)", w10 = "100 * ((1 + MKT_SMALL_RET10 / 100) / (1 + MKT_LARGE_RET10 / 100) - 1)", w5 = "100 * ((1 + MKT_SMALL_RET5 / 100) / (1 + MKT_LARGE_RET5 / 100) - 1)" }
 
 [[group.metric]]
 key = "size_rel_eff"
@@ -109,9 +121,8 @@ unit = ""
 delta_unit = ""
 precision = 2
 summary = true
-w20 = "MKT_SIZE_EFF20"
-w10 = "MKT_SIZE_EFF10"
-w5 = "MKT_SIZE_EFF5"
+tone = "signed"
+values = { w20 = "MKT_SIZE_EFF20", w10 = "MKT_SIZE_EFF10", w5 = "MKT_SIZE_EFF5" }
 
 [[group]]
 key = "leadership"
@@ -125,8 +136,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 1
 summary = true
-w20 = "MKT_CON_LEAD_KEEP20"
-w10 = "MKT_CON_LEAD_KEEP10"
+tone = "neutral"
+values = { w20 = "MKT_CON_LEAD_KEEP20", w10 = "MKT_CON_LEAD_KEEP10" }
 
 [[group.metric]]
 key = "con_former_ret"
@@ -135,8 +146,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_CON_FORMER_RET20"
-w10 = "MKT_CON_FORMER_RET10"
+tone = "signed"
+values = { w20 = "MKT_CON_FORMER_RET20", w10 = "MKT_CON_FORMER_RET10" }
 
 [[group.metric]]
 key = "con_former_excess"
@@ -145,8 +156,8 @@ unit = "pp"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_CON_FORMER_EXCESS20"
-w10 = "MKT_CON_FORMER_EXCESS10"
+tone = "signed"
+values = { w20 = "MKT_CON_FORMER_EXCESS20", w10 = "MKT_CON_FORMER_EXCESS10" }
 
 [[group.metric]]
 key = "con_up"
@@ -155,8 +166,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 1
 summary = true
-w20 = "MKT_CON_UP20"
-w10 = "MKT_CON_UP10"
+tone = "neutral"
+values = { w20 = "MKT_CON_UP20", w10 = "MKT_CON_UP10" }
 
 [[group.metric]]
 key = "con_groups"
@@ -165,8 +176,8 @@ unit = "组"
 delta_unit = "组"
 precision = 0
 summary = false
-w20 = "MKT_CON_PAIR_GROUPS20"
-w10 = "MKT_CON_PAIR_GROUPS10"
+tone = "neutral"
+values = { w20 = "MKT_CON_PAIR_GROUPS20", w10 = "MKT_CON_PAIR_GROUPS10" }
 
 [[group.metric]]
 key = "ind_keep"
@@ -175,8 +186,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 1
 summary = false
-w20 = "MKT_IND_LEAD_KEEP20"
-w10 = "MKT_IND_LEAD_KEEP10"
+tone = "neutral"
+values = { w20 = "MKT_IND_LEAD_KEEP20", w10 = "MKT_IND_LEAD_KEEP10" }
 
 [[group.metric]]
 key = "ind_former_ret"
@@ -185,8 +196,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_IND_FORMER_RET20"
-w10 = "MKT_IND_FORMER_RET10"
+tone = "signed"
+values = { w20 = "MKT_IND_FORMER_RET20", w10 = "MKT_IND_FORMER_RET10" }
 
 [[group.metric]]
 key = "ind_former_excess"
@@ -195,8 +206,8 @@ unit = "pp"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_IND_FORMER_EXCESS20"
-w10 = "MKT_IND_FORMER_EXCESS10"
+tone = "signed"
+values = { w20 = "MKT_IND_FORMER_EXCESS20", w10 = "MKT_IND_FORMER_EXCESS10" }
 
 [[group.metric]]
 key = "ind_up"
@@ -205,8 +216,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 1
 summary = true
-w20 = "MKT_IND_UP20"
-w10 = "MKT_IND_UP10"
+tone = "neutral"
+values = { w20 = "MKT_IND_UP20", w10 = "MKT_IND_UP10" }
 
 [[group.metric]]
 key = "ind_groups"
@@ -215,8 +226,8 @@ unit = "组"
 delta_unit = "组"
 precision = 0
 summary = false
-w20 = "MKT_IND_PAIR_GROUPS20"
-w10 = "MKT_IND_PAIR_GROUPS10"
+tone = "neutral"
+values = { w20 = "MKT_IND_PAIR_GROUPS20", w10 = "MKT_IND_PAIR_GROUPS10" }
 
 [[group]]
 key = "activity"
@@ -230,9 +241,8 @@ unit = "倍"
 delta_unit = "倍"
 precision = 2
 summary = true
-w20 = "MKT_AMT_REL20"
-w10 = "MKT_AMT_REL10"
-w5 = "MKT_AMT_REL5"
+tone = "neutral"
+values = { w20 = "MKT_AMT_REL20", w10 = "MKT_AMT_REL10", w5 = "MKT_AMT_REL5" }
 
 [[group.metric]]
 key = "all_dd"
@@ -241,8 +251,8 @@ unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = true
-w20 = "MKT_ALL_DD20"
-w10 = "MKT_ALL_DD10"
+tone = "neutral"
+values = { w20 = "MKT_ALL_DD20", w10 = "MKT_ALL_DD10" }
 
 [[group.metric]]
 key = "all_vol"
@@ -251,8 +261,8 @@ unit = "pp"
 delta_unit = "pp"
 precision = 2
 summary = false
-w20 = "MKT_ALL_VOL20"
-w10 = "MKT_ALL_VOL10"
+tone = "neutral"
+values = { w20 = "MKT_ALL_VOL20", w10 = "MKT_ALL_VOL10" }
 "#;
 
 fn default_version() -> u32 {
@@ -271,62 +281,86 @@ fn default_precision() -> usize {
     2
 }
 
-fn default_tone() -> String {
+fn default_tag_tone() -> String {
     "neutral".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct MarketPanelConfig {
+fn default_metric_tone() -> String {
+    "signed".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketPanelConfig {
     #[serde(default = "default_version")]
-    version: u32,
+    pub version: u32,
     #[serde(default = "default_title")]
-    title: String,
+    pub title: String,
     #[serde(default = "default_delta_sessions")]
-    delta_sessions: usize,
+    pub delta_sessions: usize,
     #[serde(default)]
-    tag: Vec<MarketPanelTagConfig>,
+    pub delta_label: Option<String>,
     #[serde(default)]
-    group: Vec<MarketPanelGroupConfig>,
+    pub column: Vec<MarketPanelColumnConfig>,
+    #[serde(default)]
+    pub tag: Vec<MarketPanelTagConfig>,
+    #[serde(default)]
+    pub group: Vec<MarketPanelGroupConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct MarketPanelTagConfig {
-    label: String,
-    expr: String,
-    #[serde(default = "default_tone")]
-    tone: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketPanelColumnConfig {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub short_label: Option<String>,
+    #[serde(default)]
+    pub primary: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct MarketPanelGroupConfig {
-    key: String,
-    title: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    metric: Vec<MarketPanelMetricConfig>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketPanelTagConfig {
+    pub label: String,
+    pub expr: String,
+    #[serde(default = "default_tag_tone")]
+    pub tone: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct MarketPanelMetricConfig {
-    key: String,
-    label: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketPanelGroupConfig {
+    pub key: String,
+    pub title: String,
     #[serde(default)]
-    unit: String,
+    pub description: String,
     #[serde(default)]
-    delta_unit: String,
+    pub metric: Vec<MarketPanelMetricConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketPanelMetricConfig {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub delta_unit: String,
     #[serde(default = "default_precision")]
-    precision: usize,
+    pub precision: usize,
     #[serde(default)]
-    summary: bool,
+    pub summary: bool,
+    #[serde(default = "default_metric_tone")]
+    pub tone: String,
     #[serde(default)]
-    w20: Option<String>,
+    pub delta_col: Option<String>,
     #[serde(default)]
-    w10: Option<String>,
-    #[serde(default)]
-    w5: Option<String>,
-    #[serde(default)]
-    delta_source: Option<String>,
+    pub values: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketStateColumn {
+    pub key: String,
+    pub label: String,
+    pub short_label: String,
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -343,9 +377,8 @@ pub struct MarketStateMetric {
     pub delta_unit: String,
     pub precision: usize,
     pub summary: bool,
-    pub v20: Option<f64>,
-    pub v10: Option<f64>,
-    pub v5: Option<f64>,
+    pub tone: String,
+    pub values: BTreeMap<String, Option<f64>>,
     pub delta: Option<f64>,
 }
 
@@ -368,6 +401,8 @@ pub struct MarketStatePanelData {
     pub latest_trade_date: Option<String>,
     pub delta_trade_date: Option<String>,
     pub delta_sessions: usize,
+    pub delta_label: String,
+    pub columns: Vec<MarketStateColumn>,
     pub tags: Vec<MarketStateTag>,
     pub groups: Vec<MarketStateGroup>,
     pub missing_indicators: Vec<String>,
@@ -379,6 +414,7 @@ pub struct MarketPanelConfigData {
     pub config_path: String,
     pub is_custom: bool,
     pub raw_toml: String,
+    pub config: MarketPanelConfig,
     pub available_indicators: Vec<String>,
 }
 
@@ -399,11 +435,22 @@ fn load_panel_config(source_path: &str) -> Result<(MarketPanelConfig, String, bo
     }
 }
 
-fn parse_and_validate_config(raw: &str) -> Result<MarketPanelConfig, String> {
-    let config: MarketPanelConfig =
-        toml::from_str(raw).map_err(|e| format!("解析 market_panel.toml 失败: {e}"))?;
+fn validate_config(config: &MarketPanelConfig) -> Result<(), String> {
     if config.version != 1 {
         return Err(format!("不支持的配置版本: {}（当前支持 version = 1）", config.version));
+    }
+    if config.column.is_empty() {
+        return Err("配置至少需要包含一个 [[column]] 列定义".to_string());
+    }
+    let mut col_keys = BTreeSet::new();
+    for col in &config.column {
+        let key = col.key.trim();
+        if key.is_empty() || col.label.trim().is_empty() {
+            return Err("每个 [[column]] 必须包含非空的 key 与 label".to_string());
+        }
+        if !col_keys.insert(key.to_string()) {
+            return Err(format!("存在重复的列 key: `{key}`"));
+        }
     }
     if config.group.is_empty() {
         return Err("配置至少需要包含一个 [[group]] 分组".to_string());
@@ -416,11 +463,34 @@ fn parse_and_validate_config(raw: &str) -> Result<MarketPanelConfig, String> {
             if metric.key.trim().is_empty() || metric.label.trim().is_empty() {
                 return Err(format!("分组 {} 存在缺少 key 或 label 的指标项", group.title));
             }
-            for expr in [&metric.w20, &metric.w10, &metric.w5].into_iter().flatten() {
+            if !matches!(metric.tone.as_str(), "signed" | "neutral") {
+                return Err(format!(
+                    "指标 {}.{} 的 tone 仅支持 signed 或 neutral（当前为 `{}`）",
+                    group.key, metric.key, metric.tone
+                ));
+            }
+            if let Some(delta_col) = metric.delta_col.as_deref().map(str::trim) {
+                if !delta_col.is_empty() && delta_col != "none" && !col_keys.contains(delta_col) {
+                    return Err(format!(
+                        "指标 {}.{} 的 delta_col `{delta_col}` 未在 [[column]] 中定义",
+                        group.key, metric.key
+                    ));
+                }
+            }
+            for (col_key, expr) in &metric.values {
+                if !col_keys.contains(col_key.as_str()) {
+                    return Err(format!(
+                        "指标 {}.{} 引用了未在 [[column]] 中定义的列 `{col_key}`",
+                        group.key, metric.key
+                    ));
+                }
                 let trimmed = expr.trim();
                 if !trimmed.is_empty() {
                     Expr::parse(trimmed).map_err(|e| {
-                        format!("指标 {}.{} 表达式 `{trimmed}` 语法错误: {e}", group.key, metric.key)
+                        format!(
+                            "指标 {}.{}.{} 表达式 `{trimmed}` 语法错误: {e}",
+                            group.key, metric.key, col_key
+                        )
                     })?;
                 }
             }
@@ -433,6 +503,13 @@ fn parse_and_validate_config(raw: &str) -> Result<MarketPanelConfig, String> {
         Expr::parse(tag.expr.trim())
             .map_err(|e| format!("标签 `{}` 表达式 `{}` 语法错误: {e}", tag.label, tag.expr))?;
     }
+    Ok(())
+}
+
+fn parse_and_validate_config(raw: &str) -> Result<MarketPanelConfig, String> {
+    let config: MarketPanelConfig =
+        toml::from_str(raw).map_err(|e| format!("解析 market_panel.toml 失败: {e}"))?;
+    validate_config(&config)?;
     Ok(config)
 }
 
@@ -509,7 +586,7 @@ pub fn get_market_panel_config(source_path: String) -> Result<MarketPanelConfigD
     if trimmed.is_empty() {
         return Err("数据目录不能为空".to_string());
     }
-    let (_, raw_toml, is_custom) = load_panel_config(trimmed)?;
+    let (config, raw_toml, is_custom) = load_panel_config(trimmed)?;
     let available_indicators = open_source_conn(trimmed)
         .map(|conn| query_available_market_indicators(&conn))
         .unwrap_or_default();
@@ -517,6 +594,7 @@ pub fn get_market_panel_config(source_path: String) -> Result<MarketPanelConfigD
         config_path: config_file_path(trimmed).to_string_lossy().to_string(),
         is_custom,
         raw_toml,
+        config,
         available_indicators,
     })
 }
@@ -530,6 +608,41 @@ pub fn save_market_panel_config(
         return Err("数据目录不能为空".to_string());
     }
     parse_and_validate_config(&raw_toml)?;
+    let path = config_file_path(trimmed);
+    fs::write(&path, &raw_toml).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    get_market_panel_config(trimmed.to_string())
+}
+
+pub fn save_market_panel_config_structured(
+    source_path: String,
+    mut config: MarketPanelConfig,
+) -> Result<MarketPanelConfigData, String> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err("数据目录不能为空".to_string());
+    }
+    if config.version == 0 {
+        config.version = 1;
+    }
+    if config.delta_label.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        config.delta_label = None;
+    }
+    for col in &mut config.column {
+        if col.short_label.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            col.short_label = None;
+        }
+    }
+    for group in &mut config.group {
+        for metric in &mut group.metric {
+            metric.values.retain(|_, v| !v.trim().is_empty());
+            if metric.delta_col.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                metric.delta_col = None;
+            }
+        }
+    }
+    validate_config(&config)?;
+    let raw_toml =
+        toml::to_string_pretty(&config).map_err(|e| format!("序列化 market_panel.toml 失败: {e}"))?;
     let path = config_file_path(trimmed);
     fs::write(&path, &raw_toml).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
     get_market_panel_config(trimmed.to_string())
@@ -558,6 +671,43 @@ pub fn get_market_state_panel(
     let (config, _, is_custom) = load_panel_config(trimmed)?;
     let config_source = if is_custom { "custom" } else { "default" }.to_string();
     let ref_date = normalize_trade_date(reference_trade_date);
+    let delta_label = config
+        .delta_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("较{}日前", config.delta_sessions));
+
+    let primary_col_key = config
+        .column
+        .iter()
+        .find(|c| c.primary)
+        .or_else(|| config.column.first())
+        .map(|c| c.key.trim().to_string())
+        .unwrap_or_default();
+
+    let columns: Vec<MarketStateColumn> = config
+        .column
+        .iter()
+        .map(|c| {
+            let key = c.key.trim().to_string();
+            let label = c.label.trim().to_string();
+            let short_label = c
+                .short_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| label.clone());
+            MarketStateColumn {
+                primary: key == primary_col_key,
+                key,
+                label,
+                short_label,
+            }
+        })
+        .collect();
 
     let conn = open_source_conn(trimmed)?;
     let available = query_available_market_indicators(&conn);
@@ -580,6 +730,8 @@ pub fn get_market_state_panel(
             latest_trade_date: None,
             delta_trade_date: None,
             delta_sessions: config.delta_sessions,
+            delta_label,
+            columns,
             tags: Vec::new(),
             groups: Vec::new(),
             missing_indicators: Vec::new(),
@@ -612,6 +764,8 @@ pub fn get_market_state_panel(
             latest_trade_date,
             delta_trade_date: None,
             delta_sessions: config.delta_sessions,
+            delta_label,
+            columns,
             tags: Vec::new(),
             groups: Vec::new(),
             missing_indicators: Vec::new(),
@@ -634,11 +788,11 @@ pub fn get_market_state_panel(
 
     let mut referenced_vars = BTreeSet::new();
 
-    let eval_opt = |expr_opt: &Option<String>,
+    let eval_raw = |raw_opt: Option<&str>,
                     values: &HashMap<String, f64>,
                     refs: &mut BTreeSet<String>|
      -> Option<f64> {
-        let raw = expr_opt.as_deref()?.trim();
+        let raw = raw_opt?.trim();
         if raw.is_empty() {
             return None;
         }
@@ -651,28 +805,37 @@ pub fn get_market_state_panel(
     for group in &config.group {
         let mut metrics = Vec::with_capacity(group.metric.len());
         for metric in &group.metric {
-            let v20 = eval_opt(&metric.w20, &cur_values, &mut referenced_vars);
-            let v10 = eval_opt(&metric.w10, &cur_values, &mut referenced_vars);
-            let v5 = eval_opt(&metric.w5, &cur_values, &mut referenced_vars);
+            let mut metric_values = BTreeMap::new();
+            for col in &columns {
+                let val = eval_raw(
+                    metric.values.get(&col.key).map(String::as_str),
+                    &cur_values,
+                    &mut referenced_vars,
+                );
+                metric_values.insert(col.key.clone(), val);
+            }
 
-            let delta_expr = match metric.delta_source.as_deref().map(str::trim) {
-                Some("w20") => &metric.w20,
-                Some("w5") => &metric.w5,
-                Some("none") => &None,
-                _ => &metric.w10,
-            };
-            let cur_base = match metric.delta_source.as_deref().map(str::trim) {
-                Some("w20") => v20,
-                Some("w5") => v5,
+            let delta_col_key = match metric.delta_col.as_deref().map(str::trim) {
                 Some("none") => None,
-                _ => v10,
+                Some(k) if !k.is_empty() => Some(k),
+                _ => Some(primary_col_key.as_str()),
             };
-            let delta = match (cur_base, &prev_values) {
-                (Some(cur), Some(prev_map)) => {
-                    eval_opt(delta_expr, prev_map, &mut referenced_vars).and_then(|prev| {
-                        let diff = cur - prev;
-                        if diff.is_finite() { Some(diff) } else { None }
-                    })
+
+            let delta = match (delta_col_key, &prev_values) {
+                (Some(col_key), Some(prev_map)) => {
+                    let cur_base = metric_values.get(col_key).copied().flatten();
+                    match cur_base {
+                        Some(cur) => eval_raw(
+                            metric.values.get(col_key).map(String::as_str),
+                            prev_map,
+                            &mut referenced_vars,
+                        )
+                        .and_then(|prev| {
+                            let diff = cur - prev;
+                            if diff.is_finite() { Some(diff) } else { None }
+                        }),
+                        None => None,
+                    }
                 }
                 _ => None,
             };
@@ -690,9 +853,8 @@ pub fn get_market_state_panel(
                 delta_unit,
                 precision: metric.precision,
                 summary: metric.summary,
-                v20,
-                v10,
-                v5,
+                tone: metric.tone.clone(),
+                values: metric_values,
                 delta,
             });
         }
@@ -747,6 +909,8 @@ pub fn get_market_state_panel(
         latest_trade_date,
         delta_trade_date,
         delta_sessions: config.delta_sessions,
+        delta_label,
+        columns,
         tags,
         groups,
         missing_indicators,

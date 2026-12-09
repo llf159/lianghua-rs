@@ -6,9 +6,8 @@ import "./Desktop.css";
 const menuList = [{ path: "/watch-observe", label: "自选观察" }];
 
 const overviewSubRoutes = [
-  { path: "/overview/raw", label: "原始排名" },
+  { path: "/overview/triggers", label: "策略触发" },
   { path: "/overview/convolution", label: "走势相似排名" },
-  { path: "/overview/scene", label: "场景排名" },
 ];
 
 const strategyTriggerSimilarityMenuItem = {
@@ -19,8 +18,9 @@ const marketAnalysisMenuItem = { path: "/market-analysis", label: "市场分析"
 const settingsMenuItem = { path: "/settings", label: "设置" };
 
 const strategySubRoutes = [
-  { path: "/strategy/rules", label: "打分策略" },
+  { path: "/strategy/rules", label: "机会策略" },
   { path: "/strategy/chip-change", label: "筹码策略" },
+  { path: "/strategy/market-indicators", label: "市场指标" },
   { path: "/strategy/cyq-chen", label: "筹码测试" },
 ];
 

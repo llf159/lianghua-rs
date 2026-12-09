@@ -27,8 +27,7 @@ const pages = {
     () => import("./pages/desktop/ExpressionStockPickPage"),
   ),
   MarketAnalysis: lazy(() => import("./pages/desktop/MarketAnalysisPage")),
-  OverviewRaw: lazy(() => import("./pages/desktop/OverviewRawPage")),
-  OverviewScene: lazy(() => import("./pages/desktop/OverviewScenePage")),
+  MarketIndicators: lazy(() => import("./pages/desktop/MarketIndicatorsPage")),
   OverviewSimilarityRanking: lazy(
     () => import("./pages/desktop/OverviewSimilarityRankingPage"),
   ),
@@ -36,6 +35,10 @@ const pages = {
   Settings: lazy(() => import("./pages/desktop/SettingsPage")),
   StockPick: lazy(() => import("./pages/desktop/StockPickPage")),
   StrategyManage: lazy(() => import("./pages/desktop/StrategyManagePage")),
+  StrategyRulesManage: lazy(
+    () => import("./pages/desktop/StrategyRulesManagePage"),
+  ),
+  StrategyTriggers: lazy(() => import("./pages/desktop/StrategyTriggersPage")),
   StrategyTriggerSimilarity: lazy(
     () => import("./pages/desktop/StrategyTriggerSimilarityPage"),
   ),
@@ -97,13 +100,20 @@ function AppRoutes() {
             <Route index element={<Navigate to="/watch-observe" replace />} />
             <Route path="watch-observe" element={<pages.WatchObserve />} />
             <Route path="overview" element={<pages.RankingOverview />}>
-              <Route index element={<Navigate to="/overview/raw" replace />} />
-              <Route path="raw" element={<pages.OverviewRaw />} />
+              <Route index element={<Navigate to="/overview/triggers" replace />} />
+              <Route path="triggers" element={<pages.StrategyTriggers />} />
+              <Route
+                path="raw"
+                element={<Navigate to="/overview/triggers" replace />}
+              />
+              <Route
+                path="scene"
+                element={<Navigate to="/overview/triggers" replace />}
+              />
               <Route
                 path="convolution"
                 element={<pages.OverviewSimilarityRanking />}
               />
-              <Route path="scene" element={<pages.OverviewScene />} />
             </Route>
             <Route path="details" element={<LegacyDetailsRedirect />} />
             <Route path="details-linked" element={<pages.DetailsLinked />} />
@@ -145,11 +155,15 @@ function AppRoutes() {
               />
               <Route
                 path="rules"
-                element={<pages.StrategyManage view="rules" />}
+                element={<pages.StrategyRulesManage />}
               />
               <Route
                 path="chip-change"
                 element={<pages.StrategyManage view="chip" />}
+              />
+              <Route
+                path="market-indicators"
+                element={<pages.MarketIndicators />}
               />
               <Route path="cyq-chen" element={<pages.CyqChen />} />
             </Route>

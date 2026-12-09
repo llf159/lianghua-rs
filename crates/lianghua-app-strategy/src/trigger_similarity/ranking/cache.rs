@@ -31,7 +31,7 @@ pub(super) fn input_signature(
     ).map_err(|e| format!("校验历史指纹基准失败: {e}"))?;
     let mut parts = vec!["cache-input-v2".to_string(), market];
     let calendar: String = conn.query_row(
-        "SELECT coalesce(string_agg(trade_date, ',' ORDER BY trade_date), '') FROM (SELECT DISTINCT trade_date FROM score_summary WHERE trade_date <= ?)",
+        "SELECT coalesce(string_agg(trade_date, ',' ORDER BY trade_date), '') FROM (SELECT DISTINCT trade_date FROM strategy_triggers WHERE trade_date <= ?)",
         [through], |row| row.get(0),
     ).map_err(|e| format!("校验指纹日历失败: {e}"))?;
     parts.push(calendar);
@@ -48,7 +48,7 @@ fn stock_input_signatures(
     let mut stamps = HashMap::<String, String>::new();
     for (table, filter) in [
         ("trigger_market_db.stock_data", "AND adj_type='qfq'"),
-        ("rule_details", ""),
+        ("strategy_triggers", ""),
     ] {
         let mut stmt = conn.prepare(&format!(
             "SELECT ts_code, concat(count(*), ':', coalesce(CAST(bit_xor(hash(s)) AS VARCHAR), '0')) FROM {table} s WHERE trade_date <= ? {filter} GROUP BY ts_code"

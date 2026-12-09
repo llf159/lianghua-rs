@@ -27,8 +27,8 @@ pub(super) fn open_ranking_conn(source_path: &str) -> Result<Connection, String>
         ))
         .map_err(|e| format!("挂载相似度输入库失败: {e}"))?;
     }
-    conn.execute_batch("CREATE TEMP VIEW score_summary AS SELECT * FROM trigger_score_db.main.score_summary; CREATE TEMP VIEW rule_details AS SELECT * FROM trigger_score_db.main.rule_details")
-        .map_err(|e| format!("挂载评分输入表失败: {e}"))?;
+    conn.execute_batch("CREATE TEMP VIEW strategy_triggers AS SELECT * FROM trigger_score_db.main.strategy_triggers")
+        .map_err(|e| format!("挂载策略触发输入表失败: {e}"))?;
     crate::data::attach_similarity_db(&conn, source_path)?;
     Ok(conn)
 }
@@ -106,35 +106,22 @@ pub(super) fn load_data_signature(
     if let Some((_, signature)) = cache.iter().find(|(key, _)| key == &cache_key) {
         return Ok(signature.clone());
     }
-    let score_stamp: String = conn
-        .query_row(
-            r#"
-            SELECT concat(
-                COUNT(*), ':', COALESCE(MAX(trade_date), ''), ':',
-                COALESCE(CAST(bit_xor(hash(ts_code, trade_date, total_score, rank)) AS VARCHAR), '0')
-            )
-            FROM score_summary WHERE trade_date <= ?
-            "#,
-            params![resolved_trade_date],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("读取评分数据水位失败: {e}"))?;
     let rule_stamp: String = conn
         .query_row(
             r#"
             SELECT concat(
                 COUNT(*), ':', COALESCE(MAX(trade_date), ''), ':',
                 COUNT(DISTINCT rule_name), ':',
-                COALESCE(CAST(bit_xor(hash(ts_code, trade_date, rule_name, rule_score)) AS VARCHAR), '0')
+                COALESCE(CAST(bit_xor(hash(ts_code, trade_date, rule_name, streak)) AS VARCHAR), '0')
             )
-            FROM rule_details WHERE trade_date <= ?
+            FROM strategy_triggers WHERE trade_date <= ?
             "#,
             params![resolved_trade_date],
             |row| row.get(0),
         )
         .map_err(|e| format!("读取策略触发数据水位失败: {e}"))?;
     let signature = format!(
-        "{ALGORITHM_VERSION}|stock={stock_stamp}|stock_list={stock_list_stamp}|score={score_stamp}|rule={rule_stamp}"
+        "{ALGORITHM_VERSION}|stock={stock_stamp}|stock_list={stock_list_stamp}|rule={rule_stamp}"
     );
     // 核验期间有写入就不保存缓存；下一次读取必须重新核验。
     if file_stamp(&score_path)? == score_file_stamp

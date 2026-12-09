@@ -207,7 +207,7 @@ pub fn get_strategy_trigger_similarity_ranking_page(
         let (cutoff, count, latest): (Option<String>, i64, Option<String>) = conn
             .query_row(
                 "SELECT MIN(trade_date), COUNT(*), MAX(trade_date) FROM (
-                    SELECT DISTINCT trade_date FROM score_summary
+                    SELECT DISTINCT trade_date FROM strategy_triggers
                     WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT ?
                 )",
                 params![
@@ -284,17 +284,8 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                 ORDER BY rank NULLS LAST, ts_code
                 LIMIT ?
             )
-            SELECT r.*, b.best_rank_3d
+            SELECT r.*, CAST(NULL AS BIGINT) AS best_rank_3d
             FROM ranked r
-            LEFT JOIN (
-                SELECT b3.ts_code, MIN(b3.rank) AS best_rank_3d
-                FROM score_summary b3
-                WHERE b3.rank IS NOT NULL AND b3.trade_date IN (
-                    SELECT DISTINCT trade_date FROM score_summary
-                    WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 3
-                )
-                GROUP BY b3.ts_code
-            ) b ON b.ts_code = r.ts_code
             ORDER BY r.rank NULLS LAST, r.ts_code
             "#,
                 )
@@ -305,8 +296,7 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                     config_key,
                     ts_code,
                     ts_code,
-                    limit as i64,
-                    trade_date
+                    limit as i64
                 ])
                 .map_err(|e| format!("查询相似排行失败: {e}"))?;
             let mut out = Vec::new();

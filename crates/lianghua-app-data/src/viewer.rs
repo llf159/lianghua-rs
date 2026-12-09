@@ -423,18 +423,18 @@ pub fn preview_managed_source_dataset(
                 .ok_or_else(|| "scoring_result.db 路径不是有效 UTF-8".to_string())?;
             conn = crate::data::open_db_readonly(db_path_str)
                 .map_err(|error| format!("打开 scoring_result.db 失败: {error}"))?;
-            let relation = quote_ident("score_summary");
+            let relation = quote_ident("strategy_triggers");
             let columns = load_relation_columns(&conn, &relation)?;
             filter_trade_column = Some("trade_date");
             filter_ts_code_column = Some("ts_code");
-            dataset_label = "结果库 score_summary";
+            dataset_label = "结果库 strategy_triggers";
             target_path = db_path.display().to_string();
             relation_sql = relation;
             selected_columns = columns.clone();
             all_columns = columns;
-            order_by_sql = "trade_date DESC, ts_code ASC";
+            order_by_sql = "trade_date DESC, rule_id ASC, ts_code ASC";
         }
-        "rule-details" => {
+        "strategy-triggers" | "rule-details" => {
             let db_path = result_db_path(source_path_str);
             if !db_path.exists() {
                 return Err(format!("结果库不存在: {}", db_path.display()));
@@ -444,37 +444,16 @@ pub fn preview_managed_source_dataset(
                 .ok_or_else(|| "scoring_result.db 路径不是有效 UTF-8".to_string())?;
             conn = crate::data::open_db_readonly(db_path_str)
                 .map_err(|error| format!("打开 scoring_result.db 失败: {error}"))?;
-            let relation = quote_ident("rule_details");
+            let relation = quote_ident("strategy_triggers");
             let columns = load_relation_columns(&conn, &relation)?;
             filter_trade_column = Some("trade_date");
             filter_ts_code_column = Some("ts_code");
-            dataset_label = "结果库 rule_details";
+            dataset_label = "结果库 strategy_triggers";
             target_path = db_path.display().to_string();
             relation_sql = relation;
             selected_columns = columns.clone();
             all_columns = columns;
-            order_by_sql = "trade_date DESC, ts_code ASC, rule_name ASC";
-        }
-        "scene-details" => {
-            let db_path = result_db_path(source_path_str);
-            if !db_path.exists() {
-                return Err(format!("结果库不存在: {}", db_path.display()));
-            }
-            let db_path_str = db_path
-                .to_str()
-                .ok_or_else(|| "scoring_result.db 路径不是有效 UTF-8".to_string())?;
-            conn = crate::data::open_db_readonly(db_path_str)
-                .map_err(|error| format!("打开 scoring_result.db 失败: {error}"))?;
-            let relation = quote_ident("scene_details");
-            let columns = load_relation_columns(&conn, &relation)?;
-            filter_trade_column = Some("trade_date");
-            filter_ts_code_column = Some("ts_code");
-            dataset_label = "结果库 scene_details";
-            target_path = db_path.display().to_string();
-            relation_sql = relation;
-            selected_columns = columns.clone();
-            all_columns = columns;
-            order_by_sql = "trade_date DESC, ts_code ASC, scene_name ASC";
+            order_by_sql = "trade_date DESC, rule_id ASC, ts_code ASC";
         }
         "concept-performance" => {
             let db_path = concept_performance_db_path(source_path_str);

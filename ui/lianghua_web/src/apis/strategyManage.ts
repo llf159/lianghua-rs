@@ -1,102 +1,47 @@
-import { invoke } from '@tauri-apps/api/core'
-import type { TrackDefinition } from './strategyTracking'
-
-export type StrategyManageSceneItem = {
-  index: number
-  name: string
-  enabled: boolean
-  direction: string
-  observe_threshold: number
-  trigger_threshold: number
-  confirm_threshold: number
-  fail_threshold: number
-  rule_count: number
-}
-
-export type StrategyManageSceneDraft = {
-  name: string
-  enabled: boolean
-  direction: string
-  observe_threshold: number
-  trigger_threshold: number
-  confirm_threshold: number
-  fail_threshold: number
-}
+import { invoke } from "@tauri-apps/api/core";
 
 export type StrategyManageRuleItem = {
-  index: number
-  name: string
-  enabled: boolean
-  scene_name: string
-  stage: string
-  score: string
-  explain: string
-}
+  index: number;
+  id?: string | null;
+  name: string;
+  enabled: boolean;
+  tags: string[];
+  explain: string;
+  when: string;
+  fields: Record<string, string>;
+};
 
-export type StrategyManageRuleDraft = Omit<StrategyManageRuleItem, 'index'>
+export type StrategyManageRuleDraft = {
+  id?: string | null;
+  name: string;
+  enabled: boolean;
+  tags: string[];
+  explain: string;
+  when: string;
+  fields: Record<string, string>;
+};
 
 export type StrategyManagePageData = {
-  scenes: StrategyManageSceneItem[]
-  rules: StrategyManageRuleItem[]
-  tracks: TrackDefinition[]
-}
-
-export type StrategyManageRefactorDraft = {
-  scenes: StrategyManageSceneDraft[]
-  rules: StrategyManageRuleDraft[]
-}
+  rules: StrategyManageRuleItem[];
+  rawToml: string;
+};
 
 export async function getStrategyManagePage(sourcePath: string) {
-  return invoke<StrategyManagePageData>('get_strategy_manage_page', { sourcePath })
-}
-
-export async function setStrategyManageSceneEnabled(sourcePath: string, name: string, enabled: boolean) {
-  return invoke<StrategyManagePageData>('set_strategy_manage_scene_enabled', { sourcePath, name, enabled })
-}
-
-export async function setStrategyManageRuleEnabled(sourcePath: string, name: string, enabled: boolean) {
-  return invoke<StrategyManagePageData>('set_strategy_manage_rule_enabled', { sourcePath, name, enabled })
-}
-
-export async function checkStrategyManageSceneDraft(
-  sourcePath: string,
-  draft: StrategyManageSceneDraft,
-  originalName?: string,
-) {
-  return invoke<string>('check_strategy_manage_scene_draft', {
+  return invoke<StrategyManagePageData>("get_strategy_manage_page", {
     sourcePath,
-    originalName,
-    draft,
-  })
+  });
 }
 
-export async function createStrategyManageScene(
+export async function setStrategyManageRuleEnabled(
   sourcePath: string,
-  draft: StrategyManageSceneDraft,
+  name: string,
+  enabled: boolean,
 ) {
-  return invoke<StrategyManagePageData>('create_strategy_manage_scene', {
-    sourcePath,
-    draft,
-  })
-}
-
-export async function updateStrategyManageScene(
-  sourcePath: string,
-  originalName: string,
-  draft: StrategyManageSceneDraft,
-) {
-  return invoke<StrategyManagePageData>('update_strategy_manage_scene', {
-    sourcePath,
-    originalName,
-    draft,
-  })
-}
-
-export async function removeStrategyManageScene(sourcePath: string, name: string) {
-  return invoke<StrategyManagePageData>('remove_strategy_manage_scene', {
+  return invoke<StrategyManagePageData>("set_strategy_manage_rule_enabled", {
     sourcePath,
     name,
-  })
+    enabled,
+  });
 }
 
 export async function checkStrategyManageRuleDraft(
@@ -104,28 +49,21 @@ export async function checkStrategyManageRuleDraft(
   draft: StrategyManageRuleDraft,
   originalName?: string,
 ) {
-  return invoke<string>('check_strategy_manage_rule_draft', {
+  return invoke<void>("check_strategy_manage_rule_draft", {
     sourcePath,
     originalName,
     draft,
-  })
+  });
 }
 
 export async function createStrategyManageRule(
   sourcePath: string,
   draft: StrategyManageRuleDraft,
 ) {
-  return invoke<StrategyManagePageData>('create_strategy_manage_rule', {
+  return invoke<StrategyManagePageData>("create_strategy_manage_rule", {
     sourcePath,
     draft,
-  })
-}
-
-export async function removeStrategyManageRules(sourcePath: string, names: string[]) {
-  return invoke<StrategyManagePageData>('remove_strategy_manage_rules', {
-    sourcePath,
-    names,
-  })
+  });
 }
 
 export async function updateStrategyManageRule(
@@ -133,21 +71,29 @@ export async function updateStrategyManageRule(
   originalName: string,
   draft: StrategyManageRuleDraft,
 ) {
-  return invoke<StrategyManagePageData>('update_strategy_manage_rule', {
+  return invoke<StrategyManagePageData>("update_strategy_manage_rule", {
     sourcePath,
     originalName,
     draft,
-  })
+  });
 }
 
-export async function saveStrategyManageRefactorFile(
+export async function removeStrategyManageRules(
   sourcePath: string,
-  fileName: string,
-  draft: StrategyManageRefactorDraft,
+  names: string[],
 ) {
-  return invoke<string>('save_strategy_manage_refactor_file', {
+  return invoke<StrategyManagePageData>("remove_strategy_manage_rules", {
     sourcePath,
-    fileName,
-    draft,
-  })
+    names,
+  });
+}
+
+export async function saveStrategyManageRawToml(
+  sourcePath: string,
+  rawToml: string,
+) {
+  return invoke<StrategyManagePageData>("save_strategy_manage_raw_toml", {
+    sourcePath,
+    rawToml,
+  });
 }

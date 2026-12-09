@@ -18,7 +18,7 @@ pub fn resolve_trade_date(conn: &Connection, trade_date: Option<String>) -> Resu
     }
 
     let mut stmt = conn
-        .prepare("SELECT MAX(trade_date) FROM score_summary")
+        .prepare("SELECT MAX(trade_date) FROM strategy_triggers")
         .map_err(|error| format!("查询最新交易日预编译失败: {error}"))?;
     let mut rows = stmt
         .query([])
@@ -36,5 +36,5 @@ pub fn resolve_trade_date(conn: &Connection, trade_date: Option<String>) -> Resu
         }
     }
 
-    Err("score_summary 没有可用交易日".to_string())
+    Err("strategy_triggers 没有可用交易日".to_string())
 }

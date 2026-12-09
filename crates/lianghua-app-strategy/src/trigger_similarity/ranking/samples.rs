@@ -175,15 +175,14 @@ pub(in crate::trigger_similarity) fn load_history_anchors(
             r#"
         WITH calendar AS (
             SELECT trade_date, row_number() OVER (ORDER BY trade_date) AS day_index
-            FROM (SELECT DISTINCT trade_date FROM score_summary)
+            FROM (SELECT DISTINCT trade_date FROM strategy_triggers)
         ), triggers AS (
             SELECT DISTINCT r.ts_code, c.day_index
-            FROM rule_details r JOIN calendar c USING(trade_date)
-            WHERE r.trade_date <= ? AND isfinite(TRY_CAST(r.rule_score AS DOUBLE))
-                AND ABS(TRY_CAST(r.rule_score AS DOUBLE)) > ?
+            FROM strategy_triggers r JOIN calendar c USING(trade_date)
+            WHERE r.trade_date <= ?
         ), scored AS (
             SELECT DISTINCT s.ts_code, s.trade_date, c.day_index
-            FROM score_summary s JOIN calendar c USING(trade_date)
+            FROM strategy_triggers s JOIN calendar c USING(trade_date)
             WHERE s.trade_date BETWEEN ? AND ?
         ), eligible AS (
             SELECT s.ts_code, s.trade_date
@@ -200,7 +199,6 @@ pub(in crate::trigger_similarity) fn load_history_anchors(
     let mut rows = stmt
         .query(params![
             cutoff_date,
-            EPS,
             earliest_date,
             cutoff_date,
             window_trade_days as i64

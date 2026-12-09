@@ -3,7 +3,6 @@ mod data_download_bridge;
 mod data_source_session;
 mod eastmoney_session;
 mod managed_source_bridge;
-mod strategy_tracking_bridge;
 mod task_control;
 mod warehouse;
 
@@ -138,36 +137,20 @@ use {
         resolve_current_watch_date as core_resolve_current_watch_observe_date,
         WatchObserveRow as CoreWatchObserveRow, WatchObserveSnapshotData, WatchObserveStoredRow,
     },
-    strategy::convolution_rank::{
-        get_convolution_rank_page as core_get_convolution_rank_page,
-        run_convolution_rank_compute as core_run_convolution_rank_compute,
-        ConvolutionRankComputeResult, ConvolutionRankPageData,
-    },
     strategy::manage::{
         check_strategy_manage_rule_draft as core_check_strategy_manage_rule_draft,
-        check_strategy_manage_scene_draft as core_check_strategy_manage_scene_draft,
         create_strategy_manage_rule as core_create_strategy_manage_rule,
-        create_strategy_manage_scene as core_create_strategy_manage_scene,
         get_strategy_manage_page as core_get_strategy_manage_page,
         remove_strategy_manage_rules as core_remove_strategy_manage_rules,
-        remove_strategy_manage_scene as core_remove_strategy_manage_scene,
-        save_strategy_manage_refactor_file as core_save_strategy_manage_refactor_file,
+        save_strategy_manage_raw_toml as core_save_strategy_manage_raw_toml,
         set_strategy_manage_rule_enabled as core_set_strategy_manage_rule_enabled,
-        set_strategy_manage_scene_enabled as core_set_strategy_manage_scene_enabled,
-        update_strategy_manage_rule as core_update_strategy_manage_rule,
-        update_strategy_manage_scene as core_update_strategy_manage_scene, StrategyManagePageData,
-        StrategyManageRefactorDraft, StrategyManageRuleDraft, StrategyManageSceneDraft,
+        update_strategy_manage_rule as core_update_strategy_manage_rule, StrategyManagePageData,
+        StrategyManageRuleDraft,
     },
     strategy::overview::{
-        get_scene_rank_overview_page as core_get_scene_rank_overview_page,
-        get_scene_rank_trade_date_options as core_get_scene_rank_trade_date_options,
-        SceneOverviewPageData,
-    },
-    strategy::overview_classic::{
-        get_rank_overview as core_get_rank_overview,
-        get_rank_overview_page as core_get_rank_overview_page,
-        get_rank_trade_date_options as core_get_rank_trade_date_options, OverviewPageData,
-        OverviewRow,
+        get_strategy_trigger_overview_page as core_get_strategy_trigger_overview_page,
+        get_trigger_trade_date_options as core_get_trigger_trade_date_options,
+        StrategyTriggerOverviewPageData,
     },
     strategy::ranking_compute::{
         get_ranking_compute_status as core_get_ranking_compute_status,
@@ -176,7 +159,6 @@ use {
         run_cyq_chen_compute_with_range_and_progress as core_run_cyq_chen_compute,
         run_cyq_compute_with_range_and_progress as core_run_cyq_compute,
         run_ranking_score_calculation as core_run_ranking_score_calculation,
-        run_ranking_tiebreak_fill as core_run_ranking_tiebreak_fill,
         ConceptPerformanceComputeResult, CyqChenComputeResult, CyqComputeResult,
         RankComputeRunResult, RankComputeStatus,
     },
@@ -186,14 +168,13 @@ use {
         get_market_panel_config as core_get_market_panel_config,
         get_market_state_panel as core_get_market_state_panel,
         reset_market_panel_config as core_reset_market_panel_config,
-        save_market_panel_config as core_save_market_panel_config, MarketAnalysisData,
-        MarketContributionData, MarketPanelConfigData, MarketStatePanelData,
+        save_market_panel_config as core_save_market_panel_config,
+        save_market_panel_config_structured as core_save_market_panel_config_structured,
+        MarketAnalysisData, MarketContributionData, MarketPanelConfig, MarketPanelConfigData,
+        MarketStatePanelData,
     },
     strategy::stock_pick::{
         get_stock_pick_options as core_get_stock_pick_options, StockPickOptionsData,
-    },
-    strategy::stock_similarity::{
-        get_stock_similarity_page as core_get_stock_similarity_page, StockSimilarityPageData,
     },
     strategy::trigger_similarity::{
         get_strategy_trigger_similarity_page as core_get_strategy_trigger_similarity_page,
@@ -627,132 +608,28 @@ fn preview_ranking_score_calculation_warnings(
 }
 
 #[tauri::command]
-fn get_rank_overview(
+fn get_trigger_trade_date_options(source_path: String) -> Result<Vec<String>, String> {
+    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    core_get_trigger_trade_date_options(&source_path)
+}
+
+#[tauri::command]
+fn get_strategy_trigger_overview_page(
     source_path: String,
     trade_date: Option<String>,
-    limit: Option<u32>,
     board: Option<String>,
     exclude_st_board: Option<bool>,
     total_mv_min: Option<f64>,
     total_mv_max: Option<f64>,
-) -> Result<Vec<OverviewRow>, String> {
+) -> Result<StrategyTriggerOverviewPageData, String> {
     let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    core_get_rank_overview(
-        source_path,
-        trade_date,
-        limit,
-        board,
-        exclude_st_board,
-        total_mv_min,
-        total_mv_max,
-    )
-}
-
-#[tauri::command]
-async fn get_rank_trade_date_options(source_path: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_rank_trade_date_options(source_path)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn get_rank_overview_page(
-    source_path: String,
-    rank_date: Option<String>,
-    ref_date: Option<String>,
-    limit: Option<u32>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<OverviewPageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_rank_overview_page(
-        source_path,
-        rank_date,
-        ref_date,
-        limit,
-        board,
-        exclude_st_board,
-        total_mv_min,
-        total_mv_max,
-    )
-}
-
-#[tauri::command]
-fn get_convolution_rank_page(
-    source_path: String,
-    trade_date: Option<String>,
-    limit: Option<u32>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<ConvolutionRankPageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_convolution_rank_page(
-        source_path,
-        trade_date,
-        limit,
-        board,
-        exclude_st_board,
-        total_mv_min,
-        total_mv_max,
-    )
-}
-
-#[tauri::command]
-async fn run_convolution_rank_compute(
-    source_path: String,
-    start_date: String,
-    end_date: String,
-) -> Result<ConvolutionRankComputeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_run_convolution_rank_compute(&source_path, &start_date, &end_date)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn get_scene_rank_trade_date_options(source_path: String) -> Result<Vec<String>, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_scene_rank_trade_date_options(&source_path)
-}
-
-#[tauri::command]
-fn get_scene_rank_overview_page(
-    source_path: String,
-    rank_date: Option<String>,
-    limit: Option<u32>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<SceneOverviewPageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_scene_rank_overview_page(
+    core_get_strategy_trigger_overview_page(
         &source_path,
-        rank_date,
-        limit,
+        trade_date,
         board,
         exclude_st_board,
         total_mv_min,
@@ -921,18 +798,6 @@ fn get_strategy_manage_page(source_path: String) -> Result<StrategyManagePageDat
         .read()
         .unwrap_or_else(|e| e.into_inner());
     core_get_strategy_manage_page(&source_path)
-}
-
-#[tauri::command]
-fn set_strategy_manage_scene_enabled(
-    source_path: String,
-    name: String,
-    enabled: bool,
-) -> Result<StrategyManagePageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_set_strategy_manage_scene_enabled(&source_path, &name, enabled)
 }
 
 #[tauri::command]
@@ -1123,23 +988,6 @@ async fn get_stock_detail_intraday_snapshot(
 }
 
 #[tauri::command]
-async fn get_stock_similarity_page(
-    source_path: String,
-    trade_date: Option<String>,
-    ts_code: String,
-    limit: Option<u32>,
-) -> Result<StockSimilarityPageData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_stock_similarity_page(source_path, trade_date, ts_code, limit)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 fn list_strategy_trigger_similarity_benchmark_index_codes() -> Vec<String> {
     let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
         .read()
@@ -1312,6 +1160,21 @@ async fn save_market_panel_config(
 }
 
 #[tauri::command]
+async fn save_market_panel_config_structured(
+    source_path: String,
+    config: MarketPanelConfig,
+) -> Result<MarketPanelConfigData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        core_save_market_panel_config_structured(source_path, config)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn reset_market_panel_config(source_path: String) -> Result<MarketPanelConfigData, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
@@ -1428,61 +1291,15 @@ async fn get_market_contribution(
 }
 
 #[tauri::command]
-fn check_strategy_manage_scene_draft(
-    source_path: String,
-    original_name: Option<String>,
-    draft: StrategyManageSceneDraft,
-) -> Result<String, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_check_strategy_manage_scene_draft(&source_path, original_name.as_deref(), draft)
-}
-
-#[tauri::command]
-fn create_strategy_manage_scene(
-    source_path: String,
-    draft: StrategyManageSceneDraft,
-) -> Result<StrategyManagePageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_create_strategy_manage_scene(&source_path, draft)
-}
-
-#[tauri::command]
-fn update_strategy_manage_scene(
-    source_path: String,
-    original_name: String,
-    draft: StrategyManageSceneDraft,
-) -> Result<StrategyManagePageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_update_strategy_manage_scene(&source_path, &original_name, draft)
-}
-
-#[tauri::command]
-fn remove_strategy_manage_scene(
-    source_path: String,
-    name: String,
-) -> Result<StrategyManagePageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_remove_strategy_manage_scene(&source_path, &name)
-}
-
-#[tauri::command]
 fn check_strategy_manage_rule_draft(
     source_path: String,
     original_name: Option<String>,
     draft: StrategyManageRuleDraft,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    core_check_strategy_manage_rule_draft(&source_path, original_name.as_deref(), draft)
+    core_check_strategy_manage_rule_draft(&source_path, draft, original_name.as_deref())
 }
 
 #[tauri::command]
@@ -1504,7 +1321,7 @@ fn remove_strategy_manage_rules(
     let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    core_remove_strategy_manage_rules(&source_path, &names)
+    core_remove_strategy_manage_rules(&source_path, names)
 }
 
 #[tauri::command]
@@ -1520,15 +1337,14 @@ fn update_strategy_manage_rule(
 }
 
 #[tauri::command]
-fn save_strategy_manage_refactor_file(
+fn save_strategy_manage_raw_toml(
     source_path: String,
-    file_name: String,
-    draft: StrategyManageRefactorDraft,
-) -> Result<String, String> {
+    raw_toml: String,
+) -> Result<StrategyManagePageData, String> {
     let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    core_save_strategy_manage_refactor_file(&source_path, &file_name, draft)
+    core_save_strategy_manage_raw_toml(&source_path, &raw_toml)
 }
 
 #[tauri::command]
@@ -2305,56 +2121,6 @@ fn activate_cyq_chen_strategy_backup(
 }
 
 #[tauri::command]
-async fn get_ranking_sort_settings(
-    source_path: String,
-) -> Result<(lianghua_model::scoring::RankingSortSettings, Vec<String>), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use lianghua_data::data::scoring_store::{
-            load_ranking_sort_settings, ranking_sort_indicators,
-        };
-        let mut settings = load_ranking_sort_settings(&source_path)?;
-        let indicators = ranking_sort_indicators(&source_path)?;
-        if let Some(indicator) = indicators
-            .iter()
-            .find(|indicator| indicator.eq_ignore_ascii_case(&settings.indicator))
-        {
-            settings.indicator = indicator.clone();
-        }
-        Ok((settings, indicators))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn save_ranking_sort_settings(
-    source_path: String,
-    settings: lianghua_model::scoring::RankingSortSettings,
-) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        lianghua_data::data::scoring_store::save_ranking_sort_settings(&source_path, &settings)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn run_ranking_tiebreak_fill(
-    app: tauri::AppHandle,
-    source_path: String,
-    strategy_path: Option<String>,
-) -> Result<RankComputeRunResult, String> {
-    crate::task_control::run(
-        app,
-        format!("rank-sort-{}", chrono::Utc::now().timestamp_millis()),
-        source_path.clone(),
-        None,
-        move || core_run_ranking_tiebreak_fill(&source_path, strategy_path.as_deref()),
-    )
-    .await
-}
-
-#[tauri::command]
 async fn validate_expression_stock_pick_template_expression(
     source_path: String,
     expression: String,
@@ -2767,13 +2533,8 @@ pub fn run() {
             run_concept_performance_repair,
             run_concept_most_related_repair,
             list_stock_lookup_rows,
-            get_rank_overview,
-            get_rank_trade_date_options,
-            get_rank_overview_page,
-            get_convolution_rank_page,
-            run_convolution_rank_compute,
-            get_scene_rank_trade_date_options,
-            get_scene_rank_overview_page,
+            get_trigger_trade_date_options,
+            get_strategy_trigger_overview_page,
             get_intraday_monitor_page,
             refresh_intraday_monitor_realtime,
             refresh_intraday_monitor_template_tags,
@@ -2799,7 +2560,6 @@ pub fn run() {
             get_stock_detail_realtime,
             get_stock_detail_intraday,
             get_stock_detail_intraday_snapshot,
-            get_stock_similarity_page,
             list_strategy_trigger_similarity_benchmark_index_codes,
             get_strategy_trigger_similarity_page,
             get_strategy_trigger_similarity_ranking_page,
@@ -2809,6 +2569,7 @@ pub fn run() {
             get_market_state_panel,
             get_market_panel_config,
             save_market_panel_config,
+            save_market_panel_config_structured,
             reset_market_panel_config,
             get_dragon_tiger_market_data,
             get_dragon_tiger_stock_detail,
@@ -2834,25 +2595,13 @@ pub fn run() {
             export_cyq_chen_strategy_bundle,
             get_cyq_chen_strategy_backup_diff,
             activate_cyq_chen_strategy_backup,
-            get_ranking_sort_settings,
-            save_ranking_sort_settings,
-            run_ranking_tiebreak_fill,
             get_strategy_manage_page,
-            strategy_tracking_bridge::get_strategy_tracking_page,
-            strategy_tracking_bridge::save_strategy_track,
-            strategy_tracking_bridge::remove_strategy_track,
-            strategy_tracking_bridge::run_strategy_tracking,
-            set_strategy_manage_scene_enabled,
             set_strategy_manage_rule_enabled,
-            check_strategy_manage_scene_draft,
-            create_strategy_manage_scene,
-            update_strategy_manage_scene,
-            remove_strategy_manage_scene,
             check_strategy_manage_rule_draft,
             create_strategy_manage_rule,
             remove_strategy_manage_rules,
             update_strategy_manage_rule,
-            save_strategy_manage_refactor_file,
+            save_strategy_manage_raw_toml,
             get_stock_pick_options,
             get_chart_indicator_settings,
             validate_chart_indicator_settings,

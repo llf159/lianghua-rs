@@ -196,7 +196,7 @@ pub fn get_stock_pick_options(source_path: &str) -> Result<StockPickOptionsData,
             let conn = crate::data::open_db_readonly(result_db_str)
                 .map_err(|e| format!("打开结果库失败: {e}"))?;
             let mut stmt = conn
-                .prepare("SELECT DISTINCT trade_date FROM score_summary ORDER BY trade_date ASC")
+                .prepare("SELECT DISTINCT trade_date FROM strategy_triggers ORDER BY trade_date ASC")
                 .map_err(|e| format!("预编译评分交易日查询失败: {e}"))?;
             let mut rows = stmt
                 .query([])
@@ -358,54 +358,11 @@ pub fn validate_expression_stock_pick_template_expression(
 }
 
 fn load_rank_score_series_map(
-    source_path: &str,
-    start_date: &str,
-    end_date: &str,
+    _source_path: &str,
+    _start_date: &str,
+    _end_date: &str,
 ) -> HashMap<String, HashMap<String, RankScoreInfo>> {
-    let result_db = result_db_path(source_path);
-    if !result_db.exists() {
-        return HashMap::new();
-    }
-
-    let Some(result_db_str) = result_db.to_str() else {
-        return HashMap::new();
-    };
-    let Ok(conn) = crate::data::open_db_readonly(result_db_str) else {
-        return HashMap::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
-        r#"
-        SELECT ts_code, trade_date, rank, total_score
-        FROM score_summary
-        WHERE trade_date >= ? AND trade_date <= ?
-        "#,
-    ) else {
-        return HashMap::new();
-    };
-    let Ok(mut rows) = stmt.query(params![start_date, end_date]) else {
-        return HashMap::new();
-    };
-
-    let mut out: HashMap<String, HashMap<String, RankScoreInfo>> = HashMap::new();
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(ts_code) = row.get::<_, String>(0) else {
-            continue;
-        };
-        let Ok(trade_date) = row.get::<_, String>(1) else {
-            continue;
-        };
-        let rank = row
-            .get::<_, Option<i64>>(2)
-            .ok()
-            .flatten()
-            .map(|value| value as f64);
-        let score = row.get::<_, Option<f64>>(3).ok().flatten();
-        out.entry(ts_code)
-            .or_default()
-            .insert(trade_date, RankScoreInfo { rank, score });
-    }
-
-    out
+    HashMap::new()
 }
 
 fn inject_runtime_rank_score_series(

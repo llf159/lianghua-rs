@@ -113,23 +113,11 @@ fn tables(similarity: bool) -> &'static [(&'static str, &'static str, &'static s
             ),
         ]
     } else {
-        &[
-            (
-                "score_summary",
-                "ts_code,trade_date",
-                "ts_code,trade_date,total_score,rank",
-            ),
-            (
-                "rule_details",
-                "ts_code,trade_date,rule_name",
-                "ts_code,trade_date,rule_name,rule_score",
-            ),
-            (
-                "scene_details",
-                "ts_code,trade_date,scene_name",
-                "ts_code,trade_date,scene_name,direction,stage,stage_score,risk_score,confirm_strength,risk_intensity,scene_rank",
-            ),
-        ]
+        &[(
+            "strategy_triggers",
+            "ts_code,trade_date,rule_id",
+            "ts_code,trade_date,rule_id,rule_name,streak,fields_json",
+        )]
     }
 }
 
@@ -169,9 +157,9 @@ fn snapshot_dates(conn: &Connection, similarity: bool) -> Result<Vec<String>, St
     let sql = if similarity {
         "SELECT DISTINCT trade_date FROM strategy_trigger_similarity_rank_meta ORDER BY trade_date DESC LIMIT 1"
     } else if has_sources {
-        "SELECT DISTINCT d.trade_date FROM score_summary d LEFT JOIN rank_compute_strategy p USING(trade_date) WHERE p.strategy_text IS NOT DISTINCT FROM (SELECT strategy_text FROM rank_compute_strategy WHERE trade_date=(SELECT MAX(trade_date) FROM score_summary)) ORDER BY d.trade_date DESC LIMIT 5"
+        "SELECT DISTINCT d.trade_date FROM strategy_triggers d LEFT JOIN rank_compute_strategy p USING(trade_date) WHERE p.strategy_text IS NOT DISTINCT FROM (SELECT strategy_text FROM rank_compute_strategy WHERE trade_date=(SELECT MAX(trade_date) FROM strategy_triggers)) ORDER BY d.trade_date DESC LIMIT 5"
     } else {
-        "SELECT DISTINCT trade_date FROM score_summary ORDER BY trade_date DESC LIMIT 5"
+        "SELECT DISTINCT trade_date FROM strategy_triggers ORDER BY trade_date DESC LIMIT 5"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     stmt.query_map([], |r| r.get::<_, String>(0))
@@ -195,12 +183,12 @@ pub(super) fn rank_replaces_all(source: &Path, path: &str, bytes: &[u8]) -> Resu
         return Ok(false);
     }
     let conn = open_db_readonly(db).map_err(|e| e.to_string())?;
-    let has_rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name='score_summary')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let has_rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name='strategy_triggers')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     if !has_rows {
         return Ok(false);
     }
     let has_rows: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM score_summary)", [], |r| {
+        .query_row("SELECT EXISTS(SELECT 1 FROM strategy_triggers)", [], |r| {
             r.get(0)
         })
         .map_err(|e| e.to_string())?;
@@ -211,7 +199,7 @@ pub(super) fn rank_replaces_all(source: &Path, path: &str, bytes: &[u8]) -> Resu
     if !has_sources || incoming.dates.values().any(Option::is_none) {
         return Ok(true);
     }
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT DISTINCT trade_date FROM score_summary) d LEFT JOIN rank_compute_strategy p USING(trade_date) WHERE p.strategy_text IS NULL OR p.strategy_text <> ?)", [incoming.strategies.values().next().ok_or("排名包缺少策略来源")?], |r| r.get(0)).map_err(|e| e.to_string())
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT DISTINCT trade_date FROM strategy_triggers) d LEFT JOIN rank_compute_strategy p USING(trade_date) WHERE p.strategy_text IS NULL OR p.strategy_text <> ?)", [incoming.strategies.values().next().ok_or("排名包缺少策略来源")?], |r| r.get(0)).map_err(|e| e.to_string())
 }
 
 // 整库替换复核文件和 WAL 的修改水位，避免为确认操作反复哈希多年历史。
@@ -237,7 +225,7 @@ pub(super) fn local_revision(source: &Path, path: &str) -> Result<String, String
 pub(super) fn export(source: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut result = BTreeMap::new();
     for (similarity, kind, main) in [
-        (false, "ranking", "score_summary"),
+        (false, "ranking", "strategy_triggers"),
         (true, "similarity", "strategy_trigger_similarity_rank_meta"),
     ] {
         let db = db_path(source, similarity);

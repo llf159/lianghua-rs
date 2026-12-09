@@ -40,7 +40,6 @@ use lianghua_app_market::realtime::{
 };
 use lianghua_app_market::volume_ratio::load_volume_ratio_averages;
 use lianghua_app_shared::{canonical_ts_code, resolve_trade_date};
-use lianghua_app_strategy::stock_similarity::StockSimilarityPageData;
 
 const DEFAULT_ADJ_TYPE: &str = "qfq";
 
@@ -197,8 +196,6 @@ pub struct StockDetailPageData {
     pub resolved_ts_code: Option<String>,
     pub overview: Option<DetailOverview>,
     pub prev_ranks: Option<Vec<DetailPrevRankRow>>,
-    pub stock_similarity: Option<StockSimilarityPageData>,
-    pub stock_similarity_error: Option<String>,
     pub kline: Option<DetailKlinePayload>,
     pub strategy_triggers: Option<DetailStrategyPayload>,
     pub strategy_scenes: Option<DetailScenePayload>,
@@ -777,40 +774,8 @@ fn inject_chart_indicator_extra_runtime_fields(
     }
     if input_fields.contains("RANK") || input_fields.contains("SCORE") {
         let len = row_data.trade_dates.len();
-        let mut rank_series = vec![None; len];
-        let mut score_series = vec![None; len];
-        if let (Some(start_date), Some(end_date)) =
-            (row_data.trade_dates.first(), row_data.trade_dates.last())
-        {
-            let result_db = result_db_path(source_path);
-            if result_db.exists()
-                && let Ok(conn) = open_result_conn(source_path)
-                && let Ok(mut stmt) = conn.prepare(
-                    "SELECT trade_date, rank, total_score FROM score_summary WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?",
-                )
-                && let Ok(mut rows) = stmt.query(params![ts_code, start_date, end_date])
-            {
-                let mut rank_map = HashMap::new();
-                while let Ok(Some(row)) = rows.next() {
-                    let Ok(trade_date) = row.get::<_, String>(0) else {
-                        continue;
-                    };
-                    let rank = row
-                        .get::<_, Option<i64>>(1)
-                        .ok()
-                        .flatten()
-                        .map(|value| value as f64);
-                    let score = row.get::<_, Option<f64>>(2).ok().flatten();
-                    rank_map.insert(trade_date, ChartIndicatorRankScoreValues { rank, score });
-                }
-                for (index, trade_date) in row_data.trade_dates.iter().enumerate() {
-                    if let Some(values) = rank_map.get(trade_date) {
-                        rank_series[index] = values.rank;
-                        score_series[index] = values.score;
-                    }
-                }
-            }
-        }
+        let rank_series = vec![None; len];
+        let score_series = vec![None; len];
         row_data.cols.insert("RANK".to_string(), rank_series);
         row_data.cols.insert("SCORE".to_string(), score_series);
     }
@@ -1329,8 +1294,6 @@ pub fn get_stock_detail_page(
         resolved_ts_code: Some(normalized_ts_code),
         overview: None,
         prev_ranks: None,
-        stock_similarity: None,
-        stock_similarity_error: None,
         kline: Some(kline),
         strategy_triggers: None,
         strategy_scenes: None,
@@ -1468,20 +1431,10 @@ pub fn get_stock_detail_strategy_snapshot(
         let mut stmt = conn
         .prepare(
             r#"
-            WITH current_rule AS (
-                SELECT rule_name, rule_score
-                FROM rule_details
-                WHERE ts_code = ? AND trade_date = ?
-            ),
-            current_scene AS (
-                SELECT scene_name, direction, stage, stage_score, risk_score, confirm_strength, risk_intensity, scene_rank
-                FROM scene_details
-                WHERE ts_code = ? AND trade_date = ?
-            )
             SELECT
                 'rule' AS item_type,
-                cr.rule_name AS item_name,
-                cr.rule_score,
+                rule_name AS item_name,
+                CAST(streak AS DOUBLE) AS rule_score,
                 CAST(NULL AS VARCHAR) AS direction,
                 CAST(NULL AS VARCHAR) AS stage,
                 CAST(NULL AS DOUBLE) AS stage_score,
@@ -1490,32 +1443,14 @@ pub fn get_stock_detail_strategy_snapshot(
                 CAST(NULL AS DOUBLE) AS risk_intensity,
                 CAST(NULL AS BIGINT) AS scene_rank,
                 CAST(NULL AS VARCHAR) AS hit_date
-            FROM current_rule AS cr
-            UNION ALL
-            SELECT
-                'scene' AS item_type,
-                cs.scene_name AS item_name,
-                CAST(NULL AS DOUBLE) AS rule_score,
-                cs.direction,
-                cs.stage,
-                cs.stage_score,
-                cs.risk_score,
-                cs.confirm_strength,
-                cs.risk_intensity,
-                cs.scene_rank,
-                CAST(NULL AS VARCHAR) AS hit_date
-            FROM current_scene AS cs
+            FROM strategy_triggers
+            WHERE ts_code = ? AND trade_date = ?
             "#,
         )
-        .map_err(|e| format!("预编译当前策略/场景合并查询失败: {e}"))?;
+        .map_err(|e| format!("预编译当前策略触发查询失败: {e}"))?;
         let mut rows = stmt
-            .query(params![
-                ts_code,
-                effective_trade_date,
-                ts_code,
-                effective_trade_date
-            ])
-            .map_err(|e| format!("执行当前策略/场景合并查询失败: {e}"))?;
+            .query(params![ts_code, effective_trade_date])
+            .map_err(|e| format!("执行当前策略触发查询失败: {e}"))?;
 
         let mut snapshot = DetailTriggerSnapshot {
             trade_day_index_map: (|conn: &Connection| -> Result<HashMap<String, usize>, String> {
@@ -1523,7 +1458,7 @@ pub fn get_stock_detail_strategy_snapshot(
                     .prepare(
                         r#"
             SELECT DISTINCT trade_date
-            FROM score_summary
+            FROM strategy_triggers
             ORDER BY trade_date ASC
             "#,
                     )
@@ -1631,7 +1566,7 @@ pub fn get_stock_detail_strategy_snapshot(
                 .prepare(
                     r#"
             SELECT rule_name, MAX(trade_date) AS hit_date
-            FROM rule_details
+            FROM strategy_triggers
             WHERE ts_code = ? AND trade_date <= ?
             GROUP BY rule_name
             "#,
@@ -1656,40 +1591,7 @@ pub fn get_stock_detail_strategy_snapshot(
 
             Ok(out)
         })(conn, ts_code, effective_trade_date)?;
-        snapshot.latest_scene_hit_date_map =
-            (|conn: &Connection,
-              ts_code: &str,
-              effective_trade_date: &str|
-             -> Result<HashMap<String, String>, String> {
-                let mut stmt = conn
-                    .prepare(
-                        r#"
-            SELECT scene_name, MAX(trade_date) AS hit_date
-            FROM scene_details
-            WHERE ts_code = ? AND trade_date <= ?
-            GROUP BY scene_name
-            "#,
-                    )
-                    .map_err(|e| format!("预编译最近场景命中日期失败: {e}"))?;
-                let mut rows = stmt
-                    .query(params![ts_code, effective_trade_date])
-                    .map_err(|e| format!("查询最近场景命中日期失败: {e}"))?;
-
-                let mut out = HashMap::new();
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| format!("读取最近场景命中日期失败: {e}"))?
-                {
-                    let scene_name: String = row
-                        .get(0)
-                        .map_err(|e| format!("读取 scene_name 失败: {e}"))?;
-                    let hit_date: String =
-                        row.get(1).map_err(|e| format!("读取 hit_date 失败: {e}"))?;
-                    out.insert(scene_name, hit_date);
-                }
-
-                Ok(out)
-            })(conn, ts_code, effective_trade_date)?;
+        snapshot.latest_scene_hit_date_map = HashMap::new();
 
         Ok(snapshot)
     })(&result_conn, &normalized_ts_code, &effective_trade_date)?;
@@ -1712,24 +1614,16 @@ pub fn get_stock_detail_strategy_snapshot(
             let config: ScoreConfig =
                 toml::from_str(&text).map_err(|e| format!("解析规则文件失败: {e}"))?;
 
-            let mut metadata = config
+            let metadata = config
                 .rule
                 .iter()
                 .map(|rule| RuleMeta {
                     rule_name: rule.name.clone(),
-                    scene_name: rule.scene_name.clone(),
+                    scene_name: rule.tags.join(" / "),
                     explain: rule.explain.clone(),
-                    when: rule.score.clone(),
+                    when: rule.when.clone(),
                 })
                 .collect::<Vec<_>>();
-            for track in config.track.iter().filter(|track| track.enabled) {
-                metadata.push(RuleMeta {
-                    rule_name: track.score_name(),
-                    scene_name: track.scene.clone(),
-                    explain: track.explain.clone(),
-                    when: track.score.clone(),
-                });
-            }
             Ok(metadata)
         })(source_path)?;
 
@@ -1780,34 +1674,8 @@ pub fn get_stock_detail_strategy_snapshot(
                             effective_trade_date: &str,
                             snapshot: &DetailTriggerSnapshot|
      -> Result<DetailScenePayload, String> {
-        let scene_meta_list = (|source_path: &str| -> Result<Vec<SceneMeta>, String> {
-            let imported_rule_path = score_rule_path(source_path);
-            let project_rule_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("source")
-                .join("score_rule.toml");
-            let rule_path = if imported_rule_path.exists() {
-                imported_rule_path
-            } else {
-                project_rule_path
-            };
-            let text = fs::read_to_string(&rule_path)
-                .map_err(|e| format!("读取规则文件失败: path={}, err={e}", rule_path.display()))?;
-            let config: ScoreConfig =
-                toml::from_str(&text).map_err(|e| format!("解析规则文件失败: {e}"))?;
-
-            Ok(config
-                .scene
-                .into_iter()
-                .map(|scene| SceneMeta {
-                    scene_name: scene.name,
-                    direction: scene.direction.as_str().to_string(),
-                    observe_threshold: scene.observe_threshold,
-                    trigger_threshold: scene.trigger_threshold,
-                    confirm_threshold: scene.confirm_threshold,
-                    fail_threshold: scene.fail_threshold,
-                })
-                .collect())
-        })(source_path)?;
+        let scene_meta_list: Vec<SceneMeta> = Vec::new();
+        let _ = source_path;
 
         let mut triggered = Vec::new();
         let mut untriggered = Vec::new();
@@ -1885,64 +1753,8 @@ pub fn get_stock_detail_prev_ranks(
     let normalized_ts_code = canonical_ts_code(&ts_code);
     let result_conn = open_result_conn(&source_path)?;
     let effective_trade_date = resolve_trade_date(&result_conn, trade_date)?;
-    let prev_ranks = (|conn: &Connection,
-                       ts_code: &str,
-                       limit: Option<usize>|
-     -> Result<Vec<DetailPrevRankRow>, String> {
-        let limit_clause = if limit.is_some() { "LIMIT ?" } else { "" };
-        let sql = format!(
-            r#"
-        WITH target_rows AS (
-            SELECT trade_date, rank
-            FROM score_summary
-            WHERE ts_code = ?
-            ORDER BY trade_date DESC
-            {limit_clause}
-        )
-        SELECT
-            t.trade_date,
-            t.rank,
-            (
-                SELECT COUNT(*)
-                FROM score_summary AS totals
-                WHERE totals.trade_date = t.trade_date
-            ) AS total
-        FROM target_rows AS t
-        ORDER BY t.trade_date DESC
-        "#
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("预编译排名历史失败: {e}"))?;
-        let mut rows = if let Some(limit) = limit {
-            stmt.query(params![ts_code, limit as i64])
-                .map_err(|e| format!("查询排名历史失败: {e}"))?
-        } else {
-            stmt.query(params![ts_code])
-                .map_err(|e| format!("查询排名历史失败: {e}"))?
-        };
-
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| format!("读取排名历史失败: {e}"))? {
-            out.push(DetailPrevRankRow {
-                trade_date: row
-                    .get(0)
-                    .map_err(|e| format!("读取排名历史日期失败: {e}"))?,
-                rank: row.get(1).map_err(|e| format!("读取排名历史值失败: {e}"))?,
-                total: row
-                    .get(2)
-                    .map_err(|e| format!("读取排名历史总数失败: {e}"))?,
-            });
-        }
-
-        Ok(out)
-    })(
-        &result_conn,
-        &normalized_ts_code,
-        prev_rank_days
-            .map(|value| value as usize)
-            .filter(|value| *value > 0),
-    )?;
+    let _ = prev_rank_days;
+    let prev_ranks: Vec<DetailPrevRankRow> = Vec::new();
 
     Ok(StockDetailPrevRanksData {
         resolved_trade_date: Some(effective_trade_date),

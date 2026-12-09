@@ -37,7 +37,7 @@ use duckdb::{
     arrow::array::{Array, Float64Array, StringArray},
     params,
 };
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 
 use crate::expr::parser::{Expr, Stmt, Stmts};
 
@@ -1439,137 +1439,43 @@ fn runtime_key_required(required_runtime_keys: &HashSet<String>, runtime_key: &s
     required_runtime_keys.contains(runtime_key)
 }
 
-impl<'de> Deserialize<'de> for ScopeWay {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        let s = raw.trim().to_ascii_uppercase();
-
-        match s.as_str() {
-            "ANY" => Ok(ScopeWay::Any),
-            "LAST" => Ok(ScopeWay::Last),
-            "EACH" => Ok(ScopeWay::Each),
-            "RECENT" => Ok(ScopeWay::Recent),
-            _ => {
-                if let Some(num) = s.strip_prefix("CONSEC>=") {
-                    let k = num
-                        .parse::<usize>()
-                        .map_err(|_| de::Error::custom("CONSEC>= 后必须是正整数"))?;
-                    if k == 0 {
-                        return Err(de::Error::custom("CONSEC>=0 无效，必须 >= 1"));
-                    }
-                    Ok(ScopeWay::Consec(k))
-                } else {
-                    Err(de::Error::custom(
-                        "scope_way 仅支持 ANY/LAST/EACH/RECENT/CONSEC>=N",
-                    ))
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScoreConfig {
     pub version: u32,
-    pub scene: Vec<ScoreScene>,
-    pub rule: Vec<ScoreRule>,
     #[serde(default)]
-    pub track: Vec<lianghua_core::tracking::independent::TrackDefinition>,
+    pub rule: Vec<ScoreRule>,
 }
 
 fn default_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum ScopeWay {
-    Any,
-    Last,
-    Each,
-    Recent,
-    Consec(usize),
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-pub enum RuleTag {
-    #[default]
-    Normal,
-    Opportunity,
-    Rare,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DistPoint {
-    pub min: usize,
-    pub max: usize,
-    pub points: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SceneDirection {
-    #[default]
-    Long,
-    Short,
-}
-
-impl SceneDirection {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Long => "long",
-            Self::Short => "short",
-        }
-    }
-
-    pub fn sign(self) -> f64 {
-        match self {
-            Self::Long => 1.0,
-            Self::Short => -1.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScoreScene {
-    pub name: String,
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-    pub direction: SceneDirection,
-    pub observe_threshold: f64,
-    pub trigger_threshold: f64,
-    pub confirm_threshold: f64,
-    pub fail_threshold: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RuleStage {
-    #[default]
-    Base,
-    Trigger,
-    Confirm,
-    Risk,
-    Fail,
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoreRule {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub name: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    #[serde(rename = "scene")]
-    pub scene_name: String,
-    pub stage: RuleStage,
-    pub score: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub explain: String,
-    #[serde(default, skip_deserializing)]
-    pub tag: RuleTag,
+    pub when: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
+impl ScoreRule {
+    pub fn effective_id(&self) -> &str {
+        self.id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| self.name.trim())
+    }
 }
 
 impl ScoreConfig {
@@ -1595,122 +1501,52 @@ impl ScoreConfig {
     }
 
     pub fn validate(cfg: &ScoreConfig) -> Result<(), String> {
-        if cfg.version != 2 {
-            return Err("普通评分仅支持 version=2 的数值表达式协议，旧规则需重写为 score".into());
+        if cfg.version != 3 {
+            return Err(
+                "策略配置仅支持 version=3（纯 [[rule]] 的 when + fields 协议）".into(),
+            );
         }
         let mut rule_ids = HashSet::new();
-        for rule in &cfg.rule {
-            if let Some(id) = &rule.id
-                && (id.trim().is_empty() || !rule_ids.insert(id.as_str()))
+        let mut rule_names = HashSet::new();
+        for (i, r) in cfg.rule.iter().enumerate() {
+            let n = i + 1;
+            let name = r.name.trim();
+            if name.is_empty() {
+                return Err(format!("第{n}条规则 name 不能为空"));
+            }
+            if !rule_names.insert(name.to_string()) {
+                return Err(format!("规则名称重复: {name}"));
+            }
+            if let Some(id) = &r.id
+                && id.trim().is_empty()
             {
-                return Err("规则ID不能为空或重复".to_string());
+                return Err(format!("第{n}条规则({name}) id 不能为空白"));
             }
-        }
-        let mut track_ids = HashSet::new();
-        let mut score_names = cfg
-            .rule
-            .iter()
-            .map(|rule| rule.name.clone())
-            .collect::<HashSet<_>>();
-        for track in &cfg.track {
-            lianghua_core::tracking::independent::TrackProgram::compile(track)
-                .map_err(|error| format!("跟踪 {}：{error}", track.name))?;
-            if !cfg.scene.iter().any(|scene| scene.name == track.scene) {
-                return Err(format!(
-                    "跟踪 {} 引用的场景不存在：{}",
-                    track.name, track.scene
-                ));
+            let effective_id = r.effective_id();
+            if !rule_ids.insert(effective_id.to_string()) {
+                return Err(format!("规则ID重复: {effective_id}"));
             }
-            if !track_ids.insert(&track.id) {
-                return Err(format!("跟踪ID重复：{}", track.id));
+            if r.when.trim().is_empty() {
+                return Err(format!("第{n}条规则({name}) when 不能为空"));
             }
-            if !score_names.insert(track.score_name()) {
-                return Err(format!(
-                    "跟踪计分名称与其他策略重复：{}",
-                    track.score_name()
-                ));
+            lianghua_core::tracking::TrackExpression::compile(&r.when, &HashSet::new())
+                .map_err(|error| format!("第{n}条规则({name}) when：{error}"))?;
+            for (field_name, field_expr) in &r.fields {
+                if field_name.trim().is_empty() {
+                    return Err(format!("第{n}条规则({name}) fields 存在空列名"));
+                }
+                if field_expr.trim().is_empty() {
+                    return Err(format!(
+                        "第{n}条规则({name}) fields.{field_name} 不能为空"
+                    ));
+                }
+                lianghua_core::tracking::TrackExpression::compile(field_expr, &HashSet::new())
+                    .map_err(|error| {
+                        format!("第{n}条规则({name}) fields.{field_name}：{error}")
+                    })?;
             }
-        }
-        let mut scene_name_set = HashSet::new();
-        for (i, scene) in cfg.scene.iter().enumerate() {
-            let n = i + 1;
-            if scene.name.trim().is_empty() {
-                return Err(format!("第{n}个scene的name字段为空"));
-            }
-            if !scene.observe_threshold.is_finite() {
-                return Err(format!("第{n}个scene的observe_threshold非法"));
-            }
-            if scene.observe_threshold <= 0.0 {
-                return Err(format!("第{n}个scene的observe_threshold必须>0"));
-            }
-            if !scene.trigger_threshold.is_finite() {
-                return Err(format!("第{n}个scene的trigger_threshold非法"));
-            }
-            if scene.trigger_threshold <= 0.0 {
-                return Err(format!("第{n}个scene的trigger_threshold必须>0"));
-            }
-            if !scene.confirm_threshold.is_finite() {
-                return Err(format!("第{n}个scene的confirm_threshold非法"));
-            }
-            if scene.confirm_threshold <= 0.0 {
-                return Err(format!("第{n}个scene的confirm_threshold必须>0"));
-            }
-            if !scene.fail_threshold.is_finite() {
-                return Err(format!("第{n}个scene的fail_threshold非法"));
-            }
-            if scene.fail_threshold <= 0.0 {
-                return Err(format!("第{n}个scene的fail_threshold必须>0"));
-            }
-            if !scene_name_set.insert(scene.name.trim().to_string()) {
-                return Err(format!("scene名称重复: {}", scene.name));
-            }
-        }
-
-        let rules = &cfg.rule;
-        let mut rule_name_set = HashSet::new();
-        for (i, r) in rules.iter().enumerate() {
-            let n = i + 1;
-            if r.name.trim().is_empty() {
-                return Err(format!("第{:?}个表达式name字段为空", n));
-            };
-            if !rule_name_set.insert(r.name.trim().to_string()) {
-                return Err(format!("规则名称重复: {}", r.name));
-            }
-            if r.scene_name.trim().is_empty() {
-                return Err(format!("第{n}条规则 scene 字段为空"));
-            }
-            if !scene_name_set.contains(r.scene_name.trim()) {
-                return Err(format!("第{n}条规则引用的scene不存在: {}", r.scene_name));
-            }
-            if r.explain.trim().is_empty() {
-                return Err(format!("第{n}条规则 explain 字段为空"));
-            }
-            if r.score.trim().is_empty() {
-                return Err(format!("第{n}条规则 score 不能为空"));
-            }
-            lianghua_core::tracking::TrackExpression::compile(&r.score, &HashSet::new())
-                .map_err(|error| format!("第{n}条规则({})：{error}", r.name))?;
         }
         Ok(())
-    }
-}
-
-impl ScoreScene {
-    pub fn load_scenes(source_dir: &str) -> Result<Vec<ScoreScene>, String> {
-        Self::load_scenes_with_strategy_path(source_dir, None)
-    }
-
-    pub fn load_scenes_with_strategy_path(
-        source_dir: &str,
-        strategy_path: Option<&str>,
-    ) -> Result<Vec<ScoreScene>, String> {
-        Ok(
-            ScoreConfig::load_with_strategy_path(source_dir, strategy_path)?
-                .scene
-                .into_iter()
-                .filter(|scene| scene.enabled)
-                .collect(),
-        )
     }
 }
 
@@ -1724,16 +1560,10 @@ impl ScoreRule {
         strategy_path: Option<&str>,
     ) -> Result<Vec<ScoreRule>, String> {
         let config = ScoreConfig::load_with_strategy_path(source_dir, strategy_path)?;
-        let enabled_scenes: HashSet<String> = config
-            .scene
-            .into_iter()
-            .filter(|scene| scene.enabled)
-            .map(|scene| scene.name)
-            .collect();
         Ok(config
             .rule
             .into_iter()
-            .filter(|rule| rule.enabled && enabled_scenes.contains(&rule.scene_name))
+            .filter(|rule| rule.enabled)
             .collect())
     }
 }

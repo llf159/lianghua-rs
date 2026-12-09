@@ -81,17 +81,17 @@ pub(super) fn resolve_existing_trade_date(
     };
     let requested = resolve_trade_date(conn, requested)?;
     conn.query_row(
-        "SELECT MAX(trade_date) FROM score_summary WHERE trade_date <= ?",
+        "SELECT MAX(trade_date) FROM strategy_triggers WHERE trade_date <= ?",
         params![requested],
         |row| row.get::<_, Option<String>>(0),
     )
     .map_err(|e| format!("解析策略事件参考日失败: {e}"))?
-    .ok_or_else(|| "score_summary 没有可用交易日".to_string())
+    .ok_or_else(|| "strategy_triggers 没有可用交易日".to_string())
 }
 
 pub(super) fn load_all_trade_dates(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
-        .prepare("SELECT DISTINCT trade_date FROM score_summary ORDER BY trade_date")
+        .prepare("SELECT DISTINCT trade_date FROM strategy_triggers ORDER BY trade_date")
         .map_err(|e| format!("预编译交易日查询失败: {e}"))?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
@@ -100,7 +100,7 @@ pub(super) fn load_all_trade_dates(conn: &Connection) -> Result<Vec<String>, Str
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("读取交易日失败: {e}"))?;
     if dates.is_empty() {
-        Err("score_summary 没有可用交易日".to_string())
+        Err("strategy_triggers 没有可用交易日".to_string())
     } else {
         Ok(dates)
     }
@@ -278,11 +278,9 @@ pub(super) fn load_rule_rows(
     let sql = format!(
         r#"
         WITH anchors(anchor_id, ts_code, start_date, end_date) AS (VALUES {})
-        SELECT a.anchor_id, d.rule_name, d.trade_date, TRY_CAST(d.rule_score AS DOUBLE)
-        FROM anchors a JOIN rule_details d ON d.ts_code = a.ts_code
+        SELECT a.anchor_id, d.rule_name, d.trade_date, 1.0::DOUBLE
+        FROM anchors a JOIN strategy_triggers d ON d.ts_code = a.ts_code
          AND d.trade_date >= a.start_date AND d.trade_date <= a.end_date
-        WHERE TRY_CAST(d.rule_score AS DOUBLE) IS NOT NULL
-          AND ABS(TRY_CAST(d.rule_score AS DOUBLE)) > {EPS}
         ORDER BY a.anchor_id, d.trade_date, d.rule_name
         "#,
         anchors_values_sql(anchors)
@@ -413,36 +411,8 @@ pub(super) fn load_summary_rows(
     conn: &Connection,
     anchors: &[Anchor],
 ) -> Result<HashMap<usize, (Option<f64>, Option<i64>)>, String> {
-    if anchors.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let sql = format!(
-        r#"
-        WITH anchors(anchor_id, ts_code, start_date, end_date) AS (VALUES {})
-        SELECT a.anchor_id, TRY_CAST(s.total_score AS DOUBLE), s.rank
-        FROM anchors a LEFT JOIN score_summary s
-          ON s.ts_code = a.ts_code AND s.trade_date = a.end_date
-        "#,
-        anchors_values_sql(anchors)
-    );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("预编译事件榜单查询失败: {e}"))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("查询事件榜单失败: {e}"))?;
-    let mut out = HashMap::new();
-    while let Some(row) = rows.next().map_err(|e| format!("读取事件榜单失败: {e}"))? {
-        let anchor_id: i64 = row.get(0).map_err(|e| format!("读取事件编号失败: {e}"))?;
-        out.insert(
-            anchor_id.max(0) as usize,
-            (
-                row.get(1).map_err(|e| format!("读取总分失败: {e}"))?,
-                row.get(2).map_err(|e| format!("读取排名失败: {e}"))?,
-            ),
-        );
-    }
-    Ok(out)
+    let _ = (conn, anchors);
+    Ok(HashMap::new())
 }
 
 pub(super) fn load_market_environment(

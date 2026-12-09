@@ -1,59 +1,46 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use lianghua_model::scoring::SceneResolvedStage;
+use lianghua_model::scoring::{StrategyTriggerRow, TriggerFieldValue};
 
 use crate::{
-    data::{RuleStage, RuleTag, SceneDirection, ScoreScene},
     expr::{
-        eval::{Runtime, Value},
+        eval::{Runtime, Truth, Value},
         parser::Stmts,
     },
     scoring::tools::rt_max_len,
 };
 
-pub mod result_build;
 pub mod rule_cache;
 pub mod runner;
 pub use crate::data::tools;
-pub mod tracking;
 
-#[derive(Debug, Default)]
-pub struct RuleScoreSeries {
-    pub name: String,
-    pub series: Vec<f64>,
-    pub triggered: Vec<bool>,
-}
-
-#[derive(Debug, Default)]
-pub struct SceneScoreSeries {
-    pub name: String,
-    pub direction: SceneDirection,
-    pub stage: Vec<Option<SceneResolvedStage>>,
-    pub stage_score: Vec<f64>,
-    pub risk_score: Vec<f64>,
-    pub confirm_strength: Vec<f64>,
-    pub risk_intensity: Vec<f64>,
-    pub triggered: Vec<bool>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RuleSceneMeta {
-    pub scene_name: String,
-    pub stage: RuleStage,
+#[derive(Clone)]
+pub struct CachedRuleField {
+    pub key: String,
+    pub expr_src: String,
+    pub ast: Stmts,
+    pub assigned_names: Vec<String>,
 }
 
 #[derive(Clone)]
 pub struct CachedRule {
+    pub id: String,
     pub name: String,
-    pub tag: RuleTag,
-    pub score_src: String,
-    pub score_ast: Stmts,
-    pub assigned_names: Vec<String>,
+    pub tags: Vec<String>,
+    pub when_src: String,
+    pub when_ast: Stmts,
+    pub when_assigned_names: Vec<String>,
+    pub fields: Vec<CachedRuleField>,
 }
 
 impl CachedRule {
     pub fn expression_programs(&self) -> Vec<&Stmts> {
-        vec![&self.score_ast]
+        let mut out = Vec::with_capacity(1 + self.fields.len());
+        out.push(&self.when_ast);
+        for field in &self.fields {
+            out.push(&field.ast);
+        }
+        out
     }
 }
 
@@ -86,317 +73,177 @@ fn restore_runtime_values(rt: &mut Runtime, snapshots: &[RuntimeSnapshotEntry]) 
     }
 }
 
-fn scoring_rule_cache(
-    rule: &CachedRule,
+fn eval_program_isolated(
     rt: &mut Runtime,
-    availability: Option<&mut Vec<bool>>,
-) -> Result<(Vec<f64>, Vec<bool>), String> {
-    let len = rt_max_len(rt);
-    let snapshots = snapshot_runtime_values(rt, &rule.assigned_names);
+    ast: &Stmts,
+    assigned_names: &[String],
+    label: &str,
+) -> Result<Value, String> {
+    let snapshots = snapshot_runtime_values(rt, assigned_names);
     let result = rt
-        .eval_program(&rule.score_ast)
-        .map_err(|error| format!("评分公式 {}：{}", rule.name, error.msg));
+        .eval_program(ast)
+        .map_err(|error| format!("策略 {label}：{}", error.msg));
     restore_runtime_values(rt, &snapshots);
-    let value = result?;
-    if matches!(value, Value::Bool(_) | Value::BoolSeries(_)) {
-        return Err(format!(
-            "评分公式 {} 必须输出数值，请用 IF(条件, 分数, 0) 显式转换",
-            rule.name
-        ));
-    }
-    let values = Value::as_num_series(&value, len).map_err(|error| error.msg)?;
-    if values.len() != len {
-        return Err(format!("评分公式 {} 的结果长度与行情不一致", rule.name));
-    }
-    if let Some(availability) = availability {
-        availability.extend(values.iter().map(|value| value.is_some_and(f64::is_finite)));
-    }
-    let scores = values
-        .iter()
-        .map(|value| value.filter(|value| value.is_finite()).unwrap_or(0.0))
-        .collect::<Vec<_>>();
-    let triggered = scores.iter().map(|score| *score != 0.0).collect();
-    Ok((scores, triggered))
+    result
 }
 
-pub fn evaluate_cached_rule_scores(
-    rule: &CachedRule,
-    rt: &mut Runtime,
-) -> Result<(Vec<f64>, Vec<bool>), String> {
-    scoring_rule_cache(rule, rt, None)
+enum EvaluatedFieldSeries {
+    Bool(Vec<Truth>),
+    Num(Vec<Option<f64>>),
 }
 
-/// Research needs to distinguish an unknown input window from a known non-hit.
-/// The numeric expression evaluation is shared with production.
-pub fn evaluate_cached_rule_scores_with_availability(
-    rule: &CachedRule,
-    rt: &mut Runtime,
-) -> Result<(Vec<f64>, Vec<bool>, Vec<bool>), String> {
-    let mut available = Vec::new();
-    let (scores, triggered) = scoring_rule_cache(rule, rt, Some(&mut available))?;
-    Ok((scores, triggered, available))
-}
-
-pub fn scoring_rules_details_cache(
-    rt: &mut Runtime,
-    rules_cache: &[CachedRule],
-) -> Result<(Vec<f64>, Vec<RuleScoreSeries>), String> {
-    let len = rt_max_len(rt);
-    let mut total = vec![50.0; len];
-    let mut details = Vec::with_capacity(rules_cache.len());
-
-    for rule in rules_cache {
-        let (score, triggered) = scoring_rule_cache(&rule, rt, None)?;
-        let min_len = usize::min(total.len(), score.len());
-        for i in 0..min_len {
-            total[i] += score[i];
+impl EvaluatedFieldSeries {
+    fn value_at(&self, index: usize) -> TriggerFieldValue {
+        match self {
+            Self::Bool(series) => match series.get(index).copied().unwrap_or(Truth::Unknown) {
+                Truth::True => TriggerFieldValue::Bool(true),
+                Truth::False => TriggerFieldValue::Bool(false),
+                Truth::Unknown => TriggerFieldValue::Null,
+            },
+            Self::Num(series) => match series.get(index).copied().flatten() {
+                Some(v) if v.is_finite() => TriggerFieldValue::Num(v),
+                _ => TriggerFieldValue::Null,
+            },
         }
+    }
+}
 
-        details.push(RuleScoreSeries {
-            name: rule.name.clone(),
-            series: score,
-            triggered,
+fn eval_field_series(
+    field: &CachedRuleField,
+    rule_name: &str,
+    rt: &mut Runtime,
+    len: usize,
+) -> Result<EvaluatedFieldSeries, String> {
+    let label = format!("{rule_name}.fields.{}", field.key);
+    let value = eval_program_isolated(rt, &field.ast, &field.assigned_names, &label)?;
+    match value {
+        Value::Bool(_) | Value::BoolSeries(_) => {
+            let series = Value::as_truth_series(&value, len)
+                .map_err(|e| format!("策略 {label}：{}", e.msg))?
+                .into_owned();
+            Ok(EvaluatedFieldSeries::Bool(series))
+        }
+        _ => {
+            let series = Value::as_num_series(&value, len)
+                .map_err(|e| format!("策略 {label}：{}", e.msg))?
+                .into_owned();
+            Ok(EvaluatedFieldSeries::Num(series))
+        }
+    }
+}
+
+pub fn evaluate_cached_rule_triggers(
+    rule: &CachedRule,
+    ts_code: &str,
+    trade_dates: &[String],
+    start_index: usize,
+    rt: &mut Runtime,
+) -> Result<Vec<StrategyTriggerRow>, String> {
+    let len = rt_max_len(rt);
+    if len == 0 || start_index >= len || trade_dates.len() != len {
+        return Ok(Vec::new());
+    }
+
+    let when_label = format!("{}.when", rule.name);
+    let when_val = eval_program_isolated(rt, &rule.when_ast, &rule.when_assigned_names, &when_label)?;
+    let hits = Value::as_bool_series(&when_val, len)
+        .map_err(|e| format!("策略 {when_label}：{}", e.msg))?;
+
+    let mut hit_indices = Vec::new();
+    let mut streaks = Vec::new();
+    let mut current_streak: i32 = 0;
+    for (idx, &is_hit) in hits.iter().enumerate() {
+        if is_hit {
+            current_streak += 1;
+            if idx >= start_index {
+                hit_indices.push(idx);
+                streaks.push(current_streak);
+            }
+        } else {
+            current_streak = 0;
+        }
+    }
+
+    if hit_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut evaluated_fields = Vec::with_capacity(rule.fields.len());
+    for field in &rule.fields {
+        let series = eval_field_series(field, &rule.name, rt, len)?;
+        evaluated_fields.push((field.key.as_str(), series));
+    }
+
+    let mut out = Vec::with_capacity(hit_indices.len());
+    for (pos, &idx) in hit_indices.iter().enumerate() {
+        let fields_json = if evaluated_fields.is_empty() {
+            "{}".to_string()
+        } else {
+            let mut map = BTreeMap::new();
+            for (key, series) in &evaluated_fields {
+                map.insert(*key, series.value_at(idx));
+            }
+            serde_json::to_string(&map).map_err(|e| format!("序列化触发字段失败:{e}"))?
+        };
+        out.push(StrategyTriggerRow {
+            ts_code: ts_code.to_string(),
+            trade_date: trade_dates[idx].clone(),
+            rule_id: rule.id.clone(),
+            rule_name: rule.name.clone(),
+            streak: streaks[pos],
+            fields_json,
         });
     }
 
-    Ok((total, details))
-}
-
-pub fn scoring_rules_total_cache(
-    rt: &mut Runtime,
-    rules_cache: &[CachedRule],
-) -> Result<Vec<f64>, String> {
-    let len = rt_max_len(rt);
-    let mut total = vec![50.0; len];
-
-    for rule in rules_cache {
-        let (score, _) = scoring_rule_cache(rule, rt, None)?;
-        let min_len = usize::min(total.len(), score.len());
-        for i in 0..min_len {
-            total[i] += score[i];
-        }
-    }
-
-    Ok(total)
-}
-
-fn cross_stage_threshold(direction: SceneDirection, score: f64, threshold: f64) -> bool {
-    if !score.is_finite() || !threshold.is_finite() {
-        return false;
-    }
-    match direction {
-        SceneDirection::Long => score >= threshold,
-        SceneDirection::Short => score <= -threshold,
-    }
-}
-
-fn calc_intensity(score: f64, threshold: f64) -> f64 {
-    if !score.is_finite() || !threshold.is_finite() || threshold.abs() < (1e-12) {
-        return 0.0;
-    }
-    score.abs() / threshold.abs()
-}
-
-pub fn build_scene_score_series(
-    rule_scene_meta: &[RuleSceneMeta],
-    rule_details: &[RuleScoreSeries],
-    scenes: &[ScoreScene],
-) -> Vec<SceneScoreSeries> {
-    if scenes.is_empty() || rule_details.is_empty() {
-        return Vec::new();
-    }
-
-    let len = rule_details
-        .first()
-        .map(|item| item.series.len())
-        .unwrap_or_default();
-    let mut scene_index = HashMap::with_capacity(scenes.len());
-    let mut out: Vec<SceneScoreSeries> = scenes
-        .iter()
-        .enumerate()
-        .map(|(index, scene)| {
-            scene_index.insert(scene.name.clone(), index);
-            SceneScoreSeries {
-                name: scene.name.clone(),
-                direction: scene.direction,
-                stage: vec![None; len],
-                stage_score: vec![0.0; len],
-                risk_score: vec![0.0; len],
-                confirm_strength: vec![0.0; len],
-                risk_intensity: vec![0.0; len],
-                triggered: vec![false; len],
-            }
-        })
-        .collect();
-
-    let mut has_trigger_rule = vec![vec![false; len]; scenes.len()];
-    let mut has_confirm_rule = vec![vec![false; len]; scenes.len()];
-    let mut has_fail_rule = vec![vec![false; len]; scenes.len()];
-
-    for (rule_meta, detail) in rule_scene_meta.iter().zip(rule_details.iter()) {
-        let Some(&scene_pos) = scene_index.get(&rule_meta.scene_name) else {
-            continue;
-        };
-        let scene_row = &mut out[scene_pos];
-        let min_len = usize::min(detail.series.len(), detail.triggered.len()).min(len);
-
-        for i in 0..min_len {
-            if !detail.triggered[i] {
-                continue;
-            }
-
-            scene_row.triggered[i] = true;
-
-            match rule_meta.stage {
-                RuleStage::Base => {
-                    scene_row.stage_score[i] += detail.series[i];
-                }
-                RuleStage::Trigger => {
-                    scene_row.stage_score[i] += detail.series[i];
-                    has_trigger_rule[scene_pos][i] = true;
-                }
-                RuleStage::Confirm => {
-                    scene_row.stage_score[i] += detail.series[i];
-                    has_confirm_rule[scene_pos][i] = true;
-                }
-                RuleStage::Risk => {
-                    scene_row.risk_score[i] += detail.series[i];
-                }
-                RuleStage::Fail => {
-                    scene_row.risk_score[i] += detail.series[i];
-                    has_fail_rule[scene_pos][i] = true;
-                }
-            }
-        }
-    }
-
-    for (scene_pos, scene) in scenes.iter().enumerate() {
-        for i in 0..len {
-            if !out[scene_pos].triggered[i] {
-                continue;
-            }
-            let stage_score = out[scene_pos].stage_score[i];
-            let risk_score = out[scene_pos].risk_score[i];
-            out[scene_pos].confirm_strength[i] =
-                calc_intensity(stage_score, scene.confirm_threshold);
-            out[scene_pos].risk_intensity[i] = calc_intensity(risk_score, scene.fail_threshold);
-            out[scene_pos].stage[i] = (|scene: &ScoreScene,
-                                        stage_score: f64,
-                                        risk_score: f64,
-                                        has_trigger: bool,
-                                        has_confirm: bool,
-                                        has_fail: bool|
-             -> Option<SceneResolvedStage> {
-                if has_fail
-                    && (|direction: SceneDirection, risk_score: f64, threshold: f64| -> bool {
-                        if !risk_score.is_finite() || !threshold.is_finite() {
-                            return false;
-                        }
-                        match direction {
-                            SceneDirection::Long => risk_score <= -threshold,
-                            SceneDirection::Short => risk_score >= threshold,
-                        }
-                    })(scene.direction, risk_score, scene.fail_threshold)
-                {
-                    return Some(SceneResolvedStage::Fail);
-                }
-                if has_confirm
-                    && cross_stage_threshold(scene.direction, stage_score, scene.confirm_threshold)
-                {
-                    return Some(SceneResolvedStage::Confirm);
-                }
-                if has_trigger
-                    && cross_stage_threshold(scene.direction, stage_score, scene.trigger_threshold)
-                {
-                    return Some(SceneResolvedStage::Trigger);
-                }
-                if has_trigger
-                    && cross_stage_threshold(scene.direction, stage_score, scene.observe_threshold)
-                {
-                    return Some(SceneResolvedStage::Observe);
-                }
-                None
-            })(
-                scene,
-                stage_score,
-                risk_score,
-                has_trigger_rule[scene_pos][i],
-                has_confirm_rule[scene_pos][i],
-                has_fail_rule[scene_pos][i],
-            );
-        }
-    }
-
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rule_cache::cache_rules;
-    use super::*;
-    use crate::data::ScoreRule;
+    use std::collections::BTreeMap;
+
+    use crate::{
+        data::ScoreRule,
+        expr::eval::{Runtime, Value},
+        scoring::{evaluate_cached_rule_triggers, rule_cache::cache_rules},
+    };
 
     #[test]
-    fn numeric_scores_keep_fractional_negative_and_unknown_results() {
-        let rule = cache_rules(vec![ScoreRule {
-            id: None,
-            name: "数值".into(),
+    fn evaluates_when_streak_and_fields() {
+        let mut fields = BTreeMap::new();
+        fields.insert("pass".to_string(), "C > 11".to_string());
+        fields.insert("level".to_string(), "IF(C >= 12, 2, 1)".to_string());
+
+        let rules = cache_rules(vec![ScoreRule {
+            id: Some("r1".into()),
+            name: "测试规则".into(),
             enabled: true,
-            scene_name: "趋势".into(),
-            stage: RuleStage::Base,
-            score: "X := C / MA(C, 2) - 1; X * 3".into(),
+            tags: vec!["抄底".into()],
             explain: "测试".into(),
-            tag: RuleTag::Normal,
+            when: "C >= 10".into(),
+            fields,
         }])
-        .unwrap()
-        .remove(0);
+        .unwrap();
+
         let mut rt = Runtime::default();
         rt.vars.insert(
             "C".into(),
-            Value::NumSeries(vec![Some(2.0), Some(6.0), Some(2.0), None]),
+            Value::NumSeries(vec![Some(9.0), Some(10.0), Some(12.0), Some(8.0), Some(11.0)]),
         );
-        let (scores, hits, available) =
-            evaluate_cached_rule_scores_with_availability(&rule, &mut rt).unwrap();
-        assert_eq!(scores, vec![0.0, 1.5, -1.5, 0.0]);
-        assert_eq!(hits, vec![false, true, true, false]);
-        assert_eq!(available, vec![false, true, true, false]);
-        assert!(!rt.vars.contains_key("X"));
-        let (totals, details) = scoring_rules_details_cache(&mut rt, &[rule]).unwrap();
-        assert_eq!(totals, vec![50.0, 51.5, 48.5, 50.0]);
-        assert_eq!(details[0].series, scores);
-    }
+        let dates: Vec<String> = ["20260101", "20260102", "20260103", "20260104", "20260105"]
+            .into_iter()
+            .map(String::from)
+            .collect();
 
-    #[test]
-    fn numeric_scores_broadcast_constants_restore_inputs_and_reject_boolean_and_last() {
-        let mut rule = cache_rules(vec![ScoreRule {
-            id: None,
-            name: "独立".into(),
-            enabled: true,
-            scene_name: "趋势".into(),
-            stage: RuleStage::Base,
-            score: "C := -2.5; C".into(),
-            explain: "测试".into(),
-            tag: RuleTag::Normal,
-        }])
-        .unwrap()
-        .remove(0);
-        let mut rt = Runtime::default();
-        rt.vars
-            .insert("C".into(), Value::NumSeries(vec![Some(1.0), Some(2.0)]));
-        assert_eq!(
-            evaluate_cached_rule_scores(&rule, &mut rt).unwrap().0,
-            vec![-2.5, -2.5]
-        );
-        assert_eq!(Value::len_of(&rt.vars["C"]), 2);
-        rule.score_ast = crate::expr::validation::parse_expression_program("C > 1").unwrap();
-        assert!(
-            evaluate_cached_rule_scores(&rule, &mut rt)
-                .unwrap_err()
-                .contains("必须输出数值")
-        );
-        assert!(
-            lianghua_core::tracking::TrackExpression::compile("LAST(C, 0)", &Default::default())
-                .is_err()
-        );
+        let rows = evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 0, &mut rt).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].trade_date, "20260102");
+        assert_eq!(rows[0].streak, 1);
+        assert_eq!(rows[1].trade_date, "20260103");
+        assert_eq!(rows[1].streak, 2);
+        assert!(rows[1].fields_json.contains("\"pass\":true"));
+        assert!(rows[1].fields_json.contains("\"level\":2.0"));
+        assert_eq!(rows[2].trade_date, "20260105");
+        assert_eq!(rows[2].streak, 1);
     }
 }

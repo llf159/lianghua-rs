@@ -1,232 +1,311 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 use duckdb::{Connection, params};
+use lianghua_app_shared::{
+    build_concepts_map, build_name_map, build_total_mv_map, filter_mv, open_result_conn,
+};
+use lianghua_model::scoring::TriggerFieldValue;
 use serde::Serialize;
 
-use crate::utils::utils::board_category;
-use lianghua_app_shared::{build_concepts_map, build_name_map, build_total_mv_map, filter_mv};
+use crate::{
+    data::{ScoreConfig, cyq_chen_db_path, open_db_readonly},
+    utils::utils::board_category,
+};
 
 const BOARD_ST: &str = "ST";
 
 #[derive(Debug, Serialize, Clone)]
-pub struct SceneOverviewRow {
+#[serde(rename_all = "camelCase")]
+pub struct TriggerRuleMeta {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub tags: Vec<String>,
+    pub field_keys: Vec<String>,
+    pub hit_count: usize,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyTriggerViewRow {
     pub ts_code: String,
-    pub trade_date: Option<String>,
-    pub scene_name: String,
-    pub direction: Option<String>,
-    pub scene_score: Option<f64>,
-    pub risk_score: Option<f64>,
-    pub confirm_strength: Option<f64>,
-    pub risk_intensity: Option<f64>,
-    pub scene_status: Option<String>,
-    pub rank: Option<i64>,
-    pub total_rank: Option<i64>,
+    pub trade_date: String,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub tags: Vec<String>,
+    pub streak: i32,
+    pub fields: BTreeMap<String, TriggerFieldValue>,
+    pub same_day_hit_count: usize,
+    pub same_day_rules: Vec<String>,
     pub name: String,
     pub board: String,
     pub total_mv_yi: Option<f64>,
     pub concept: String,
+    pub cyq_q: Option<f64>,
+    pub cyq_g: Option<f64>,
+    pub cyq_u: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct SceneOverviewPageData {
-    pub rows: Vec<SceneOverviewRow>,
-    pub rank_date_options: Option<Vec<String>>,
-    pub resolved_rank_date: Option<String>,
+#[serde(rename_all = "camelCase")]
+pub struct StrategyTriggerOverviewPageData {
+    pub rows: Vec<StrategyTriggerViewRow>,
+    pub rules_meta: Vec<TriggerRuleMeta>,
+    pub field_keys: Vec<String>,
+    pub trade_date_options: Vec<String>,
+    pub resolved_trade_date: Option<String>,
 }
 
-use lianghua_app_shared::open_result_conn;
-
-fn resolve_trade_date(conn: &Connection, trade_date: Option<String>) -> Result<String, String> {
-    if let Some(d) = trade_date {
-        let d = d.trim().to_string();
-        if !d.is_empty() {
-            return Ok(d);
-        }
-    }
-
-    let mut stmt = conn
-        .prepare("SELECT MAX(trade_date) FROM scene_details")
-        .map_err(|e| format!("查询最新交易日预编译失败: {e}"))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("查询最新交易日失败: {e}"))?;
-
-    if let Some(row) = rows
-        .next()
-        .map_err(|e| format!("读取最新交易日结果失败: {e}"))?
-    {
-        let d: Option<String> = row
-            .get(0)
-            .map_err(|e| format!("读取最新交易日字段失败: {e}"))?;
-        if let Some(v) = d {
-            if !v.trim().is_empty() {
-                return Ok(v);
-            }
-        }
-    }
-    Err("scene_details 没有可用交易日".to_string())
-}
-
-fn query_rank_trade_date_options_from_conn(conn: &Connection) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT DISTINCT trade_date
-            FROM scene_details
-            ORDER BY trade_date DESC
-            "#,
+fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='main' AND table_name=?",
+            params![table_name],
+            |r| r.get(0),
         )
-        .map_err(|e| format!("预编译日期列表失败: {e}"))?;
+        .map_err(|e| format!("检查表 {table_name} 失败: {e}"))?;
+    Ok(count > 0)
+}
+
+fn query_trigger_trade_date_options_from_conn(conn: &Connection) -> Result<Vec<String>, String> {
+    if !table_exists(conn, "strategy_triggers")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT trade_date FROM strategy_triggers ORDER BY trade_date DESC")
+        .map_err(|e| format!("预编译触发日期列表失败: {e}"))?;
     let mut rows = stmt
         .query([])
-        .map_err(|e| format!("查询日期列表失败: {e}"))?;
+        .map_err(|e| format!("查询触发日期列表失败: {e}"))?;
     let mut out = Vec::new();
-
-    while let Some(row) = rows.next().map_err(|e| format!("读取日期列表失败: {e}"))? {
-        let trade_date: String = row.get(0).map_err(|e| format!("读取日期字段失败: {e}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("读取触发日期列表失败: {e}"))?
+    {
+        let trade_date: String = row
+            .get(0)
+            .map_err(|e| format!("读取触发日期字段失败: {e}"))?;
         if !trade_date.trim().is_empty() {
             out.push(trade_date);
         }
     }
-
     Ok(out)
 }
 
-pub fn get_scene_rank_trade_date_options(source_path: &str) -> Result<Vec<String>, String> {
+pub fn get_trigger_trade_date_options(source_path: &str) -> Result<Vec<String>, String> {
     let conn = open_result_conn(source_path)?;
-    query_rank_trade_date_options_from_conn(&conn)
+    query_trigger_trade_date_options_from_conn(&conn)
 }
 
-pub fn get_scene_rank_overview_page(
+fn load_cyq_snapshot_map(
     source_path: &str,
-    rank_date: Option<String>,
-    limit: Option<u32>,
+    trade_date: &str,
+) -> HashMap<String, (Option<f64>, Option<f64>, Option<f64>)> {
+    let db_path = cyq_chen_db_path(source_path);
+    if !db_path.exists() {
+        return HashMap::new();
+    }
+    let Some(db_str) = db_path.to_str() else {
+        return HashMap::new();
+    };
+    let Ok(conn) = open_db_readonly(db_str) else {
+        return HashMap::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT ts_code, main_known_total, main_cost_gap, upper_cost_burden
+         FROM cyq_chen_snapshot
+         WHERE trade_date = ?",
+    ) else {
+        return HashMap::new();
+    };
+    let Ok(mut rows) = stmt.query(params![trade_date]) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    while let Ok(Some(row)) = rows.next() {
+        if let Ok(ts_code) = row.get::<_, String>(0) {
+            let q = row.get::<_, Option<f64>>(1).ok().flatten();
+            let g = row.get::<_, Option<f64>>(2).ok().flatten();
+            let u = row.get::<_, Option<f64>>(3).ok().flatten();
+            out.insert(ts_code, (q, g, u));
+        }
+    }
+    out
+}
+
+pub fn get_strategy_trigger_overview_page(
+    source_path: &str,
+    trade_date: Option<String>,
     board: Option<String>,
-    exclude_st_board: Option<bool>,
+    exclude_st: Option<bool>,
     total_mv_min: Option<f64>,
     total_mv_max: Option<f64>,
-) -> Result<SceneOverviewPageData, String> {
-    if let (Some(min_v), Some(max_v)) = (total_mv_min, total_mv_max) {
-        if min_v > max_v {
-            return Err("总市值最小值不能大于最大值".to_string());
+) -> Result<StrategyTriggerOverviewPageData, String> {
+    let conn = open_result_conn(source_path)?;
+    let trade_date_options = query_trigger_trade_date_options_from_conn(&conn)?;
+    let resolved_date = trade_date
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .or_else(|| trade_date_options.first().cloned());
+
+    let Some(resolved_date) = resolved_date else {
+        return Ok(StrategyTriggerOverviewPageData {
+            rows: Vec::new(),
+            rules_meta: Vec::new(),
+            field_keys: Vec::new(),
+            trade_date_options,
+            resolved_trade_date: None,
+        });
+    };
+
+    let mut rule_tags_map: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(cfg) = ScoreConfig::load(source_path) {
+        for r in cfg.rule {
+            rule_tags_map.insert(r.effective_id().to_string(), r.tags);
         }
     }
 
-    let conn = open_result_conn(source_path)?;
-    let effective_rank_date = resolve_trade_date(&conn, rank_date)?;
-    let rank_date_options = query_rank_trade_date_options_from_conn(&conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT ts_code, trade_date, rule_id, rule_name, streak, fields_json
+             FROM strategy_triggers
+             WHERE trade_date = ?
+             ORDER BY rule_id ASC, streak ASC, ts_code ASC",
+        )
+        .map_err(|e| format!("预编译策略触发查询失败: {e}"))?;
+    let mut db_rows = stmt
+        .query(params![&resolved_date])
+        .map_err(|e| format!("查询策略触发失败: {e}"))?;
 
-    let name_map = build_name_map(source_path)?;
-    let total_mv_map = build_total_mv_map(source_path)?;
-    let concepts_map = build_concepts_map(source_path)?;
+    struct RawTrigger {
+        ts_code: String,
+        trade_date: String,
+        rule_id: String,
+        rule_name: String,
+        streak: i32,
+        fields: BTreeMap<String, TriggerFieldValue>,
+    }
 
-    let board_filter = board
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty() && value != "全部");
-    let exclude_st_board = exclude_st_board.unwrap_or(false);
-
-    let sql = r#"
-    SELECT
-        d.ts_code,
-        d.trade_date,
-        d.scene_name,
-        d.direction,
-        d.stage_score,
-        d.risk_score,
-        d.confirm_strength,
-        d.risk_intensity,
-        d.stage,
-        d.scene_rank,
-        s.rank AS total_rank
-    FROM scene_details AS d
-    LEFT JOIN score_summary AS s
-      ON d.ts_code = s.ts_code
-     AND d.trade_date = s.trade_date
-    WHERE d.trade_date = ?
-    ORDER BY
-        d.scene_name ASC,
-        COALESCE(d.scene_rank, 999999) ASC,
-        COALESCE(d.confirm_strength, 0.0) DESC,
-        d.ts_code ASC
-    "#;
-
-    let mut stmt = conn.prepare(sql).map_err(|e| format!("预编译失败: {e}"))?;
-    let mut rows = stmt
-        .query(params![effective_rank_date])
-        .map_err(|e| format!("查询失败: {e}"))?;
-
-    let per_scene_limit = limit.filter(|value| *value > 0).map(|value| value as usize);
-    let mut out = Vec::new();
-    let mut per_scene_count = std::collections::HashMap::<String, usize>::new();
-    while let Some(row) = rows.next().map_err(|e| format!("读行失败: {e}"))? {
-        let ts_code: String = row.get(0).map_err(|e| format!("读取 ts_code 失败: {e}"))?;
-        let scene_name: String = row
-            .get(2)
-            .map_err(|e| format!("读取 scene_name 失败: {e}"))?;
-        let board_value =
-            board_category(&ts_code, name_map.get(&ts_code).map(|value| value.as_str()))
-                .to_string();
-
-        if exclude_st_board && board_value == BOARD_ST {
-            continue;
-        }
-
-        if let Some(ref board_value_filter) = board_filter {
-            if &board_value != board_value_filter {
-                continue;
-            }
-        }
-
-        let total_mv_yi = total_mv_map.get(&ts_code).copied();
-        if !filter_mv(&total_mv_map, &ts_code, total_mv_min, total_mv_max) {
-            continue;
-        }
-
-        if let Some(limit_value) = per_scene_limit {
-            let next_count = per_scene_count.get(&scene_name).copied().unwrap_or(0);
-            if next_count >= limit_value {
-                continue;
-            }
-            per_scene_count.insert(scene_name.clone(), next_count + 1);
-        }
-
-        out.push(SceneOverviewRow {
-            ts_code: ts_code.clone(),
-            trade_date: Some(
-                row.get(1)
-                    .map_err(|e| format!("读取 trade_date 失败: {e}"))?,
-            ),
-            scene_name,
-            direction: row
-                .get(3)
-                .map_err(|e| format!("读取 direction 失败: {e}"))?,
-            scene_score: row
-                .get(4)
-                .map_err(|e| format!("读取 scene_score 失败: {e}"))?,
-            risk_score: row
-                .get(5)
-                .map_err(|e| format!("读取 risk_score 失败: {e}"))?,
-            confirm_strength: row
-                .get(6)
-                .map_err(|e| format!("读取 confirm_strength 失败: {e}"))?,
-            risk_intensity: row
-                .get(7)
-                .map_err(|e| format!("读取 risk_intensity 失败: {e}"))?,
-            scene_status: row
-                .get::<_, Option<String>>(8)
-                .map_err(|e| format!("读取 scene_status 失败: {e}"))?,
-            rank: row.get(9).map_err(|e| format!("读取 rank 失败: {e}"))?,
-            total_rank: row
-                .get(10)
-                .map_err(|e| format!("读取 total_rank 失败: {e}"))?,
-            name: name_map.get(&ts_code).cloned().unwrap_or_default(),
-            board: board_value,
-            total_mv_yi,
-            concept: concepts_map.get(&ts_code).cloned().unwrap_or_default(),
+    let mut raw_list = Vec::new();
+    let mut stock_rules_map: HashMap<String, Vec<String>> = HashMap::new();
+    while let Some(row) = db_rows
+        .next()
+        .map_err(|e| format!("读取策略触发失败: {e}"))?
+    {
+        let ts_code: String = row.get(0).map_err(|e| e.to_string())?;
+        let td: String = row.get(1).map_err(|e| e.to_string())?;
+        let rule_id: String = row.get(2).map_err(|e| e.to_string())?;
+        let rule_name: String = row.get(3).map_err(|e| e.to_string())?;
+        let streak: i32 = row.get(4).map_err(|e| e.to_string())?;
+        let fields_json: String = row.get(5).map_err(|e| e.to_string())?;
+        let fields: BTreeMap<String, TriggerFieldValue> =
+            serde_json::from_str(&fields_json).unwrap_or_default();
+        stock_rules_map
+            .entry(ts_code.clone())
+            .or_default()
+            .push(rule_name.clone());
+        raw_list.push(RawTrigger {
+            ts_code,
+            trade_date: td,
+            rule_id,
+            rule_name,
+            streak,
+            fields,
         });
     }
 
-    Ok(SceneOverviewPageData {
-        rows: out,
-        rank_date_options: Some(rank_date_options),
-        resolved_rank_date: Some(effective_rank_date),
+    let name_map = build_name_map(source_path)?;
+    let concepts_map = build_concepts_map(source_path)?;
+    let total_mv_map = build_total_mv_map(source_path)?;
+    let cyq_map = load_cyq_snapshot_map(source_path, &resolved_date);
+
+    let board_filter = board
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "全部");
+    let exclude_st = exclude_st.unwrap_or(false);
+
+    let mut all_field_keys: BTreeSet<String> = BTreeSet::new();
+    let mut rule_meta_map: BTreeMap<String, (String, Vec<String>, BTreeSet<String>, usize)> =
+        BTreeMap::new();
+    let mut out_rows = Vec::with_capacity(raw_list.len());
+
+    for item in raw_list {
+        let name = name_map.get(&item.ts_code).cloned().unwrap_or_default();
+        let row_board = board_category(&item.ts_code, Some(name.as_str())).to_string();
+        if exclude_st && row_board == BOARD_ST {
+            continue;
+        }
+        if let Some(target_board) = &board_filter
+            && row_board != *target_board
+        {
+            continue;
+        }
+        let total_mv_yi = total_mv_map.get(&item.ts_code).copied();
+        if !filter_mv(&total_mv_map, &item.ts_code, total_mv_min, total_mv_max) {
+            continue;
+        }
+
+        let tags = rule_tags_map
+            .get(&item.rule_id)
+            .cloned()
+            .unwrap_or_default();
+        let entry = rule_meta_map
+            .entry(item.rule_id.clone())
+            .or_insert_with(|| (item.rule_name.clone(), tags.clone(), BTreeSet::new(), 0));
+        entry.3 += 1;
+        for key in item.fields.keys() {
+            all_field_keys.insert(key.clone());
+            entry.2.insert(key.clone());
+        }
+
+        let same_day_rules = stock_rules_map
+            .get(&item.ts_code)
+            .cloned()
+            .unwrap_or_default();
+        let same_day_hit_count = same_day_rules.len();
+        let (cyq_q, cyq_g, cyq_u) = cyq_map
+            .get(&item.ts_code)
+            .copied()
+            .unwrap_or((None, None, None));
+        let concept = concepts_map.get(&item.ts_code).cloned().unwrap_or_default();
+
+        out_rows.push(StrategyTriggerViewRow {
+            ts_code: item.ts_code,
+            trade_date: item.trade_date,
+            rule_id: item.rule_id,
+            rule_name: item.rule_name,
+            tags,
+            streak: item.streak,
+            fields: item.fields,
+            same_day_hit_count,
+            same_day_rules,
+            name,
+            board: row_board,
+            total_mv_yi,
+            concept,
+            cyq_q,
+            cyq_g,
+            cyq_u,
+        });
+    }
+
+    let rules_meta = rule_meta_map
+        .into_iter()
+        .map(
+            |(rule_id, (rule_name, tags, field_set, hit_count))| TriggerRuleMeta {
+                rule_id,
+                rule_name,
+                tags,
+                field_keys: field_set.into_iter().collect(),
+                hit_count,
+            },
+        )
+        .collect();
+
+    Ok(StrategyTriggerOverviewPageData {
+        rows: out_rows,
+        rules_meta,
+        field_keys: all_field_keys.into_iter().collect(),
+        trade_date_options,
+        resolved_trade_date: Some(resolved_date),
     })
 }

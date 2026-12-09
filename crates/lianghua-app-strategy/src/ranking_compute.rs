@@ -13,8 +13,7 @@ use crate::{
         cyq_data::rebuild_cyq_all_with_progress,
         cyq_db_path, load_trade_date_list, result_db_path,
         scoring_store::{
-            ScoreComputeCheckpoint, ScoreComputeParameters, build_rank_tiebreak,
-            load_ranking_sort_settings, read_score_compute_checkpoint,
+            ScoreComputeCheckpoint, ScoreComputeParameters, read_score_compute_checkpoint,
         },
         source_db_path,
     },
@@ -23,7 +22,6 @@ use crate::{
         ScoringRunProfile, preview_scoring_runtime_warnings, scoring_all_to_db,
         scoring_compute_resume_key,
     },
-    scoring_model::{RankTiebreakProfile, TieBreakWay},
 };
 
 #[derive(Clone, Serialize)]
@@ -292,7 +290,7 @@ fn get_rank_compute_status_inner(
     let cyq_db = cyq_db_path(source_path);
     let cyq_chen_db = cyq_chen_db_path(source_path);
     let source_db_range = query_trade_date_range(&source_db, "stock_data.db", "stock_data")?;
-    let result_db_range = query_trade_date_range(&result_db, "scoring_result.db", "score_summary")?;
+    let result_db_range = query_trade_date_range(&result_db, "scoring_result.db", "strategy_triggers")?;
     let checkpoint = if result_db.exists() {
         let conn = crate::data::open_db_readonly(&result_db)
             .map_err(|e| format!("打开评分断点失败:{e}"))?;
@@ -412,7 +410,7 @@ fn get_rank_compute_status_inner(
                 trade_dates.push(trade_date);
             }
             Ok(trade_dates)
-        })(&result_db, "scoring_result.db", "score_summary")?;
+        })(&result_db, "scoring_result.db", "strategy_triggers")?;
         let actual_set: HashSet<&str> = actual_dates.iter().map(String::as_str).collect();
 
         let missing_dates: Vec<String> = expected_dates
@@ -752,7 +750,7 @@ pub fn run_ranking_score_calculation(
                 timing_item("prepare", "准备", profile.prepare_ms, None),
                 timing_item(
                     "compute-and-send-batches",
-                    "评分",
+                    "触发计算",
                     profile.compute_and_send_batches_ms,
                     None,
                 ),
@@ -760,23 +758,11 @@ pub fn run_ranking_score_calculation(
                     "writer-total",
                     "写库",
                     profile.writer.total_ms,
-                    Some("包含等待评分批次".to_string()),
-                ),
-                timing_item(
-                    "writer-drop-indexes",
-                    "写库-删索引",
-                    profile.writer.drop_indexes_ms,
-                    None,
-                ),
-                timing_item(
-                    "writer-attach-source-db",
-                    "写库-附加原始库",
-                    profile.writer.attach_source_db_ms.unwrap_or_default(),
-                    None,
+                    Some(format!("写入 {} 条", profile.writer.written_rows)),
                 ),
                 timing_item(
                     "writer-delete-range",
-                    "写库-删旧数据",
+                    "写库-删旧区间",
                     profile.writer.delete_range_ms,
                     None,
                 ),
@@ -786,25 +772,7 @@ pub fn run_ranking_score_calculation(
                     profile.writer.receive_and_append_batches_ms,
                     Some(format!("批次 {}", profile.writer.batch_count)),
                 ),
-                timing_item(
-                    "writer-summary-rank",
-                    "写库-总榜排名写入",
-                    profile.writer.summary_rank_ms,
-                    None,
-                ),
                 timing_item("writer-commit", "写库-提交", profile.writer.commit_ms, None),
-                timing_item(
-                    "writer-detach-source-db",
-                    "写库-卸载原始库",
-                    profile.writer.detach_source_db_ms.unwrap_or_default(),
-                    None,
-                ),
-                timing_item(
-                    "writer-recreate-indexes",
-                    "写库-结果键校验",
-                    profile.writer.recreate_indexes_ms,
-                    None,
-                ),
             ]
         })(&profile),
         warnings: profile.warnings,
@@ -989,45 +957,6 @@ pub fn run_cyq_chen_compute_with_range_and_progress(
     })
 }
 
-pub fn run_ranking_tiebreak_fill(
-    source_path: &str,
-    strategy_path: Option<&str>,
-) -> Result<RankComputeRunResult, String> {
-    let source_path = source_path.trim().to_string();
-    if source_path.is_empty() {
-        return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
-    }
-
-    let started_at = Instant::now();
-    let result_db = result_db_path(&source_path);
-    let source_db = source_db_path(&source_path);
-    let result_db_str = result_db
-        .to_str()
-        .ok_or_else(|| "结果库路径不是有效 UTF-8".to_string())?;
-    let source_db_str = source_db
-        .to_str()
-        .ok_or_else(|| "原始库路径不是有效 UTF-8".to_string())?;
-
-    let profile = build_rank_tiebreak(
-        result_db_str,
-        source_db_str,
-        "qfq",
-        TieBreakWay::Indicator(load_ranking_sort_settings(&source_path)?),
-    )?;
-    let status = get_rank_compute_status_inner(&source_path, strategy_path)?;
-    Ok(RankComputeRunResult {
-        action: "tiebreak".to_string(),
-        start_date: None,
-        end_date: None,
-        elapsed_ms: started_at.elapsed().as_millis() as u64,
-        timings: (|profile: &RankTiebreakProfile| -> Vec<RankComputeTimingItem> {
-            vec![timing_item("update-rank", "补排名", profile.total_ms, None)]
-        })(&profile),
-        warnings: Vec::new(),
-        status,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,8 +986,8 @@ mod tests {
         let results = duckdb::Connection::open(result_db_path(source)).unwrap();
         results
             .execute_batch(
-                "CREATE TABLE score_summary(trade_date VARCHAR);
-            INSERT INTO score_summary VALUES ('20260105'),('20260106'),('20260109')",
+                "CREATE TABLE strategy_triggers(trade_date VARCHAR);
+            INSERT INTO strategy_triggers VALUES ('20260105'),('20260106'),('20260109')",
             )
             .unwrap();
         drop(results);
@@ -1079,7 +1008,7 @@ mod tests {
         assert_eq!(status.suggested_start_date.as_deref(), Some("20260112"));
         let results = duckdb::Connection::open(result_db_path(source)).unwrap();
         results
-            .execute("DELETE FROM score_summary WHERE trade_date='20260106'", [])
+            .execute("DELETE FROM strategy_triggers WHERE trade_date='20260106'", [])
             .unwrap();
         drop(results);
         let status = get_ranking_compute_status(source, None).unwrap();

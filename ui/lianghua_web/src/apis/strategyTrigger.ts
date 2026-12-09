@@ -36,6 +36,13 @@ export type MarketAnalysisData = {
   daily: MarketAnalysisSnapshot
 }
 
+export type MarketStateColumn = {
+  key: string
+  label: string
+  short_label: string
+  primary: boolean
+}
+
 export type MarketStateTag = {
   label: string
   tone: 'up' | 'down' | 'neutral' | string
@@ -48,9 +55,8 @@ export type MarketStateMetric = {
   delta_unit: string
   precision: number
   summary: boolean
-  v20: number | null
-  v10: number | null
-  v5: number | null
+  tone: 'signed' | 'neutral' | string
+  values: Record<string, number | null>
   delta: number | null
 }
 
@@ -71,16 +77,61 @@ export type MarketStatePanelData = {
   latest_trade_date: string | null
   delta_trade_date: string | null
   delta_sessions: number
+  delta_label: string
+  columns: MarketStateColumn[]
   tags: MarketStateTag[]
   groups: MarketStateGroup[]
   missing_indicators: string[]
   available_indicator_count: number
 }
 
+export type MarketPanelColumnConfig = {
+  key: string
+  label: string
+  short_label?: string | null
+  primary: boolean
+}
+
+export type MarketPanelTagConfig = {
+  label: string
+  expr: string
+  tone: 'up' | 'down' | 'neutral' | string
+}
+
+export type MarketPanelMetricConfig = {
+  key: string
+  label: string
+  unit: string
+  delta_unit: string
+  precision: number
+  summary: boolean
+  tone: 'signed' | 'neutral' | string
+  delta_col?: string | null
+  values: Record<string, string>
+}
+
+export type MarketPanelGroupConfig = {
+  key: string
+  title: string
+  description: string
+  metric: MarketPanelMetricConfig[]
+}
+
+export type MarketPanelConfig = {
+  version: number
+  title: string
+  delta_sessions: number
+  delta_label?: string | null
+  column: MarketPanelColumnConfig[]
+  tag: MarketPanelTagConfig[]
+  group: MarketPanelGroupConfig[]
+}
+
 export type MarketPanelConfigData = {
   config_path: string
   is_custom: boolean
   raw_toml: string
+  config: MarketPanelConfig
   available_indicators: string[]
 }
 
@@ -99,6 +150,16 @@ export async function saveMarketPanelConfig(sourcePath: string, rawToml: string)
   return invoke<MarketPanelConfigData>('save_market_panel_config', {
     sourcePath,
     rawToml,
+  })
+}
+
+export async function saveMarketPanelConfigStructured(
+  sourcePath: string,
+  config: MarketPanelConfig,
+) {
+  return invoke<MarketPanelConfigData>('save_market_panel_config_structured', {
+    sourcePath,
+    config,
   })
 }
 

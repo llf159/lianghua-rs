@@ -85,17 +85,15 @@ pub fn get_strategy_trigger_similarity_page(
         let mut stmt = conn
             .prepare(
                 r#"
-            SELECT rule_name, trade_date, TRY_CAST(rule_score AS DOUBLE)
-            FROM rule_details
+            SELECT rule_name, trade_date, 1.0::DOUBLE
+            FROM strategy_triggers
             WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
-              AND TRY_CAST(rule_score AS DOUBLE) IS NOT NULL
-              AND ABS(TRY_CAST(rule_score AS DOUBLE)) > ?
             ORDER BY trade_date, rule_name
             "#,
             )
             .map_err(|e| format!("预编译目标触发查询失败: {e}"))?;
         let mut rows = stmt
-            .query(params![ts_code, start_date, end_date, EPS])
+            .query(params![ts_code, start_date, end_date])
             .map_err(|e| format!("查询目标触发失败: {e}"))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(|e| format!("读取目标触发失败: {e}"))? {
@@ -196,11 +194,9 @@ pub fn get_strategy_trigger_similarity_page(
                 r#"
         WITH candidates AS (
             SELECT DISTINCT ts_code, trade_date
-            FROM rule_details
+            FROM strategy_triggers
             WHERE trade_date >= {earliest_date} AND trade_date <= {cutoff_date}
               AND rule_name IN ({target_rule_literals})
-              AND TRY_CAST(rule_score AS DOUBLE) IS NOT NULL
-              AND ABS(TRY_CAST(rule_score AS DOUBLE)) > {EPS}
         ),
         counted AS (
             SELECT *, COUNT(*) OVER () AS candidate_total

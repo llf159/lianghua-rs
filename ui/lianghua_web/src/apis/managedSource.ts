@@ -156,8 +156,8 @@ export const MANAGED_SOURCE_FILES = [
   },
   {
     id: 'score-rule',
-    label: '打分策略文件',
-    description: '打分、场景与规则表达式配置，内容在打分策略页维护。',
+    label: '机会策略文件',
+    description: '机会场景、规则与跟踪表达式配置，内容在机会策略页维护。',
     fileName: 'score_rule.toml',
     expectedSourcePath: 'source/score_rule.toml',
     targetRelativePathSuffix: 'score_rule.toml',
@@ -298,6 +298,7 @@ export type ManagedSourceDatasetId =
   | 'ind_m'
   | 'dragon-tiger-top-list'
   | 'dragon-tiger-top-inst'
+  | 'strategy-triggers'
   | 'score-summary'
   | 'rule-details'
   | 'scene-details'

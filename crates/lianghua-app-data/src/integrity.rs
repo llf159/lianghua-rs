@@ -250,8 +250,8 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
         (
             "ranking",
             "scoring_result.db",
-            "score_summary",
-            "评分／排名",
+            "strategy_triggers",
+            "策略触发",
         ),
         (
             "similarity",

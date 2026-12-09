@@ -275,7 +275,7 @@ fn compute_strategy_trigger_similarity_ranking(
     let mut reused_fingerprints = 0;
     let mut rule_catalog = RuleCatalog::default();
     {
-        let mut stmt = conn.prepare("SELECT DISTINCT rule_name FROM rule_details WHERE trade_date <= ? ORDER BY rule_name")
+        let mut stmt = conn.prepare("SELECT DISTINCT rule_name FROM strategy_triggers WHERE trade_date <= ? ORDER BY rule_name")
             .map_err(|e| e.to_string())?;
         let names = stmt
             .query_map([&resolved_trade_date], |row| row.get::<_, String>(0))
@@ -363,7 +363,7 @@ fn compute_strategy_trigger_similarity_ranking(
      -> Result<Vec<Anchor>, String> {
         let mut stmt = conn
         .prepare(
-            "SELECT ts_code FROM score_summary WHERE trade_date = ? ORDER BY rank NULLS LAST, ts_code",
+            "SELECT DISTINCT ts_code FROM strategy_triggers WHERE trade_date = ? ORDER BY ts_code",
         )
         .map_err(|e| format!("预编译当日股票池失败: {e}"))?;
         let rows = stmt

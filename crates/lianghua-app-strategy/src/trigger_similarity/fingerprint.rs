@@ -231,15 +231,13 @@ pub(super) fn load_rule_idf_weights(
     let mut stmt = conn
         .prepare(
             "SELECT rule_name, COUNT(*) \
-             FROM rule_details \
+             FROM strategy_triggers \
              WHERE trade_date>=? AND trade_date<=? \
-               AND TRY_CAST(rule_score AS DOUBLE) IS NOT NULL \
-               AND ABS(TRY_CAST(rule_score AS DOUBLE))>? \
              GROUP BY rule_name",
         )
         .map_err(|e| format!("预编译规则稀有度查询失败: {e}"))?;
     let mut rows = stmt
-        .query(params![start_date, end_date, EPS])
+        .query(params![start_date, end_date])
         .map_err(|e| format!("查询规则稀有度失败: {e}"))?;
     let mut counts = Vec::<(String, f64)>::new();
     let mut total = 0.0;
