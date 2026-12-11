@@ -1,7 +1,7 @@
 use crate::trigger_similarity::fingerprint::temporal_signature;
 use crate::trigger_similarity::{
-    ChannelFingerprint, EPS, INDICATOR_SIMILARITY_WEIGHT, MARKET_SIMILARITY_WEIGHT,
-    MarketEnvironment, MarketObservation, PRICE_VOLUME_SIMILARITY_WEIGHT,
+    CHIP_SIMILARITY_WEIGHT, ChannelFingerprint, ChipObservation, EPS, INDICATOR_SIMILARITY_WEIGHT,
+    MARKET_SIMILARITY_WEIGHT, MarketEnvironment, MarketObservation, PRICE_VOLUME_SIMILARITY_WEIGHT,
     TRIGGER_SIMILARITY_WEIGHT,
 };
 
@@ -90,6 +90,47 @@ pub(super) fn market_category_features(ts_code: &str, stock_name: Option<&str>) 
         features[index] = 1.0;
     }
     features
+}
+
+pub(super) fn build_chip_fingerprint(
+    rows: &[ChipObservation],
+    segments: usize,
+) -> ChannelFingerprint {
+    if rows.is_empty() {
+        return build_channel_fingerprint(Vec::new());
+    }
+    let series_list = [
+        rows.iter().map(|row| row.q).collect::<Vec<_>>(),
+        rows.iter().map(|row| row.g).collect::<Vec<_>>(),
+        rows.iter().map(|row| row.u).collect::<Vec<_>>(),
+    ];
+    // 筹码三维（CYQ_Q / CYQ_G / CYQ_U）既比较窗口内演变形态，也按物理尺度保留绝对区间位置
+    // （如成本水下与浮盈区间的同一库存/套牢语义不同）。
+    let scales = [(15.0, 10.0), (0.0, 15.0), (50.0, 30.0)];
+    let mut channels = Vec::with_capacity(3);
+    let mut state_values = Vec::with_capacity(3);
+    for (series, (center, scale)) in series_list.iter().zip(scales) {
+        channels.push(temporal_signature(series, segments, true));
+        let finite = series
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect::<Vec<_>>();
+        let state = if finite.is_empty() {
+            None
+        } else {
+            let mean = finite.iter().sum::<f64>() / finite.len() as f64;
+            let latest = *finite.last().unwrap_or(&mean);
+            Some([(latest - center) / scale, (mean - center) / scale])
+        };
+        state_values.push(state);
+    }
+    let mut fingerprint = build_channel_fingerprint(channels);
+    fingerprint.dimension += state_values.iter().flatten().count() * 2;
+    fingerprint.has_vectors |= state_values.iter().any(Option::is_some);
+    fingerprint.state_values = state_values;
+    fingerprint
 }
 
 pub(super) fn build_indicator_channels(
@@ -426,6 +467,7 @@ pub(super) fn cached_channel_similarity(
 
 pub(super) fn final_similarity(
     trigger: f64,
+    chip: Option<f64>,
     price: Option<f64>,
     indicator: Option<f64>,
     market: Option<f64>,
@@ -433,6 +475,7 @@ pub(super) fn final_similarity(
     let mut total = trigger * TRIGGER_SIMILARITY_WEIGHT;
     let mut weight = TRIGGER_SIMILARITY_WEIGHT;
     for (score, w) in [
+        (chip, CHIP_SIMILARITY_WEIGHT),
         (price, PRICE_VOLUME_SIMILARITY_WEIGHT),
         (indicator, INDICATOR_SIMILARITY_WEIGHT),
         (market, MARKET_SIMILARITY_WEIGHT),
@@ -448,12 +491,15 @@ pub(super) fn final_similarity(
 #[cfg(test)]
 mod tests {
     use crate::trigger_similarity::ANCHOR_CHUNK_SIZE;
+    use crate::trigger_similarity::CHIP_SIMILARITY_WEIGHT;
+    use crate::trigger_similarity::ChipObservation;
     use crate::trigger_similarity::INDICATOR_SIMILARITY_WEIGHT;
     use crate::trigger_similarity::MARKET_SIMILARITY_WEIGHT;
     use crate::trigger_similarity::MarketObservation;
     use crate::trigger_similarity::PRICE_VOLUME_SIMILARITY_WEIGHT;
     use crate::trigger_similarity::TRIGGER_SIMILARITY_WEIGHT;
     use crate::trigger_similarity::channel::build_channel_fingerprint;
+    use crate::trigger_similarity::channel::build_chip_fingerprint;
     use crate::trigger_similarity::channel::build_environment_fingerprint_map;
     use crate::trigger_similarity::channel::build_price_volume_channels;
     use crate::trigger_similarity::channel::cached_channel_similarity;
@@ -734,13 +780,38 @@ mod tests {
     #[test]
     fn calibrated_similarity_weights_sum_to_one_and_renormalize_missing_channels() {
         let weight_sum = TRIGGER_SIMILARITY_WEIGHT
+            + CHIP_SIMILARITY_WEIGHT
             + PRICE_VOLUME_SIMILARITY_WEIGHT
             + INDICATOR_SIMILARITY_WEIGHT
             + MARKET_SIMILARITY_WEIGHT;
         assert!((weight_sum - 1.0).abs() < 1e-12);
         let expected = 100.0 * TRIGGER_SIMILARITY_WEIGHT
             / (TRIGGER_SIMILARITY_WEIGHT + PRICE_VOLUME_SIMILARITY_WEIGHT);
-        assert!((final_similarity(100.0, Some(0.0), None, None) - expected).abs() < 1e-9);
+        assert!((final_similarity(100.0, None, Some(0.0), None, None) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn chip_fingerprint_distinguishes_3d_cost_gap_regimes() {
+        let make = |g_offset: f64| {
+            ["20240101", "20240102", "20240103"]
+                .iter()
+                .enumerate()
+                .map(|(i, d)| ChipObservation {
+                    trade_date: (*d).to_string(),
+                    q: Some(14.0 + i as f64 * 0.5),
+                    g: Some(g_offset + i as f64 * 1.0),
+                    u: Some(25.0 - i as f64 * 2.0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let underwater = build_chip_fingerprint(&make(-10.0), 3);
+        let near_underwater = build_chip_fingerprint(&make(-8.0), 3);
+        let floating_profit = build_chip_fingerprint(&make(18.0), 3);
+        let self_sim = cached_channel_similarity(&underwater, &underwater).unwrap();
+        let near_sim = cached_channel_similarity(&underwater, &near_underwater).unwrap();
+        let far_sim = cached_channel_similarity(&underwater, &floating_profit).unwrap();
+        assert!((self_sim - 100.0).abs() < 1e-9);
+        assert!(self_sim > near_sim && near_sim > far_sim);
     }
 
     #[test]

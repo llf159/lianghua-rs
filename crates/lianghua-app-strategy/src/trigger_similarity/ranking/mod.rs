@@ -210,6 +210,7 @@ pub struct StrategyTriggerRankingPageData {
 #[derive(Debug, Clone)]
 pub(super) struct RankingFingerprint {
     trigger: TriggerFingerprint,
+    chip: ChannelFingerprint,
     price_volume: ChannelFingerprint,
     indicators: ChannelFingerprint,
     market: Arc<ChannelFingerprint>,

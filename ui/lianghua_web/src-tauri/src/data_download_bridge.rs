@@ -1,6 +1,18 @@
 use std::time::Instant;
 
 use lianghua_app_data::download::{
+    CompanyDownloadRunInput as CoreCompanyDownloadRunInput,
+    ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
+    ConceptPerformanceRepairRunInput as CoreConceptPerformanceRepairRunInput,
+    DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
+    DragonTigerDownloadRunInput as CoreDragonTigerDownloadRunInput,
+    IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
+    MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
+    PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
+    PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
+    StockDataIndicatorColumnsDeleteRunInput as CoreStockDataIndicatorColumnsDeleteRunInput,
+    StockDataIndicatorColumnsRebuildRunInput as CoreStockDataIndicatorColumnsRebuildRunInput,
+    ThsConceptDownloadRunInput as CoreThsConceptDownloadRunInput,
     get_data_download_status as core_get_data_download_status,
     get_indicator_manage_page as core_get_indicator_manage_page,
     prepare_company_fundamentals_download_run as core_prepare_company_fundamentals_download_run,
@@ -25,18 +37,6 @@ use lianghua_app_data::download::{
     run_prepared_stock_data_indicator_columns_rebuild as core_run_prepared_stock_data_indicator_columns_rebuild,
     run_prepared_ths_concept_download as core_run_prepared_ths_concept_download,
     save_indicator_manage_page as core_save_indicator_manage_page,
-    CompanyDownloadRunInput as CoreCompanyDownloadRunInput,
-    ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
-    ConceptPerformanceRepairRunInput as CoreConceptPerformanceRepairRunInput,
-    DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
-    DragonTigerDownloadRunInput as CoreDragonTigerDownloadRunInput,
-    IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
-    MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
-    PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
-    PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
-    StockDataIndicatorColumnsDeleteRunInput as CoreStockDataIndicatorColumnsDeleteRunInput,
-    StockDataIndicatorColumnsRebuildRunInput as CoreStockDataIndicatorColumnsRebuildRunInput,
-    ThsConceptDownloadRunInput as CoreThsConceptDownloadRunInput,
 };
 use lianghua_download::download::runner::DownloadProgress as CoreDownloadProgress;
 use serde::{Deserialize, Serialize};
@@ -399,16 +399,20 @@ pub async fn run_panel_indicators_rebuild(
         "main",
         "已启动，正在准备单独重算市场/横截面指标。",
         move || {
-            let p = core_prepare_panel_indicators_rebuild_run(CorePanelIndicatorsRebuildRunInput {
-                source_path,
-            })?;
+            let p =
+                core_prepare_panel_indicators_rebuild_run(CorePanelIndicatorsRebuildRunInput {
+                    source_path,
+                })?;
             Ok((p.action.clone(), p.action_label.clone(), p))
         },
         |p, cb| core_run_prepared_panel_indicators_rebuild(p, Some(cb)),
         |label, r| {
             (
                 total_processed(r),
-                format!("{label} 已完成，共重算 {} 个交易日。", r.summary.success_count),
+                format!(
+                    "{label} 已完成，共重算 {} 个交易日。",
+                    r.summary.success_count
+                ),
             )
         },
     )

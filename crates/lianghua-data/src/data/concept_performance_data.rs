@@ -105,24 +105,7 @@ pub fn rebuild_concept_performance_all(source_dir: &str) -> Result<usize, String
     drop(stmt);
     drop(source_conn);
     match (ks_rq, js_rq) {
-        (Some(ks_rq), Some(js_rq)) => {
-            let pending = crate::data::download_state::load_pending_derived_rebuild_ranges(
-                source_dir, "concept",
-            )?;
-            let ks_rq = pending
-                .iter()
-                .map(|item| item.start_date.as_str())
-                .chain([ks_rq.as_str()])
-                .min()
-                .unwrap_or(&ks_rq);
-            let js_rq = pending
-                .iter()
-                .map(|item| item.end_date.as_str())
-                .chain([js_rq.as_str()])
-                .max()
-                .unwrap_or(&js_rq);
-            rebuild_concept_performance_range(source_dir, ks_rq, js_rq)
-        }
+        (Some(ks_rq), Some(js_rq)) => rebuild_concept_performance_range(source_dir, &ks_rq, &js_rq),
         _ => {
             let bx_db = concept_performance_db_path(source_dir);
             init_concept_performance_db(&bx_db)?;
@@ -130,6 +113,63 @@ pub fn rebuild_concept_performance_all(source_dir: &str) -> Result<usize, String
             Ok(0)
         }
     }
+}
+
+pub fn sync_concept_performance_incremental(source_dir: &str) -> Result<usize, String> {
+    crate::data::download_state::ensure_stock_data_ready_for_derived(source_dir)?;
+    let source_conn = crate::data::download_state::open_source_db_readonly(source_dir)?;
+    let (source_min, source_max): (Option<String>, Option<String>) = source_conn
+        .query_row(
+            "SELECT MIN(trade_date), MAX(trade_date) FROM stock_data WHERE adj_type = 'qfq'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| format!("读取行情日期范围失败:{e}"))?;
+    let (Some(source_min), Some(source_max)) = (source_min, source_max) else {
+        return Ok(0);
+    };
+    let bx_db = concept_performance_db_path(source_dir);
+    let last_saved: Option<String> = if bx_db.exists() {
+        let bx_conn = crate::data::open_db_readonly(&bx_db)
+            .map_err(|e| format!("打开概念表现库失败:{e}"))?;
+        let exists: bool = bx_conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'concept_performance')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("检查概念表现表失败:{e}"))?;
+        if exists {
+            bx_conn
+                .query_row("SELECT MAX(trade_date) FROM concept_performance", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|e| format!("读取概念表现最新日期失败:{e}"))?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let start_date = match last_saved {
+        Some(last) if last >= source_max => return Ok(0),
+        Some(last) => {
+            let next: Option<String> = source_conn
+                .query_row(
+                    "SELECT MIN(trade_date) FROM stock_data WHERE adj_type = 'qfq' AND trade_date > ?",
+                    [last.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("读取概念表现待增量起点失败:{e}"))?;
+            match next {
+                Some(date) => date,
+                None => return Ok(0),
+            }
+        }
+        None => source_min,
+    };
+    drop(source_conn);
+    rebuild_concept_performance_range(source_dir, &start_date, &source_max)
 }
 
 pub fn rebuild_concept_performance_range(
@@ -192,9 +232,6 @@ pub fn rebuild_concept_performance_range(
             .map_err(|e| format!("提交概念表现事务失败:{e}"))?;
         Ok(())
     })(&bx_db, start_date, end_date, &bx_rows)?;
-    crate::data::download_state::clear_pending_derived_rebuild(
-        source_dir, "concept", start_date, end_date,
-    )?;
     Ok(bx_rows.len())
 }
 

@@ -2,7 +2,7 @@ use crate::trigger_similarity::ranking::samples::{
     assign_ranks, build_ranking_samples_for_chunk, load_history_anchors,
 };
 use crate::trigger_similarity::ranking::store::{
-    config_key, ensure_ranking_tables, file_stamp, load_active_config_record, load_data_signature,
+    config_key, ensure_ranking_tables, load_active_config_record, load_data_signature,
     parse_active_config_key, parse_config_key, stable_content_signature,
 };
 use crate::trigger_similarity::*;
@@ -173,6 +173,11 @@ fn compute_strategy_trigger_similarity_ranking(
     let outcome_trade_days = outcome_trade_days
         .map(|v| v as usize)
         .filter(|v| *v > 0)
+        .or_else(|| {
+            active_config
+                .as_ref()
+                .map(|config| config.outcome_trade_days)
+        })
         .unwrap_or(DEFAULT_OUTCOME_TRADE_DAYS);
     let sample_gap_trade_days = sample_gap_trade_days
         .map(|v| v as usize)
@@ -586,6 +591,8 @@ fn compute_strategy_trigger_similarity_ranking(
                             let trigger_upper =
                                 combine_trigger_similarity(rule_set, timing_upper, aggregate);
                             scratch.candidate_trigger_upper_bounds[candidate_index] = trigger_upper;
+                            let chip_available = target.fingerprint.chip.has_vectors
+                                && candidate.fingerprint.chip.has_vectors;
                             let price_available = target.fingerprint.price_volume.has_vectors
                                 && candidate.fingerprint.price_volume.has_vectors;
                             let indicator_available = target.fingerprint.indicators.has_vectors
@@ -593,6 +600,11 @@ fn compute_strategy_trigger_similarity_ranking(
                             let market_available = target.fingerprint.market.has_vectors
                                 && candidate.fingerprint.market.has_vectors;
                             let total_weight = TRIGGER_SIMILARITY_WEIGHT
+                                + if chip_available {
+                                    CHIP_SIMILARITY_WEIGHT
+                                } else {
+                                    0.0
+                                }
                                 + if price_available {
                                     PRICE_VOLUME_SIMILARITY_WEIGHT
                                 } else {
@@ -642,6 +654,7 @@ fn compute_strategy_trigger_similarity_ranking(
                             final_similarity(
                                 crate::trigger_similarity::fingerprint::trigger_fingerprint_similarity(
                                     &target.fingerprint.trigger, &candidate.fingerprint.trigger, rule_weights),
+                                cached_channel_similarity(&target.fingerprint.chip, &candidate.fingerprint.chip),
                                 cached_channel_similarity(&target.fingerprint.price_volume, &candidate.fingerprint.price_volume),
                                 cached_channel_similarity(&target.fingerprint.indicators, &candidate.fingerprint.indicators),
                                 candidate_market_similarities[index],
@@ -655,6 +668,8 @@ fn compute_strategy_trigger_similarity_ranking(
                             if candidate_position % 256 == 0 && lianghua_model::task::checkpoint().is_err() { break; }
                             let candidate_index = scratch.candidate_indices[candidate_position];
                             let candidate = &candidates[candidate_index];
+                            let chip_available = target.fingerprint.chip.has_vectors
+                                && candidate.fingerprint.chip.has_vectors;
                             let price_available = target.fingerprint.price_volume.has_vectors
                                 && candidate.fingerprint.price_volume.has_vectors;
                             let indicator_available = target.fingerprint.indicators.has_vectors
@@ -662,6 +677,11 @@ fn compute_strategy_trigger_similarity_ranking(
                             let market_available = target.fingerprint.market.has_vectors
                                 && candidate.fingerprint.market.has_vectors;
                             let total_weight = TRIGGER_SIMILARITY_WEIGHT
+                                + if chip_available {
+                                    CHIP_SIMILARITY_WEIGHT
+                                } else {
+                                    0.0
+                                }
                                 + if price_available {
                                     PRICE_VOLUME_SIMILARITY_WEIGHT
                                 } else {
@@ -734,6 +754,29 @@ fn compute_strategy_trigger_similarity_ranking(
                                 continue;
                             }
 
+                            let chip_similarity = chip_available
+                                .then(|| {
+                                    cached_channel_similarity(
+                                        &target.fingerprint.chip,
+                                        &candidate.fingerprint.chip,
+                                    )
+                                })
+                                .flatten();
+                            if let Some(score) = chip_similarity {
+                                channel_weighted_score += score * CHIP_SIMILARITY_WEIGHT;
+                                remaining_weight -= CHIP_SIMILARITY_WEIGHT;
+                            }
+                            if can_prune_exact_candidate(
+                                (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
+                                    + channel_weighted_score
+                                    + remaining_weight * 100.0)
+                                    / total_weight,
+                                cutoff,
+                            ) {
+                                scratch.prune_stats.price_pruned += 1;
+                                continue;
+                            }
+
                             let indicator_similarity = indicator_available
                                 .then(|| {
                                     scratch.prune_stats.indicator_evaluated += 1;
@@ -785,6 +828,7 @@ fn compute_strategy_trigger_similarity_ranking(
                             let scored = ScoredCandidate {
                                 score: final_similarity(
                                     trigger_similarity,
+                                    chip_similarity,
                                     price_volume_similarity,
                                     indicator_similarity,
                                     market_similarity,
@@ -1199,36 +1243,6 @@ fn compute_strategy_trigger_similarity_ranking(
         label: "原子写入排行榜".to_string(),
         elapsed_ms: elapsed_ms(phase),
     });
-    if !initial_signature.starts_with(&format!(
-        "{ALGORITHM_VERSION}|stock={}|stock_list=",
-        file_stamp(&crate::data::source_db_path(&source_path))?
-    )) {
-        return Err("相似榜提交期间行情库发生更新，未清除待重算记录，请重新计算。".to_string());
-    }
-    let cleared = crate::data::download_state::clear_pending_derived_rebuild(
-        &source_path,
-        "similarity",
-        &resolved_trade_date,
-        &resolved_trade_date,
-    )?;
-    if cleared {
-        // 清账只改维护记录；仅同步与本次行情水位相同的快照。
-        // 行情变更前的旧快照不匹配此前缀，仍保留旧签名及欠账。
-        let (previous, _) = initial_signature
-            .split_once("|stock_list=")
-            .ok_or("相似度签名格式无效")?;
-        let previous = format!("{previous}|stock_list=");
-        let current = format!(
-            "{ALGORITHM_VERSION}|stock={}|stock_list=",
-            file_stamp(&crate::data::source_db_path(&source_path))?
-        );
-        let results = Connection::open(similarity_db_path(&source_path))
-            .map_err(|e| format!("同步相似度维护签名失败: {e}"))?;
-        results.execute(
-            "UPDATE strategy_trigger_similarity_rank_meta SET data_signature=replace(data_signature, ?, ?) WHERE starts_with(data_signature, ?)",
-            params![previous, current, previous],
-        ).map_err(|e| format!("保存相似度维护签名失败: {e}"))?;
-    }
     set_ranking_progress("read-result", "正在读取排行榜结果", 0, 0);
 
     let page = get_strategy_trigger_similarity_ranking_page(
@@ -1380,33 +1394,30 @@ mod tests {
         result
             .execute_batch(
                 r#"
-                CREATE TABLE score_summary (
-                    ts_code VARCHAR, trade_date VARCHAR, total_score DOUBLE, rank BIGINT
-                );
-                CREATE TABLE rule_details (
-                    ts_code VARCHAR, trade_date VARCHAR, rule_name VARCHAR, rule_score DOUBLE
+                CREATE TABLE strategy_triggers (
+                    ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR
                 );
                 "#,
             )
             .expect("create result tables");
         {
-            let mut insert_score = result
-                .prepare("INSERT INTO score_summary VALUES (?, ?, ?, ?)")
-                .expect("prepare score rows");
-            for day in 1..=10 {
-                for (index, stock) in stocks.iter().enumerate() {
-                    insert_score
-                        .execute(params![
-                            stock,
-                            format!("202401{day:02}"),
-                            10.0 - index as f64,
-                            index as i64 + 1
-                        ])
-                        .expect("insert score row");
+            let mut insert_cal = result
+                .prepare("INSERT INTO strategy_triggers VALUES (?, ?, '日历', '日历', 1, '{}')")
+                .expect("prepare calendar rows");
+            for day in 1..=8 {
+                insert_cal
+                    .execute(params!["CALENDAR.SZ", format!("202401{day:02}")])
+                    .expect("insert calendar date");
+            }
+            for day in [9, 10] {
+                for stock in &stocks {
+                    insert_cal
+                        .execute(params![stock, format!("202401{day:02}")])
+                        .expect("insert universe row");
                 }
             }
             let mut insert_rule = result
-                .prepare("INSERT INTO rule_details VALUES (?, ?, '启动规则', 1.0)")
+                .prepare("INSERT INTO strategy_triggers VALUES (?, ?, '启动规则', '启动规则', 1, '{}')")
                 .expect("prepare rule rows");
             for (index, stock) in stocks.iter().skip(1).enumerate() {
                 insert_rule
@@ -1454,13 +1465,7 @@ mod tests {
             .expect("reopen result db for daily scoring rebuild simulation");
         result
             .execute(
-                "UPDATE score_summary SET total_score=total_score+0.01 WHERE ts_code='C0.SZ' AND trade_date='20240102'",
-                [],
-            )
-            .expect("simulate recalculated historical score");
-        result
-            .execute(
-                "UPDATE rule_details SET rule_score=rule_score+0.01 WHERE ts_code='C0.SZ' AND trade_date='20240102'",
+                "UPDATE strategy_triggers SET streak=streak+1 WHERE ts_code='C0.SZ' AND trade_date='20240102'",
                 [],
             )
             .expect("simulate recalculated historical rule result");
@@ -1591,20 +1596,6 @@ mod tests {
         )
         .expect("read ranking");
         assert!(reread.is_fresh);
-        let remaining = crate::data::download_state::load_pending_derived_rebuild_ranges(
-            &source_path,
-            "similarity",
-        )
-        .unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].end_date, "20240109");
-        assert!(
-            crate::data::download_state::pending_rebuild_affects_saved_results(
-                &source_path,
-                "similarity"
-            )
-            .unwrap()
-        );
         assert_eq!(reread.items.len(), computed.items.len());
 
         let searched = get_strategy_trigger_similarity_ranking_page(
@@ -1630,7 +1621,7 @@ mod tests {
             .expect("reopen result db for mutation");
         result
             .execute(
-                "UPDATE rule_details SET rule_score=2.0 WHERE ts_code='TARGET.SZ' AND trade_date='20240110'",
+                "UPDATE strategy_triggers SET streak=2 WHERE ts_code='TARGET.SZ' AND trade_date='20240110'",
                 [],
             )
             .expect("mutate strategy trigger data");
@@ -1745,13 +1736,10 @@ mod tests {
             .expect("reopen result db for compact snapshot simulation");
         result
             .execute(
-                "DELETE FROM score_summary WHERE trade_date < '20240110'",
+                "DELETE FROM strategy_triggers WHERE trade_date < '20240110'",
                 [],
             )
-            .expect("keep only the synced ranking day");
-        result
-            .execute("DELETE FROM rule_details WHERE trade_date < '20240110'", [])
-            .expect("keep only the synced rule day");
+            .expect("keep only the synced trigger day");
         drop(result);
         let synced_snapshot = get_strategy_trigger_similarity_ranking_page(
             source_dir.to_string_lossy().to_string(),
@@ -1776,7 +1764,7 @@ mod tests {
         // 相似榜单日快照与本机总榜日期不一致，也应读取保存的最新相似榜。
         let result = Connection::open(&result_path).unwrap();
         result
-            .execute("UPDATE score_summary SET trade_date='20240109'", [])
+            .execute("UPDATE strategy_triggers SET trade_date='20240109'", [])
             .unwrap();
         drop(result);
         let latest = get_strategy_trigger_similarity_ranking_page(

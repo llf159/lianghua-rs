@@ -1,8 +1,9 @@
 use crate::trigger_similarity::{
-    Anchor, EPS, FutureObservation, MarketEnvironment, MarketObservation, MarketSchema,
+    Anchor, ChipObservation, FutureObservation, MarketEnvironment, MarketObservation, MarketSchema,
     RuleCatalog, RuleEvent,
 };
 
+use crate::data::cyq_chen_db_path;
 use crate::data::result_db_path;
 use crate::data::source_db_path;
 use crate::download::runner::INDEX_TS_CODES;
@@ -68,7 +69,27 @@ pub(super) fn open_result_conn(source_path: &str) -> Result<Connection, String> 
         [],
     )
     .map_err(|e| format!("挂载行情库失败: {e}"))?;
+    attach_chip_db_if_exists(&conn, source_path)?;
     Ok(conn)
+}
+
+pub(super) fn attach_chip_db_if_exists(conn: &Connection, source_path: &str) -> Result<(), String> {
+    let chip_db = cyq_chen_db_path(source_path);
+    if !chip_db.exists() {
+        return Ok(());
+    }
+    let chip_db_str = chip_db
+        .to_str()
+        .ok_or_else(|| "筹码库路径不是有效UTF-8".to_string())?;
+    conn.execute(
+        &format!(
+            "ATTACH {} AS trigger_chip_db (READ_ONLY)",
+            sql_string_literal(chip_db_str)
+        ),
+        [],
+    )
+    .map_err(|e| format!("挂载筹码库失败: {e}"))?;
+    Ok(())
 }
 
 pub(super) fn resolve_existing_trade_date(
@@ -278,7 +299,7 @@ pub(super) fn load_rule_rows(
     let sql = format!(
         r#"
         WITH anchors(anchor_id, ts_code, start_date, end_date) AS (VALUES {})
-        SELECT a.anchor_id, d.rule_name, d.trade_date, 1.0::DOUBLE
+        SELECT a.anchor_id, d.rule_name, d.trade_date, COALESCE(d.streak, 1)
         FROM anchors a JOIN strategy_triggers d ON d.ts_code = a.ts_code
          AND d.trade_date >= a.start_date AND d.trade_date <= a.end_date
         ORDER BY a.anchor_id, d.trade_date, d.rule_name
@@ -297,13 +318,70 @@ pub(super) fn load_rule_rows(
         .map_err(|e| format!("读取事件规则窗口失败: {e}"))?
     {
         let anchor_id: i64 = row.get(0).map_err(|e| format!("读取事件编号失败: {e}"))?;
+        let streak: i32 = row.get(3).map_err(|e| format!("读取连触天数失败: {e}"))?;
         out.entry(anchor_id.max(0) as usize)
             .or_default()
             .push(RuleEvent {
                 rule_id: rule_catalog
                     .intern(row.get(1).map_err(|e| format!("读取规则名失败: {e}"))?),
                 trade_date: row.get(2).map_err(|e| format!("读取触发日期失败: {e}"))?,
-                score: row.get(3).map_err(|e| format!("读取规则分数失败: {e}"))?,
+                streak: streak.max(1),
+            });
+    }
+    Ok(out)
+}
+
+pub(super) fn load_chip_rows(
+    conn: &Connection,
+    anchors: &[Anchor],
+) -> Result<HashMap<usize, Vec<ChipObservation>>, String> {
+    if anchors.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let has_chip_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name = 'trigger_chip_db' AND table_name = 'cyq_chen_snapshot'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if has_chip_table == 0 {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        r#"
+        WITH anchors(anchor_id, ts_code, start_date, end_date) AS (VALUES {})
+        SELECT a.anchor_id, c.trade_date,
+               TRY_CAST(c.main_known_total AS DOUBLE),
+               TRY_CAST(c.main_cost_gap AS DOUBLE),
+               TRY_CAST(c.upper_cost_burden AS DOUBLE)
+        FROM anchors a
+        JOIN trigger_chip_db.cyq_chen_snapshot c
+          ON c.ts_code = a.ts_code AND c.trade_date >= a.start_date
+         AND c.trade_date <= a.end_date
+        ORDER BY a.anchor_id, c.trade_date
+        "#,
+        anchors_values_sql(anchors)
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("预编译筹码三维窗口查询失败: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("查询筹码三维窗口失败: {e}"))?;
+    let mut out = HashMap::<usize, Vec<ChipObservation>>::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("读取筹码三维窗口失败: {e}"))?
+    {
+        let anchor_id: i64 = row.get(0).map_err(|e| format!("读取事件编号失败: {e}"))?;
+        out.entry(anchor_id.max(0) as usize)
+            .or_default()
+            .push(ChipObservation {
+                trade_date: row.get(1).map_err(|e| format!("读取筹码日期失败: {e}"))?,
+                q: row.get(2).map_err(|e| format!("读取CYQ_Q失败: {e}"))?,
+                g: row.get(3).map_err(|e| format!("读取CYQ_G失败: {e}"))?,
+                u: row.get(4).map_err(|e| format!("读取CYQ_U失败: {e}"))?,
             });
     }
     Ok(out)
@@ -405,14 +483,6 @@ pub(super) fn load_future_rows(
             });
     }
     Ok(out)
-}
-
-pub(super) fn load_summary_rows(
-    conn: &Connection,
-    anchors: &[Anchor],
-) -> Result<HashMap<usize, (Option<f64>, Option<i64>)>, String> {
-    let _ = (conn, anchors);
-    Ok(HashMap::new())
 }
 
 pub(super) fn load_market_environment(
@@ -549,10 +619,10 @@ mod tests {
     #[test]
     fn rule_ids_and_idf_weights_are_shared_across_batches() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE rule_details(ts_code VARCHAR, trade_date VARCHAR, rule_name VARCHAR, rule_score DOUBLE);
-            INSERT INTO rule_details VALUES
-            ('A', '20240101', '规则甲', 1.0), ('A', '20240102', '规则甲', 2.0),
-            ('B', '20240102', '规则乙', 1.0), ('A', '20240103', '当日新规则', 1.0);").unwrap();
+        conn.execute_batch("CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
+            INSERT INTO strategy_triggers VALUES
+            ('A', '20240101', '规则甲', '规则甲', 1, '{}'), ('A', '20240102', '规则甲', '规则甲', 2, '{}'),
+            ('B', '20240102', '规则乙', '规则乙', 1, '{}'), ('A', '20240103', '当日新规则', '当日新规则', 1, '{}');").unwrap();
         let mut catalog = crate::trigger_similarity::RuleCatalog::default();
         let target = crate::trigger_similarity::Anchor {
             id: 0,

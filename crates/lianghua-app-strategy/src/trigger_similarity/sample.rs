@@ -1,10 +1,10 @@
 use crate::trigger_similarity::channel::{
-    build_channel_fingerprint, build_indicator_fingerprint, build_price_volume_channels,
-    market_category_features,
+    build_channel_fingerprint, build_chip_fingerprint, build_indicator_fingerprint,
+    build_price_volume_channels, market_category_features,
 };
 use crate::trigger_similarity::fingerprint::build_trigger_fingerprint;
 use crate::trigger_similarity::load::{
-    load_future_rows, load_market_rows, load_rule_rows, load_summary_rows,
+    load_chip_rows, load_future_rows, load_market_rows, load_rule_rows,
 };
 use crate::trigger_similarity::{
     Anchor, BenchmarkObservation, ChannelFingerprint, EPS, EventFingerprint, EventSample,
@@ -117,7 +117,6 @@ pub(super) struct SampleBuildContext<'a> {
     pub(super) outcome_trade_days: usize,
     pub(super) target_trade_date: &'a str,
     pub(super) include_outcome: bool,
-    pub(super) include_summaries: bool,
 }
 
 pub(super) fn build_samples_for_chunk(
@@ -128,14 +127,10 @@ pub(super) fn build_samples_for_chunk(
     preloaded_rules: Option<HashMap<usize, Vec<RuleEvent>>>,
 ) -> Result<Vec<EventSample>, String> {
     let market_by_anchor = load_market_rows(conn, &anchors, context.schema)?;
+    let chip_by_anchor = load_chip_rows(conn, &anchors)?;
     let rules_by_anchor = match preloaded_rules {
         Some(rules) => rules,
         None => load_rule_rows(conn, &anchors, rule_catalog)?,
-    };
-    let summaries = if context.include_summaries {
-        load_summary_rows(conn, &anchors)?
-    } else {
-        HashMap::new()
     };
     let future_by_anchor = if context.include_outcome {
         load_future_rows(
@@ -161,10 +156,15 @@ pub(super) fn build_samples_for_chunk(
                 .get(&anchor.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let chip_rows = chip_by_anchor
+                .get(&anchor.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let window_dates = window_dates_for_anchor(&anchor, context.all_trade_dates);
             let trigger = build_trigger_fingerprint(rules, window_dates, context.pool_segments);
             let fingerprint = EventFingerprint {
                 trigger,
+                chip: build_chip_fingerprint(chip_rows, context.pool_segments),
                 price_volume: build_channel_fingerprint(build_price_volume_channels(
                     market_rows,
                     context.pool_segments,
@@ -202,13 +202,10 @@ pub(super) fn build_samples_for_chunk(
             if context.include_outcome && outcome.is_none() {
                 return None;
             }
-            let (total_score, rank) = summaries.get(&anchor.id).copied().unwrap_or((None, None));
             Some(EventSample {
                 fingerprint,
                 trigger_count: rules.len(),
                 outcome,
-                total_score,
-                rank,
                 anchor,
             })
         })

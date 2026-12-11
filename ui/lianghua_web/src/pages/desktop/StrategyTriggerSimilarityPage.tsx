@@ -832,6 +832,7 @@ export default function StrategyTriggerSimilarityPage() {
                   <th>概念</th>
                   <th>综合相似</th>
                   <th>触发</th>
+                  <th>筹码三维</th>
                   <th>量价</th>
                   <th>指标</th>
                   <th>市场</th>
@@ -872,6 +873,7 @@ export default function StrategyTriggerSimilarityPage() {
                       </td>
                       <td>{formatNumber(row.similarityScore, 1)}</td>
                       <td>{formatNumber(row.triggerSimilarity, 1)}</td>
+                      <td>{formatNumber(row.chipSimilarity, 1)}</td>
                       <td>{formatNumber(row.priceVolumeSimilarity, 1)}</td>
                       <td>{formatNumber(row.indicatorSimilarity, 1)}</td>
                       <td>{formatNumber(row.marketSimilarity, 1)}</td>

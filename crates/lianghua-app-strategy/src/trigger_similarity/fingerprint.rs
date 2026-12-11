@@ -175,12 +175,12 @@ pub(super) fn build_trigger_fingerprint(
         .collect::<HashMap<_, _>>();
     let mut by_rule = std::collections::BTreeMap::<usize, Vec<RuleTriggerHit>>::new();
     let mut total_count = vec![Some(0.0); window_dates.len()];
-    let mut total_score = vec![Some(0.0); window_dates.len()];
+    let mut first_count = vec![Some(0.0); window_dates.len()];
     for event in events {
         if let Some(index) = date_index.get(event.trade_date.as_str()).copied() {
             let hit = RuleTriggerHit {
                 day_index: index,
-                score: event.score,
+                streak: event.streak.max(1),
             };
             if let Some(hits) = by_rule.get_mut(&event.rule_id) {
                 hits.push(hit);
@@ -196,7 +196,7 @@ pub(super) fn build_trigger_fingerprint(
             if let Some(previous) = merged.last_mut()
                 && previous.day_index == hit.day_index
             {
-                previous.score += hit.score;
+                previous.streak = previous.streak.max(hit.streak);
             } else {
                 merged.push(hit);
             }
@@ -204,21 +204,22 @@ pub(super) fn build_trigger_fingerprint(
         *hits = merged;
         for hit in hits.iter() {
             total_count[hit.day_index] = Some(total_count[hit.day_index].unwrap_or(0.0) + 1.0);
-            total_score[hit.day_index] =
-                Some(total_score[hit.day_index].unwrap_or(0.0) + hit.score);
+            if hit.streak <= 1 {
+                first_count[hit.day_index] = Some(first_count[hit.day_index].unwrap_or(0.0) + 1.0);
+            }
         }
     }
     let signature_len = segments + KERNEL_NAMES.len() + 1;
     let total_count = temporal_signature(&total_count, segments, false)
         .unwrap_or_else(|| vec![0.0; signature_len]);
-    let total_score = temporal_signature(&total_score, segments, false)
+    let first_count = temporal_signature(&first_count, segments, false)
         .unwrap_or_else(|| vec![0.0; signature_len]);
     TriggerFingerprint {
         by_rule,
         total_count_norm: vector_norm(&total_count),
-        total_score_norm: vector_norm(&total_score),
+        first_count_norm: vector_norm(&first_count),
         total_count,
-        total_score,
+        first_count,
     }
 }
 
@@ -408,13 +409,15 @@ pub(super) fn weighted_rule_timing_similarity_with_masses(
                 .get(day_gap)
                 .copied()
                 .unwrap_or_else(|| (-(day_gap as f64) / TRIGGER_TIME_DECAY_DAYS).exp());
-            let denominator = left_hit.score.abs() + right_hit.score.abs();
-            let intensity_score = if denominator <= EPS {
+            let left_streak = (1.0 + left_hit.streak.max(1) as f64).ln();
+            let right_streak = (1.0 + right_hit.streak.max(1) as f64).ln();
+            let denominator = left_streak + right_streak;
+            let streak_score = if denominator <= EPS {
                 1.0
             } else {
-                (1.0 - (left_hit.score - right_hit.score).abs() / denominator).clamp(0.0, 1.0)
+                (1.0 - (left_streak - right_streak).abs() / denominator).clamp(0.0, 1.0)
             };
-            time_score * intensity_score
+            time_score * streak_score
         };
         let mut weighted_sum = 0.0;
         for (name, target_hits) in &target.by_rule {
@@ -466,9 +469,7 @@ pub(super) fn weighted_rule_timing_similarity_with_masses(
             let timing_score = if !target_hits.is_empty()
                 && target_hits.len() == candidate_hits.len()
                 && target_hits.iter().zip(candidate_hits).all(|(left, right)| {
-                    left.day_index == right.day_index
-                        && left.score.is_finite()
-                        && left.score == right.score
+                    left.day_index == right.day_index && left.streak == right.streak
                 }) {
                 1.0
             } else if target_hits.len() == 1 {
@@ -562,10 +563,10 @@ pub(super) fn trigger_aggregate_similarity(
         target.total_count_norm,
         candidate.total_count_norm,
     ) + cosine_similarity_with_norms(
-        &target.total_score,
-        &candidate.total_score,
-        target.total_score_norm,
-        candidate.total_score_norm,
+        &target.first_count,
+        &candidate.first_count,
+        target.first_count_norm,
+        candidate.first_count_norm,
     )) / 200.0
 }
 
@@ -601,35 +602,35 @@ mod tests {
         let dates = (1..=10)
             .map(|day| format!("202401{day:02}"))
             .collect::<Vec<_>>();
-        let event = |name: &str, date: &str, score: f64| RuleEvent {
+        let event = |name: &str, date: &str, streak: i32| RuleEvent {
             rule_id: (name.as_bytes()[0] - b'A') as usize,
             trade_date: date.to_string(),
-            score,
+            streak,
         };
         let target_events = vec![
-            event("A", "20240110", 1.0),
-            event("A", "20240110", 1.0),
-            event("B", "20240105", -3.0),
+            event("A", "20240110", 1),
+            event("A", "20240110", 2),
+            event("B", "20240105", 3),
         ];
         let target = build_trigger_fingerprint(&target_events, &dates, 3);
         assert_eq!(target.by_rule[&0].len(), 1);
-        assert_eq!(target.by_rule[&0][0].score, 2.0);
+        assert_eq!(target.by_rule[&0][0].streak, 2);
         let identical = build_trigger_fingerprint(
-            &[event("A", "20240110", 2.0), event("B", "20240105", -3.0)],
+            &[event("A", "20240110", 2), event("B", "20240105", 3)],
             &dates,
             3,
         );
         let with_extra = build_trigger_fingerprint(
             &[
-                event("A", "20240110", 2.0),
-                event("B", "20240105", -3.0),
-                event("C", "20240108", 1.0),
+                event("A", "20240110", 2),
+                event("B", "20240105", 3),
+                event("C", "20240108", 1),
             ],
             &dates,
             3,
         );
         let shifted = build_trigger_fingerprint(
-            &[event("A", "20240107", 2.0), event("B", "20240102", -3.0)],
+            &[event("A", "20240107", 2), event("B", "20240102", 3)],
             &dates,
             3,
         );
@@ -669,7 +670,7 @@ mod tests {
             .map(|date| RuleEvent {
                 rule_id: 0,
                 trade_date: date.clone(),
-                score: 1.0,
+                streak: 1,
             })
             .collect::<Vec<_>>();
         let target = build_trigger_fingerprint(&events, &dates, 3);
@@ -686,21 +687,21 @@ mod tests {
             weighted_rule_timing_similarity_with_minimum(&target, &target, &weights, 1.01),
             None
         );
-        let opposite_events = events
+        let long_streak_events = events
             .into_iter()
             .map(|mut event| {
-                event.score = -1.0;
+                event.streak = 20;
                 event
             })
             .collect::<Vec<_>>();
-        let opposite = build_trigger_fingerprint(&opposite_events, &dates, 3);
+        let long_streak = build_trigger_fingerprint(&long_streak_events, &dates, 3);
         assert_eq!(
-            weighted_rule_timing_similarity_with_minimum(&target, &opposite, &weights, 0.9),
+            weighted_rule_timing_similarity_with_minimum(&target, &long_streak, &weights, 0.9),
             None
         );
-        assert_eq!(
-            weighted_rule_timing_similarity_with_minimum(&target, &opposite, &weights, 0.0),
-            Some(0.0)
+        assert!(
+            weighted_rule_timing_similarity_with_minimum(&target, &long_streak, &weights, 0.0)
+                .is_some_and(|score| score > 0.0 && score < 0.5)
         );
     }
 
@@ -717,7 +718,7 @@ mod tests {
                             rows.push(RuleEvent {
                                 rule_id: rule,
                                 trade_date: date.clone(),
-                                score: ((day + seed + side + rule) % 5) as f64 - 2.0,
+                                streak: ((day + seed + side + rule) % 5) as i32 + 1,
                             });
                         }
                     }
@@ -772,7 +773,7 @@ mod tests {
                 .map(|date| RuleEvent {
                     rule_id: 0,
                     trade_date: date.clone(),
-                    score: 1.0,
+                    streak: 1,
                 })
                 .collect::<Vec<_>>(),
             &dates,
@@ -798,7 +799,7 @@ mod tests {
         let event = |date: &str| RuleEvent {
             rule_id: 0,
             trade_date: date.to_string(),
-            score: 1.0,
+            streak: 1,
         };
         let single = build_trigger_fingerprint(&[event("20240101")], &dates, 2);
         let repeated =

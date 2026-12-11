@@ -2,14 +2,15 @@ use crate::trigger_similarity::*;
 
 use super::*;
 use crate::trigger_similarity::channel::build_channel_fingerprint;
+use crate::trigger_similarity::channel::build_chip_fingerprint;
 use crate::trigger_similarity::channel::build_indicator_fingerprint;
 use crate::trigger_similarity::channel::build_price_volume_channels;
 use crate::trigger_similarity::channel::market_category_features;
 use crate::trigger_similarity::fingerprint::build_trigger_fingerprint;
+use crate::trigger_similarity::load::load_chip_rows;
 use crate::trigger_similarity::load::load_future_rows;
 use crate::trigger_similarity::load::load_market_rows;
 use crate::trigger_similarity::load::load_rule_rows;
-use crate::trigger_similarity::load::load_summary_rows;
 use crate::trigger_similarity::sample::window_dates_for_anchor;
 use crate::trigger_similarity::sample::{OutcomeSummarySample, build_outcome, summarize_outcomes};
 use duckdb::Connection;
@@ -41,18 +42,14 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
     let market_by_anchor = load_market_rows(conn, &anchors, schema)?;
     lianghua_model::task::checkpoint()?;
     if let Some((phase, completed, total)) = progress {
+        set_ranking_progress(phase, "正在读取本批股票的筹码三维窗口", completed, total);
+    }
+    let chip_by_anchor = load_chip_rows(conn, &anchors)?;
+    lianghua_model::task::checkpoint()?;
+    if let Some((phase, completed, total)) = progress {
         set_ranking_progress(phase, "正在读取本批股票的策略触发窗口", completed, total);
     }
     let rules_by_anchor = load_rule_rows(conn, &anchors, rule_catalog)?;
-    let summaries = if include_outcome {
-        HashMap::new()
-    } else {
-        lianghua_model::task::checkpoint()?;
-        if let Some((phase, completed, total)) = progress {
-            set_ranking_progress(phase, "正在读取本批股票的评分摘要", completed, total);
-        }
-        load_summary_rows(conn, &anchors)?
-    };
     let future_by_anchor = if include_outcome {
         lianghua_model::task::checkpoint()?;
         if let Some((phase, completed, total)) = progress {
@@ -76,6 +73,10 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
             {
                 return None;
             }
+            let chip_rows = chip_by_anchor
+                .get(&anchor.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let rules = rules_by_anchor
                 .get(&anchor.id)
                 .map(Vec::as_slice)
@@ -111,8 +112,6 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
             if trigger.by_rule.is_empty() {
                 return None;
             }
-            let (total_score, original_rank) =
-                summaries.get(&anchor.id).copied().unwrap_or((None, None));
             let template_class = outcome
                 .as_ref()
                 .and_then(|item| item.excess_return_pct)
@@ -128,6 +127,7 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
             Some(RankingSample {
                 fingerprint: RankingFingerprint {
                     trigger,
+                    chip: build_chip_fingerprint(chip_rows, pool_segments),
                     price_volume: build_channel_fingerprint(build_price_volume_channels(
                         market_rows,
                         pool_segments,
@@ -152,8 +152,8 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
                 },
                 trigger_count: rules.len(),
                 outcome,
-                total_score,
-                original_rank,
+                total_score: None,
+                original_rank: None,
                 template_class,
                 anchor,
             })
@@ -424,8 +424,8 @@ mod tests {
             ('A', '20240102', 'qfq', 11, 13, 10, 12),
             ('A', '20240103', 'qfq', 12, 14, 11, 13),
             ('A', '20240104', 'qfq', 13, 15, 12, 14);
-            CREATE TABLE rule_details(ts_code VARCHAR, trade_date VARCHAR, rule_name VARCHAR, rule_score DOUBLE);
-            INSERT INTO rule_details VALUES ('A', '20240103', '启动', 1.0);").unwrap();
+            CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
+            INSERT INTO strategy_triggers VALUES ('A', '20240103', '启动', '启动', 1, '{}');").unwrap();
         let schema = load_market_schema(&conn).unwrap();
         let dates = (1..=4)
             .map(|day| format!("202401{day:02}"))
@@ -479,7 +479,6 @@ mod tests {
             outcome_trade_days: 1,
             target_trade_date: &dates[3],
             include_outcome: false,
-            include_summaries: false,
         };
         let original = crate::trigger_similarity::sample::build_samples_for_chunk(
             &conn,
@@ -489,7 +488,7 @@ mod tests {
             None,
         )
         .unwrap();
-        conn.execute_batch("DROP TABLE rule_details").unwrap();
+        conn.execute_batch("DROP TABLE strategy_triggers").unwrap();
         let reused = crate::trigger_similarity::sample::build_samples_for_chunk(
             &conn,
             vec![anchor],
@@ -518,15 +517,11 @@ mod tests {
     #[test]
     fn historical_sampling_does_not_require_or_select_by_future_prices() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE score_summary(ts_code VARCHAR, trade_date VARCHAR);
-            CREATE TABLE rule_details(ts_code VARCHAR, trade_date VARCHAR, rule_score DOUBLE);
-            INSERT INTO score_summary VALUES ('A','20240101'),('A','20240102'),('A','20240102'),('A','20240103'),
-                ('B','20240101'),('B','20240102'),('B','20240103'),
-                ('C','20240101'),('C','20240102'),('C','20240103'),
-                ('D','20240102'),('D','20240103'),('E','20240103');
-            INSERT INTO rule_details VALUES ('A','20240101',1),('A','20240101',2),('B','20240102',-1),
-                ('C','20240102',0),('C','20240102','NaN'),('C','20240102','Infinity'),('C','20240102',NULL),
-                ('D','20240104',1),('E','20240103',1);").unwrap();
+        conn.execute_batch("CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
+            INSERT INTO strategy_triggers VALUES
+                ('A','20240101','r','r',1,'{}'),('A','20240102','r','r',2,'{}'),
+                ('B','20240102','r','r',1,'{}'),('B','20240103','r','r',2,'{}'),
+                ('E','20240103','r','r',1,'{}');").unwrap();
         let dates: Vec<String> = vec!["20240101".into(), "20240102".into(), "20240103".into()];
         let (anchors, count) =
             load_history_anchors(&conn, &dates[1], &dates[2], &dates, 2).unwrap();
@@ -564,6 +559,7 @@ mod tests {
                 },
                 fingerprint: RankingFingerprint {
                     trigger: build_trigger_fingerprint(&[], &dates, 2),
+                    chip: empty_channel.clone(),
                     price_volume: empty_channel.clone(),
                     indicators: empty_channel.clone(),
                     market: Arc::new(empty_channel.clone()),

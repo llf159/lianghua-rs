@@ -785,12 +785,6 @@ fn inject_chart_indicator_extra_runtime_fields(
     row_data.validate()
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ChartIndicatorRankScoreValues {
-    rank: Option<f64>,
-    score: Option<f64>,
-}
-
 pub(crate) fn query_kline(
     source_conn: &Connection,
     source_path: &str,

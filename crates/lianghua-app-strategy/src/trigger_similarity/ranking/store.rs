@@ -2,6 +2,7 @@ use crate::trigger_similarity::ranking::{
     ALGORITHM_VERSION, ActiveConfigRecord, StrategyTriggerSimilarityActiveConfig,
 };
 
+use crate::data::cyq_chen_db_path;
 use crate::data::source_db_path;
 use crate::data::stock_list_path;
 use duckdb::Connection;
@@ -29,6 +30,7 @@ pub(super) fn open_ranking_conn(source_path: &str) -> Result<Connection, String>
     }
     conn.execute_batch("CREATE TEMP VIEW strategy_triggers AS SELECT * FROM trigger_score_db.main.strategy_triggers")
         .map_err(|e| format!("挂载策略触发输入表失败: {e}"))?;
+    crate::trigger_similarity::load::attach_chip_db_if_exists(&conn, source_path)?;
     crate::data::attach_similarity_db(&conn, source_path)?;
     Ok(conn)
 }
@@ -95,8 +97,14 @@ pub(super) fn load_data_signature(
     } else {
         "missing".to_string()
     };
+    let chip_path = cyq_chen_db_path(source_path);
+    let chip_stamp = if chip_path.exists() {
+        file_stamp(&chip_path)?
+    } else {
+        "missing".to_string()
+    };
     let cache_key = format!(
-        "{ALGORITHM_VERSION}|date={resolved_trade_date}|stock={stock_stamp}|stock_list={stock_list_stamp}|score={score_file_stamp}|wal={wal_stamp}"
+        "{ALGORITHM_VERSION}|date={resolved_trade_date}|stock={stock_stamp}|stock_list={stock_list_stamp}|score={score_file_stamp}|wal={wal_stamp}|chip={chip_stamp}"
     );
     let cache_path = Path::new(source_path).join(".strategy_similarity_signatures.json");
     let mut cache: Vec<(String, String)> = fs::read(&cache_path)
@@ -112,7 +120,7 @@ pub(super) fn load_data_signature(
             SELECT concat(
                 COUNT(*), ':', COALESCE(MAX(trade_date), ''), ':',
                 COUNT(DISTINCT rule_name), ':',
-                COALESCE(CAST(bit_xor(hash(ts_code, trade_date, rule_name, streak)) AS VARCHAR), '0')
+                COALESCE(CAST(bit_xor(hash(concat_ws('|', ts_code, trade_date, rule_name, CAST(streak AS VARCHAR)))) AS VARCHAR), '0')
             )
             FROM strategy_triggers WHERE trade_date <= ?
             "#,
@@ -121,7 +129,7 @@ pub(super) fn load_data_signature(
         )
         .map_err(|e| format!("读取策略触发数据水位失败: {e}"))?;
     let signature = format!(
-        "{ALGORITHM_VERSION}|stock={stock_stamp}|stock_list={stock_list_stamp}|rule={rule_stamp}"
+        "{ALGORITHM_VERSION}|stock={stock_stamp}|stock_list={stock_list_stamp}|chip={chip_stamp}|rule={rule_stamp}"
     );
     // 核验期间有写入就不保存缓存；下一次读取必须重新核验。
     if file_stamp(&score_path)? == score_file_stamp

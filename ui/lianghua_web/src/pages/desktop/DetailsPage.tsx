@@ -3008,8 +3008,6 @@ export default function DetailsPage({
             return3dPct: null,
             watchDate: resolvedTradeDate === "--" ? "" : resolvedTradeDate,
             postWatchReturnPct: null,
-            todayRank: null,
-            sceneMarker: null,
             tag: "",
             concept: detailData?.overview?.concept ?? "",
             markedDate: resolvedTradeDate === "--" ? null : resolvedTradeDate,

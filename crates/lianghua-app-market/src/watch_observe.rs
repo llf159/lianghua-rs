@@ -1,5 +1,5 @@
 use chrono::{Local, Timelike};
-use duckdb::{Connection, params_from_iter};
+use duckdb::{Connection, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -7,11 +7,7 @@ use crate::{
     data::load_trade_date_list,
     realtime::{RealtimeFetchMeta, fetch_realtime_quote_map},
 };
-use lianghua_app_shared::{
-    build_concepts_map, build_latest_vol_map, build_name_map, resolve_trade_date,
-};
-
-use super::scene_stage::{level as scene_stage_level, threshold as parse_scene_stage_threshold};
+use lianghua_app_shared::{build_concepts_map, build_latest_vol_map, build_name_map};
 
 pub use lianghua_app_shared::{normalize_trade_date, normalize_ts_code};
 
@@ -41,8 +37,6 @@ pub struct WatchObserveRow {
     pub return_3d_pct: Option<f64>,
     pub watch_date: String,
     pub post_watch_return_pct: Option<f64>,
-    pub today_rank: Option<i64>,
-    pub scene_marker: Option<String>,
     pub tag: String,
     pub concept: String,
     pub marked_date: Option<String>,
@@ -54,7 +48,6 @@ pub struct WatchObserveSnapshotData {
     pub mode: String,
     pub rows: Vec<WatchObserveRow>,
     pub refreshed_at: Option<String>,
-    pub reference_trade_date: Option<String>,
     pub requested_count: usize,
     pub effective_count: usize,
     pub fetched_count: usize,
@@ -69,7 +62,7 @@ struct LatestSnapshot {
     daily_3d_base_close: Option<f64>,
 }
 
-use lianghua_app_shared::{open_result_conn, open_source_conn};
+use lianghua_app_shared::open_source_conn;
 
 pub fn resolve_watch_date_for_clock(
     trade_dates: &[String],
@@ -105,109 +98,37 @@ pub fn resolve_current_watch_date(source_path: &str) -> Result<String, String> {
     )
 }
 
-fn query_rank_map(
-    conn: &Connection,
-    trade_date: &str,
-    ts_codes: &[String],
-) -> Result<HashMap<String, i64>, String> {
-    if ts_codes.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let placeholders = std::iter::repeat_n("?", ts_codes.len())
-        .collect::<Vec<_>>()
-        .join(", ");
+pub fn list_watch_observe_reference_dates(source_path: &str) -> Result<Vec<String>, String> {
+    let source_db = crate::data::source_db_path(source_path);
+    let source_db_str = source_db
+        .to_str()
+        .ok_or_else(|| "原始库路径不是有效UTF-8".to_string())?;
+    let conn =
+        crate::data::open_db_readonly(source_db_str).map_err(|e| format!("打开原始库失败: {e}"))?;
     let mut stmt = conn
-        .prepare(&format!(
+        .prepare(
             r#"
-            SELECT ts_code, rank
-            FROM score_summary
-            WHERE trade_date = ? AND ts_code IN ({placeholders})
-            "#
-        ))
-        .map_err(|e| format!("预编译自选排名失败: {e}"))?;
-    let mut query_params = Vec::with_capacity(ts_codes.len() + 1);
-    query_params.push(trade_date.to_string());
-    query_params.extend(ts_codes.iter().cloned());
+            SELECT DISTINCT trade_date
+            FROM stock_data
+            WHERE adj_type = ?
+            ORDER BY trade_date ASC
+            "#,
+        )
+        .map_err(|e| format!("预编译原始库参考日查询失败: {e}"))?;
     let mut rows = stmt
-        .query(params_from_iter(query_params.iter()))
-        .map_err(|e| format!("查询自选排名失败: {e}"))?;
-    let mut out = HashMap::with_capacity(ts_codes.len());
-    while let Some(row) = rows.next().map_err(|e| format!("读取自选排名失败: {e}"))? {
-        let ts_code: String = row
-            .get(0)
-            .map_err(|e| format!("读取自选排名代码失败: {e}"))?;
-        let rank: Option<i64> = row
-            .get(1)
-            .map_err(|e| format!("读取自选排名字段失败: {e}"))?;
-        if let Some(rank) = rank {
-            out.insert(ts_code, rank);
-        }
-    }
-    Ok(out)
-}
-
-fn query_scene_marker_map(
-    conn: &Connection,
-    trade_date: &str,
-    ts_codes: &[String],
-    scene_stage_threshold: Option<&str>,
-) -> Result<HashMap<String, String>, String> {
-    if ts_codes.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let threshold_level = parse_scene_stage_threshold(scene_stage_threshold);
-    let placeholders = std::iter::repeat_n("?", ts_codes.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut stmt = conn
-        .prepare(&format!(
-            r#"
-            SELECT ts_code, scene_name, scene_rank, stage
-            FROM scene_details
-              WHERE trade_date = ?
-              AND ts_code IN ({placeholders})
-              AND scene_name IS NOT NULL
-              AND TRIM(scene_name) <> ''
-            ORDER BY ts_code, COALESCE(scene_rank, 999999) ASC, scene_name ASC
-            "#
-        ))
-        .map_err(|e| format!("预编译自选场景排名失败: {e}"))?;
-    let mut query_params = Vec::with_capacity(ts_codes.len() + 1);
-    query_params.push(trade_date.to_string());
-    query_params.extend(ts_codes.iter().cloned());
-    let mut rows = stmt
-        .query(params_from_iter(query_params.iter()))
-        .map_err(|e| format!("查询自选场景排名失败: {e}"))?;
-    let mut out = HashMap::with_capacity(ts_codes.len());
+        .query(params![DEFAULT_ADJ_TYPE])
+        .map_err(|e| format!("查询原始库参考日失败: {e}"))?;
+    let mut out = Vec::new();
     while let Some(row) = rows
         .next()
-        .map_err(|e| format!("读取自选场景排名失败: {e}"))?
+        .map_err(|e| format!("读取原始库参考日失败: {e}"))?
     {
-        let ts_code: String = row
+        let trade_date: String = row
             .get(0)
-            .map_err(|e| format!("读取自选场景代码失败: {e}"))?;
-        if out.contains_key(&ts_code) {
-            continue;
+            .map_err(|e| format!("读取原始库参考日字段失败: {e}"))?;
+        if !trade_date.trim().is_empty() {
+            out.push(trade_date);
         }
-        let scene_name: String = row
-            .get(1)
-            .map_err(|e| format!("读取自选场景名称失败: {e}"))?;
-        let scene_rank: Option<i64> = row
-            .get(2)
-            .map_err(|e| format!("读取自选场景排名字段失败: {e}"))?;
-        let stage: Option<String> = row
-            .get(3)
-            .map_err(|e| format!("读取自选场景等级失败: {e}"))?;
-        if scene_stage_level(stage.as_deref()) < threshold_level {
-            continue;
-        }
-        out.insert(
-            ts_code,
-            match scene_rank {
-                Some(rank) => format!("{} #{}", scene_name.trim(), rank),
-                None => scene_name.trim().to_string(),
-            },
-        );
     }
     Ok(out)
 }
@@ -343,8 +264,6 @@ fn query_post_watch_open_map(
 pub fn hydrate_watch_observe_rows(
     source_path: Option<&str>,
     stored_rows: &[WatchObserveStoredRow],
-    reference_trade_date: Option<String>,
-    scene_stage_threshold: Option<String>,
 ) -> Result<Vec<WatchObserveRow>, String> {
     let Some(source_path) = source_path.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(stored_rows
@@ -358,8 +277,6 @@ pub fn hydrate_watch_observe_rows(
                 return_3d_pct: None,
                 watch_date: row.watch_date.clone(),
                 post_watch_return_pct: None,
-                today_rank: None,
-                scene_marker: None,
                 tag: row.tag.clone(),
                 concept: row.concept.clone(),
                 marked_date: row.marked_date.clone(),
@@ -370,11 +287,6 @@ pub fn hydrate_watch_observe_rows(
     let name_map = build_name_map(source_path).unwrap_or_default();
     let concepts_map = build_concepts_map(source_path).unwrap_or_default();
     let source_conn = open_source_conn(source_path).ok();
-    let result_conn = open_result_conn(source_path).ok();
-    let resolved_rank_trade_date = match result_conn.as_ref() {
-        Some(conn) => resolve_trade_date(conn, reference_trade_date).ok(),
-        None => reference_trade_date,
-    };
     let ts_codes = stored_rows
         .iter()
         .map(|row| row.ts_code.clone())
@@ -397,22 +309,6 @@ pub fn hydrate_watch_observe_rows(
         .as_ref()
         .and_then(|conn| query_post_watch_open_map(conn, &observe_dates).ok())
         .unwrap_or_default();
-    let today_rank_map = match (result_conn.as_ref(), resolved_rank_trade_date.as_deref()) {
-        (Some(conn), Some(trade_date)) => {
-            query_rank_map(conn, trade_date, &ts_codes).unwrap_or_default()
-        }
-        _ => HashMap::new(),
-    };
-    let scene_marker_map = match (result_conn.as_ref(), resolved_rank_trade_date.as_deref()) {
-        (Some(conn), Some(trade_date)) => query_scene_marker_map(
-            conn,
-            trade_date,
-            &ts_codes,
-            scene_stage_threshold.as_deref(),
-        )
-        .unwrap_or_default(),
-        _ => HashMap::new(),
-    };
 
     let mut out = Vec::with_capacity(stored_rows.len());
     for row in stored_rows {
@@ -434,8 +330,6 @@ pub fn hydrate_watch_observe_rows(
         let latest_change_pct = latest_snapshot.latest_change_pct;
         let volume_ratio = None;
         let return_3d_pct = calc_return_pct(latest_close, latest_snapshot.daily_3d_base_close);
-        let today_rank = today_rank_map.get(&row.ts_code).copied();
-        let scene_marker = scene_marker_map.get(&row.ts_code).cloned();
         let post_watch_return_pct = post_watch_open_map
             .get(&row.ts_code)
             .and_then(|next_open| calc_return_pct(latest_close, Some(*next_open)));
@@ -449,8 +343,6 @@ pub fn hydrate_watch_observe_rows(
             return_3d_pct,
             watch_date: row.watch_date.clone(),
             post_watch_return_pct,
-            today_rank,
-            scene_marker,
             tag: row.tag.clone(),
             concept,
             marked_date: row.marked_date.clone(),
@@ -463,26 +355,15 @@ pub fn hydrate_watch_observe_rows(
 pub fn refresh_watch_observe_rows(
     source_path: Option<&str>,
     stored_rows: &[WatchObserveStoredRow],
-    reference_trade_date: Option<String>,
-    scene_stage_threshold: Option<String>,
 ) -> Result<WatchObserveSnapshotData, String> {
     let ts_codes: Vec<String> = stored_rows.iter().map(|row| row.ts_code.clone()).collect();
     let (quote_map, fetch_meta) = fetch_realtime_quote_map(&ts_codes)?;
-    build_watch_observe_snapshot_data(
-        source_path,
-        stored_rows,
-        reference_trade_date,
-        scene_stage_threshold,
-        quote_map,
-        fetch_meta,
-    )
+    build_watch_observe_snapshot_data(source_path, stored_rows, quote_map, fetch_meta)
 }
 
 pub fn build_watch_observe_snapshot_data(
     source_path: Option<&str>,
     stored_rows: &[WatchObserveStoredRow],
-    reference_trade_date: Option<String>,
-    scene_stage_threshold: Option<String>,
     quote_map: HashMap<String, crate::crawler::SinaQuote>,
     fetch_meta: RealtimeFetchMeta,
 ) -> Result<WatchObserveSnapshotData, String> {
@@ -493,15 +374,10 @@ pub fn build_watch_observe_snapshot_data(
         .and_then(|path| build_concepts_map(path).ok())
         .unwrap_or_default();
     let source_conn = source_path.and_then(|path| open_source_conn(path).ok());
-    let result_conn = source_path.and_then(|path| open_result_conn(path).ok());
     let ts_codes: Vec<String> = stored_rows.iter().map(|row| row.ts_code.clone()).collect();
     let latest_vol_map = source_path
         .and_then(|path| build_latest_vol_map(path, &ts_codes).ok())
         .unwrap_or_default();
-    let resolved_reference_trade_date = match (result_conn.as_ref(), reference_trade_date) {
-        (Some(conn), trade_date) => resolve_trade_date(conn, trade_date).ok(),
-        (None, trade_date) => trade_date.and_then(|value| normalize_trade_date(&value)),
-    };
     let observe_dates = stored_rows
         .iter()
         .filter_map(|row| {
@@ -520,28 +396,6 @@ pub fn build_watch_observe_snapshot_data(
         .as_ref()
         .and_then(|conn| query_post_watch_open_map(conn, &observe_dates).ok())
         .unwrap_or_default();
-    let today_rank_map = match (
-        result_conn.as_ref(),
-        resolved_reference_trade_date.as_deref(),
-    ) {
-        (Some(conn), Some(trade_date)) => {
-            query_rank_map(conn, trade_date, &ts_codes).unwrap_or_default()
-        }
-        _ => HashMap::new(),
-    };
-    let scene_marker_map = match (
-        result_conn.as_ref(),
-        resolved_reference_trade_date.as_deref(),
-    ) {
-        (Some(conn), Some(trade_date)) => query_scene_marker_map(
-            conn,
-            trade_date,
-            &ts_codes,
-            scene_stage_threshold.as_deref(),
-        )
-        .unwrap_or_default(),
-        _ => HashMap::new(),
-    };
 
     let mut out = Vec::with_capacity(stored_rows.len());
     for row in stored_rows {
@@ -583,8 +437,6 @@ pub fn build_watch_observe_snapshot_data(
         let post_watch_return_pct = post_watch_open_map
             .get(&row.ts_code)
             .and_then(|next_open| calc_return_pct(latest_close, Some(*next_open)));
-        let today_rank = today_rank_map.get(&row.ts_code).copied();
-        let scene_marker = scene_marker_map.get(&row.ts_code).cloned();
 
         out.push(WatchObserveRow {
             ts_code: row.ts_code.clone(),
@@ -595,8 +447,6 @@ pub fn build_watch_observe_snapshot_data(
             return_3d_pct,
             watch_date: row.watch_date.clone(),
             post_watch_return_pct,
-            today_rank,
-            scene_marker,
             tag: row.tag.clone(),
             concept,
             marked_date: row.marked_date.clone(),
@@ -607,7 +457,6 @@ pub fn build_watch_observe_snapshot_data(
         mode: "realtime".to_string(),
         rows: out,
         refreshed_at: fetch_meta.refreshed_at,
-        reference_trade_date: resolved_reference_trade_date,
         requested_count: fetch_meta.requested_count,
         effective_count: fetch_meta.effective_count,
         fetched_count: fetch_meta.fetched_count,
@@ -625,8 +474,7 @@ mod tests {
 
     use super::{
         WatchObserveStoredRow, calc_return_pct, hydrate_watch_observe_rows,
-        query_latest_snapshot_map, query_post_watch_open_map, query_scene_marker_map,
-        resolve_watch_date_for_clock,
+        query_latest_snapshot_map, query_post_watch_open_map, resolve_watch_date_for_clock,
     };
 
     fn dates() -> Vec<String> {
@@ -665,70 +513,6 @@ mod tests {
         assert_eq!(
             resolve_watch_date_for_clock(&dates(), "20260730", 1200).unwrap(),
             "20260729"
-        );
-    }
-
-    #[test]
-    fn scene_marker_uses_best_rank_meeting_monitor_threshold() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute(
-            "CREATE TABLE scene_details (
-                trade_date VARCHAR,
-                ts_code VARCHAR,
-                scene_name VARCHAR,
-                scene_rank BIGINT,
-                stage VARCHAR
-            )",
-            [],
-        )
-        .unwrap();
-        for (scene_name, scene_rank, stage) in [
-            ("观察场景", 1_i64, "observe"),
-            ("触发场景", 2_i64, "trigger"),
-            ("确认场景", 5_i64, "confirm"),
-        ] {
-            conn.execute(
-                "INSERT INTO scene_details VALUES (?, ?, ?, ?, ?)",
-                params!["20260729", "000001.SZ", scene_name, scene_rank, stage],
-            )
-            .unwrap();
-        }
-
-        assert_eq!(
-            query_scene_marker_map(
-                &conn,
-                "20260729",
-                &["000001.SZ".to_string()],
-                Some("trigger")
-            )
-            .unwrap()
-            .get("000001.SZ")
-            .map(String::as_str),
-            Some("触发场景 #2")
-        );
-        assert_eq!(
-            query_scene_marker_map(
-                &conn,
-                "20260729",
-                &["000001.SZ".to_string()],
-                Some("observe")
-            )
-            .unwrap()
-            .get("000001.SZ")
-            .map(String::as_str),
-            Some("观察场景 #1")
-        );
-        assert_eq!(
-            query_scene_marker_map(
-                &conn,
-                "20260729",
-                &["000001.SZ".to_string()],
-                Some("confirm")
-            )
-            .unwrap()
-            .get("000001.SZ")
-            .map(String::as_str),
-            Some("确认场景 #5")
         );
     }
 
@@ -778,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn hydrate_keeps_watchlist_when_result_database_has_no_score_data() {
+    fn hydrate_keeps_watchlist_when_source_database_is_missing() {
         let source_dir = std::env::temp_dir().join(format!(
             "lianghua-watch-observe-{}",
             SystemTime::now()
@@ -787,7 +571,6 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&source_dir).unwrap();
-        Connection::open(source_dir.join("scoring_result.db")).unwrap();
 
         let rows = hydrate_watch_observe_rows(
             Some(source_dir.to_str().unwrap()),
@@ -799,14 +582,11 @@ mod tests {
                 concept: String::new(),
                 marked_date: None,
             }],
-            None,
-            None,
         )
         .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ts_code, "000001.SZ");
-        assert_eq!(rows[0].today_rank, None);
         fs::remove_dir_all(source_dir).unwrap();
     }
 }

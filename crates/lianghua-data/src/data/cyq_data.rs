@@ -1574,12 +1574,7 @@ pub fn rebuild_cyq_all_with_progress(
     let (snapshot_rows, bin_rows) = writer_result?;
     drop(reader_template);
     drop(source_conn);
-    crate::data::download_state::complete_chip_rebuild(
-        source_dir,
-        "legacy",
-        &start_date,
-        &end_date,
-    )?;
+    crate::data::download_state::complete_chip_rebuild(source_dir, &start_date, &end_date)?;
     if let Some(progress_cb) = progress_cb {
         progress_cb(DownloadProgress {
             phase: "done".to_string(),

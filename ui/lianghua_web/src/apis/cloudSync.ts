@@ -217,8 +217,6 @@ export async function syncCloud(
             volumeRatio: null,
             return3dPct: null,
             postWatchReturnPct: null,
-            todayRank: null,
-            sceneMarker: null,
           })),
         );
       } catch (cacheError) {

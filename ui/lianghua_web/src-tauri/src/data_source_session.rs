@@ -1,11 +1,12 @@
 use lianghua_provider::crawler::volume_ratio::{
-    parse_eastmoney_volume_ratio, parse_volume_ratio_from_source, volume_ratio_request,
-    IntradayVolumeSource,
+    IntradayVolumeSource, parse_eastmoney_volume_ratio, parse_volume_ratio_from_source,
+    volume_ratio_request,
 };
 use std::{
     sync::{
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -528,17 +529,21 @@ mod tests {
         ] {
             let config = source.config();
             assert!(config.accepts(&config.home.parse().unwrap()));
-            assert!(config.accepts(
-                &format!("https://passport.{}/", config.domain)
-                    .parse()
-                    .unwrap()
-            ));
+            assert!(
+                config.accepts(
+                    &format!("https://passport.{}/", config.domain)
+                        .parse()
+                        .unwrap()
+                )
+            );
             assert!(!config.accepts(&format!("https://evil{}/", config.domain).parse().unwrap()));
-            assert!(!config.accepts(
-                &format!("https://{}.example.org/", config.domain)
-                    .parse()
-                    .unwrap()
-            ));
+            assert!(
+                !config.accepts(
+                    &format!("https://{}.example.org/", config.domain)
+                        .parse()
+                        .unwrap()
+                )
+            );
             assert!(!config.accepts(&format!("http://{}/", config.domain).parse().unwrap()));
             assert!(!config.accepts(&"tauri://localhost".parse().unwrap()));
         }

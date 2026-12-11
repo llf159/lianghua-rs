@@ -5,7 +5,7 @@ use chrono::{Local, Timelike};
 use duckdb::{AccessMode, Config, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::data::download_state::{load_pending_derived_rebuilds, load_pending_stock_repairs};
+use crate::data::download_state::load_pending_stock_repairs;
 use crate::data::{load_stock_list, load_trade_date_list, source_db_path};
 use lianghua_download::download::runner::INDEX_TS_CODES;
 
@@ -237,9 +237,7 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
             format!("{} 个指数，按已保存行情范围核验", INDEX_TS_CODES.len())
         },
     });
-    // 跨库提交无法原子清账：结果提交后中断仍可能留下欠账，按已有结果判断。
     // 每个结果库独立报告读取失败，避免一个坏文件吞掉其他项目。
-    let pending_rebuilds = load_pending_derived_rebuilds(&source);
     for (component, file, table, label) in [
         (
             "concept",
@@ -263,7 +261,7 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
         let check_id = format!("maintenance:{component}");
         let mut check = DatabaseCheck {
             id: check_id.clone(),
-            title: format!("{label}读取与重算状态"),
+            title: format!("{label}读取状态"),
             status: "skipped".to_string(),
             summary: "数据库未生成".to_string(),
         };
@@ -288,7 +286,6 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
                 check.summary = "结果表未生成".to_string();
                 return Ok(());
             }
-            // 读取日期以确认已有结果可访问，不检查由计算事务保证的行数和表间关系。
             let saved_range: (Option<String>, Option<String>) = results
                 .query_row(
                     &format!("SELECT MIN(trade_date), MAX(trade_date) FROM {table}"),
@@ -296,63 +293,12 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(|e| e.to_string())?;
-            if saved_range.0.is_none() {
+            let (Some(first_saved), Some(last_saved)) = saved_range else {
                 check.summary = "暂无结果数据".to_string();
                 return Ok(());
-            }
+            };
             check.status = "passed".to_string();
-            check.summary = "已有结果可读取，无重叠的待重算记录".to_string();
-            let pending_rebuilds = pending_rebuilds.as_ref().map_err(|error| error.clone())?;
-            // 沿用本次检查的源库和结果库快照，不另开连接读取其他时点的维护状态。
-            for item in pending_rebuilds
-                .iter()
-                .filter(|item| item.component == component)
-            {
-                // 待重算区间可能早于已有结果；只按已有结果实际覆盖的日期提示需要重算的范围。
-                let affected: (Option<String>, Option<String>) = results
-                    .query_row(
-                        &format!("SELECT MIN(trade_date), MAX(trade_date) FROM {table} WHERE trade_date BETWEEN ? AND ?"),
-                        [&item.start_date, &item.end_date],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(|e| e.to_string())?;
-                let Some((affected_first, affected_last)) = affected.0.zip(affected.1) else {
-                    continue;
-                };
-                check.summary = "已有结果范围存在待重算记录，完成状态待确认".to_string();
-                report.issues.push(DatabaseIssue {
-                    id: format!("pending-derived:{component}:{affected_first}"),
-                    check_id: check_id.clone(),
-                    database: file.to_string(),
-                    severity: "warning".to_string(),
-                    title: format!("{label}存在待重算记录"),
-                    comparisons: vec![DatabaseComparison {
-                        label: "待重算记录区间".to_string(),
-                        expected: "已有结果范围内无待重算记录".to_string(),
-                        actual: format!("{} 至 {}", item.start_date, item.end_date),
-                    }, DatabaseComparison {
-                        label: "后续计算状态".to_string(),
-                        expected: if component == "concept" {
-                            "重算受影响区间的概念／行业表现；再次更新行情也会补做未完成的重算"
-                        } else if component == "ranking" {
-                            "在排名计算页覆盖待重算区间"
-                        } else {
-                            "先重算评分，再在相似榜计算页按日重算需要使用的历史结果"
-                        }
-                        .to_string(),
-                        actual: format!(
-                            "已有结果的 {} 至 {} 与待重算记录重叠，尚无完成确认；可能尚未重算，也可能结果已提交但清账中断。只计算最新一天不会清除其他历史记录",
-                            affected_first, affected_last
-                        ),
-                    }],
-                    ts_code: None,
-                    stock_name: None,
-                    start_date: Some(affected_first),
-                    end_date: Some(affected_last),
-                    repair_action: (component != "similarity").then(|| component.to_string()),
-                    blocks_derived: false,
-                });
-            }
+            check.summary = format!("已有结果可读取（{first_saved} 至 {last_saved}）");
             Ok(())
         })();
         if let Err(error) = inspected {
@@ -771,38 +717,19 @@ mod tests {
         let results = Connection::open(directory.join("scoring_result.db")).unwrap();
         results
             .execute_batch(
-                "CREATE TABLE score_summary(trade_date VARCHAR);
-            INSERT INTO score_summary VALUES ('20260806'),('20260807')",
+                "CREATE TABLE strategy_triggers(trade_date VARCHAR);
+            INSERT INTO strategy_triggers VALUES ('20260806'),('20260807')",
             )
             .unwrap();
         drop(results);
-        let source = Connection::open(directory.join("stock_data.db")).unwrap();
-        source.execute_batch("CREATE TABLE pending_derived_rebuild(component VARCHAR PRIMARY KEY, start_date VARCHAR, end_date VARCHAR);
-            INSERT INTO pending_derived_rebuild VALUES ('ranking','20260801','20260809'), ('concept','20260807','20260807')").unwrap();
-        drop(source);
         let before = std::fs::read(directory.join("stock_data.db")).unwrap();
         let report = check_databases(path).unwrap();
         assert!(report.source_ready);
-        assert!(
-            report
-                .issues
-                .iter()
-                .any(|issue| issue.id == "pending-derived:ranking:20260806"
-                    && issue.repair_action.as_deref() == Some("ranking")
-                    && !issue.blocks_derived
-                    && issue.end_date.as_deref() == Some("20260807"))
-        );
         assert_eq!(
             before,
             std::fs::read(directory.join("stock_data.db")).unwrap()
         );
-        assert!(
-            !report
-                .issues
-                .iter()
-                .any(|issue| issue.id.starts_with("pending-derived:concept:"))
-        );
-        // 单个结果库损坏不能让行情状态和其他组件欠账消失。
+        // 单个结果库损坏不能让行情状态和其他组件检查消失。
         std::fs::write(directory.join("concept_performance.db"), b"not a database").unwrap();
         let report = check_databases(path).unwrap();
         assert!(report.source_ready);
@@ -813,12 +740,6 @@ mod tests {
                 .any(|issue| issue.id == "unreadable:concept"
                     && issue.repair_action.is_none()
                     && issue.comparisons[0].actual.contains("失败"))
-        );
-        assert!(
-            report
-                .issues
-                .iter()
-                .any(|issue| issue.id == "pending-derived:ranking:20260806")
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -8,8 +8,8 @@ import {
   useSyncExternalStore,
 } from "react";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
-import { listRankTradeDates } from "../../apis/reader";
 import {
+  listWatchObserveReferenceDates,
   listWatchObserveRows,
   refreshWatchObserveRows,
   removeWatchObserveRows,
@@ -61,8 +61,7 @@ type WatchObserveSortKey =
   | "latestChangePct"
   | "return3dPct"
   | "volumeRatio"
-  | "postWatchReturnPct"
-  | "todayRank";
+  | "postWatchReturnPct";
 const WATCH_OBSERVE_STATE_KEY = "lh_watch_observe_page_state_v1";
 let cloudStartupHandled = false;
 
@@ -73,7 +72,6 @@ type PersistedWatchObserveState = {
   referenceTradeDate: string;
   viewMode: ViewMode;
   refreshedAt: string | null;
-  resolvedReferenceTradeDate: string | null;
   refreshSummary: string;
 };
 
@@ -152,10 +150,6 @@ export default function WatchObservePage() {
       viewMode: parsed.viewMode === "realtime" ? "realtime" : "db",
       refreshedAt:
         typeof parsed.refreshedAt === "string" ? parsed.refreshedAt : null,
-      resolvedReferenceTradeDate:
-        typeof parsed.resolvedReferenceTradeDate === "string"
-          ? parsed.resolvedReferenceTradeDate
-          : null,
       refreshSummary:
         typeof parsed.refreshSummary === "string" ? parsed.refreshSummary : "",
     } satisfies PersistedWatchObserveState;
@@ -271,9 +265,6 @@ export default function WatchObservePage() {
   const [refreshedAt, setRefreshedAt] = useState<string | null>(
     () => persistedState?.refreshedAt ?? null,
   );
-  const [resolvedReferenceTradeDate, setResolvedReferenceTradeDate] = useState<
-    string | null
-  >(() => persistedState?.resolvedReferenceTradeDate ?? null);
   const [refreshSummary, setRefreshSummary] = useState(
     () => persistedState?.refreshSummary ?? "",
   );
@@ -288,7 +279,6 @@ export default function WatchObservePage() {
         return3dPct: { value: (row) => row.return3dPct },
         volumeRatio: { value: (row) => row.volumeRatio },
         postWatchReturnPct: { value: (row) => row.postWatchReturnPct },
-        todayRank: { value: (row) => row.todayRank },
       }) satisfies Partial<
         Record<WatchObserveSortKey, SortDefinition<WatchObserveRow>>
       >,
@@ -343,26 +333,20 @@ export default function WatchObservePage() {
   );
 
   useEffect(() => {
-    writeJsonStorage(
-      window.sessionStorage,
-      WATCH_OBSERVE_STATE_KEY,
-      {
-        rows,
-        sourcePath,
-        dateOptions,
-        referenceTradeDate,
-        viewMode,
-        refreshedAt,
-        resolvedReferenceTradeDate,
-        refreshSummary,
-      } satisfies PersistedWatchObserveState,
-    );
+    writeJsonStorage(window.sessionStorage, WATCH_OBSERVE_STATE_KEY, {
+      rows,
+      sourcePath,
+      dateOptions,
+      referenceTradeDate,
+      viewMode,
+      refreshedAt,
+      refreshSummary,
+    } satisfies PersistedWatchObserveState);
   }, [
     dateOptions,
     referenceTradeDate,
     refreshedAt,
     refreshSummary,
-    resolvedReferenceTradeDate,
     rows,
     sourcePath,
     viewMode,
@@ -394,7 +378,7 @@ export default function WatchObservePage() {
       setDateOptionsLoading(true);
       try {
         const values = normalizeTradeDates(
-          await listRankTradeDates(sourcePathTrimmed),
+          await listWatchObserveReferenceDates(sourcePathTrimmed),
         );
         if (cancelled) {
           return;
@@ -418,22 +402,17 @@ export default function WatchObservePage() {
     };
   }, [sourcePathTrimmed]);
 
-  const applyDatabaseRows = useCallback(
-    (nextRows: WatchObserveRow[], nextReferenceTradeDate: string) => {
-      setRows(nextRows);
-      setViewMode("db");
-      setRefreshedAt(null);
-      setResolvedReferenceTradeDate(nextReferenceTradeDate || null);
-      setRefreshSummary("");
-    },
-    [],
-  );
+  const applyDatabaseRows = useCallback((nextRows: WatchObserveRow[]) => {
+    setRows(nextRows);
+    setViewMode("db");
+    setRefreshedAt(null);
+    setRefreshSummary("");
+  }, []);
 
   const loadDatabaseRows = useCallback(
     async (options?: { showLoading?: boolean }) => {
       const showLoading = options?.showLoading ?? true;
       const requestId = databaseLoadRequestRef.current + 1;
-      const requestedReferenceTradeDate = referenceTradeDate;
 
       databaseLoadRequestRef.current = requestId;
       if (showLoading) {
@@ -441,14 +420,11 @@ export default function WatchObservePage() {
       }
       setError("");
       try {
-        const nextRows = await listWatchObserveRows(
-          sourcePathTrimmed,
-          requestedReferenceTradeDate,
-        );
+        const nextRows = await listWatchObserveRows(sourcePathTrimmed);
         if (databaseLoadRequestRef.current !== requestId) {
           return;
         }
-        applyDatabaseRows(nextRows, requestedReferenceTradeDate);
+        applyDatabaseRows(nextRows);
       } catch (loadError) {
         if (databaseLoadRequestRef.current !== requestId) {
           return;
@@ -463,7 +439,7 @@ export default function WatchObservePage() {
         }
       }
     },
-    [applyDatabaseRows, referenceTradeDate, sourcePathTrimmed],
+    [applyDatabaseRows, sourcePathTrimmed],
   );
 
   useEffect(() => {
@@ -548,8 +524,6 @@ export default function WatchObservePage() {
                 volumeRatio: null,
                 return3dPct: null,
                 postWatchReturnPct: null,
-                todayRank: null,
-                sceneMarker: null,
                 ...current.find((old) => old.tsCode === row.tsCode),
                 ...row,
               })),
@@ -627,9 +601,7 @@ export default function WatchObservePage() {
       return [
         `当前共 ${rows.length} 条`,
         "正在刷新实时行情，请稍候…",
-        resolvedReferenceTradeDate
-          ? `排名参考日 ${resolvedReferenceTradeDate}`
-          : null,
+        referenceTradeDate ? `参考日 ${referenceTradeDate}` : null,
       ]
         .filter(Boolean)
         .join(" | ");
@@ -638,9 +610,7 @@ export default function WatchObservePage() {
     if (viewMode === "realtime") {
       return [
         refreshedAt ? `最新刷新 ${refreshedAt}` : null,
-        resolvedReferenceTradeDate
-          ? `排名参考日 ${resolvedReferenceTradeDate}`
-          : null,
+        referenceTradeDate ? `参考日 ${referenceTradeDate}` : null,
         refreshSummary || null,
       ]
         .filter(Boolean)
@@ -648,18 +618,16 @@ export default function WatchObservePage() {
     }
     return [
       `当前共 ${rows.length} 条`,
-      resolvedReferenceTradeDate
-        ? `排名参考日 ${resolvedReferenceTradeDate}`
-        : null,
+      referenceTradeDate ? `参考日 ${referenceTradeDate}` : null,
       "当前展示数据库最新价格",
     ]
       .filter(Boolean)
       .join(" | ");
   }, [
     refreshedAt,
+    referenceTradeDate,
     refreshSummary,
     refreshingRealtime,
-    resolvedReferenceTradeDate,
     rows.length,
     viewMode,
   ]);
@@ -671,14 +639,10 @@ export default function WatchObservePage() {
     setError("");
     await waitForNextPaint();
     try {
-      const snapshot = await refreshWatchObserveRows(
-        referenceTradeDate,
-        sourcePathTrimmed,
-      );
+      const snapshot = await refreshWatchObserveRows(sourcePathTrimmed);
       setRows(snapshot.rows);
       setViewMode("realtime");
       setRefreshedAt(snapshot.refreshedAt);
-      setResolvedReferenceTradeDate(snapshot.referenceTradeDate);
       setRefreshSummary(
         [
           `实时 ${snapshot.fetchedCount}/${snapshot.effectiveCount}`,
@@ -715,14 +679,11 @@ export default function WatchObservePage() {
     databaseLoadRequestRef.current = requestId;
     try {
       await updateWatchObserveTag(tsCode, tagDraft.trim());
-      const nextRows = await listWatchObserveRows(
-        sourcePathTrimmed,
-        referenceTradeDate,
-      );
+      const nextRows = await listWatchObserveRows(sourcePathTrimmed);
       if (databaseLoadRequestRef.current !== requestId) {
         return;
       }
-      applyDatabaseRows(nextRows, referenceTradeDate);
+      applyDatabaseRows(nextRows);
       setError("");
       setEditingTsCode(null);
       setTagDraft("");
@@ -758,14 +719,11 @@ export default function WatchObservePage() {
     databaseLoadRequestRef.current = requestId;
     try {
       await updateWatchObserveMarkedDate(tsCode, markedDateDraft);
-      const nextRows = await listWatchObserveRows(
-        sourcePathTrimmed,
-        referenceTradeDate,
-      );
+      const nextRows = await listWatchObserveRows(sourcePathTrimmed);
       if (databaseLoadRequestRef.current !== requestId) {
         return;
       }
-      applyDatabaseRows(nextRows, referenceTradeDate);
+      applyDatabaseRows(nextRows);
       setError("");
       onCancelEditMarkedDate();
     } catch (saveError) {
@@ -803,14 +761,11 @@ export default function WatchObservePage() {
     databaseLoadRequestRef.current = requestId;
     try {
       await removeWatchObserveRows(pendingDeleteTsCodes);
-      const nextRows = await listWatchObserveRows(
-        sourcePathTrimmed,
-        referenceTradeDate,
-      );
+      const nextRows = await listWatchObserveRows(sourcePathTrimmed);
       if (databaseLoadRequestRef.current !== requestId) {
         return;
       }
-      applyDatabaseRows(nextRows, referenceTradeDate);
+      applyDatabaseRows(nextRows);
       setError("");
       setIsDeleteMode(false);
       setPendingDeleteTsCodes([]);
@@ -824,11 +779,10 @@ export default function WatchObservePage() {
 
   const latestPriceHeader = viewMode === "realtime" ? "实时价*" : "最新价";
   const latestChangeHeader = viewMode === "realtime" ? "实时涨幅*" : "最新涨幅";
-  const rankHeader = "参考日排名";
   const tableColumnCount =
-    11 + (viewMode === "realtime" ? 1 : 0) + (isDeleteMode ? 1 : 0);
+    9 + (viewMode === "realtime" ? 1 : 0) + (isDeleteMode ? 1 : 0);
   const tableMinWidth =
-    1288 + (viewMode === "realtime" ? 72 : 0) + (isDeleteMode ? 48 : 0);
+    1002 + (viewMode === "realtime" ? 72 : 0) + (isDeleteMode ? 48 : 0);
 
   return (
     <div className="watch-observe-page">
@@ -842,7 +796,7 @@ export default function WatchObservePage() {
         <div className="watch-observe-table-toolbar">
           <div className="watch-observe-table-toolbar-left">
             <label className="watch-observe-filter-field">
-              <span>排名参考日</span>
+              <span>参考日</span>
               <select
                 value={referenceTradeDate}
                 onChange={(event) => setReferenceTradeDate(event.target.value)}
@@ -1013,8 +967,6 @@ export default function WatchObservePage() {
                   <col style={{ width: "116px" }} />
                   <col style={{ width: "116px" }} />
                   <col style={{ width: "116px" }} />
-                  <col style={{ width: "170px" }} />
-                  <col style={{ width: "116px" }} />
                   <col />
                 </colgroup>
                 <thead>
@@ -1097,21 +1049,6 @@ export default function WatchObservePage() {
                         title="按自选后涨幅排序"
                       />
                     </th>
-                    <th
-                      aria-sort={getAriaSort(
-                        sortKey === "todayRank",
-                        sortDirection,
-                      )}
-                    >
-                      <TableSortButton
-                        label={rankHeader}
-                        isActive={sortKey === "todayRank"}
-                        direction={sortDirection}
-                        onClick={() => toggleSort("todayRank")}
-                        title={`按${rankHeader}排序`}
-                      />
-                    </th>
-                    <th>最好场景排名</th>
                     <th>标签</th>
                     <th>概念</th>
                   </tr>
@@ -1273,12 +1210,6 @@ export default function WatchObservePage() {
                             title={formatPercent(row.postWatchReturnPct)}
                           >
                             {formatPercent(row.postWatchReturnPct)}
-                          </td>
-                          <td title={formatNumber(row.todayRank, 0)}>
-                            {formatNumber(row.todayRank, 0)}
-                          </td>
-                          <td title={row.sceneMarker ?? "--"}>
-                            {row.sceneMarker ?? "--"}
                           </td>
                           <td title={row.tag || "添加标签"}>
                             {isDeleteMode ? (

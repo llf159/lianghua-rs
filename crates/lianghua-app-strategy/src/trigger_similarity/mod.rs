@@ -27,10 +27,11 @@ pub(super) const RATING_MAX_PER_OUTCOME_WINDOW: usize = 3;
 pub(super) const ANCHOR_CHUNK_SIZE: usize = 8_192;
 pub(super) const SHRINKAGE_STRENGTH: f64 = 8.0;
 pub(super) const EPS: f64 = 1e-12;
-pub(super) const TRIGGER_SIMILARITY_WEIGHT: f64 = 0.40;
+pub(super) const TRIGGER_SIMILARITY_WEIGHT: f64 = 0.20;
+pub(super) const CHIP_SIMILARITY_WEIGHT: f64 = 0.20;
 pub(super) const PRICE_VOLUME_SIMILARITY_WEIGHT: f64 = 0.20;
-pub(super) const INDICATOR_SIMILARITY_WEIGHT: f64 = 0.15;
-pub(super) const MARKET_SIMILARITY_WEIGHT: f64 = 0.25;
+pub(super) const INDICATOR_SIMILARITY_WEIGHT: f64 = 0.20;
+pub(super) const MARKET_SIMILARITY_WEIGHT: f64 = 0.20;
 pub(super) const TRIGGER_RULE_SET_WEIGHT: f64 = 0.45;
 pub(super) const TRIGGER_RULE_TIMING_WEIGHT: f64 = 0.35;
 pub(super) const TRIGGER_AGGREGATE_RHYTHM_WEIGHT: f64 = 0.20;
@@ -89,6 +90,7 @@ pub struct StrategyTriggerSimilarityRow {
     pub outcome_end_trade_date: String,
     pub similarity_score: f64,
     pub trigger_similarity: f64,
+    pub chip_similarity: Option<f64>,
     pub price_volume_similarity: Option<f64>,
     pub indicator_similarity: Option<f64>,
     pub market_similarity: Option<f64>,
@@ -99,8 +101,6 @@ pub struct StrategyTriggerSimilarityRow {
     pub forward_excess_return_pct: Option<f64>,
     pub mfe_pct: f64,
     pub mae_pct: f64,
-    pub total_score: Option<f64>,
-    pub rank: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,7 +154,16 @@ impl RuleCatalog {
 pub(super) struct RuleEvent {
     rule_id: usize,
     trade_date: String,
-    score: f64,
+    streak: i32,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ChipObservation {
+    #[allow(dead_code)]
+    trade_date: String,
+    q: Option<f64>,
+    g: Option<f64>,
+    u: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +222,7 @@ pub(super) struct ChannelFingerprint {
 #[derive(Debug, Clone)]
 pub(super) struct EventFingerprint {
     trigger: TriggerFingerprint,
+    chip: ChannelFingerprint,
     price_volume: ChannelFingerprint,
     indicators: ChannelFingerprint,
     market: Arc<ChannelFingerprint>,
@@ -221,6 +231,7 @@ pub(super) struct EventFingerprint {
 impl EventFingerprint {
     fn dimension(&self) -> usize {
         self.trigger.dimension()
+            + self.chip.dimension
             + self.price_volume.dimension
             + self.indicators.dimension
             + self.market.dimension
@@ -230,22 +241,22 @@ impl EventFingerprint {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(super) struct RuleTriggerHit {
     day_index: usize,
-    score: f64,
+    streak: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct TriggerFingerprint {
     by_rule: std::collections::BTreeMap<usize, Vec<RuleTriggerHit>>,
     total_count: Vec<f64>,
-    total_score: Vec<f64>,
+    first_count: Vec<f64>,
     total_count_norm: f64,
-    total_score_norm: f64,
+    first_count_norm: f64,
 }
 
 impl TriggerFingerprint {
     fn dimension(&self) -> usize {
         self.total_count.len()
-            + self.total_score.len()
+            + self.first_count.len()
             + self
                 .by_rule
                 .values()
@@ -260,8 +271,6 @@ pub(super) struct EventSample {
     fingerprint: EventFingerprint,
     trigger_count: usize,
     outcome: Option<Outcome>,
-    total_score: Option<f64>,
-    rank: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

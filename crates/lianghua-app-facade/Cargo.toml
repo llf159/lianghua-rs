@@ -8,7 +8,6 @@ lianghua-model = { path = "../lianghua-model" }
 lianghua-app-chart = { path = "../lianghua-app-chart" }
 lianghua-app-market = { path = "../lianghua-app-market" }
 lianghua-app-shared = { path = "../lianghua-app-shared" }
-lianghua-app-strategy = { path = "../lianghua-app-strategy" }
 lianghua-core = { path = "../lianghua-core" }
 lianghua-data = { path = "../lianghua-data" }
 lianghua-download = { path = "../lianghua-download" }

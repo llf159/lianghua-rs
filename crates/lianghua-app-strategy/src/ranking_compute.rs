@@ -578,17 +578,8 @@ fn get_rank_compute_status_inner(
             .map_err(|e| format!("读取 cyq_chen.db 参数失败: {e}"))
         })(&cyq_chen_db)?;
 
-    let pending_ranking_rebuilds = if source_db.exists() {
-        crate::data::download_state::load_pending_derived_rebuild_ranges(source_path, "ranking")?
-    } else {
-        Vec::new()
-    };
-    let suggested_end_date = source_db_range
-        .max_trade_date
-        .iter()
-        .chain(pending_ranking_rebuilds.iter().map(|item| &item.end_date))
-        .max()
-        .cloned();
+    let pending_ranking_rebuilds = Vec::new();
+    let suggested_end_date = source_db_range.max_trade_date.clone();
     let suggested_start_date = match (
         source_db_range.min_trade_date.as_deref(),
         source_db_range.max_trade_date.as_deref(),
@@ -995,17 +986,10 @@ mod tests {
         assert_eq!(status.suggested_start_date.as_deref(), Some("20260112"));
         assert_eq!(status.suggested_end_date.as_deref(), Some("20260112"));
         assert_eq!(status.source_db.min_trade_date.as_deref(), Some("20260102"));
-        assert_eq!(status.pending_ranking_rebuilds.len(), 1);
+        assert!(status.pending_ranking_rebuilds.is_empty());
         assert!(status.result_db_continuity.is_continuous);
         assert_eq!(status.result_db_continuity.missing_trade_dates_count, 0);
         assert_eq!(status.result_db_continuity.expected_trade_dates, 3);
-        crate::data::download_state::clear_pending_derived_rebuild(
-            source, "ranking", "20260102", "20260109",
-        )
-        .unwrap();
-        let status = get_ranking_compute_status(source, None).unwrap();
-        assert!(status.pending_ranking_rebuilds.is_empty());
-        assert_eq!(status.suggested_start_date.as_deref(), Some("20260112"));
         let results = duckdb::Connection::open(result_db_path(source)).unwrap();
         results
             .execute("DELETE FROM strategy_triggers WHERE trade_date='20260106'", [])

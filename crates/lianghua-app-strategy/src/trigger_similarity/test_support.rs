@@ -15,6 +15,7 @@ pub(in crate::trigger_similarity) fn similarity_row(
         outcome_end_trade_date: end_trade_date.to_string(),
         similarity_score: 90.0,
         trigger_similarity: 90.0,
+        chip_similarity: Some(90.0),
         price_volume_similarity: Some(90.0),
         indicator_similarity: Some(90.0),
         market_similarity: Some(90.0),
@@ -25,7 +26,5 @@ pub(in crate::trigger_similarity) fn similarity_row(
         forward_excess_return_pct: Some(0.5),
         mfe_pct: 2.0,
         mae_pct: -1.0,
-        total_score: Some(1.0),
-        rank: Some(1),
     }
 }

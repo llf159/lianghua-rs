@@ -1159,26 +1159,9 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
         resolve_daily_target_trade_date(&trade_dates, &today, current_hhmm)
     });
 
-    let pending_derived_rebuilds = if source_db.exists {
-        let mut pending = Vec::new();
-        for component in ["concept", "ranking", "similarity"] {
-            pending.extend(
-                crate::data::download_state::load_pending_derived_rebuild_ranges(
-                    trimmed, component,
-                )?,
-            );
-        }
-        pending
-    } else {
-        Vec::new()
-    };
-    let ranking_results_invalidated = source_db.exists
-        && crate::data::download_state::pending_rebuild_affects_saved_results(trimmed, "ranking")?;
-    let similarity_results_invalidated = source_db.exists
-        && crate::data::download_state::pending_rebuild_affects_saved_results(
-            trimmed,
-            "similarity",
-        )?;
+    let pending_derived_rebuilds = Vec::new();
+    let ranking_results_invalidated = false;
+    let similarity_results_invalidated = false;
     let fundamentals_db = read_company_db_status(
         trimmed,
         lianghua_data::data::company_data::CompanyDbKind::Fundamentals,
@@ -1709,18 +1692,8 @@ pub fn run_prepared_data_download(
     if prepared.action == "incremental-download" {
         let source_conn =
             crate::data::download_state::open_source_db_readonly(&prepared.source_path)?;
-        let pending_table_exists: bool = source_conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'pending_chip_repair')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| format!("检查筹码待修复记录失败: {e}"))?;
         let recovered_stock_codes =
-            crate::data::download_state::load_pending_chip_repairs_for_model(
-                &source_conn,
-                &prepared.chip_model,
-            )?;
+            crate::data::download_state::load_pending_chip_repairs(&source_conn)?;
         drop(source_conn);
         let has_recovered_stocks = !recovered_stock_codes.is_empty();
         let chen_maintenance_status = if prepared.chip_model == "chen" {
@@ -1795,16 +1768,11 @@ pub fn run_prepared_data_download(
                         };
                     // 历史修复已经独立发布；先记下完成，避免后续增量失败后重放同一批历史，
                     // 从而改变增量续算输入并使已保存的维护进度失效。
-                    if repair_summary.is_some()
-                        && pending_table_exists
-                        && !recovered_stock_codes.is_empty()
-                    {
+                    if repair_summary.is_some() && !recovered_stock_codes.is_empty() {
                         let source_conn = Connection::open(source_db_path(source_path))
                             .map_err(|e| format!("打开原始库清除筹码修复记录失败: {e}"))?;
-                        crate::data::download_state::clear_completed_chip_repairs(
+                        crate::data::download_state::clear_pending_chip_repairs(
                             &source_conn,
-                            source_path,
-                            chip_model,
                             recovered_stock_codes,
                         )?;
                     }
@@ -1868,16 +1836,11 @@ pub fn run_prepared_data_download(
                                 .as_ref()
                                 .and_then(|summary| summary.end_date.as_deref())
                         });
-                    if history_rebuild_required
-                        && pending_table_exists
-                        && !recovered_stock_codes.is_empty()
-                    {
+                    if history_rebuild_required && !recovered_stock_codes.is_empty() {
                         let source_conn = Connection::open(source_db_path(source_path))
                             .map_err(|e| format!("打开原始库清除筹码修复记录失败: {e}"))?;
-                        crate::data::download_state::clear_completed_chip_repairs(
+                        crate::data::download_state::clear_pending_chip_repairs(
                             &source_conn,
-                            source_path,
-                            chip_model,
                             recovered_stock_codes,
                         )?;
                     }
@@ -1963,13 +1926,11 @@ pub fn run_prepared_data_download(
                                 .as_ref()
                                 .and_then(|summary| summary.end_date.as_deref())
                         });
-                    if pending_table_exists && !recovered_stock_codes.is_empty() {
+                    if !recovered_stock_codes.is_empty() {
                         let source_conn = Connection::open(source_db_path(source_path))
                             .map_err(|e| format!("打开原始库清除筹码修复记录失败: {e}"))?;
-                        crate::data::download_state::clear_completed_chip_repairs(
+                        crate::data::download_state::clear_pending_chip_repairs(
                             &source_conn,
-                            source_path,
-                            chip_model,
                             recovered_stock_codes,
                         )?;
                     }
@@ -2074,22 +2035,12 @@ pub fn run_prepared_missing_stock_repair(
             }
         }
     };
-    let mut summary = core_run_selected_stock_download_with_progress(
+    let summary = core_run_selected_stock_download_with_progress(
         &config,
         &prepared.missing_ts_codes,
         Some(&source_progress_cb),
     )?;
     ensure_stock_data_ready_for_derived(&prepared.source_path)?;
-    if let Some(cb) = progress_cb {
-        cb(DownloadProgress {
-            phase: "rebuild_concept_performance".to_string(),
-            finished: 0,
-            total: 1,
-            current_label: None,
-            message: "行情已完整补回，正在重建概念/行业表现。".to_string(),
-        });
-    }
-    summary.concept_performance_rows = rebuild_concept_performance_all(&prepared.source_path)?;
     let completion_details =
         concept_performance_completion_detail(summary.concept_performance_rows)
             .into_iter()

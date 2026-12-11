@@ -201,14 +201,9 @@ fn load_group_labels(
     Ok(groups)
 }
 
-pub fn config_signature(source: &str, definitions: &[IndData]) -> Result<String, String> {
-    let groups = load_group_labels(source, definitions)?;
-    if !groups.is_empty() {
-        return serde_json::to_string(&("panel-v2-groups-v1", definitions, groups))
-            .map_err(|e| e.to_string());
-    }
-    // Invalidate results produced before index invalidation and assignment
-    // warmup were fixed, even when the user's formulas have not changed.
+pub fn config_signature(_source: &str, definitions: &[IndData]) -> Result<String, String> {
+    // Signature covers indicator definitions and calculation version only;
+    // industry/concept group labels are tracked separately with delisted retention.
     serde_json::to_string(&("panel-v2", definitions)).map_err(|e| e.to_string())
 }
 
@@ -268,27 +263,9 @@ pub fn invalidate_new_dates(conn: &Connection, start: &str) -> Result<(), String
 
 pub type PanelValues = HashMap<String, HashMap<String, HashMap<String, Option<f64>>>>;
 
-fn file_stamp(path: &std::path::Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some((meta.len(), modified))
-}
-
-#[derive(PartialEq, Eq)]
-struct PanelSignatureKey {
-    ind_toml: String,
-    stock_list: Option<(u64, u128)>,
-    concepts: Option<(u64, u128)>,
-}
-
 fn cached_config_signature(source: &str) -> Result<std::sync::Arc<String>, String> {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<String, (PanelSignatureKey, std::sync::Arc<String>)>>,
+        std::sync::Mutex<HashMap<String, (String, std::sync::Arc<String>)>>,
     > = std::sync::OnceLock::new();
 
     let ind_path = ind_toml_path(source);
@@ -297,23 +274,18 @@ fn cached_config_signature(source: &str) -> Result<std::sync::Arc<String>, Strin
     } else {
         String::new()
     };
-    let key = PanelSignatureKey {
-        ind_toml,
-        stock_list: file_stamp(&stock_list_path(source)),
-        concepts: file_stamp(&super::ths_concepts_path(source)),
-    };
 
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some((cached_key, cached_sig)) = guard.get(source)
-        && *cached_key == key
+        && let Some((cached_toml, cached_sig)) = guard.get(source)
+        && *cached_toml == ind_toml
     {
         return Ok(cached_sig.clone());
     }
 
     let sig = std::sync::Arc::new(config_signature(source, &definitions(source)?)?);
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(source.to_string(), (key, sig.clone()));
+        guard.insert(source.to_string(), (ind_toml, sig.clone()));
     }
     Ok(sig)
 }
@@ -760,8 +732,20 @@ fn refresh_inner(
     if panel_defs.is_empty() && !has_values(conn)? {
         return Ok(0);
     }
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS indicator_panel_values(name VARCHAR,ts_code VARCHAR,trade_date VARCHAR,value DOUBLE,PRIMARY KEY(name,ts_code,trade_date)); CREATE TABLE IF NOT EXISTS indicator_panel_sessions(trade_date VARCHAR PRIMARY KEY); CREATE TABLE IF NOT EXISTS indicator_panel_state(id INTEGER PRIMARY KEY,version INTEGER,signature VARCHAR,dirty_from VARCHAR,listing_json VARCHAR,calendar_json VARCHAR); INSERT INTO indicator_panel_state VALUES(1,1,'',NULL,'{}','[]') ON CONFLICT DO NOTHING;").map_err(|e|e.to_string())?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS indicator_panel_values(name VARCHAR,ts_code VARCHAR,trade_date VARCHAR,value DOUBLE,PRIMARY KEY(name,ts_code,trade_date)); CREATE TABLE IF NOT EXISTS indicator_panel_sessions(trade_date VARCHAR PRIMARY KEY); CREATE TABLE IF NOT EXISTS indicator_panel_state(id INTEGER PRIMARY KEY,version INTEGER,signature VARCHAR,dirty_from VARCHAR,listing_json VARCHAR,calendar_json VARCHAR,groups_json VARCHAR); INSERT INTO indicator_panel_state VALUES(1,1,'',NULL,'{}','[]','{}') ON CONFLICT DO NOTHING;").map_err(|e|e.to_string())?;
+    let has_groups_col: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='indicator_panel_state' AND column_name='groups_json')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_groups_col {
+        conn.execute_batch("ALTER TABLE indicator_panel_state ADD COLUMN groups_json VARCHAR DEFAULT '{}'")
+            .map_err(|e| e.to_string())?;
+    }
     let signature = config_signature(source, &defs)?;
+    let mut groups = load_group_labels(source, &defs)?;
     if panel_defs.is_empty() {
         conn.execute_batch("BEGIN;DELETE FROM indicator_panel_values;DELETE FROM indicator_panel_sessions;DROP TABLE IF EXISTS market_environment;DROP TABLE IF EXISTS market_environment_state;COMMIT;").map_err(|e|e.to_string())?;
         return Ok(0);
@@ -797,7 +781,43 @@ fn refresh_inner(
         let row = row.map_err(|e| e.to_string())?;
         listing.insert(row[code].to_string(), row[date].to_string());
     }
-    let (version,old_signature,dirty,old_listing,old_calendar):(i64,String,Option<String>,String,String)=conn.query_row("SELECT version,signature,dirty_from,listing_json,calendar_json FROM indicator_panel_state WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(|e|e.to_string())?;
+    let (version, old_signature, dirty, old_listing, old_calendar, old_groups_raw): (
+        i64,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT version,signature,dirty_from,listing_json,calendar_json,groups_json FROM indicator_panel_state WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    // Seamlessly unpack legacy combined signature ("panel-v2-groups-v1", defs, groups).
+    let (old_def_signature, old_groups): (String, BTreeMap<String, BTreeMap<String, String>>) =
+        if let Ok((tag, old_defs, legacy_groups)) = serde_json::from_str::<(
+            String,
+            Vec<IndData>,
+            BTreeMap<String, BTreeMap<String, String>>,
+        )>(&old_signature)
+            && tag == "panel-v2-groups-v1"
+        {
+            (
+                serde_json::to_string(&("panel-v2", old_defs)).map_err(|e| e.to_string())?,
+                legacy_groups,
+            )
+        } else {
+            let parsed_groups = old_groups_raw
+                .as_deref()
+                .filter(|raw| !raw.trim().is_empty())
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            (old_signature.clone(), parsed_groups)
+        };
     let mut stmt = conn
         .prepare("SELECT trade_date FROM indicator_panel_sessions")
         .map_err(|e| e.to_string())?;
@@ -812,15 +832,44 @@ fn refresh_inner(
     let old_listing: BTreeMap<String, String> =
         serde_json::from_str(&old_listing).map_err(|e| e.to_string())?;
     // The current download list omits delisted stocks. Their historical quotes
-    // still participate, so retain the listing dates used by published results.
-    // Explicit dates in the current list take precedence, including corrections.
+    // still participate, so retain the listing dates and group labels used by published results.
+    // Explicit values in the current list take precedence, including corrections.
     for (code, date) in &old_listing {
         listing.entry(code.clone()).or_insert_with(|| date.clone());
     }
+    for (group_key, cur_map) in &mut groups {
+        if let Some(old_map) = old_groups.get(group_key) {
+            for (code, label) in old_map {
+                cur_map.entry(code.clone()).or_insert_with(|| label.clone());
+            }
+        }
+    }
+    let groups_changed = saved_last.is_some_and(|end| {
+        let old_keys: HashSet<&str> = old_groups.keys().map(String::as_str).collect();
+        let cur_keys: HashSet<&str> = groups.keys().map(String::as_str).collect();
+        if old_keys != cur_keys {
+            return true;
+        }
+        groups.iter().any(|(group_key, cur_map)| {
+            let Some(old_map) = old_groups.get(group_key) else {
+                return true;
+            };
+            old_map
+                .iter()
+                .any(|(code, label)| cur_map.get(code) != Some(label))
+                || cur_map.keys().any(|code| {
+                    !old_map.contains_key(code)
+                        && listing
+                            .get(code)
+                            .is_none_or(|listed| listed.is_empty() || listed.as_str() <= end.as_str())
+                })
+        })
+    });
     let metadata_changed = old_listing.iter().any(|(k, v)| listing.get(k) != Some(v))
         || listing.iter().any(|(k, v)| {
             !old_listing.contains_key(k) && saved_last.is_some_and(|end| v.is_empty() || v <= end)
         })
+        || groups_changed
         || saved_last.is_some_and(|end| {
             calendar
                 .iter()
@@ -833,7 +882,7 @@ fn refresh_inner(
         .iter()
         .find(|d| *d >= &first && *d <= &last && !saved.contains(*d))
         .cloned();
-    let start = if rebuild || version != 1 || old_signature != signature || metadata_changed {
+    let start = if rebuild || version != 1 || old_def_signature != signature || metadata_changed {
         Some(first.clone())
     } else {
         match (dirty.clone(), missing) {
@@ -842,6 +891,16 @@ fn refresh_inner(
         }
     };
     let Some(start) = start else {
+        if old_signature != signature {
+            conn.execute(
+                "UPDATE indicator_panel_state SET signature=?, groups_json=? WHERE id=1",
+                params![
+                    signature,
+                    serde_json::to_string(&groups).map_err(|e| e.to_string())?
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         return Ok(0);
     };
     if new_dates_only && saved_last.is_some_and(|end| &start <= end) {
@@ -849,7 +908,7 @@ fn refresh_inner(
         if version != 1 {
             reasons.push("指标存储版本变化".to_string());
         }
-        if old_signature != signature {
+        if old_def_signature != signature {
             reasons.push("指标配置或计算口径版本变化".to_string());
         }
         if old_listing.iter().any(|(k, v)| listing.get(k) != Some(v)) {
@@ -859,6 +918,9 @@ fn refresh_inner(
             !old_listing.contains_key(k) && saved_last.is_some_and(|end| v.is_empty() || v <= end)
         }) {
             reasons.push("股票列表新增了历史已上市股票（或上市日期为空）".to_string());
+        }
+        if groups_changed {
+            reasons.push("已有历史股票的行业/概念分组变化".to_string());
         }
         if saved_last.is_some_and(|end| {
             calendar
@@ -1058,8 +1120,8 @@ fn refresh_inner(
         stocks,
         presence,
         cached_inputs: HashMap::new(),
-        group_keys: load_group_labels(source, &defs)?
-            .into_iter()
+        group_keys: groups
+            .iter()
             .map(|(key, labels)| {
                 let names = labels
                     .values()
@@ -1070,10 +1132,10 @@ fn refresh_inner(
                     .map(|(i, name)| (name, (i + 1) as f64))
                     .collect::<HashMap<_, _>>();
                 (
-                    key,
+                    key.clone(),
                     labels
-                        .into_iter()
-                        .map(|(code, name)| (code, names[&name]))
+                        .iter()
+                        .map(|(code, name)| (code.clone(), names[name]))
                         .collect(),
                 )
             })
@@ -1251,7 +1313,7 @@ fn refresh_inner(
             }
             app.flush().map_err(|e| e.to_string())?;
             drop(app);
-            conn.execute("UPDATE indicator_panel_state SET version=1,signature=?,dirty_from=NULL,listing_json=?,calendar_json=? WHERE id=1",params![signature,serde_json::to_string(&listing).map_err(|e|e.to_string())?,serde_json::to_string(&calendar[..end_index]).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
+            conn.execute("UPDATE indicator_panel_state SET version=1,signature=?,dirty_from=NULL,listing_json=?,calendar_json=?,groups_json=? WHERE id=1",params![signature,serde_json::to_string(&listing).map_err(|e|e.to_string())?,serde_json::to_string(&calendar[..end_index]).map_err(|e|e.to_string())?,serde_json::to_string(&groups).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
             conn.execute_batch("DROP TABLE IF EXISTS market_environment;DROP TABLE IF EXISTS market_environment_state;COMMIT;").map_err(|e|e.to_string())?;
             Ok(())
         })();
@@ -1835,6 +1897,81 @@ prec=12
         )
         .unwrap();
         assert_eq!(row.cols["CYQ_MKT_IS5_TODAY"], vec![Some(1.0), None]);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn incremental_panel_tolerates_new_ipo_and_delisted_industry_changes() {
+        let path = std::env::temp_dir().join(format!(
+            "panel-ipo-delist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        let source = path.to_str().unwrap();
+        std::fs::write(
+            path.join("ind.toml"),
+            "version=1\n[[ind]]\nname='IND_MEAN'\nscope='cross_section'\nexpr='CS_MEAN(PCT_CHG,1,INDUSTRY_ID)'\nprec=4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("trade_calendar.csv"),
+            "cal_date\n20240102\n20240103\n",
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("stock_list.csv"),
+            "ts_code,industry,list_date\nA,银行,20240102\nDELIST,元器件,20240102\n",
+        )
+        .unwrap();
+        let db = path.join("stock_data.db");
+        init_stock_data_db(db.to_str().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO stock_data(ts_code,trade_date,adj_type,open,high,low,close,pre_close,change,pct_chg,vol,amount,tor) VALUES
+             ('A','20240102','qfq',10,10,10,10,10,0,1.0,100,1000,1),
+             ('DELIST','20240102','qfq',10,10,10,10,10,0,3.0,100,1000,1)",
+        )
+        .unwrap();
+        assert_eq!(refresh(&conn, source, false).unwrap(), 1);
+
+        // Simulate legacy panel-v2-groups-v1 combined signature on disk.
+        let defs = definitions(source).unwrap();
+        let old_groups = load_group_labels(source, &defs).unwrap();
+        let legacy_sig = serde_json::to_string(&("panel-v2-groups-v1", &defs, &old_groups)).unwrap();
+        conn.execute(
+            "UPDATE indicator_panel_state SET signature=?, groups_json='{}' WHERE id=1",
+            [legacy_sig],
+        )
+        .unwrap();
+
+        // Day 2: DELIST drops from active stock_list.csv, IPO lists on 20240103.
+        std::fs::write(
+            path.join("stock_list.csv"),
+            "ts_code,industry,list_date\nA,银行,20240102\nIPO,文教休闲,20240103\n",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO stock_data(ts_code,trade_date,adj_type,open,high,low,close,pre_close,change,pct_chg,vol,amount,tor) VALUES
+             ('A','20240103','qfq',10,10,10,10,10,0,2.0,100,1000,1),
+             ('IPO','20240103','qfq',10,10,10,10,10,0,4.0,100,1000,1)",
+        )
+        .unwrap();
+        // Incremental refresh must succeed for 20240103 without falsely claiming strategy change.
+        assert_eq!(refresh_new_dates_with_progress(&conn, source, None).unwrap(), 1);
+
+        // Changing an existing historical stock's industry still flags historical group change.
+        std::fs::write(
+            path.join("stock_list.csv"),
+            "ts_code,industry,list_date\nA,证券,20240102\nIPO,文教休闲,20240103\n",
+        )
+        .unwrap();
+        let err = refresh_new_dates_with_progress(&conn, source, None).unwrap_err();
+        assert!(err.contains("行业/概念分组变化"), "{err}");
+
+        drop(conn);
         std::fs::remove_dir_all(path).unwrap();
     }
 }

@@ -1362,7 +1362,7 @@ pub fn rebuild_cyq_chen_all_with_progress(
     }
     drop(reader_template);
     drop(source_conn);
-    crate::data::download_state::complete_chip_rebuild(source_dir, "chen", &start_date, &end_date)?;
+    crate::data::download_state::complete_chip_rebuild(source_dir, &start_date, &end_date)?;
     if let Some(progress_cb) = progress_cb {
         progress_cb(DownloadProgress {
             phase: "done".to_string(),
@@ -2577,7 +2577,6 @@ bias = 0.5
         crate::data::download_state::mark_chip_repairs_required(
             &source,
             &std::collections::HashSet::from(["000001.SZ".to_string()]),
-            "00000000",
         )
         .unwrap();
         drop(source);
@@ -2617,7 +2616,7 @@ bias = 0.5
         drop(conn);
         let source = crate::data::download_state::open_source_db_readonly(source_path).unwrap();
         assert!(
-            crate::data::download_state::load_pending_chip_repairs_for_model(&source, "chen")
+            crate::data::download_state::load_pending_chip_repairs(&source)
                 .unwrap()
                 .is_empty()
         );

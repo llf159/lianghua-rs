@@ -8,6 +8,7 @@ use std::path::Path;
 struct CachedSample {
     trigger: TriggerFingerprint,
     rule_names: Vec<(usize, String)>,
+    chip: ChannelFingerprint,
     price_volume: ChannelFingerprint,
     indicators: ChannelFingerprint,
     trigger_count: usize,
@@ -29,13 +30,13 @@ pub(super) fn input_signature(
         "SELECT concat(count(*), ':', coalesce(CAST(bit_xor(hash(s)) AS VARCHAR), '0')) FROM trigger_market_db.stock_data s WHERE trade_date <= ? AND adj_type='ind'",
         [through], |row| row.get(0),
     ).map_err(|e| format!("校验历史指纹基准失败: {e}"))?;
-    let mut parts = vec!["cache-input-v2".to_string(), market];
+    let mut parts = vec!["cache-input-v3".to_string(), market];
     let calendar: String = conn.query_row(
         "SELECT coalesce(string_agg(trade_date, ',' ORDER BY trade_date), '') FROM (SELECT DISTINCT trade_date FROM strategy_triggers WHERE trade_date <= ?)",
         [through], |row| row.get(0),
     ).map_err(|e| format!("校验指纹日历失败: {e}"))?;
     parts.push(calendar);
-    for file in ["score_rule.toml", "ind.toml"] {
+    for file in ["score_rule.toml", "ind.toml", "chip_change_rule.toml"] {
         parts.push(stable_content_signature(&Path::new(source).join(file))?);
     }
     Ok(parts.join("|"))
@@ -259,6 +260,7 @@ impl FingerprintCache {
                 anchor: anchor.clone(),
                 fingerprint: RankingFingerprint {
                     trigger: cached.trigger,
+                    chip: cached.chip,
                     price_volume: cached.price_volume,
                     indicators: cached.indicators,
                     market: environment
@@ -321,6 +323,7 @@ impl FingerprintCache {
                 let payload = serde_json::to_string(&CachedSample {
                     trigger: sample.fingerprint.trigger.clone(),
                     rule_names: names,
+                    chip: sample.fingerprint.chip.clone(),
                     price_volume: sample.fingerprint.price_volume.clone(),
                     indicators: sample.fingerprint.indicators.clone(),
                     trigger_count: sample.trigger_count,
@@ -375,10 +378,8 @@ mod tests {
         input.execute_batch("ATTACH ':memory:' AS trigger_market_db;
             CREATE TABLE trigger_market_db.stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, close DOUBLE);
             INSERT INTO trigger_market_db.stock_data VALUES ('A','20240101','qfq',10),('A','20240102','qfq',11),('A','20240103','qfq',12);
-            CREATE TABLE score_summary(trade_date VARCHAR);
-            INSERT INTO score_summary VALUES ('20240101'),('20240102'),('20240103');
-            CREATE TABLE rule_details(ts_code VARCHAR, trade_date VARCHAR, rule_name VARCHAR, rule_score DOUBLE);
-            INSERT INTO rule_details VALUES ('A','20240102','规则',1);").unwrap();
+            CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
+            INSERT INTO strategy_triggers VALUES ('A','20240101','背景','背景',1,'{}'),('A','20240102','规则','规则',1,'{}'),('A','20240103','背景','背景',1,'{}');").unwrap();
         let anchor = Anchor {
             id: 0,
             ts_code: "A".into(),
@@ -391,7 +392,7 @@ mod tests {
             &[RuleEvent {
                 rule_id,
                 trade_date: "20240102".into(),
-                score: 1.0000000000000002,
+                streak: 3,
             }],
             &["20240101".into(), "20240102".into()],
             2,
@@ -401,6 +402,7 @@ mod tests {
             anchor: anchor.clone(),
             fingerprint: RankingFingerprint {
                 trigger,
+                chip: channel.clone(),
                 price_volume: channel.clone(),
                 indicators: channel.clone(),
                 market: Arc::new(channel),
@@ -431,8 +433,7 @@ mod tests {
         input
             .execute_batch(
                 "INSERT INTO trigger_market_db.stock_data VALUES ('A','20240104','qfq',13);
-            INSERT INTO score_summary VALUES ('20240104');
-            INSERT INTO rule_details VALUES ('A','20240104','新增',2);",
+            INSERT INTO strategy_triggers VALUES ('A','20240104','新增','新增',2,'{}');",
             )
             .unwrap();
         let cache =
@@ -451,8 +452,8 @@ mod tests {
         assert!(missing.is_empty());
         assert_eq!(cached.len(), 2);
         assert_eq!(
-            cached[0].fingerprint.trigger.by_rule[&remapped_rules.ids["规则"]][0].score,
-            1.0000000000000002
+            cached[0].fingerprint.trigger.by_rule[&remapped_rules.ids["规则"]][0].streak,
+            3
         );
         assert_eq!(
             cached[0].fingerprint.price_volume.normalized_values,

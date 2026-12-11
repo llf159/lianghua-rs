@@ -15,7 +15,7 @@ use crate::trigger_similarity::sample::{
 };
 use crate::trigger_similarity::{
     ANCHOR_CHUNK_SIZE, Anchor, DEFAULT_LIMIT, DEFAULT_OUTCOME_TRADE_DAYS, DEFAULT_POOL_SEGMENTS,
-    DEFAULT_WINDOW_TRADE_DAYS, EPS, HISTORY_DIVERSITY_ANCHORS, KERNEL_NAMES, MAX_POOL_SEGMENTS,
+    DEFAULT_WINDOW_TRADE_DAYS, HISTORY_DIVERSITY_ANCHORS, KERNEL_NAMES, MAX_POOL_SEGMENTS,
     RECENT_CANDIDATE_ANCHORS, RuleCatalog, RuleEvent, StrategyTriggerSimilarityPageData,
     StrategyTriggerSimilarityRow, StrategyTriggerSimilarityTarget,
 };
@@ -85,7 +85,7 @@ pub fn get_strategy_trigger_similarity_page(
         let mut stmt = conn
             .prepare(
                 r#"
-            SELECT rule_name, trade_date, 1.0::DOUBLE
+            SELECT rule_name, trade_date, COALESCE(streak, 1)
             FROM strategy_triggers
             WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
             ORDER BY trade_date, rule_name
@@ -97,11 +97,12 @@ pub fn get_strategy_trigger_similarity_page(
             .map_err(|e| format!("查询目标触发失败: {e}"))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(|e| format!("读取目标触发失败: {e}"))? {
+            let streak: i32 = row.get(2).map_err(|e| format!("读取连触天数失败: {e}"))?;
             out.push(RuleEvent {
                 rule_id: rule_catalog
                     .intern(row.get(0).map_err(|e| format!("读取规则名失败: {e}"))?),
                 trade_date: row.get(1).map_err(|e| format!("读取触发日失败: {e}"))?,
-                score: row.get(2).map_err(|e| format!("读取规则分数失败: {e}"))?,
+                streak: streak.max(1),
             });
         }
         Ok(out)
@@ -155,7 +156,6 @@ pub fn get_strategy_trigger_similarity_page(
         outcome_trade_days,
         target_trade_date: &resolved_trade_date,
         include_outcome: false,
-        include_summaries: false,
     };
     let target_trigger_count = target_events.len();
     let target_rules = HashMap::from([(target_anchor.id, target_events)]);
@@ -281,7 +281,6 @@ pub fn get_strategy_trigger_similarity_page(
     let candidate_pool_truncated = candidate_universe_count > candidate_anchor_count;
     let candidate_context = SampleBuildContext {
         include_outcome: true,
-        include_summaries: true,
         ..target_context
     };
     let industry_map = build_industry_map(&source_path).unwrap_or_default();
@@ -314,6 +313,10 @@ pub fn get_strategy_trigger_similarity_page(
                 target_rule_weight,
                 candidate_rule_weight,
             );
+            let chip_similarity = cached_channel_similarity(
+                &target_sample.fingerprint.chip,
+                &sample.fingerprint.chip,
+            );
             let price_volume_similarity = cached_channel_similarity(
                 &target_sample.fingerprint.price_volume,
                 &sample.fingerprint.price_volume,
@@ -332,6 +335,7 @@ pub fn get_strategy_trigger_similarity_page(
                 });
             let similarity_score = final_similarity(
                 trigger_similarity,
+                chip_similarity,
                 price_volume_similarity,
                 indicator_similarity,
                 market_similarity,
@@ -359,6 +363,7 @@ pub fn get_strategy_trigger_similarity_page(
                 outcome_end_trade_date: outcome.end_trade_date,
                 similarity_score,
                 trigger_similarity,
+                chip_similarity,
                 price_volume_similarity,
                 indicator_similarity,
                 market_similarity,
@@ -369,8 +374,6 @@ pub fn get_strategy_trigger_similarity_page(
                 forward_excess_return_pct: outcome.excess_return_pct,
                 mfe_pct: outcome.mfe_pct,
                 mae_pct: outcome.mae_pct,
-                total_score: sample.total_score,
-                rank: sample.rank,
             });
         }
     }

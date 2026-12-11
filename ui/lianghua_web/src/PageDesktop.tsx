@@ -99,7 +99,7 @@ export default function PageDesktop() {
               type="button"
               onClick={() => setIsOverviewOpen((value) => !value)}
             >
-              <span>排名总览</span>
+              <span>信号总览</span>
               <span>{isOverviewOpen ? "▾" : "▸"}</span>
             </button>
 

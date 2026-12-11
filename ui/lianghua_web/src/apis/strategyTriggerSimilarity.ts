@@ -37,6 +37,7 @@ export type StrategyTriggerSimilarityRow = {
   outcomeEndTradeDate: string
   similarityScore: number
   triggerSimilarity: number
+  chipSimilarity?: number | null
   priceVolumeSimilarity?: number | null
   indicatorSimilarity?: number | null
   marketSimilarity?: number | null
@@ -48,8 +49,6 @@ export type StrategyTriggerSimilarityRow = {
   peakCloseReturnPct?: number | null
   mfePct: number
   maePct: number
-  totalScore?: number | null
-  rank?: number | null
 }
 
 export type StrategyTriggerSimilarityPageData = {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
   checkStrategyManageRuleDraft,
@@ -12,9 +12,15 @@ import {
   type StrategyManageRuleDraft,
   type StrategyManageRuleItem,
 } from "../../apis/strategyManage";
+import ConfirmDialog from "../../shared/ConfirmDialog";
 import { readStoredSourcePath } from "../../shared/storage";
+import StrategyExpressionPreview from "./StrategyExpressionPreview";
+import StrategySyntaxGuideModal from "./components/StrategySyntaxGuideModal";
+import "./css/StrategyManagePage.css";
+import "./css/StrategyRulesManagePage.css";
 
 type FieldRow = { key: string; expr: string };
+type EnabledFilter = "all" | "enabled" | "disabled";
 
 function emptyDraft(): {
   id: string;
@@ -40,13 +46,23 @@ export default function StrategyRulesManagePage() {
   const [sourcePath, setSourcePath] = useState(() => readStoredSourcePath());
   const [pageData, setPageData] = useState<StrategyManagePageData | null>(null);
   const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<"rules" | "raw">("rules");
 
-  const [editingOriginalName, setEditingOriginalName] = useState<string | null>(null);
+  const [keyword, setKeyword] = useState("");
+  const [tagFilter, setTagFilter] = useState("全部");
+  const [enabledFilter, setEnabledFilter] = useState<EnabledFilter>("all");
+
+  const [editingOriginalName, setEditingOriginalName] = useState<string | null>(
+    null,
+  );
+  const [editorOpen, setEditorOpen] = useState(false);
   const [form, setForm] = useState(emptyDraft);
   const [rawDraft, setRawDraft] = useState("");
+  const [syntaxGuideOpen, setSyntaxGuideOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   useEffect(() => {
     void ensureManagedSourcePath().then((p) => {
@@ -74,6 +90,49 @@ export default function StrategyRulesManagePage() {
     void load();
   }, [load]);
 
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of pageData?.rules ?? []) {
+      for (const t of r.tags) set.add(t);
+    }
+    return Array.from(set).sort();
+  }, [pageData]);
+
+  const stats = useMemo(() => {
+    const rules = pageData?.rules ?? [];
+    const enabledCount = rules.filter((r) => r.enabled).length;
+    return {
+      total: rules.length,
+      enabled: enabledCount,
+      disabled: rules.length - enabledCount,
+      tags: allTags.length,
+    };
+  }, [pageData, allTags]);
+
+  const filteredRules = useMemo(() => {
+    const rules = pageData?.rules ?? [];
+    const kw = keyword.trim().toLowerCase();
+    return rules.filter((r) => {
+      if (enabledFilter === "enabled" && !r.enabled) return false;
+      if (enabledFilter === "disabled" && r.enabled) return false;
+      if (tagFilter !== "全部" && !r.tags.includes(tagFilter)) return false;
+      if (kw) {
+        const hay =
+          `${r.name} ${r.id ?? ""} ${r.explain} ${r.tags.join(" ")} ${r.when}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  }, [pageData, keyword, tagFilter, enabledFilter]);
+
+  const startCreate = () => {
+    setEditingOriginalName(null);
+    setForm(emptyDraft());
+    setMessage(null);
+    setError(null);
+    setEditorOpen(true);
+  };
+
   const startEdit = (rule: StrategyManageRuleItem) => {
     setEditingOriginalName(rule.name);
     setForm({
@@ -83,10 +142,33 @@ export default function StrategyRulesManagePage() {
       tagsText: rule.tags.join(", "),
       explain: rule.explain,
       when: rule.when,
-      fieldRows: Object.entries(rule.fields).map(([key, expr]) => ({ key, expr })),
+      fieldRows: Object.entries(rule.fields).map(([key, expr]) => ({
+        key,
+        expr,
+      })),
     });
     setMessage(null);
     setError(null);
+    setEditorOpen(true);
+  };
+
+  const startClone = (rule: StrategyManageRuleItem) => {
+    setEditingOriginalName(null);
+    setForm({
+      id: "",
+      name: `${rule.name}_副本`,
+      enabled: rule.enabled,
+      tagsText: rule.tags.join(", "),
+      explain: rule.explain,
+      when: rule.when,
+      fieldRows: Object.entries(rule.fields).map(([key, expr]) => ({
+        key,
+        expr,
+      })),
+    });
+    setMessage(`已复制「${rule.name}」到编辑器，请修改名称后保存。`);
+    setError(null);
+    setEditorOpen(true);
   };
 
   const buildDraft = (): StrategyManageRuleDraft => {
@@ -113,6 +195,7 @@ export default function StrategyRulesManagePage() {
   const handleValidate = async () => {
     setError(null);
     setMessage(null);
+    setBusy(true);
     try {
       await checkStrategyManageRuleDraft(
         sourcePath.trim(),
@@ -122,262 +205,583 @@ export default function StrategyRulesManagePage() {
       setMessage("表达式语法校验通过。");
     } catch (err) {
       setError(String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleSaveRule = async () => {
     setError(null);
     setMessage(null);
+    setBusy(true);
     try {
       const draft = buildDraft();
       const updated = editingOriginalName
-        ? await updateStrategyManageRule(sourcePath.trim(), editingOriginalName, draft)
+        ? await updateStrategyManageRule(
+            sourcePath.trim(),
+            editingOriginalName,
+            draft,
+          )
         : await createStrategyManageRule(sourcePath.trim(), draft);
       setPageData(updated);
       setRawDraft(updated.rawToml);
       setEditingOriginalName(null);
+      setEditorOpen(false);
       setForm(emptyDraft());
-      setMessage("已保存策略规则。");
+      setMessage(`已保存策略规则：${draft.name}`);
     } catch (err) {
       setError(String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleToggle = async (name: string, enabled: boolean) => {
     setError(null);
+    setBusy(true);
     try {
-      const updated = await setStrategyManageRuleEnabled(sourcePath.trim(), name, enabled);
-      setPageData(updated);
-      setRawDraft(updated.rawToml);
-    } catch (err) {
-      setError(String(err));
-    }
-  };
-
-  const handleDelete = async (name: string) => {
-    setError(null);
-    try {
-      const updated = await removeStrategyManageRules(sourcePath.trim(), [name]);
+      const updated = await setStrategyManageRuleEnabled(
+        sourcePath.trim(),
+        name,
+        enabled,
+      );
       setPageData(updated);
       setRawDraft(updated.rawToml);
       if (editingOriginalName === name) {
+        setForm((prev) => ({ ...prev, enabled }));
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    const targetName = deleteTarget;
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await removeStrategyManageRules(sourcePath.trim(), [
+        targetName,
+      ]);
+      setPageData(updated);
+      setRawDraft(updated.rawToml);
+      if (editingOriginalName === targetName) {
         setEditingOriginalName(null);
         setForm(emptyDraft());
       }
-      setMessage(`已删除策略：${name}`);
+      setMessage(`已删除策略：${targetName}`);
+      setDeleteTarget(null);
     } catch (err) {
       setError(String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleSaveRaw = async () => {
     setError(null);
     setMessage(null);
+    setBusy(true);
     try {
-      const updated = await saveStrategyManageRawToml(sourcePath.trim(), rawDraft);
+      const updated = await saveStrategyManageRawToml(
+        sourcePath.trim(),
+        rawDraft,
+      );
       setPageData(updated);
       setRawDraft(updated.rawToml);
-      setMessage("已保存 score_rule.toml（v3）。");
+      setMessage("已校验并保存 score_rule.toml（v3）。");
     } catch (err) {
       setError(String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div style={{ padding: 16 }}>
-      <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 12 }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>策略规则管理（v3 纯触发）</h2>
-        <button type="button" onClick={() => setTab("rules")} disabled={tab === "rules"}>
-          规则列表
-        </button>
-        <button type="button" onClick={() => setTab("raw")} disabled={tab === "raw"}>
-          TOML 源码
-        </button>
-        <button type="button" onClick={() => void load()} disabled={loading}>
-          刷新
-        </button>
-      </div>
-
-      {error && <div style={{ color: "#d93025", marginBottom: 10 }}>{error}</div>}
-      {message && <div style={{ color: "#188038", marginBottom: 10 }}>{message}</div>}
-
-      {tab === "raw" ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <textarea
-            value={rawDraft}
-            onChange={(e) => setRawDraft(e.target.value)}
-            rows={26}
-            style={{ width: "100%", fontFamily: "monospace", fontSize: 13 }}
-          />
-          <div>
-            <button type="button" onClick={() => void handleSaveRaw()}>
-              校验并保存 TOML
+    <div className="rules-manage-page">
+      <section className="rules-manage-card">
+        <div className="rules-manage-head">
+          <div className="rules-manage-head-title">
+            <h2>机会策略管理（v3 纯触发）</h2>
+            <span>
+              定义客观触发条件 `when` 与可选附加列
+              `fields`，引擎如实记录触发与连触天数
+            </span>
+          </div>
+          <div className="rules-manage-actions">
+            <div className="rules-manage-tabs">
+              <button
+                type="button"
+                className={`rules-manage-tab${tab === "rules" ? " is-active" : ""}`}
+                onClick={() => setTab("rules")}
+              >
+                可视化规则
+              </button>
+              <button
+                type="button"
+                className={`rules-manage-tab${tab === "raw" ? " is-active" : ""}`}
+                onClick={() => setTab("raw")}
+              >
+                TOML 源码
+              </button>
+            </div>
+            <button
+              type="button"
+              className="rules-manage-btn"
+              onClick={() => setSyntaxGuideOpen(true)}
+            >
+              表达式语法说明
+            </button>
+            <button
+              type="button"
+              className="rules-manage-btn"
+              onClick={() => void load()}
+              disabled={loading || busy}
+            >
+              {loading ? "加载中..." : "刷新"}
             </button>
           </div>
         </div>
+
+        <div className="rules-manage-summary-bar">
+          <div className="rules-manage-stat">
+            <span className="rules-manage-stat-label">策略总数</span>
+            <span className="rules-manage-stat-value">{stats.total}</span>
+          </div>
+          <div className="rules-manage-stat">
+            <span className="rules-manage-stat-label">已启用</span>
+            <span className="rules-manage-stat-value">{stats.enabled}</span>
+          </div>
+          <div className="rules-manage-stat">
+            <span className="rules-manage-stat-label">已停用</span>
+            <span className="rules-manage-stat-value">{stats.disabled}</span>
+          </div>
+          <div className="rules-manage-stat">
+            <span className="rules-manage-stat-label">标签分类</span>
+            <span className="rules-manage-stat-value">{stats.tags}</span>
+          </div>
+        </div>
+      </section>
+
+      {!editorOpen && error && (
+        <div className="rules-manage-notice rules-manage-notice-error">
+          {error}
+        </div>
+      )}
+      {!editorOpen && message && (
+        <div className="rules-manage-notice rules-manage-notice-ok">
+          {message}
+        </div>
+      )}
+
+      {tab === "raw" ? (
+        <section
+          className="rules-manage-card"
+          style={{ display: "grid", gap: 10 }}
+        >
+          <textarea
+            className="rules-manage-textarea"
+            value={rawDraft}
+            onChange={(e) => setRawDraft(e.target.value)}
+            rows={28}
+            spellCheck={false}
+          />
+          <div className="rules-manage-actions">
+            <button
+              type="button"
+              className="rules-manage-btn rules-manage-btn-primary"
+              onClick={() => void handleSaveRaw()}
+              disabled={busy}
+            >
+              {busy ? "保存中..." : "校验并保存 TOML"}
+            </button>
+            <button
+              type="button"
+              className="rules-manage-btn"
+              onClick={() => setRawDraft(pageData?.rawToml ?? "")}
+              disabled={busy}
+            >
+              还原未保存更改
+            </button>
+          </div>
+        </section>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-          <div>
-            <h3 style={{ marginTop: 0 }}>已配置规则（{pageData?.rules.length ?? 0}）</h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {(pageData?.rules ?? []).map((r) => (
-                <div
+        <section className="rules-manage-card">
+          <div className="rules-manage-filter-bar">
+            <input
+              className="rules-manage-input"
+              style={{ flex: "1 1 160px" }}
+              placeholder="搜索策略名 / 说明 / 表达式..."
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+            />
+            <select
+              className="rules-manage-select"
+              value={tagFilter}
+              onChange={(e) => setTagFilter(e.target.value)}
+            >
+              <option value="全部">全部标签</option>
+              {allTags.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+            <select
+              className="rules-manage-select"
+              value={enabledFilter}
+              onChange={(e) =>
+                setEnabledFilter(e.target.value as EnabledFilter)
+              }
+            >
+              <option value="all">全部状态</option>
+              <option value="enabled">仅已启用</option>
+              <option value="disabled">仅已停用</option>
+            </select>
+            <button
+              type="button"
+              className="rules-manage-btn rules-manage-btn-primary"
+              onClick={startCreate}
+            >
+              + 新建策略
+            </button>
+          </div>
+
+          {filteredRules.length === 0 ? (
+            <div className="rules-manage-empty">暂无匹配的策略规则</div>
+          ) : (
+            <div className="rules-manage-list">
+              {filteredRules.map((r) => (
+                <article
                   key={r.name}
-                  style={{
-                    border: "1px solid var(--border-color, #ddd)",
-                    borderRadius: 6,
-                    padding: 10,
-                  }}
+                  className={`rules-manage-item${!r.enabled ? " is-disabled" : ""}`}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                    <strong>
-                      {r.name}{" "}
-                      {r.tags.length > 0 && (
-                        <span style={{ fontWeight: 400, opacity: 0.7 }}>
-                          [{r.tags.join(" / ")}]
+                  <div className="rules-manage-item-top">
+                    <div className="rules-manage-item-title">
+                      <strong>{r.name}</strong>
+                      <span
+                        className={
+                          r.enabled
+                            ? "rules-manage-status-on"
+                            : "rules-manage-status-off"
+                        }
+                      >
+                        {r.enabled ? "启用" : "停用"}
+                      </span>
+                      {r.tags.map((tag) => (
+                        <span key={tag} className="rules-manage-tag">
+                          {tag}
                         </span>
-                      )}
-                    </strong>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <input
-                          type="checkbox"
-                          checked={r.enabled}
-                          onChange={(e) => void handleToggle(r.name, e.target.checked)}
-                        />
-                        启用
-                      </label>
-                      <button type="button" onClick={() => startEdit(r)}>
+                      ))}
+                    </div>
+                    <div className="rules-manage-actions">
+                      <button
+                        type="button"
+                        className="rules-manage-btn rules-manage-btn-sm"
+                        onClick={() => void handleToggle(r.name, !r.enabled)}
+                        disabled={busy}
+                      >
+                        {r.enabled ? "停用" : "启用"}
+                      </button>
+                      <button
+                        type="button"
+                        className="rules-manage-btn rules-manage-btn-sm"
+                        onClick={() => startEdit(r)}
+                      >
                         编辑
                       </button>
-                      <button type="button" onClick={() => void handleDelete(r.name)}>
+                      <button
+                        type="button"
+                        className="rules-manage-btn rules-manage-btn-sm"
+                        onClick={() => startClone(r)}
+                      >
+                        复制
+                      </button>
+                      <button
+                        type="button"
+                        className="rules-manage-btn rules-manage-btn-sm rules-manage-btn-danger"
+                        onClick={() => setDeleteTarget(r.name)}
+                        disabled={busy}
+                      >
                         删除
                       </button>
                     </div>
                   </div>
                   {r.explain && (
-                    <div style={{ fontSize: 12, opacity: 0.8, marginTop: 4 }}>{r.explain}</div>
+                    <div className="rules-manage-item-explain">{r.explain}</div>
                   )}
-                  <div style={{ fontSize: 12, fontFamily: "monospace", marginTop: 6, opacity: 0.85 }}>
-                    when: {r.when}
-                  </div>
+                  <StrategyExpressionPreview expression={r.when} />
                   {Object.keys(r.fields).length > 0 && (
-                    <div style={{ fontSize: 12, opacity: 0.75, marginTop: 4 }}>
-                      fields: {Object.keys(r.fields).join(", ")}
+                    <div className="rules-manage-item-fields">
+                      <span>输出列：</span>
+                      {Object.keys(r.fields).map((k) => (
+                        <span key={k} className="rules-manage-field-chip">
+                          {k}
+                        </span>
+                      ))}
                     </div>
                   )}
-                </div>
+                </article>
               ))}
             </div>
-          </div>
+          )}
+        </section>
+      )}
 
-          <div style={{ border: "1px solid var(--border-color, #ddd)", borderRadius: 6, padding: 12 }}>
-            <h3 style={{ marginTop: 0 }}>
-              {editingOriginalName ? `编辑策略：${editingOriginalName}` : "新增策略"}
-            </h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <input
-                placeholder="策略名称 (必填)"
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-              />
-              <input
-                placeholder="可选 ID (留空默认与名称一致)"
-                value={form.id}
-                onChange={(e) => setForm({ ...form, id: e.target.value })}
-              />
-              <input
-                placeholder="标签 tags (逗号分隔，如: 抄底, 低指标洗盘)"
-                value={form.tagsText}
-                onChange={(e) => setForm({ ...form, tagsText: e.target.value })}
-              />
-              <input
-                placeholder="说明 explain"
-                value={form.explain}
-                onChange={(e) => setForm({ ...form, explain: e.target.value })}
-              />
-              <label style={{ fontSize: 13 }}>触发条件 when（布尔表达式）：</label>
-              <textarea
-                rows={4}
-                style={{ fontFamily: "monospace" }}
-                value={form.when}
-                onChange={(e) => setForm({ ...form, when: e.target.value })}
-              />
+      {editorOpen ? (
+        <div
+          className="strategy-manage-modal-backdrop strategy-manage-modal-backdrop-top"
+          role="presentation"
+        >
+          <div
+            className="strategy-manage-modal strategy-rule-editor-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rules-manage-editor-title"
+          >
+            <div className="strategy-rule-editor-header">
+              <div>
+                <h3 id="rules-manage-editor-title">
+                  {editingOriginalName
+                    ? `编辑机会策略 · ${editingOriginalName}`
+                    : "新建机会策略"}
+                </h3>
+                <p>
+                  定义触发条件 when 与命中后计算的
+                  fields，保存前会校验整份策略文件。
+                </p>
+              </div>
+              <label className="rules-manage-editor-toggle">
+                <input
+                  type="checkbox"
+                  checked={form.enabled}
+                  onChange={(e) =>
+                    setForm({ ...form, enabled: e.target.checked })
+                  }
+                />
+                启用该策略
+              </label>
+            </div>
 
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 13 }}>自定义输出列 fields（可选，布尔或数值）：</span>
+            <div className="strategy-rule-editor-body">
+              <div className="rules-manage-editor-fields">
+                <section className="strategy-rule-editor-section">
+                  <div className="strategy-rule-editor-section-head">
+                    <h4>基本信息</h4>
+                    <span>名称用于列表与触发结果展示</span>
+                  </div>
+                  <div className="rules-manage-form-grid">
+                    <div className="rules-manage-field">
+                      <label>策略名称（必填）</label>
+                      <input
+                        className="rules-manage-input"
+                        placeholder="例如：缩量回踩支撑"
+                        value={form.name}
+                        onChange={(e) =>
+                          setForm({ ...form, name: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div className="rules-manage-field">
+                      <label>可选 ID（留空默认同名称）</label>
+                      <input
+                        className="rules-manage-input"
+                        placeholder="例如：pullback_support"
+                        value={form.id}
+                        onChange={(e) =>
+                          setForm({ ...form, id: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div className="rules-manage-field">
+                      <label>标签 tags（逗号或斜杠分隔）</label>
+                      <input
+                        className="rules-manage-input"
+                        placeholder="例如：抄底, 低指标洗盘"
+                        value={form.tagsText}
+                        onChange={(e) =>
+                          setForm({ ...form, tagsText: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div className="rules-manage-field">
+                      <label>说明 explain</label>
+                      <input
+                        className="rules-manage-input"
+                        placeholder="简要说明策略逻辑与适用条件"
+                        value={form.explain}
+                        onChange={(e) =>
+                          setForm({ ...form, explain: e.target.value })
+                        }
+                      />
+                    </div>
+                  </div>
+                </section>
+
+                <section className="strategy-rule-editor-section">
+                  <div className="strategy-rule-editor-section-head">
+                    <h4>触发条件</h4>
+                    <span>布尔表达式，命中时记录触发与连触天数</span>
+                  </div>
+                  <div className="rules-manage-field">
+                    <label>when</label>
+                    <textarea
+                      className="rules-manage-textarea"
+                      rows={7}
+                      spellCheck={false}
+                      placeholder="例如：C > MA(C, 20) AND VOL < REF(VOL, 1) * 0.7"
+                      value={form.when}
+                      onChange={(e) =>
+                        setForm({ ...form, when: e.target.value })
+                      }
+                    />
+                  </div>
+                </section>
+
+                <section className="strategy-rule-editor-section">
+                  <div className="strategy-rule-editor-section-head">
+                    <div>
+                      <h4>自定义输出列</h4>
+                      <span>可选，只在策略命中时计算</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="rules-manage-btn rules-manage-btn-sm"
+                      onClick={() =>
+                        setForm({
+                          ...form,
+                          fieldRows: [...form.fieldRows, { key: "", expr: "" }],
+                        })
+                      }
+                    >
+                      + 添加列
+                    </button>
+                  </div>
+                  {form.fieldRows.length === 0 ? (
+                    <div className="rules-manage-editor-empty">
+                      未添加输出列
+                    </div>
+                  ) : (
+                    <div className="rules-manage-field-list">
+                      {form.fieldRows.map((row, idx) => (
+                        <div key={idx} className="rules-manage-field-row">
+                          <input
+                            className="rules-manage-input"
+                            placeholder="列名"
+                            value={row.key}
+                            onChange={(e) => {
+                              const next = [...form.fieldRows];
+                              next[idx] = { ...next[idx], key: e.target.value };
+                              setForm({ ...form, fieldRows: next });
+                            }}
+                          />
+                          <textarea
+                            className="rules-manage-textarea"
+                            rows={2}
+                            spellCheck={false}
+                            placeholder="输出表达式"
+                            value={row.expr}
+                            onChange={(e) => {
+                              const next = [...form.fieldRows];
+                              next[idx] = {
+                                ...next[idx],
+                                expr: e.target.value,
+                              };
+                              setForm({ ...form, fieldRows: next });
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="rules-manage-btn rules-manage-btn-sm rules-manage-btn-danger"
+                            onClick={() =>
+                              setForm({
+                                ...form,
+                                fieldRows: form.fieldRows.filter(
+                                  (_, i) => i !== idx,
+                                ),
+                              })
+                            }
+                          >
+                            删除
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            </div>
+
+            <div className="strategy-rule-editor-footer">
+              {error && (
+                <div className="rules-manage-notice rules-manage-notice-error">
+                  {error}
+                </div>
+              )}
+              {message && (
+                <div className="rules-manage-notice rules-manage-notice-ok">
+                  {message}
+                </div>
+              )}
+              <div className="strategy-manage-editor-actions">
                 <button
                   type="button"
-                  onClick={() =>
-                    setForm({
-                      ...form,
-                      fieldRows: [...form.fieldRows, { key: "", expr: "" }],
-                    })
-                  }
+                  className="rules-manage-btn"
+                  onClick={() => void handleValidate()}
+                  disabled={busy}
                 >
-                  + 添加列
-                </button>
-              </div>
-              {form.fieldRows.map((row, idx) => (
-                <div key={idx} style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
-                  <input
-                    placeholder="列名(如 mkt)"
-                    value={row.key}
-                    onChange={(e) => {
-                      const next = [...form.fieldRows];
-                      next[idx] = { ...next[idx], key: e.target.value };
-                      setForm({ ...form, fieldRows: next });
-                    }}
-                    style={{ width: 110 }}
-                  />
-                  <textarea
-                    rows={2}
-                    placeholder="表达式"
-                    value={row.expr}
-                    onChange={(e) => {
-                      const next = [...form.fieldRows];
-                      next[idx] = { ...next[idx], expr: e.target.value };
-                      setForm({ ...form, fieldRows: next });
-                    }}
-                    style={{ flex: 1, fontFamily: "monospace" }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setForm({
-                        ...form,
-                        fieldRows: form.fieldRows.filter((_, i) => i !== idx),
-                      })
-                    }
-                  >
-                    删
-                  </button>
-                </div>
-              ))}
-
-              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                <button type="button" onClick={() => void handleValidate()}>
                   校验语法
                 </button>
-                <button type="button" onClick={() => void handleSaveRule()}>
-                  保存策略
+                <button
+                  type="button"
+                  className="rules-manage-btn rules-manage-btn-primary"
+                  onClick={() => void handleSaveRule()}
+                  disabled={busy}
+                >
+                  {busy ? "保存中..." : "保存策略"}
                 </button>
-                {editingOriginalName && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingOriginalName(null);
-                      setForm(emptyDraft());
-                    }}
-                  >
-                    取消编辑
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="rules-manage-btn"
+                  onClick={() => {
+                    setEditorOpen(false);
+                    setEditingOriginalName(null);
+                    setForm(emptyDraft());
+                    setError(null);
+                    setMessage(null);
+                  }}
+                  disabled={busy}
+                >
+                  取消
+                </button>
               </div>
             </div>
           </div>
         </div>
-      )}
+      ) : null}
+
+      <StrategySyntaxGuideModal
+        open={syntaxGuideOpen}
+        onClose={() => setSyntaxGuideOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="确认删除策略规则"
+        message={
+          deleteTarget
+            ? `确定要删除策略「${deleteTarget}」吗？删除后会立即写回 score_rule.toml。`
+            : undefined
+        }
+        confirmText="删除"
+        danger
+        busy={busy}
+        onConfirm={() => void confirmDelete()}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }
