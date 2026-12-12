@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
   getStrategyTriggerOverviewPage,
@@ -7,18 +7,75 @@ import {
   type TriggerFieldValue,
 } from "../../apis/strategyTriggers";
 import {
+  filterBoardItems,
   formatConceptText,
+  isStBoard,
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
+import {
+  readStoredDefaultBoardFilter,
+  type DefaultBoardFilter,
+} from "../../shared/defaultBoardFilter";
 import DetailsLink from "../../shared/DetailsLink";
 import type { DetailsNavigationItem } from "../../shared/detailsLinkState";
-import { readStoredSourcePath } from "../../shared/storage";
+import { useRouteScrollRegion } from "../../shared/routeScroll";
+import StickyHorizontalTable from "../../shared/StickyHorizontalTable";
+import {
+  readJsonStorage,
+  readStoredSourcePath,
+  writeJsonStorage,
+} from "../../shared/storage";
 import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
+import {
+  TableSortButton,
+  getAriaSort,
+  type SortDefinition,
+  type SortDirection,
+  useTableSort,
+} from "../../shared/tableSort";
+import { normalizeTradeDates } from "../../shared/tradeDate";
+import "./css/OverviewScenePage.css";
 import "./css/StrategyTriggersPage.css";
 
 type ViewMode = "flat" | "grouped";
 type FieldOp = "gte" | "eq" | "lte" | "true" | "false";
 
+type PersistedTriggersFilterState = {
+  viewMode: ViewMode;
+  keyword: string;
+  selectedTag: string;
+  selectedRuleId: string;
+  minProgressDraft: string;
+  firstOnly: boolean;
+  boardFilter: DefaultBoardFilter;
+  defaultBoardFilter: DefaultBoardFilter;
+  mvMinDraft: string;
+  mvMaxDraft: string;
+  minHitCountDraft: string;
+  cyqQMinDraft: string;
+  cyqQMaxDraft: string;
+  cyqGMinDraft: string;
+  cyqGMaxDraft: string;
+  cyqUMinDraft: string;
+  cyqUMaxDraft: string;
+  fieldFilterKey: string;
+  fieldFilterOp: FieldOp;
+  fieldFilterValDraft: string;
+  sortKey: string | null;
+  sortDirection: SortDirection;
+};
+
+type ColumnSpec = {
+  key: string;
+  label: string;
+  width: number;
+  isFlexible?: boolean;
+  sortable?: boolean;
+  numeric?: boolean;
+  title?: string;
+};
+
+const TRIGGERS_FILTER_STATE_KEY = "lh_strategy_triggers_filter_state_v1";
 const PROGRESS_FIELD_KEY = "progress";
 const PREFERRED_EXTRA_ORDER = [
   "ind_progress",
@@ -92,18 +149,24 @@ function formatFieldLabel(key: string): string {
 
 function renderProgressBadge(val: TriggerFieldValue | undefined) {
   const num = toNumericVal(val);
-  if (num === null) return <span className="triggers-muted">-</span>;
+  if (num === null) return <span className="triggers-muted">--</span>;
   const tone =
-    num >= 70 ? "is-high" : num >= 40 ? "is-mid" : num > 0 ? "is-low" : "is-zero";
+    num >= 70
+      ? "is-high"
+      : num >= 40
+        ? "is-mid"
+        : num > 0
+          ? "is-low"
+          : "is-zero";
   return (
-    <span className={`triggers-progress-pill ${tone}`}>
-      {Math.round(num)}
-    </span>
+    <span className={`triggers-progress-pill ${tone}`}>{Math.round(num)}</span>
   );
 }
 
 function renderExtraFieldCell(key: string, val: TriggerFieldValue | undefined) {
-  if (val === undefined || val === null) return "-";
+  if (val === undefined || val === null) {
+    return <span className="triggers-muted">--</span>;
+  }
   if (typeof val === "boolean") {
     return val ? (
       <span className="triggers-badge-bool-true">是</span>
@@ -120,89 +183,174 @@ function renderExtraFieldCell(key: string, val: TriggerFieldValue | undefined) {
   if (Math.abs(val) < 1e-9) return <span className="triggers-muted">0</span>;
   const text = `${val > 0 ? "+" : ""}${Number.isInteger(val) ? String(val) : val.toFixed(2)}`;
   return (
-    <span className={val > 0 ? "triggers-val-pos" : "triggers-val-neg"}>
+    <span className={val > 0 ? "overview-cell-positive" : "overview-cell-negative"}>
       {text}
     </span>
   );
 }
 
+function readInitialFilterState(): PersistedTriggersFilterState {
+  const currentDefaultBoard = readStoredDefaultBoardFilter();
+  const saved = readJsonStorage<Partial<PersistedTriggersFilterState>>(
+    window.localStorage,
+    TRIGGERS_FILTER_STATE_KEY,
+  );
+  const resolvedBoard =
+    saved &&
+    saved.defaultBoardFilter === currentDefaultBoard &&
+    saved.boardFilter &&
+    STOCK_PICK_BOARD_OPTIONS.includes(saved.boardFilter)
+      ? saved.boardFilter
+      : currentDefaultBoard;
+
+  return {
+    viewMode: saved?.viewMode === "grouped" ? "grouped" : "flat",
+    keyword: typeof saved?.keyword === "string" ? saved.keyword : "",
+    selectedTag: typeof saved?.selectedTag === "string" ? saved.selectedTag : "全部",
+    selectedRuleId:
+      typeof saved?.selectedRuleId === "string" ? saved.selectedRuleId : "全部",
+    minProgressDraft:
+      typeof saved?.minProgressDraft === "string" ? saved.minProgressDraft : "",
+    firstOnly: Boolean(saved?.firstOnly),
+    boardFilter: resolvedBoard,
+    defaultBoardFilter: currentDefaultBoard,
+    mvMinDraft: typeof saved?.mvMinDraft === "string" ? saved.mvMinDraft : "",
+    mvMaxDraft: typeof saved?.mvMaxDraft === "string" ? saved.mvMaxDraft : "",
+    minHitCountDraft:
+      typeof saved?.minHitCountDraft === "string" ? saved.minHitCountDraft : "",
+    cyqQMinDraft:
+      typeof saved?.cyqQMinDraft === "string" ? saved.cyqQMinDraft : "",
+    cyqQMaxDraft:
+      typeof saved?.cyqQMaxDraft === "string" ? saved.cyqQMaxDraft : "",
+    cyqGMinDraft:
+      typeof saved?.cyqGMinDraft === "string" ? saved.cyqGMinDraft : "",
+    cyqGMaxDraft:
+      typeof saved?.cyqGMaxDraft === "string" ? saved.cyqGMaxDraft : "",
+    cyqUMinDraft:
+      typeof saved?.cyqUMinDraft === "string" ? saved.cyqUMinDraft : "",
+    cyqUMaxDraft:
+      typeof saved?.cyqUMaxDraft === "string" ? saved.cyqUMaxDraft : "",
+    fieldFilterKey:
+      typeof saved?.fieldFilterKey === "string" ? saved.fieldFilterKey : "",
+    fieldFilterOp:
+      saved?.fieldFilterOp &&
+      ["gte", "eq", "lte", "true", "false"].includes(saved.fieldFilterOp)
+        ? saved.fieldFilterOp
+        : "gte",
+    fieldFilterValDraft:
+      typeof saved?.fieldFilterValDraft === "string"
+        ? saved.fieldFilterValDraft
+        : "",
+    sortKey: typeof saved?.sortKey === "string" ? saved.sortKey : null,
+    sortDirection:
+      saved?.sortDirection === "asc" || saved?.sortDirection === "desc"
+        ? saved.sortDirection
+        : null,
+  };
+}
+
 export default function StrategyTriggersPage() {
+  const initialStateRef = useRef<PersistedTriggersFilterState | null>(null);
+  if (initialStateRef.current === null) {
+    initialStateRef.current = readInitialFilterState();
+  }
+  const initial = initialStateRef.current;
+
   const [sourcePath, setSourcePath] = useState(() => readStoredSourcePath());
   const [tradeDate, setTradeDate] = useState("");
   const [data, setData] = useState<StrategyTriggerOverviewPageData | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState("");
 
-  const [viewMode, setViewMode] = useState<ViewMode>("flat");
+  const [viewMode, setViewMode] = useState<ViewMode>(initial.viewMode);
   const [showMoreFilters, setShowMoreFilters] = useState(false);
 
-  // 统一前端即时筛选状态（数值全部用字符串草稿，清空不回填 0）
-  const [keyword, setKeyword] = useState("");
-  const [selectedTag, setSelectedTag] = useState("全部");
-  const [selectedRuleId, setSelectedRuleId] = useState("全部");
-  const [minProgressDraft, setMinProgressDraft] = useState("");
-  const [firstOnly, setFirstOnly] = useState(false);
-  const [excludeSt, setExcludeSt] = useState(true);
+  const [keyword, setKeyword] = useState(initial.keyword);
+  const [selectedTag, setSelectedTag] = useState(initial.selectedTag);
+  const [selectedRuleId, setSelectedRuleId] = useState(initial.selectedRuleId);
+  const [minProgressDraft, setMinProgressDraft] = useState(
+    initial.minProgressDraft,
+  );
+  const [firstOnly, setFirstOnly] = useState(initial.firstOnly);
 
-  // 更多筛选（折叠区）
-  const [board, setBoard] = useState("全部");
-  const [mvMinDraft, setMvMinDraft] = useState("");
-  const [mvMaxDraft, setMvMaxDraft] = useState("");
-  const [minHitCountDraft, setMinHitCountDraft] = useState("");
-  const [cyqQMinDraft, setCyqQMinDraft] = useState("");
-  const [cyqQMaxDraft, setCyqQMaxDraft] = useState("");
-  const [cyqGMinDraft, setCyqGMinDraft] = useState("");
-  const [cyqGMaxDraft, setCyqGMaxDraft] = useState("");
-  const [cyqUMinDraft, setCyqUMinDraft] = useState("");
-  const [cyqUMaxDraft, setCyqUMaxDraft] = useState("");
-  const [fieldFilterKey, setFieldFilterKey] = useState("");
-  const [fieldFilterOp, setFieldFilterOp] = useState<FieldOp>("gte");
-  const [fieldFilterValDraft, setFieldFilterValDraft] = useState("");
+  const { excludedConcepts, excludeStBoard } = useConceptExclusions();
+  const [boardFilterInput, setBoardFilter] = useState<DefaultBoardFilter>(
+    initial.boardFilter,
+  );
+  const boardFilter: DefaultBoardFilter =
+    excludeStBoard && isStBoard(boardFilterInput) ? "全部" : boardFilterInput;
+  const boardOptions = useMemo(
+    () => filterBoardItems(STOCK_PICK_BOARD_OPTIONS, excludeStBoard),
+    [excludeStBoard],
+  );
 
-  const [sortKey, setSortKey] = useState<string>("field:progress");
-  const [sortDesc, setSortDesc] = useState(true);
+  const [mvMinDraft, setMvMinDraft] = useState(initial.mvMinDraft);
+  const [mvMaxDraft, setMvMaxDraft] = useState(initial.mvMaxDraft);
+  const [minHitCountDraft, setMinHitCountDraft] = useState(
+    initial.minHitCountDraft,
+  );
+  const [cyqQMinDraft, setCyqQMinDraft] = useState(initial.cyqQMinDraft);
+  const [cyqQMaxDraft, setCyqQMaxDraft] = useState(initial.cyqQMaxDraft);
+  const [cyqGMinDraft, setCyqGMinDraft] = useState(initial.cyqGMinDraft);
+  const [cyqGMaxDraft, setCyqGMaxDraft] = useState(initial.cyqGMaxDraft);
+  const [cyqUMinDraft, setCyqUMinDraft] = useState(initial.cyqUMinDraft);
+  const [cyqUMaxDraft, setCyqUMaxDraft] = useState(initial.cyqUMaxDraft);
+  const [fieldFilterKey, setFieldFilterKey] = useState(initial.fieldFilterKey);
+  const [fieldFilterOp, setFieldFilterOp] = useState<FieldOp>(
+    initial.fieldFilterOp,
+  );
+  const [fieldFilterValDraft, setFieldFilterValDraft] = useState(
+    initial.fieldFilterValDraft,
+  );
   const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>(
     {},
   );
 
-  const { excludedConcepts } = useConceptExclusions();
+  const loadRequestRef = useRef(0);
 
   useEffect(() => {
-    void ensureManagedSourcePath().then((p) => {
-      if (p) setSourcePath(p);
+    void ensureManagedSourcePath().then((path) => {
+      if (path) setSourcePath(path);
     });
   }, []);
 
-  const loadData = useCallback(async () => {
-    const trimmed = sourcePath.trim();
-    if (!trimmed) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await getStrategyTriggerOverviewPage({
-        sourcePath: trimmed,
-        tradeDate: tradeDate || undefined,
-      });
-      setData(res);
-      if (!tradeDate && res.resolvedTradeDate) {
-        setTradeDate(res.resolvedTradeDate);
+  const loadData = useCallback(
+    async (targetDate?: string) => {
+      const trimmed = sourcePath.trim();
+      if (!trimmed) return;
+      const requestId = ++loadRequestRef.current;
+      setLoading(true);
+      setError("");
+      try {
+        const res = await getStrategyTriggerOverviewPage({
+          sourcePath: trimmed,
+          tradeDate: (targetDate ?? tradeDate) || undefined,
+        });
+        if (requestId !== loadRequestRef.current) return;
+        setData(res);
+        if (!targetDate && !tradeDate && res.resolvedTradeDate) {
+          setTradeDate(res.resolvedTradeDate);
+        }
+      } catch (err) {
+        if (requestId !== loadRequestRef.current) return;
+        setError(`读取策略触发失败: ${String(err)}`);
+      } finally {
+        if (requestId === loadRequestRef.current) {
+          setLoading(false);
+        }
       }
-      if (!res.fieldKeys.includes(PROGRESS_FIELD_KEY)) {
-        setSortKey((prev) =>
-          prev === `field:${PROGRESS_FIELD_KEY}` ? "sameDayHitCount" : prev,
-        );
-      }
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [sourcePath, tradeDate]);
+    },
+    [sourcePath, tradeDate],
+  );
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
+  const dateOptions = useMemo(
+    () => normalizeTradeDates(data?.tradeDateOptions ?? []),
+    [data],
+  );
   const fieldKeys = data?.fieldKeys ?? [];
   const hasProgressField = fieldKeys.includes(PROGRESS_FIELD_KEY);
   const extraFieldKeys = useMemo(() => {
@@ -227,8 +375,6 @@ export default function StrategyTriggersPage() {
 
   const activeAdvancedCount = useMemo(() => {
     let count = 0;
-    if (board !== "全部") count += 1;
-    if (mvMinDraft.trim() || mvMaxDraft.trim()) count += 1;
     if (minHitCountDraft.trim()) count += 1;
     if (cyqQMinDraft.trim() || cyqQMaxDraft.trim()) count += 1;
     if (cyqGMinDraft.trim() || cyqGMaxDraft.trim()) count += 1;
@@ -236,9 +382,6 @@ export default function StrategyTriggersPage() {
     if (fieldFilterKey) count += 1;
     return count;
   }, [
-    board,
-    mvMinDraft,
-    mvMaxDraft,
     minHitCountDraft,
     cyqQMinDraft,
     cyqQMaxDraft,
@@ -249,51 +392,36 @@ export default function StrategyTriggersPage() {
     fieldFilterKey,
   ]);
 
-  const hasAnyFilter = Boolean(
+  const defaultBoardNow = readStoredDefaultBoardFilter();
+  const hasCustomFilter = Boolean(
     keyword.trim() ||
       selectedTag !== "全部" ||
       selectedRuleId !== "全部" ||
       minProgressDraft.trim() ||
       firstOnly ||
-      excludeSt ||
+      boardFilter !== defaultBoardNow ||
+      mvMinDraft.trim() ||
+      mvMaxDraft.trim() ||
       activeAdvancedCount > 0,
   );
 
-  const resetAllFilters = () => {
-    setKeyword("");
-    setSelectedTag("全部");
-    setSelectedRuleId("全部");
-    setMinProgressDraft("");
-    setFirstOnly(false);
-    setExcludeSt(false);
-    setBoard("全部");
-    setMvMinDraft("");
-    setMvMaxDraft("");
-    setMinHitCountDraft("");
-    setCyqQMinDraft("");
-    setCyqQMaxDraft("");
-    setCyqGMinDraft("");
-    setCyqGMaxDraft("");
-    setCyqUMinDraft("");
-    setCyqUMaxDraft("");
-    setFieldFilterKey("");
-    setFieldFilterValDraft("");
-  };
-
-  const filteredRows = useMemo(() => {
+  // 基础筛选 + 默认排序（推进分降序 -> 同日共振降序 -> 股票代码升序）
+  const baseFilteredRows = useMemo(() => {
     const rows = data?.rows ?? [];
     const minProg = parseOptionalNumber(minProgressDraft);
     const minHit = parseOptionalNumber(minHitCountDraft);
     const kw = keyword.trim().toLowerCase();
 
     const filtered = rows.filter((row) => {
-      if (excludeSt && row.board === "ST") return false;
-      if (board !== "全部" && row.board !== board) return false;
+      if (excludeStBoard && isStBoard(row.board)) return false;
+      if (boardFilter !== "全部" && row.board !== boardFilter) return false;
       if (!matchRange(row.totalMvYi, mvMinDraft, mvMaxDraft)) return false;
-      if (selectedTag !== "全部" && !row.tags.includes(selectedTag))
+      if (selectedTag !== "全部" && !row.tags.includes(selectedTag)) {
         return false;
-      if (selectedRuleId !== "全部" && row.ruleId !== selectedRuleId)
+      }
+      if (selectedRuleId !== "全部" && row.ruleId !== selectedRuleId) {
         return false;
+      }
       if (firstOnly && row.streak !== 1) return false;
       if (minProg !== null) {
         const p = toNumericVal(row.fields[PROGRESS_FIELD_KEY]);
@@ -321,43 +449,14 @@ export default function StrategyTriggersPage() {
       return true;
     });
 
-    const getSortVal = (row: StrategyTriggerViewRow): number | string | null => {
-      if (sortKey.startsWith("field:")) {
-        return toNumericVal(row.fields[sortKey.slice(6)]);
-      }
-      switch (sortKey) {
-        case "streak":
-          return row.streak;
-        case "sameDayHitCount":
-          return row.sameDayHitCount;
-        case "cyqQ":
-          return row.cyqQ ?? null;
-        case "cyqG":
-          return row.cyqG ?? null;
-        case "cyqU":
-          return row.cyqU ?? null;
-        case "totalMvYi":
-          return row.totalMvYi ?? null;
-        case "tsCode":
-          return row.tsCode;
-        case "ruleName":
-          return row.ruleName;
-        default:
-          return toNumericVal(row.fields[PROGRESS_FIELD_KEY]);
-      }
-    };
-
     return [...filtered].sort((a, b) => {
-      const va = getSortVal(a);
-      const vb = getSortVal(b);
-      if (va === null && vb === null) return a.tsCode.localeCompare(b.tsCode);
-      if (va === null) return 1;
-      if (vb === null) return -1;
-      const cmp =
-        typeof va === "string" && typeof vb === "string"
-          ? va.localeCompare(vb)
-          : Number(va) - Number(vb);
-      if (cmp !== 0) return sortDesc ? -cmp : cmp;
+      const pa = toNumericVal(a.fields[PROGRESS_FIELD_KEY]);
+      const pb = toNumericVal(b.fields[PROGRESS_FIELD_KEY]);
+      if (pa !== null || pb !== null) {
+        if (pa === null) return 1;
+        if (pb === null) return -1;
+        if (pa !== pb) return pb - pa;
+      }
       if (a.sameDayHitCount !== b.sameDayHitCount) {
         return b.sameDayHitCount - a.sameDayHitCount;
       }
@@ -365,8 +464,8 @@ export default function StrategyTriggersPage() {
     });
   }, [
     data,
-    excludeSt,
-    board,
+    excludeStBoard,
+    boardFilter,
     mvMinDraft,
     mvMaxDraft,
     keyword,
@@ -384,9 +483,117 @@ export default function StrategyTriggersPage() {
     fieldFilterKey,
     fieldFilterOp,
     fieldFilterValDraft,
-    sortKey,
-    sortDesc,
   ]);
+
+  const sortDefinitions = useMemo<
+    Record<string, SortDefinition<StrategyTriggerViewRow>>
+  >(() => {
+    const defs: Record<string, SortDefinition<StrategyTriggerViewRow>> = {
+      tsCode: { value: (row) => row.tsCode },
+      ruleName: { value: (row) => row.ruleName },
+      streak: { value: (row) => row.streak },
+      sameDayHitCount: { value: (row) => row.sameDayHitCount },
+      cyqQ: { value: (row) => row.cyqQ ?? null },
+      cyqG: { value: (row) => row.cyqG ?? null },
+      cyqU: { value: (row) => row.cyqU ?? null },
+      totalMvYi: { value: (row) => row.totalMvYi ?? null },
+      board: { value: (row) => row.board },
+    };
+    for (const key of fieldKeys) {
+      defs[`field:${key}`] = {
+        value: (row) => toNumericVal(row.fields[key]),
+      };
+    }
+    return defs;
+  }, [fieldKeys]);
+
+  const {
+    sortKey,
+    sortDirection,
+    sortedRows,
+    setSortKey,
+    setSortDirection,
+    toggleSort,
+  } = useTableSort(baseFilteredRows, sortDefinitions, {
+    key: initial.sortKey,
+    direction: initial.sortDirection,
+  });
+
+  useEffect(() => {
+    writeJsonStorage(window.localStorage, TRIGGERS_FILTER_STATE_KEY, {
+      viewMode,
+      keyword,
+      selectedTag,
+      selectedRuleId,
+      minProgressDraft,
+      firstOnly,
+      boardFilter: boardFilterInput,
+      defaultBoardFilter: readStoredDefaultBoardFilter(),
+      mvMinDraft,
+      mvMaxDraft,
+      minHitCountDraft,
+      cyqQMinDraft,
+      cyqQMaxDraft,
+      cyqGMinDraft,
+      cyqGMaxDraft,
+      cyqUMinDraft,
+      cyqUMaxDraft,
+      fieldFilterKey,
+      fieldFilterOp,
+      fieldFilterValDraft,
+      sortKey,
+      sortDirection,
+    } satisfies PersistedTriggersFilterState);
+  }, [
+    viewMode,
+    keyword,
+    selectedTag,
+    selectedRuleId,
+    minProgressDraft,
+    firstOnly,
+    boardFilterInput,
+    mvMinDraft,
+    mvMaxDraft,
+    minHitCountDraft,
+    cyqQMinDraft,
+    cyqQMaxDraft,
+    cyqGMinDraft,
+    cyqGMaxDraft,
+    cyqUMinDraft,
+    cyqUMaxDraft,
+    fieldFilterKey,
+    fieldFilterOp,
+    fieldFilterValDraft,
+    sortKey,
+    sortDirection,
+  ]);
+
+  const tableWrapRef = useRouteScrollRegion<HTMLDivElement>(
+    "strategy-triggers-flat-table",
+    [sortedRows.length, viewMode],
+  );
+
+  const resetAllFilters = () => {
+    setKeyword("");
+    setSelectedTag("全部");
+    setSelectedRuleId("全部");
+    setMinProgressDraft("");
+    setFirstOnly(false);
+    setBoardFilter(readStoredDefaultBoardFilter());
+    setMvMinDraft("");
+    setMvMaxDraft("");
+    setMinHitCountDraft("");
+    setCyqQMinDraft("");
+    setCyqQMaxDraft("");
+    setCyqGMinDraft("");
+    setCyqGMaxDraft("");
+    setCyqUMinDraft("");
+    setCyqUMaxDraft("");
+    setFieldFilterKey("");
+    setFieldFilterValDraft("");
+    setSortKey(null);
+    setSortDirection(null);
+  };
 
   const summary = useMemo(() => {
     const stocks = new Set<string>();
@@ -394,7 +601,7 @@ export default function StrategyTriggersPage() {
     const resonantStocks = new Set<string>();
     let firstCount = 0;
     let highProgressCount = 0;
-    for (const row of filteredRows) {
+    for (const row of sortedRows) {
       stocks.add(row.tsCode);
       rules.add(row.ruleId);
       if (row.streak === 1) firstCount += 1;
@@ -404,14 +611,14 @@ export default function StrategyTriggersPage() {
     }
     return {
       totalRows: data?.rows.length ?? 0,
-      filteredRows: filteredRows.length,
+      filteredRows: sortedRows.length,
       uniqueStocks: stocks.size,
       uniqueRules: rules.size,
       firstCount,
       resonantStocks: resonantStocks.size,
       highProgressCount,
     };
-  }, [data, filteredRows]);
+  }, [data, sortedRows]);
 
   const groupedByRule = useMemo(() => {
     const map = new Map<
@@ -424,7 +631,7 @@ export default function StrategyTriggersPage() {
         medianProgress: number | null;
       }
     >();
-    for (const row of filteredRows) {
+    for (const row of sortedRows) {
       let bucket = map.get(row.ruleId);
       if (!bucket) {
         bucket = {
@@ -452,21 +659,98 @@ export default function StrategyTriggersPage() {
       const pa = a[1].maxProgress ?? -1;
       const pb = b[1].maxProgress ?? -1;
       if (pa !== pb) return pb - pa;
-      return a[1].rows.length - b[1].rows.length;
+      return b[1].rows.length - a[1].rows.length;
     });
-  }, [filteredRows]);
+  }, [sortedRows]);
 
-  const handleHeaderSort = (key: string) => {
-    if (sortKey === key) {
-      setSortDesc((prev) => !prev);
-    } else {
-      setSortKey(key);
-      setSortDesc(true);
-    }
-  };
-
-  const sortIndicator = (key: string) =>
-    sortKey === key ? (sortDesc ? " ↓" : " ↑") : "";
+  const buildColumns = useCallback(
+    (showRuleCol: boolean): ColumnSpec[] => {
+      const cols: ColumnSpec[] = [
+        { key: "index", label: "#", width: 56 },
+        { key: "tsCode", label: "股票", width: 120, sortable: true },
+      ];
+      if (showRuleCol) {
+        cols.push({
+          key: "ruleName",
+          label: "触发策略",
+          width: 176,
+          sortable: true,
+        });
+      }
+      if (hasProgressField) {
+        cols.push({
+          key: `field:${PROGRESS_FIELD_KEY}`,
+          label: "推进分",
+          width: 86,
+          sortable: true,
+          numeric: true,
+          title: "策略内归一化推进分 (0~100)",
+        });
+      }
+      cols.push(
+        { key: "streak", label: "连触", width: 76, sortable: true },
+        {
+          key: "sameDayHitCount",
+          label: "共振",
+          width: 76,
+          sortable: true,
+          title: "同交易日命中的策略数",
+        },
+      );
+      for (const k of extraFieldKeys) {
+        cols.push({
+          key: `field:${k}`,
+          label: formatFieldLabel(k),
+          width: 92,
+          sortable: true,
+          numeric: true,
+          title: k,
+        });
+      }
+      cols.push(
+        {
+          key: "cyqQ",
+          label: "主力已知量",
+          width: 104,
+          sortable: true,
+          numeric: true,
+          title: "主力已知量 CYQ_Q (%)",
+        },
+        {
+          key: "cyqG",
+          label: "主力成本差",
+          width: 104,
+          sortable: true,
+          numeric: true,
+          title: "现价相对主力成本差 CYQ_G (%)",
+        },
+        {
+          key: "cyqU",
+          label: "上方成本负担",
+          width: 112,
+          sortable: true,
+          numeric: true,
+          title: "上方套牢成本负担 CYQ_U (%)",
+        },
+        {
+          key: "totalMvYi",
+          label: "总市值(亿)",
+          width: 108,
+          sortable: true,
+          numeric: true,
+        },
+        { key: "board", label: "板块", width: 96, sortable: true },
+        {
+          key: "concept",
+          label: "概念",
+          width: 240,
+          isFlexible: true,
+        },
+      );
+      return cols;
+    },
+    [extraFieldKeys, hasProgressField],
+  );
 
   const toggleGroupCollapsed = (ruleId: string) => {
     setCollapsedRules((prev) => ({ ...prev, [ruleId]: !prev[ruleId] }));
@@ -483,7 +767,10 @@ export default function StrategyTriggersPage() {
   const renderTable = (
     rows: StrategyTriggerViewRow[],
     showRuleCol: boolean,
+    withScrollRef = false,
   ) => {
+    const columns = buildColumns(showRuleCol);
+    const tableMinWidth = columns.reduce((sum, col) => sum + col.width, 0);
     const navigationItems: DetailsNavigationItem[] = rows.map((r) => ({
       tsCode: r.tsCode,
       tradeDate: r.tradeDate,
@@ -491,89 +778,78 @@ export default function StrategyTriggersPage() {
       name: r.name,
     }));
 
+    const renderColGroup = () => (
+      <colgroup>
+        {columns.map((col) => (
+          <col
+            key={col.key}
+            style={
+              col.isFlexible
+                ? { minWidth: `${col.width}px` }
+                : { width: `${col.width}px` }
+            }
+          />
+        ))}
+      </colgroup>
+    );
+
+    const renderHead = (accessible: boolean) => (
+      <thead aria-hidden={accessible ? undefined : true}>
+        <tr>
+          {columns.map((col) => {
+            const isSorted = Boolean(col.sortable && sortKey === col.key);
+            return (
+              <th
+                key={col.key}
+                title={col.title}
+                aria-sort={
+                  accessible && col.sortable
+                    ? getAriaSort(isSorted, sortDirection)
+                    : undefined
+                }
+              >
+                {col.sortable ? (
+                  <TableSortButton
+                    label={col.label}
+                    isActive={isSorted}
+                    direction={sortDirection}
+                    onClick={() => toggleSort(col.key)}
+                    title={
+                      col.title
+                        ? `${col.title}（点击切换：降序 → 升序 → 取消）`
+                        : "点击切换：降序 → 升序 → 取消"
+                    }
+                  />
+                ) : (
+                  col.label
+                )}
+              </th>
+            );
+          })}
+        </tr>
+      </thead>
+    );
+
     return (
-      <div className="triggers-table-wrap">
-        <table className="triggers-table">
-          <thead>
-            <tr>
-              <th className="triggers-col-rank num">#</th>
-              <th
-                className={`triggers-col-stock is-sortable${sortKey === "tsCode" ? " is-sorted" : ""}`}
-                onClick={() => handleHeaderSort("tsCode")}
-              >
-                股票{sortIndicator("tsCode")}
-              </th>
-              {showRuleCol && (
-                <th
-                  className={`is-sortable${sortKey === "ruleName" ? " is-sorted" : ""}`}
-                  onClick={() => handleHeaderSort("ruleName")}
-                >
-                  触发策略{sortIndicator("ruleName")}
-                </th>
-              )}
-              {hasProgressField && (
-                <th
-                  className={`is-sortable num${sortKey === `field:${PROGRESS_FIELD_KEY}` ? " is-sorted" : ""}`}
-                  onClick={() => handleHeaderSort(`field:${PROGRESS_FIELD_KEY}`)}
-                  title="策略内归一化推进分 (0~100)"
-                >
-                  推进分{sortIndicator(`field:${PROGRESS_FIELD_KEY}`)}
-                </th>
-              )}
-              <th
-                className={`is-sortable${sortKey === "streak" ? " is-sorted" : ""}`}
-                onClick={() => handleHeaderSort("streak")}
-              >
-                连触{sortIndicator("streak")}
-              </th>
-              <th
-                className={`is-sortable${sortKey === "sameDayHitCount" ? " is-sorted" : ""}`}
-                onClick={() => handleHeaderSort("sameDayHitCount")}
-              >
-                共振{sortIndicator("sameDayHitCount")}
-              </th>
-              {extraFieldKeys.map((k) => (
-                <th
-                  key={k}
-                  className={`is-sortable num${sortKey === `field:${k}` ? " is-sorted" : ""}`}
-                  onClick={() => handleHeaderSort(`field:${k}`)}
-                  title={k}
-                >
-                  {formatFieldLabel(k)}
-                  {sortIndicator(`field:${k}`)}
-                </th>
-              ))}
-              <th
-                className={`is-sortable num${sortKey === "cyqQ" ? " is-sorted" : ""}`}
-                onClick={() => handleHeaderSort("cyqQ")}
-                title="主力已知量 CYQ_Q (%)"
-              >
-                CYQ_Q{sortIndicator("cyqQ")}
-              </th>
-              <th
-                className={`is-sortable num${sortKey === "cyqG" ? " is-sorted" : ""}`}
-                onClick={() => handleHeaderSort("cyqG")}
-                title="现价相对主力成本差 CYQ_G (%)"
-              >
-                CYQ_G{sortIndicator("cyqG")}
-              </th>
-              <th
-                className={`is-sortable num${sortKey === "cyqU" ? " is-sorted" : ""}`}
-                onClick={() => handleHeaderSort("cyqU")}
-                title="上方套牢成本负担 CYQ_U (%)"
-              >
-                CYQ_U{sortIndicator("cyqU")}
-              </th>
-              <th
-                className={`is-sortable num${sortKey === "totalMvYi" ? " is-sorted" : ""}`}
-                onClick={() => handleHeaderSort("totalMvYi")}
-              >
-                市值(亿){sortIndicator("totalMvYi")}
-              </th>
-              <th>板块</th>
-              <th>概念</th>
-            </tr>
-          </thead>
+      <StickyHorizontalTable
+        scrollClassName="overview-table-scroll"
+        scrollRef={withScrollRef ? tableWrapRef : undefined}
+        stickyHeader={
+          <table
+            className="overview-table overview-table-pinned-stock"
+            style={{ minWidth: `${tableMinWidth}px` }}
+          >
+            {renderColGroup()}
+            {renderHead(true)}
+          </table>
+        }
+      >
+        <table
+          className="overview-table overview-table-pinned-stock"
+          style={{ minWidth: `${tableMinWidth}px` }}
+        >
+          {renderColGroup()}
+          {renderHead(false)}
           <tbody>
             {rows.map((row, index) => {
               const displayConcept = formatConceptText(
@@ -582,25 +858,24 @@ export default function StrategyTriggersPage() {
               );
               return (
                 <tr key={`${row.ruleId}-${row.tsCode}`}>
-                  <td className="triggers-col-rank num">{index + 1}</td>
-                  <td className="triggers-col-stock">
+                  <td>{index + 1}</td>
+                  <td>
                     <DetailsLink
                       tsCode={row.tsCode}
                       tradeDate={row.tradeDate}
                       sourcePath={sourcePath}
                       navigationItems={navigationItems}
-                      className="triggers-stock-link"
+                      className="overview-stock-link overview-stock-identity-link"
+                      title={`查看 ${row.name || row.tsCode} 详情`}
                     >
-                      <span className="triggers-stock-name">
-                        {row.name || "-"}
-                      </span>
-                      <span className="triggers-stock-code">{row.tsCode}</span>
+                      <strong>{row.name || row.tsCode}</strong>
+                      <span>{row.tsCode}</span>
                     </DetailsLink>
                   </td>
-                  {showRuleCol && (
-                    <td>
+                  {showRuleCol ? (
+                    <td title={row.ruleName}>
                       <div className="triggers-rule-cell">
-                        <span>{row.ruleName}</span>
+                        <span className="triggers-rule-name">{row.ruleName}</span>
                         {row.tags.map((t) => (
                           <span key={t} className="triggers-tag-mini">
                             {t}
@@ -608,12 +883,10 @@ export default function StrategyTriggersPage() {
                         ))}
                       </div>
                     </td>
-                  )}
-                  {hasProgressField && (
-                    <td className="num">
-                      {renderProgressBadge(row.fields[PROGRESS_FIELD_KEY])}
-                    </td>
-                  )}
+                  ) : null}
+                  {hasProgressField ? (
+                    <td>{renderProgressBadge(row.fields[PROGRESS_FIELD_KEY])}</td>
+                  ) : null}
                   <td>
                     {row.streak === 1 ? (
                       <span className="triggers-badge-first">首次</span>
@@ -633,186 +906,212 @@ export default function StrategyTriggersPage() {
                     )}
                   </td>
                   {extraFieldKeys.map((k) => (
-                    <td key={k} className="num">
-                      {renderExtraFieldCell(k, row.fields[k])}
-                    </td>
+                    <td key={k}>{renderExtraFieldCell(k, row.fields[k])}</td>
                   ))}
-                  <td className="num">
-                    {row.cyqQ != null ? `${row.cyqQ.toFixed(1)}%` : "-"}
+                  <td>
+                    {row.cyqQ != null ? `${row.cyqQ.toFixed(1)}%` : "--"}
                   </td>
                   <td
-                    className={`num ${
+                    className={
                       row.cyqG != null
                         ? row.cyqG >= 0
-                          ? "triggers-val-pos"
-                          : "triggers-val-neg"
-                        : ""
-                    }`}
+                          ? "overview-cell-positive"
+                          : "overview-cell-negative"
+                        : undefined
+                    }
                   >
                     {row.cyqG != null
                       ? `${row.cyqG > 0 ? "+" : ""}${row.cyqG.toFixed(1)}%`
-                      : "-"}
+                      : "--"}
                   </td>
-                  <td className="num">
-                    {row.cyqU != null ? `${row.cyqU.toFixed(1)}%` : "-"}
+                  <td>
+                    {row.cyqU != null ? `${row.cyqU.toFixed(1)}%` : "--"}
                   </td>
-                  <td className="num">
-                    {row.totalMvYi != null ? row.totalMvYi.toFixed(1) : "-"}
+                  <td>
+                    {row.totalMvYi != null ? row.totalMvYi.toFixed(2) : "--"}
                   </td>
                   <td>{row.board}</td>
-                  <td
-                    className="triggers-concept-cell"
-                    title={displayConcept || undefined}
-                  >
-                    {displayConcept || "-"}
+                  <td title={displayConcept || undefined}>
+                    {displayConcept || "--"}
                   </td>
                 </tr>
               );
             })}
           </tbody>
         </table>
-      </div>
+      </StickyHorizontalTable>
     );
   };
 
   return (
-    <div className="triggers-page">
-      <section className="triggers-card">
-        <div className="triggers-topbar">
-          <div className="triggers-topbar-left">
-            <h2>策略触发</h2>
-            <select
-              className="triggers-select"
-              value={tradeDate}
-              onChange={(e) => setTradeDate(e.target.value)}
-              aria-label="交易日"
-            >
-              {(data?.tradeDateOptions ?? []).map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="triggers-btn"
-              onClick={() => void loadData()}
-              disabled={loading}
-            >
-              {loading ? "加载中..." : "刷新"}
-            </button>
-          </div>
-
-          <div className="triggers-topbar-right">
-            <div className="triggers-metrics-inline">
-              <span>
-                显示 <strong>{summary.filteredRows}</strong>
-                {summary.filteredRows !== summary.totalRows
-                  ? `/${summary.totalRows}`
-                  : ""}
-              </span>
-              <span>
-                个股 <strong>{summary.uniqueStocks}</strong>
-              </span>
-              <span>
-                策略 <strong>{summary.uniqueRules}</strong>
-              </span>
-              {hasProgressField && (
-                <span>
-                  ≥70分{" "}
-                  <strong className="is-accent">
-                    {summary.highProgressCount}
-                  </strong>
-                </span>
-              )}
-              <span>
-                首触 <strong>{summary.firstCount}</strong>
-              </span>
-              <span>
-                共振{" "}
-                <strong className="is-accent">{summary.resonantStocks}</strong>
-              </span>
-            </div>
-
-            <div className="triggers-tabs">
+    <div className="overview-page">
+      <section className="overview-card">
+        <div className="triggers-card-head">
+          <h2 className="overview-title">策略触发</h2>
+          <div className="triggers-head-controls">
+            <div className="triggers-view-tabs" role="tablist" aria-label="视图模式">
               <button
                 type="button"
-                className={`triggers-tab${viewMode === "flat" ? " is-active" : ""}`}
+                role="tab"
+                aria-selected={viewMode === "flat"}
+                className={`triggers-view-tab${viewMode === "flat" ? " is-active" : ""}`}
                 onClick={() => setViewMode("flat")}
               >
-                推进排序
+                全部汇总
               </button>
               <button
                 type="button"
-                className={`triggers-tab${viewMode === "grouped" ? " is-active" : ""}`}
+                role="tab"
+                aria-selected={viewMode === "grouped"}
+                className={`triggers-view-tab${viewMode === "grouped" ? " is-active" : ""}`}
                 onClick={() => setViewMode("grouped")}
               >
                 按策略分组
               </button>
             </div>
-            {viewMode === "grouped" && groupedByRule.length > 0 && (
+            {viewMode === "grouped" && groupedByRule.length > 0 ? (
               <div className="triggers-group-controls">
                 <button
                   type="button"
-                  className="triggers-btn"
+                  className="triggers-secondary-btn"
                   onClick={() => setAllGroupsCollapsed(false)}
                 >
-                  展开
+                  全部展开
                 </button>
                 <button
                   type="button"
-                  className="triggers-btn"
+                  className="triggers-secondary-btn"
                   onClick={() => setAllGroupsCollapsed(true)}
                 >
-                  收起
+                  全部收起
                 </button>
               </div>
-            )}
+            ) : null}
           </div>
         </div>
 
-        <div className="triggers-toolbar">
-          <input
-            className="triggers-input triggers-search-input"
-            placeholder="搜索代码 / 名称 / 概念 / 策略..."
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-          />
-          <select
-            className="triggers-select"
-            value={selectedTag}
-            onChange={(e) => setSelectedTag(e.target.value)}
-          >
-            <option value="全部">全部标签</option>
-            {allTags.map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
-          <select
-            className="triggers-select"
-            value={selectedRuleId}
-            onChange={(e) => setSelectedRuleId(e.target.value)}
-          >
-            <option value="全部">全部策略</option>
-            {(data?.rulesMeta ?? []).map((m) => (
-              <option key={m.ruleId} value={m.ruleId}>
-                {m.ruleName} ({m.hitCount})
-              </option>
-            ))}
-          </select>
-          {hasProgressField && (
-            <label className="triggers-inline-field">
-              <span>推进分≥</span>
+        <div className="overview-form-grid">
+          <label className="overview-field">
+            <span>交易日</span>
+            <select
+              value={tradeDate}
+              disabled={loading}
+              onChange={(e) => setTradeDate(e.target.value)}
+            >
+              {dateOptions.length === 0 ? (
+                <option value="">{loading ? "加载日期中..." : "暂无触发记录"}</option>
+              ) : (
+                dateOptions.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+
+          <label className="overview-field">
+            <span>板块筛选</span>
+            <select
+              value={boardFilter}
+              onChange={(e) =>
+                setBoardFilter(e.target.value as DefaultBoardFilter)
+              }
+            >
+              {boardOptions.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="overview-field">
+            <span>策略标签</span>
+            <select
+              value={selectedTag}
+              onChange={(e) => setSelectedTag(e.target.value)}
+            >
+              <option value="全部">全部标签</option>
+              {allTags.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="overview-field">
+            <span>触发策略</span>
+            <select
+              value={selectedRuleId}
+              onChange={(e) => setSelectedRuleId(e.target.value)}
+            >
+              <option value="全部">全部策略</option>
+              {(data?.rulesMeta ?? []).map((m) => (
+                <option key={m.ruleId} value={m.ruleId}>
+                  {m.ruleName} ({m.hitCount})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="overview-field">
+            <span>关键词搜索</span>
+            <input
+              type="text"
+              placeholder="代码 / 名称 / 概念 / 策略"
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+            />
+          </label>
+
+          {hasProgressField ? (
+            <label className="overview-field">
+              <span>推进分最小</span>
               <input
-                className="triggers-input triggers-input-xs"
-                placeholder="如 60"
+                type="number"
+                step={1}
+                placeholder="留空=不限"
                 value={minProgressDraft}
                 onChange={(e) => setMinProgressDraft(e.target.value)}
               />
             </label>
-          )}
+          ) : null}
+
+          <label className="overview-field">
+            <span>总市值最小(亿)</span>
+            <input
+              type="number"
+              step={0.01}
+              placeholder="留空=不限"
+              value={mvMinDraft}
+              onChange={(e) => setMvMinDraft(e.target.value)}
+            />
+          </label>
+
+          <label className="overview-field">
+            <span>总市值最大(亿)</span>
+            <input
+              type="number"
+              step={0.01}
+              placeholder="留空=不限"
+              value={mvMaxDraft}
+              onChange={(e) => setMvMaxDraft(e.target.value)}
+            />
+          </label>
+        </div>
+
+        <div className="overview-actions">
+          <button
+            className="overview-read-btn"
+            type="button"
+            onClick={() => void loadData()}
+            disabled={loading || !sourcePath}
+          >
+            {loading ? "读取中..." : "刷新"}
+          </button>
+
           <label className="triggers-check">
             <input
               type="checkbox"
@@ -821,93 +1120,129 @@ export default function StrategyTriggersPage() {
             />
             仅首触
           </label>
-          <label className="triggers-check">
-            <input
-              type="checkbox"
-              checked={excludeSt}
-              onChange={(e) => setExcludeSt(e.target.checked)}
-            />
-            排 ST
-          </label>
+
           <button
             type="button"
-            className={`triggers-btn${showMoreFilters || activeAdvancedCount > 0 ? " is-highlighted" : ""}`}
+            className={`triggers-secondary-btn${showMoreFilters || activeAdvancedCount > 0 ? " is-highlighted" : ""}`}
             onClick={() => setShowMoreFilters((prev) => !prev)}
           >
-            更多筛选
-            {activeAdvancedCount > 0 ? ` (${activeAdvancedCount})` : ""}
+            更多筛选{activeAdvancedCount > 0 ? ` (${activeAdvancedCount})` : ""}
           </button>
-          {hasAnyFilter && (
+
+          {hasCustomFilter || sortKey !== null ? (
             <button
               type="button"
-              className="triggers-btn triggers-btn-ghost"
+              className="triggers-secondary-btn"
               onClick={resetAllFilters}
             >
-              重置
+              重置筛选
             </button>
-          )}
+          ) : null}
+
+          <span className="triggers-global-hint">
+            {excludeStBoard ? "已按全局设置排除 ST" : "未开启全局排除 ST"}
+            {sortKey ? " · 表头排序已激活（再点可取消）" : ""}
+          </span>
         </div>
 
-        {showMoreFilters && (
-          <div className="triggers-drawer">
-            <div className="triggers-drawer-row">
-              <label className="triggers-inline-field">
-                <span>板块</span>
-                <select
-                  className="triggers-select"
-                  value={board}
-                  onChange={(e) => setBoard(e.target.value)}
-                >
-                  {STOCK_PICK_BOARD_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="triggers-inline-field">
-                <span>市值(亿)</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最小"
-                  value={mvMinDraft}
-                  onChange={(e) => setMvMinDraft(e.target.value)}
-                />
-                <span>~</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最大"
-                  value={mvMaxDraft}
-                  onChange={(e) => setMvMaxDraft(e.target.value)}
-                />
-              </label>
-              <label className="triggers-inline-field">
-                <span>最少共振</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="如 2"
-                  value={minHitCountDraft}
-                  onChange={(e) => setMinHitCountDraft(e.target.value)}
-                />
-              </label>
-              {fieldKeys.length > 0 && (
-                <div className="triggers-inline-field">
+        {showMoreFilters ? (
+          <div className="triggers-advanced-grid">
+            <label className="overview-field">
+              <span>最少同日共振(条)</span>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                placeholder="如 2"
+                value={minHitCountDraft}
+                onChange={(e) => setMinHitCountDraft(e.target.value)}
+              />
+            </label>
+
+            <label className="overview-field">
+              <span>主力已知量 最小(%)</span>
+              <input
+                type="number"
+                step={0.1}
+                placeholder="留空=不限"
+                value={cyqQMinDraft}
+                onChange={(e) => setCyqQMinDraft(e.target.value)}
+              />
+            </label>
+
+            <label className="overview-field">
+              <span>主力已知量 最大(%)</span>
+              <input
+                type="number"
+                step={0.1}
+                placeholder="留空=不限"
+                value={cyqQMaxDraft}
+                onChange={(e) => setCyqQMaxDraft(e.target.value)}
+              />
+            </label>
+
+            <label className="overview-field">
+              <span>主力成本差 最小(%)</span>
+              <input
+                type="number"
+                step={0.1}
+                placeholder="留空=不限"
+                value={cyqGMinDraft}
+                onChange={(e) => setCyqGMinDraft(e.target.value)}
+              />
+            </label>
+
+            <label className="overview-field">
+              <span>主力成本差 最大(%)</span>
+              <input
+                type="number"
+                step={0.1}
+                placeholder="留空=不限"
+                value={cyqGMaxDraft}
+                onChange={(e) => setCyqGMaxDraft(e.target.value)}
+              />
+            </label>
+
+            <label className="overview-field">
+              <span>上方成本负担 最小(%)</span>
+              <input
+                type="number"
+                step={0.1}
+                placeholder="留空=不限"
+                value={cyqUMinDraft}
+                onChange={(e) => setCyqUMinDraft(e.target.value)}
+              />
+            </label>
+
+            <label className="overview-field">
+              <span>上方成本负担 最大(%)</span>
+              <input
+                type="number"
+                step={0.1}
+                placeholder="留空=不限"
+                value={cyqUMaxDraft}
+                onChange={(e) => setCyqUMaxDraft(e.target.value)}
+              />
+            </label>
+
+            {fieldKeys.length > 0 ? (
+              <div className="overview-field triggers-field-filter-group">
+                <span>自定义字段筛选</span>
+                <div className="triggers-field-filter-controls">
                   <select
-                    className="triggers-select"
                     value={fieldFilterKey}
                     onChange={(e) => setFieldFilterKey(e.target.value)}
                   >
-                    <option value="">自定义列...</option>
+                    <option value="">不限字段</option>
                     {fieldKeys.map((k) => (
                       <option key={k} value={k}>
                         {formatFieldLabel(k)}
                       </option>
                     ))}
                   </select>
-                  {fieldFilterKey && (
+                  {fieldFilterKey ? (
                     <>
                       <select
-                        className="triggers-select"
                         value={fieldFilterOp}
                         onChange={(e) =>
                           setFieldFilterOp(e.target.value as FieldOp)
@@ -920,105 +1255,98 @@ export default function StrategyTriggersPage() {
                         <option value="false">为假</option>
                       </select>
                       {fieldFilterOp !== "true" &&
-                        fieldFilterOp !== "false" && (
-                          <input
-                            className="triggers-input triggers-input-xs"
-                            placeholder="数值"
-                            value={fieldFilterValDraft}
-                            onChange={(e) =>
-                              setFieldFilterValDraft(e.target.value)
-                            }
-                          />
-                        )}
+                      fieldFilterOp !== "false" ? (
+                        <input
+                          type="number"
+                          step="any"
+                          placeholder="数值"
+                          value={fieldFilterValDraft}
+                          onChange={(e) =>
+                            setFieldFilterValDraft(e.target.value)
+                          }
+                        />
+                      ) : null}
                     </>
-                  )}
+                  ) : null}
                 </div>
-              )}
-            </div>
-
-            <div className="triggers-drawer-row">
-              <label className="triggers-inline-field">
-                <span>CYQ_Q(%)</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最小"
-                  value={cyqQMinDraft}
-                  onChange={(e) => setCyqQMinDraft(e.target.value)}
-                />
-                <span>~</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最大"
-                  value={cyqQMaxDraft}
-                  onChange={(e) => setCyqQMaxDraft(e.target.value)}
-                />
-              </label>
-              <label className="triggers-inline-field">
-                <span>CYQ_G(%)</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最小"
-                  value={cyqGMinDraft}
-                  onChange={(e) => setCyqGMinDraft(e.target.value)}
-                />
-                <span>~</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最大"
-                  value={cyqGMaxDraft}
-                  onChange={(e) => setCyqGMaxDraft(e.target.value)}
-                />
-              </label>
-              <label className="triggers-inline-field">
-                <span>CYQ_U(%)</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最小"
-                  value={cyqUMinDraft}
-                  onChange={(e) => setCyqUMinDraft(e.target.value)}
-                />
-                <span>~</span>
-                <input
-                  className="triggers-input triggers-input-xs"
-                  placeholder="最大"
-                  value={cyqUMaxDraft}
-                  onChange={(e) => setCyqUMaxDraft(e.target.value)}
-                />
-              </label>
-            </div>
+              </div>
+            ) : null}
           </div>
-        )}
+        ) : null}
 
-        {error && <div className="triggers-error">{error}</div>}
+        {error ? <div className="overview-error">{error}</div> : null}
       </section>
 
-      {!loading && filteredRows.length === 0 && !error && (
-        <div className="triggers-empty">
-          {(data?.rows.length ?? 0) === 0
-            ? "当前交易日暂无策略触发记录。请先在「策略计算」中运行触发计算，或切换其他交易日。"
-            : "当前筛选条件下暂无匹配记录，可点「重置」恢复全量视图。"}
+      <section className="overview-card">
+        <div className="overview-summary-grid">
+          <div className="overview-summary-item">
+            <span>交易日</span>
+            <strong>{data?.resolvedTradeDate || tradeDate || "--"}</strong>
+          </div>
+          <div className="overview-summary-item">
+            <span>筛选后 / 当日总触发</span>
+            <strong>
+              {summary.filteredRows}
+              {summary.filteredRows !== summary.totalRows
+                ? ` / ${summary.totalRows}`
+                : ""}
+            </strong>
+          </div>
+          <div className="overview-summary-item">
+            <span>触发个股</span>
+            <strong>{summary.uniqueStocks}</strong>
+          </div>
+          <div className="overview-summary-item">
+            <span>命中策略</span>
+            <strong>{summary.uniqueRules}</strong>
+          </div>
+          <div className="overview-summary-item">
+            <span>{hasProgressField ? "推进分 ≥ 70" : "首次触发"}</span>
+            <strong>
+              {hasProgressField ? summary.highProgressCount : summary.firstCount}
+            </strong>
+          </div>
+          <div className="overview-summary-item">
+            <span>同日共振股</span>
+            <strong>{summary.resonantStocks}</strong>
+          </div>
         </div>
-      )}
+      </section>
 
-      {filteredRows.length > 0 && viewMode === "flat" && (
-        <section className="triggers-card triggers-table-card">
-          {renderTable(filteredRows, true)}
+      {!loading && sortedRows.length === 0 && !error ? (
+        <section className="overview-card">
+          <div className="overview-empty">
+            {(data?.rows.length ?? 0) === 0
+              ? "当前交易日暂无策略触发记录。请先在「下载/计算」中运行机会触发计算，或切换其他交易日。"
+              : "当前筛选条件下暂无匹配记录，可点「重置筛选」恢复默认视图。"}
+          </div>
         </section>
-      )}
+      ) : null}
 
-      {filteredRows.length > 0 && viewMode === "grouped" && (
+      {sortedRows.length > 0 && viewMode === "flat" ? (
+        <section className="overview-card">
+          <h3 className="overview-subtitle">触发列表</h3>
+          {renderTable(sortedRows, true, true)}
+        </section>
+      ) : null}
+
+      {sortedRows.length > 0 && viewMode === "grouped" ? (
         <div className="triggers-groups">
           {groupedByRule.map(([ruleId, bucket]) => {
             const isCollapsed = Boolean(collapsedRules[ruleId]);
             return (
-              <section key={ruleId} className="triggers-group-card">
-                <div
+              <section key={ruleId} className="overview-card">
+                <button
+                  type="button"
                   className="triggers-group-head"
                   onClick={() => toggleGroupCollapsed(ruleId)}
+                  aria-expanded={!isCollapsed}
                 >
                   <div className="triggers-group-title">
-                    <span>{isCollapsed ? "▸" : "▾"}</span>
-                    <h3>{bucket.ruleName}</h3>
+                    <span className="triggers-group-arrow">
+                      {isCollapsed ? "▸" : "▾"}
+                    </span>
+                    <h3 className="overview-subtitle">{bucket.ruleName}</h3>
                     {bucket.tags.map((t) => (
                       <span key={t} className="triggers-tag-pill">
                         {t}
@@ -1026,26 +1354,28 @@ export default function StrategyTriggersPage() {
                     ))}
                   </div>
                   <div className="triggers-group-stats">
-                    {bucket.maxProgress !== null && (
+                    {bucket.maxProgress !== null ? (
                       <span>
-                        最高{" "}
-                        <strong>{Math.round(bucket.maxProgress)}</strong> / 中位{" "}
-                        <strong>
-                          {Math.round(bucket.medianProgress ?? 0)}
-                        </strong>
+                        最高 <strong>{Math.round(bucket.maxProgress)}</strong> /
+                        中位{" "}
+                        <strong>{Math.round(bucket.medianProgress ?? 0)}</strong>
                       </span>
-                    )}
-                    <span className="triggers-group-count">
+                    ) : null}
+                    <span className="overview-scene-tab-count">
                       {bucket.rows.length} 只
                     </span>
                   </div>
-                </div>
-                {!isCollapsed && renderTable(bucket.rows, false)}
+                </button>
+                {!isCollapsed ? (
+                  <div className="triggers-group-body">
+                    {renderTable(bucket.rows, false)}
+                  </div>
+                ) : null}
               </section>
             );
           })}
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

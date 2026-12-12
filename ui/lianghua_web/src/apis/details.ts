@@ -33,6 +33,26 @@ export type DetailPrevRankRow = {
   total?: number | null
 }
 
+export type DetailPrevOpportunityItem = {
+  rule_id: string
+  rule_name: string
+  streak: number
+  tags: string[]
+  fields: Record<string, boolean | number | string | null>
+}
+
+export type DetailPrevOpportunityDay = {
+  trade_date: string
+  gap_trading_days?: number | null
+  items: DetailPrevOpportunityItem[]
+}
+
+export type StockDetailPrevOpportunitiesData = {
+  resolved_trade_date?: string
+  resolved_ts_code?: string
+  days: DetailPrevOpportunityDay[]
+}
+
 export type DetailChartPanelRole = 'main' | 'sub'
 
 export type DetailChartPanelKind = 'candles' | 'line' | 'bar' | 'brick'
@@ -378,6 +398,18 @@ export async function getStockDetailPrevRanks(query: {
   prevRankDays?: number
 }) {
   return invoke<StockDetailPrevRanksData>('get_stock_detail_prev_ranks', query)
+}
+
+export async function getStockDetailPrevOpportunities(query: {
+  sourcePath: string
+  tradeDate?: string
+  tsCode: string
+  limitDays?: number
+}) {
+  return invoke<StockDetailPrevOpportunitiesData>(
+    'get_stock_detail_prev_opportunities',
+    query,
+  )
 }
 
 export async function getStockSimilarityPage(query: {

@@ -23,15 +23,11 @@ import {
 } from '../../apis/dataDownload'
 import {
   getRankingComputeStatus,
-  getRankingSortSettings,
   previewRankingScoreCalculationWarnings,
   runConceptPerformanceCompute,
   runCyqChenCompute,
   runCyqCompute,
   runRankingScoreCalculation,
-  runRankingTiebreakFill,
-  saveRankingSortSettings,
-  type RankingSortSettings,
   type RankComputeDbRange,
   type RankComputeResultContinuity,
   type RankingComputeStatus,
@@ -75,7 +71,6 @@ type BusyAction =
   | 'computing'
   | 'similarity-ranking-computing'
   | 'recomputing-result-db'
-  | 'ranking-tiebreak'
   | 'cyq-computing'
   | 'cyq-chen-computing'
   | 'recomputing-cyq-chen-db'
@@ -244,14 +239,10 @@ function formatPhaseLabel(phase: string | null | undefined) {
       return '补算指标列'
     case 'panel_indicators':
       return '市场/横截面指标'
-    case 'score_prepare': return '准备评分'
-    case 'score_compute': return '计算评分并分批写入'
-    case 'score_write': return '完成批次写入'
-    case 'score_scene_rank': return '计算场景排名'
-    case 'score_summary_rank': return '计算总榜排名'
-    case 'score_keys': return '校验结果键'
-    case 'score_publish': return '发布评分及排名'
-    case 'score_checkpoint': return '结果库落盘'
+    case 'trigger_prepare': return '准备触发数据'
+    case 'trigger_compute': return '逐股计算机会触发'
+    case 'trigger_write': return '读取断点暂存'
+    case 'trigger_commit': return '提交机会触发结果'
     case 'compute_cyq':
       return '筹码计算'
     case 'compute_cyq_chen':
@@ -297,7 +288,7 @@ function getProgressWorkflow(action: string | null | undefined) {
     case 'cyq-chen':
       return ['compute_cyq_chen'] as string[]
     case 'score':
-      return ['score_prepare', 'score_compute', 'score_write', 'score_scene_rank', 'score_summary_rank', 'score_keys', 'score_publish', 'score_checkpoint'] as string[]
+      return ['trigger_prepare', 'trigger_compute', 'trigger_write', 'trigger_commit'] as string[]
     default:
       return null
   }
@@ -305,6 +296,7 @@ function getProgressWorkflow(action: string | null | undefined) {
 
 type RankingComputePageProps = {
   mergedMode?: boolean
+  sectionMode?: 'all' | 'compute' | 'maintenance'
   statusRefreshSignal?: number
 }
 
@@ -322,9 +314,11 @@ export type RankingComputePageHandle = {
 }
 
 const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePageProps>(function RankingComputePage(
-  { mergedMode = false, statusRefreshSignal = 0 },
+  { mergedMode = false, sectionMode = 'all', statusRefreshSignal = 0 },
   ref,
 ) {
+  const showComputeSection = sectionMode === 'all' || sectionMode === 'compute'
+  const showMaintenanceSection = sectionMode === 'all' || sectionMode === 'maintenance'
   const [status, setStatus] = useState<RankingComputeStatus | null>(null)
   const [busyAction, setBusyAction] = useState<BusyAction>('loading')
   const [startDateInput, setStartDateInput] = useState('')
@@ -368,11 +362,6 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const strategyDiffRequestRef = useRef(0)
   const cyqChenStrategyDiffRequestRef = useRef(0)
 
-  const [sortModalOpen, setSortModalOpen] = useState(false)
-  const [sortDraft, setSortDraft] = useState<RankingSortSettings | null>(null)
-  const [sortIndicators, setSortIndicators] = useState<string[]>([])
-  const [sortError, setSortError] = useState('')
-  const [sortSaving, setSortSaving] = useState(false)
   const [indicatorModalOpen, setIndicatorModalOpen] = useState(false)
   const [indicatorItems, setIndicatorItems] = useState<IndicatorManageItem[]>([])
   const [indicatorFilePath, setIndicatorFilePath] = useState('')
@@ -447,8 +436,6 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     status?.resultDbContinuity.checked && !status.resultDbContinuity.isContinuous,
   )
   const isSimilarityStale = isCalculationBehind(status?.similarityRankDb, resultLatestTradeDate)
-  const isOldChipStale = isCalculationBehind(status?.cyqDb, sourceLatestTradeDate)
-  const isNewChipStale = isCalculationBehind(status?.cyqChenDb, sourceLatestTradeDate)
 
   useEffect(() => {
     if (busyAction !== 'similarity-ranking-computing') return
@@ -1084,47 +1071,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     )
   }
 
-  async function openSortSettings() {
-    setSortModalOpen(true)
-    setSortDraft(null)
-    setSortError('')
-    try {
-      const [settings, indicators] = await getRankingSortSettings(sourcePath)
-      setSortIndicators(indicators)
-      setSortDraft(settings)
-    } catch (error) {
-      setSortError(String(error))
-    }
-  }
-
-  async function saveSortSettings(applyToExisting: boolean) {
-    if (!sortDraft || sortSaving) {
-      return
-    }
-    setSortSaving(true)
-    setSortError('')
-    try {
-      await saveRankingSortSettings(sourcePath, sortDraft)
-      if (applyToExisting) {
-        setBusyAction('ranking-tiebreak')
-        const result = await runRankingTiebreakFill(sourcePath)
-        setStatus(result.status)
-        setFeedbackNotice('rank', `已有总榜名次已更新，耗时 ${formatElapsedMs(result.elapsedMs)}。`)
-      } else {
-        setFeedbackNotice('rank', '已保存同分排序设置，下次计算时生效。')
-      }
-      setSortModalOpen(false)
-    } catch (error) {
-      setSortError(String(error))
-    } finally {
-      setSortSaving(false)
-      if (applyToExisting) {
-        setBusyAction('idle')
-      }
-    }
-  }
-
-  async function runRankingComputeForRange(startDate: string, endDate: string, successPrefix = '排名计算完成') {
+  async function runRankingComputeForRange(startDate: string, endDate: string, successPrefix = '机会触发计算完成') {
     const previewWarnings = await previewRankingScoreCalculationWarnings(sourcePath, startDate, endDate)
     if (previewWarnings.length > 0) {
       setFeedbackNotice('rank', `提示：${previewWarnings.join('\n')}`)
@@ -1234,7 +1181,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     try {
       await runRankingComputeForRange(startDate, endDate)
     } catch (actionError) {
-      setFeedbackError('rank', `排名计算失败: ${String(actionError)}`)
+      setFeedbackError('rank', `机会触发计算失败: ${String(actionError)}`)
     } finally {
       setBusyAction('idle')
     }
@@ -1264,7 +1211,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         ? await getManagedStrategyAssetsStatus()
         : null
       const latestComputeSnapshot = assetsStatus?.backups.find(
-        (item) => item.sourceKind === 'rank_compute',
+        (item) => item.backupId === 'rank-published',
       )
       if (latestComputeSnapshot) {
         const diff = await getManagedStrategyBackupDiff(latestComputeSnapshot.backupId)
@@ -1280,7 +1227,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         }
       }
     } catch (actionError) {
-      setFeedbackError('rank', `检查排名策略变化失败: ${String(actionError)}`)
+      setFeedbackError('rank', `检查机会策略变化失败: ${String(actionError)}`)
       return
     } finally {
       setBusyAction('idle')
@@ -1372,7 +1319,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           ? await getManagedStrategyAssetsStatus()
           : null
         const latestComputeSnapshot = assetsStatus?.backups.find(
-          (item) => item.sourceKind === 'rank_compute',
+          (item) => item.backupId === 'rank-published',
         )
         if (latestComputeSnapshot) {
           const diff = await getManagedStrategyBackupDiff(latestComputeSnapshot.backupId)
@@ -1380,7 +1327,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             setStrategyDiff(diff)
             setFeedbackNotice(
               'rank',
-              `每日工作流检测到排名策略已有 ${diff.changedLineCount} 行变化，已跳过排名和走势相似度计算。`,
+              `每日工作流检测到机会策略已有 ${diff.changedLineCount} 行变化，已跳过机会触发和走势相似度计算。`,
             )
             return { completed: false, strategyChanged: true }
           }
@@ -1396,7 +1343,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         await runRankingComputeForRange(
           rankingStartDate,
           rankingEndDate,
-          '每日工作流排名计算完成',
+          '每日工作流机会触发计算完成',
         )
         setBusyAction('similarity-ranking-computing')
         setSimilarityProgress(null)
@@ -1457,15 +1404,15 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       if (requestId !== strategyDiffRequestRef.current) return
       setStatus(currentStatus)
       if (currentStatus.resultDb.rowCount === 0) {
-        setFeedbackNotice('rank', '当前没有排名结果，首次计算无需比较策略变化。')
+        setFeedbackNotice('rank', '当前没有机会触发结果，首次计算无需比较策略变化。')
         return
       }
       const assetsStatus = await getManagedStrategyAssetsStatus()
       if (requestId !== strategyDiffRequestRef.current) return
-      const latestComputeSnapshot = assetsStatus.backups.find((item) => item.sourceKind === 'rank_compute')
+      const latestComputeSnapshot = assetsStatus.backups.find((item) => item.backupId === 'rank-published')
       if (!latestComputeSnapshot) {
         setStrategyDiff(null)
-        setFeedbackError('rank', '当前没有排名计算快照可对比。')
+        setFeedbackError('rank', '当前没有机会触发计算快照可对比。')
         return
       }
       const diff = await getManagedStrategyBackupDiff(latestComputeSnapshot.backupId)
@@ -1687,32 +1634,23 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
   return (
     <div className={mergedMode ? 'ranking-compute-page is-merged-mode' : 'ranking-compute-page'}>
+      {showComputeSection ? (
       <section className="ranking-compute-card">
         <div className="ranking-compute-head">
           <div>
-            <h2>计算数据检查</h2>
+            <h2>计算状态概览</h2>
           </div>
 
           <div className="ranking-compute-actions">
             <button className="ranking-compute-secondary-btn" type="button" onClick={() => void loadStatus()} disabled={isBusy}>
-              {busyAction === 'loading' ? '刷新中...' : mergedMode ? '刷新状态' : '刷新日期信息'}
+              {busyAction === 'loading' ? '刷新中...' : '刷新状态'}
             </button>
           </div>
         </div>
 
         <div className="ranking-compute-summary">
-          <div className="ranking-compute-summary-item">
-            <span>原始行情库基准</span>
-            <strong>{describeDbRange(status?.sourceDb)}</strong>
-            <small>
-              {status?.sourceDb
-                ? `${status.sourceDb.distinctTradeDates} 个交易日，${status.sourceDb.rowCount} 行；用于判断计算是否落后。`
-                : '读取中...'}
-            </small>
-          </div>
-
           <div className={`ranking-compute-summary-item${isResultDiscontinuous ? ' is-warning' : ''}`}>
-            <span>排名结果库</span>
+            <span>机会触发结果库</span>
             <strong>{describeDbRange(status?.resultDb)}</strong>
             <small>
               {status?.resultDb
@@ -1722,19 +1660,19 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             {isResultStale ? (
               <small>
                 {status?.resultDb.maxTradeDate
-                  ? '末尾行情尚未计算，可增量补算；连续性只检查已有结果区间。'
-                  : '暂无排名结果，请按需要选择计算区间。'}
+                  ? '末尾行情尚未计算，可增量补算。'
+                  : '暂无机会触发结果，请按需要选择计算区间。'}
               </small>
             ) : null}
           </div>
 
           <div className={`ranking-compute-summary-item${isResultDiscontinuous ? ' is-warning' : ''}`}>
-            <span>结果库区间检查</span>
+            <span>结果库连续性</span>
             <strong>{describeResultDbContinuity(status?.resultDbContinuity)}</strong>
             <small>
               {status?.resultDbContinuity?.checked
-                ? `检查区间 ${formatTradeDate(status.resultDbContinuity.rangeStart)} 至 ${formatTradeDate(status.resultDbContinuity.rangeEnd)}，应有 ${status.resultDbContinuity.expectedTradeDates} 个交易日，结果库里有 ${status.resultDbContinuity.actualTradeDates} 个。`
-                : '结果库为空或没有交易日，暂不检查连续性。'}
+                ? `${formatTradeDate(status.resultDbContinuity.rangeStart)} 至 ${formatTradeDate(status.resultDbContinuity.rangeEnd)} · ${status.resultDbContinuity.actualTradeDates}/${status.resultDbContinuity.expectedTradeDates} 日`
+                : '结果库为空，暂不检查。'}
             </small>
             {isResultDiscontinuous ? (
               <small className="ranking-compute-summary-alert">
@@ -1743,7 +1681,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
                   ? `：${formatDateSample(status!.resultDbContinuity.missingTradeDatesSample)}`
                   : ''}
                 {(status?.resultDbContinuity.unexpectedTradeDatesCount ?? 0) > 0
-                  ? `；另有 ${status!.resultDbContinuity.unexpectedTradeDatesCount} 个不在交易日列表内的日期：${formatDateSample(status!.resultDbContinuity.unexpectedTradeDatesSample)}`
+                  ? `；另有 ${status!.resultDbContinuity.unexpectedTradeDatesCount} 个异常日期：${formatDateSample(status!.resultDbContinuity.unexpectedTradeDatesSample)}`
                   : ''}
               </small>
             ) : null}
@@ -1759,72 +1697,24 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             </small>
             {isSimilarityStale ? (
               <small className="ranking-compute-summary-alert">
-                最新排名为空或早于结果库最新日期，请按需要补算
-              </small>
-            ) : null}
-          </div>
-
-          <div className={`ranking-compute-summary-item${isCalculationBehind(status?.conceptPerformanceDb, sourceLatestTradeDate) ? ' is-warning' : ''}`}>
-            <span>概念表现库</span>
-            <strong>{describeDbRange(status?.conceptPerformanceDb)}</strong>
-            <small>
-              {status?.conceptPerformanceDb
-                ? `${status.conceptPerformanceDb.distinctTradeDates} 个交易日，${status.conceptPerformanceDb.rowCount} 行`
-                : '读取中...'}
-            </small>
-            {isCalculationBehind(status?.conceptPerformanceDb, sourceLatestTradeDate) ? (
-              <small className="ranking-compute-summary-alert">
-                概念表现为空或落后于原始行情库，请开始其他数据计算
-              </small>
-            ) : null}
-          </div>
-
-          <div className={`ranking-compute-summary-item${isOldChipStale ? ' is-warning' : ''}`}>
-            <span>筹码库</span>
-            <strong>{describeDbRange(status?.cyqDb)}</strong>
-            <small>
-              {status?.cyqDb
-                ? `${status.cyqDb.distinctTradeDates} 个交易日，${status.cyqDb.rowCount} 条摘要，${status.cyqBinRowCount} 条分桶；当前分桶 ${status.cyqFactor ?? '--'}。`
-                : '读取中...'}
-            </small>
-            {isOldChipStale ? (
-              <small className="ranking-compute-summary-alert">
-                筹码库为空或落后于原始行情库，请按需要重算
-              </small>
-            ) : null}
-          </div>
-
-          <div className={`ranking-compute-summary-item${isNewChipStale ? ' is-warning' : ''}`}>
-            <span>新筹码库</span>
-            <strong>{describeDbRange(status?.cyqChenDb)}</strong>
-            <small>
-              {status?.cyqChenDb
-                ? `${status.cyqChenDb.distinctTradeDates} 个交易日，${status.cyqChenDb.rowCount} 条摘要，${status.cyqChenBinRowCount} 条分桶；预热 ${status.cyqChenWarmupDays ?? '--'} 天，分桶 ${status.cyqChenBucketPct ?? '--'}%。`
-              : '读取中...'}
-            </small>
-            {isNewChipStale ? (
-              <small className="ranking-compute-summary-alert">
-                新筹码库为空或落后于原始行情库，请按需要重算
+                最新排名早于结果库最新日期，可按需补算
               </small>
             ) : null}
           </div>
         </div>
         {renderCardFeedback('status')}
       </section>
+      ) : null}
 
+      {showComputeSection ? (
       <section className="ranking-compute-card">
         <div className="ranking-compute-summary">
           <div className="ranking-compute-summary-item">
-            <span>排名计算</span>
-            <strong>score_summary / rule_details / scene_details + 排名</strong>
-            <small>按区间重算总分、明细和排名。</small>
+            <span>机会触发计算</span>
+            <strong>strategy_triggers</strong>
+            <small>按区间计算机会策略触发记录与附带字段。</small>
             {canResumeScore ? (
-              <small>已恢复上次计算区间，评分已完成，可直接继续排名。</small>
-            ) : null}
-            {(status?.pendingRankingRebuilds ?? []).length > 0 ? (
-              <small className="ranking-compute-summary-alert">
-                行情变更后待重算：{status?.pendingRankingRebuilds.map((item) => `${formatTradeDate(item.startDate)} 至 ${formatTradeDate(item.endDate)}`).join('、')}。需覆盖这些区间；局部计算成功会保留其余欠账。
-              </small>
+              <small>已恢复上次计算区间，逐股触发已完成，可直接继续提交。</small>
             ) : null}
           </div>
         </div>
@@ -1842,10 +1732,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
           <div className="ranking-compute-actions">
             <button className="ranking-compute-primary-btn" type="button" onClick={() => void onRunCompute()} disabled={isBusy || sourcePath === ''}>
-              {busyAction === 'computing' ? '计算中...' : canResumeScore ? '继续排名' : '计算排名'}
-            </button>
-            <button className="ranking-compute-secondary-btn" type="button" onClick={() => void openSortSettings()} disabled={isBusy || !sourcePath}>
-              设置
+              {busyAction === 'computing' ? '计算中...' : canResumeScore ? '继续提交' : '计算机会触发'}
             </button>
             <button
               className="ranking-compute-secondary-btn"
@@ -1928,18 +1815,20 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         ) : null}
 
         {showRankingComputeProgress
-          ? renderProgressCard('排名计算已经启动，正在等待后端返回股票评分进度。', true)
+          ? renderProgressCard('机会触发计算已经启动，正在等待后端返回逐股触发进度。', true)
           : null}
 
         {renderCardFeedback('rank')}
       </section>
+      ) : null}
 
+      {showComputeSection ? (
       <section className="ranking-compute-card">
         <div className="ranking-compute-summary">
           <div className="ranking-compute-summary-item">
             <span>走势相似排行榜计算</span>
             <strong>完整结果历史样本 + 四通道相似度</strong>
-            <small>历史按资格与触发抽样，保留普通结果并复用已校验指纹；结果在“排名总览 → 走势相似排名”查看。</small>
+            <small>历史按资格与触发抽样，保留普通结果并复用已校验指纹；结果在“信号总览 → 走势相似排名”查看。</small>
           </div>
         </div>
 
@@ -2001,6 +1890,66 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           />
         ) : null}
       </section>
+      ) : null}
+
+      {showMaintenanceSection ? (
+      <>
+      <section className="ranking-compute-card">
+        <div className="ranking-compute-head">
+          <div>
+            <h2>当前库状态</h2>
+          </div>
+
+          <div className="ranking-compute-actions">
+            <button className="ranking-compute-secondary-btn" type="button" onClick={() => void loadStatus()} disabled={isBusy}>
+              {busyAction === 'loading' ? '刷新中...' : '刷新状态'}
+            </button>
+          </div>
+        </div>
+
+        <div className="ranking-compute-summary">
+          <div className="ranking-compute-summary-item">
+            <span>原始行情库</span>
+            <strong>{describeDbRange(status?.sourceDb)}</strong>
+            <small>
+              {status?.sourceDb
+                ? `${status.sourceDb.distinctTradeDates} 个交易日，${status.sourceDb.rowCount} 行`
+                : '读取中...'}
+            </small>
+          </div>
+
+          <div className="ranking-compute-summary-item">
+            <span>概念/行业表现库</span>
+            <strong>{describeDbRange(status?.conceptPerformanceDb)}</strong>
+            <small>
+              {status?.conceptPerformanceDb
+                ? `${status.conceptPerformanceDb.distinctTradeDates} 个交易日，${status.conceptPerformanceDb.rowCount} 行`
+                : '读取中...'}
+            </small>
+          </div>
+
+          <div className="ranking-compute-summary-item">
+            <span>新筹码库</span>
+            <strong>{describeDbRange(status?.cyqChenDb)}</strong>
+            <small>
+              {status?.cyqChenDb
+                ? `${status.cyqChenDb.distinctTradeDates} 个交易日，摘要 ${status.cyqChenDb.rowCount} 行 / 分桶 ${status.cyqChenBinRowCount} 行`
+                : '读取中...'}
+            </small>
+          </div>
+
+          <div className="ranking-compute-summary-item">
+            <span>旧筹码库</span>
+            <strong>{describeDbRange(status?.cyqDb)}</strong>
+            <small>
+              {status?.cyqDb
+                ? `${status.cyqDb.distinctTradeDates} 个交易日，摘要 ${status.cyqDb.rowCount} 行 / 分桶 ${status.cyqBinRowCount} 行`
+                : '读取中...'}
+            </small>
+          </div>
+        </div>
+        {renderCardFeedback('status')}
+      </section>
 
       <section className="ranking-compute-card">
         <div className="ranking-compute-summary">
@@ -2018,73 +1967,6 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         </div>
 
         {renderCardFeedback('otherData')}
-      </section>
-
-      <section className="ranking-compute-card">
-        <div className="ranking-compute-summary">
-          <div className="ranking-compute-summary-item">
-            <span>筹码计算</span>
-            <strong>cyq.db / cyq_snapshot / cyq_bin</strong>
-            <small>按日期范围重建筹码摘要和分桶明细。</small>
-          </div>
-        </div>
-
-        <div className="ranking-compute-form ranking-compute-cyq-form">
-          <label className="ranking-compute-field">
-            <span>开始日期</span>
-            <input
-              type="date"
-              value={cyqStartDateInput}
-              onChange={(event) => setCyqStartDateInput(event.target.value)}
-              placeholder={compactDateToInput(status?.sourceDb?.minTradeDate)}
-            />
-          </label>
-
-          <label className="ranking-compute-field">
-            <span>结束日期</span>
-            <input
-              type="date"
-              value={cyqEndDateInput}
-              onChange={(event) => setCyqEndDateInput(event.target.value)}
-              placeholder={compactDateToInput(status?.sourceDb?.maxTradeDate)}
-            />
-          </label>
-
-          <label className="ranking-compute-field">
-            <span>分桶数</span>
-            <input
-              type="number"
-              min="2"
-              step="1"
-              value={cyqFactorInput}
-              onChange={(event) => setCyqFactorInput(event.target.value)}
-            />
-          </label>
-
-          <small className="ranking-compute-cyq-range">
-            默认从原始库开始年的下一年 1 月 1 日计算；留空使用后端默认日期。
-            {status?.sourceDb?.minTradeDate || status?.sourceDb?.maxTradeDate
-              ? `原始库 ${formatTradeDate(status?.sourceDb?.minTradeDate)} 至 ${formatTradeDate(status?.sourceDb?.maxTradeDate)}`
-              : '暂无'}
-          </small>
-
-          <div className="ranking-compute-actions ranking-compute-cyq-actions">
-            <button
-              className="ranking-compute-secondary-btn"
-              type="button"
-              onClick={() => void onRunCyqCompute()}
-              disabled={isBusy || sourcePath === ''}
-            >
-              {busyAction === 'cyq-computing' ? '计算中...' : '开始筹码计算'}
-            </button>
-          </div>
-        </div>
-
-        {busyAction === 'cyq-computing'
-          ? renderProgressCard('筹码计算已经启动，正在等待后端返回当前股票进度。', true)
-          : null}
-
-        {renderCardFeedback('cyq')}
       </section>
 
       <section className="ranking-compute-card">
@@ -2337,78 +2219,78 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         {renderCardFeedback('indicatorTask')}
       </section>
 
-      {sortModalOpen ? (
-        <div className="data-download-modal-backdrop" onClick={() => !sortSaving && setSortModalOpen(false)}>
-          <div
-            className="data-download-modal ranking-sort-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="ranking-sort-title"
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && !sortSaving) setSortModalOpen(false)
-            }}
-          >
-            <div className="data-download-modal-head">
-              <div>
-                <h3 id="ranking-sort-title">总榜同分排序</h3>
-                <p>总分相同时比较所选指标，指标缺值排在最后。</p>
-              </div>
-              <button className="data-download-secondary-btn" type="button" onClick={() => setSortModalOpen(false)} disabled={sortSaving}>
-                关闭
-              </button>
-            </div>
-            {sortError ? <div className="data-download-error">{sortError}</div> : null}
-            {sortDraft ? (
-              <>
-                <div className="ranking-compute-form">
-                  <label className="ranking-compute-field">
-                    <span>指标</span>
-                    <select
-                      value={sortDraft.indicator}
-                      onChange={(event) => setSortDraft({ ...sortDraft, indicator: event.target.value })}
-                      disabled={sortSaving}
-                    >
-                      {!sortIndicators.includes(sortDraft.indicator) ? (
-                        <option value={sortDraft.indicator} disabled>{sortDraft.indicator}（库中缺失）</option>
-                      ) : null}
-                      {sortIndicators.map((indicator) => <option key={indicator} value={indicator}>{indicator.toLowerCase() === 'j' ? 'J（KDJ）' : indicator}</option>)}
-                    </select>
-                  </label>
-                  <label className="ranking-compute-field">
-                    <span>优先顺序</span>
-                    <select
-                      value={sortDraft.descending ? 'desc' : 'asc'}
-                      onChange={(event) => setSortDraft({ ...sortDraft, descending: event.target.value === 'desc' })}
-                      disabled={sortSaving}
-                    >
-                      <option value="asc">小值优先</option>
-                      <option value="desc">大值优先</option>
-                    </select>
-                  </label>
-                </div>
-                <div className="data-download-modal-actions">
-                  <button
-                    className="ranking-compute-secondary-btn"
-                    type="button"
-                    onClick={() => void saveSortSettings(false)}
-                    disabled={sortSaving || !sortIndicators.includes(sortDraft.indicator)}
-                  >
-                    保存设置
-                  </button>
-                  <button
-                    className="ranking-compute-primary-btn"
-                    type="button"
-                    onClick={() => void saveSortSettings(true)}
-                    disabled={sortSaving || !sortIndicators.includes(sortDraft.indicator) || !status?.resultDb.rowCount}
-                  >
-                    {sortSaving && busyAction === 'ranking-tiebreak' ? '更新已有总榜中…' : '保存并更新已有总榜'}
-                  </button>
-                </div>
-              </>
-            ) : !sortError ? <div className="data-download-modal-loading">读取排序指标中…</div> : null}
+      <details className="download-compute-collapsible">
+        <summary>旧版筹码计算（cyq.db）</summary>
+        <div className="download-compute-collapsible-body">
+      <section className="ranking-compute-card">
+        <div className="ranking-compute-summary">
+          <div className="ranking-compute-summary-item">
+            <span>筹码计算</span>
+            <strong>cyq.db / cyq_snapshot / cyq_bin</strong>
+            <small>按日期范围重建筹码摘要和分桶明细。</small>
           </div>
         </div>
+
+        <div className="ranking-compute-form ranking-compute-cyq-form">
+          <label className="ranking-compute-field">
+            <span>开始日期</span>
+            <input
+              type="date"
+              value={cyqStartDateInput}
+              onChange={(event) => setCyqStartDateInput(event.target.value)}
+              placeholder={compactDateToInput(status?.sourceDb?.minTradeDate)}
+            />
+          </label>
+
+          <label className="ranking-compute-field">
+            <span>结束日期</span>
+            <input
+              type="date"
+              value={cyqEndDateInput}
+              onChange={(event) => setCyqEndDateInput(event.target.value)}
+              placeholder={compactDateToInput(status?.sourceDb?.maxTradeDate)}
+            />
+          </label>
+
+          <label className="ranking-compute-field">
+            <span>分桶数</span>
+            <input
+              type="number"
+              min="2"
+              step="1"
+              value={cyqFactorInput}
+              onChange={(event) => setCyqFactorInput(event.target.value)}
+            />
+          </label>
+
+          <small className="ranking-compute-cyq-range">
+            默认从原始库开始年的下一年 1 月 1 日计算；留空使用后端默认日期。
+            {status?.sourceDb?.minTradeDate || status?.sourceDb?.maxTradeDate
+              ? `原始库 ${formatTradeDate(status?.sourceDb?.minTradeDate)} 至 ${formatTradeDate(status?.sourceDb?.maxTradeDate)}`
+              : '暂无'}
+          </small>
+
+          <div className="ranking-compute-actions ranking-compute-cyq-actions">
+            <button
+              className="ranking-compute-secondary-btn"
+              type="button"
+              onClick={() => void onRunCyqCompute()}
+              disabled={isBusy || sourcePath === ''}
+            >
+              {busyAction === 'cyq-computing' ? '计算中...' : '开始筹码计算'}
+            </button>
+          </div>
+        </div>
+
+        {busyAction === 'cyq-computing'
+          ? renderProgressCard('筹码计算已经启动，正在等待后端返回当前股票进度。', true)
+          : null}
+
+        {renderCardFeedback('cyq')}
+      </section>
+        </div>
+      </details>
+      </>
       ) : null}
 
       {indicatorModalOpen ? (
@@ -2555,7 +2437,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
                 : pendingConfirm?.kind === 'discard-cyq-chen-rebuild'
                   ? '确认丢弃未完成的新筹码计算'
                 : pendingConfirm?.kind === 'run-ranking-with-strategy-change'
-                  ? '排名策略已变化'
+                  ? '机会策略已变化'
                 : '确认一键重算结果库'
         }
         message={
@@ -2570,7 +2452,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
                 : pendingConfirm?.kind === 'discard-cyq-chen-rebuild'
                   ? `确认丢弃当前未完成的新筹码计算进度（已完成 ${status?.cyqChenRebuild?.completedStocks ?? 0} / ${status?.cyqChenRebuild?.totalStocks ?? 0} 只）吗？\n\n正式筹码库保持不变，下次计算会从零开始。`
                 : pendingConfirm?.kind === 'run-ranking-with-strategy-change'
-                  ? `检测到当前排名策略相对最近计算快照有 ${pendingConfirm.changedLineCount} 行变化。是否仍使用当前策略计算 ${formatTradeDate(pendingConfirm.startDate)} 至 ${formatTradeDate(pendingConfirm.endDate)}？`
+                  ? `检测到当前机会策略相对最近计算快照有 ${pendingConfirm.changedLineCount} 行变化。是否仍使用当前策略计算 ${formatTradeDate(pendingConfirm.startDate)} 至 ${formatTradeDate(pendingConfirm.endDate)}？`
                 : `确认先删除当前结果库 scoring_result.db，再从原结果库起点 ${formatTradeDate(status?.resultDb.minTradeDate)} 重算至原始库最新日期 ${formatTradeDate(status?.sourceDb.maxTradeDate)} 吗？`
         }
         confirmText={

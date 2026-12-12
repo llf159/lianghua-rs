@@ -3,9 +3,7 @@ import {
   formatFieldValue,
   type ScrollSnapshot,
   getContentScrollElement,
-  formatSignedNumber,
   type FieldRow,
-  formatNumber,
   type DetailChartHandle,
   DetailChart,
 } from "./components/DetailChart";
@@ -31,15 +29,10 @@ import {
   getStockDetailOverview,
   getStockDetailRealtime,
   getStockDetailPage,
-  getStockDetailStrategySnapshot,
-  getStockDetailPrevRanks,
-  getStockSimilarityPage,
+  getStockDetailPrevOpportunities,
   type DetailOverview,
-  type DetailPrevRankRow,
-  type DetailSceneTriggerRow,
-  type DetailStrategyTriggerRow,
-  type StockSimilarityPageData,
-  type StockSimilarityRow,
+  type DetailPrevOpportunityDay,
+  type DetailPrevOpportunityItem,
   type TencentIntradayData,
   type StockDetailRealtimeData,
   type StockDetailPageData,
@@ -76,13 +69,6 @@ import {
 import { readStoredSourcePath } from "../../shared/storage";
 
 import {
-  TableSortButton,
-  getAriaSort,
-  type SortDefinition,
-  useTableSort,
-} from "../../shared/tableSort";
-
-import {
   DEFAULT_DATE_OPTION,
   normalizeTradeDates,
   pickDateValue,
@@ -111,21 +97,11 @@ import type {
 
 import type { DetailsStrategyCompareSnapshot } from "../../shared/detailsLinkState";
 
-import DetailsLink from "../../shared/DetailsLink";
-
 import "./css/DetailsPage.css";
 
 const DEFAULT_TOP_LIMIT = "100";
 
 const DETAIL_CHART_WINDOW_DAYS = 280;
-
-const STRATEGY_SPLIT_DEFAULT = 0.64;
-
-const STRATEGY_SPLIT_MIN = 0.24;
-
-const STRATEGY_SPLIT_MAX = 0.76;
-
-const STRATEGY_STACK_BREAKPOINT = 1180;
 
 const WATERMARK_CONCEPT_LIMIT = 3;
 
@@ -145,31 +121,7 @@ function waitForNextPaint() {
   });
 }
 
-type DetailStrategySortKey = "rule_score" | "hit_date" | "lag";
-
-type PrevRankSortKey = "trade_date" | "rank";
-
-type SceneOverviewSortKey =
-  | "scene_name"
-  | "scene_rank"
-  | "stage_score"
-  | "risk_score"
-  | "hit_date"
-  | "lag"
-  | "scene_rule_score"
-  | "contribution_pct";
-
-const EMPTY_PREV_RANK_ROWS: DetailPrevRankRow[] = [];
-
-const EMPTY_STRATEGY_ROWS: DetailStrategyTriggerRow[] = [];
-
-const EMPTY_SCENE_ROWS: DetailSceneTriggerRow[] = [];
-
-type StrategyCompareSnapshot = {
-  tsCode: string;
-  relativeTradeDate: string;
-  rows: DetailStrategyTriggerRow[];
-};
+const EMPTY_PREV_OPPORTUNITY_DAYS: DetailPrevOpportunityDay[] = [];
 
 type DetailsPageVariant = "default" | "linked-overlay";
 
@@ -182,70 +134,6 @@ export type DetailsPageProps = {
   evidenceNavigationItems?: DetailsNavigationItem[] | null;
   strategyCompareSnapshot?: DetailsStrategyCompareSnapshot | null;
 };
-
-function getStrategyRuleScore(
-  row: DetailStrategyTriggerRow | null | undefined,
-) {
-  return typeof row?.rule_score === "number" && Number.isFinite(row.rule_score)
-    ? row.rule_score
-    : 0;
-}
-
-function isStrategyTriggered(row: DetailStrategyTriggerRow | null | undefined) {
-  if (typeof row?.is_triggered === "boolean") {
-    return row.is_triggered;
-  }
-  return getStrategyRuleScore(row) !== 0;
-}
-
-function getComparedStrategyRuleScore(
-  ruleName: string,
-  compareRowMap: Map<string, DetailStrategyTriggerRow> | null | undefined,
-) {
-  if (!compareRowMap) {
-    return null;
-  }
-  return getStrategyRuleScore(compareRowMap.get(ruleName));
-}
-
-function getComparedStrategyTriggered(
-  ruleName: string,
-  compareRowMap: Map<string, DetailStrategyTriggerRow> | null | undefined,
-) {
-  if (!compareRowMap) {
-    return null;
-  }
-  return isStrategyTriggered(compareRowMap.get(ruleName));
-}
-
-function isStrategyOutRow(
-  row: DetailStrategyTriggerRow | null | undefined,
-  compareRowMap: Map<string, DetailStrategyTriggerRow> | null | undefined,
-  compareTradeDate?: string | null,
-  outReferenceTradeDate?: string | null,
-) {
-  if (!row || isStrategyTriggered(row)) {
-    return false;
-  }
-
-  const normalizedCompareTradeDate = compareTradeDate?.trim() ?? "";
-  if (compareRowMap && normalizedCompareTradeDate !== "") {
-    return getComparedStrategyTriggered(row.rule_name, compareRowMap) === true;
-  }
-
-  const normalizedOutReferenceTradeDate = outReferenceTradeDate?.trim() ?? "";
-  return (
-    normalizedOutReferenceTradeDate !== "" &&
-    row.hit_date?.trim() === normalizedOutReferenceTradeDate
-  );
-}
-
-function collectStrategyRows(detail: StockDetailPageData | null | undefined) {
-  return [
-    ...(detail?.strategy_triggers?.triggered ?? []),
-    ...(detail?.strategy_triggers?.untriggered ?? []),
-  ];
-}
 
 function buildTopOptionLabel(row: OverviewRow) {
   const rankText =
@@ -390,10 +278,6 @@ function findNavigationIndex(
   );
 }
 
-function clampStrategySplitRatio(value: number) {
-  return Math.min(STRATEGY_SPLIT_MAX, Math.max(STRATEGY_SPLIT_MIN, value));
-}
-
 function buildOverviewRows(
   overview: DetailOverview | null | undefined,
   fallbackCode: string,
@@ -412,8 +296,6 @@ function buildOverviewRows(
       label: "参考日",
       value: formatFieldValue(overview?.trade_date ?? fallbackDate),
     },
-    { label: "排名", value: buildRankValue(overview?.rank, overview?.total) },
-    { label: "总分", value: formatFieldValue(overview?.total_score) },
     { label: "总市值(亿)", value: formatFieldValue(overview?.total_mv_yi) },
     {
       label: "最相似概念",
@@ -480,776 +362,6 @@ function captureContentScroll(chartCard: HTMLElement | null): ScrollSnapshot {
   };
 }
 
-function buildRankValue(rank: unknown, total: unknown) {
-  const rankText = formatFieldValue(rank);
-  if (rankText === "--") {
-    return "--";
-  }
-  const totalText = formatFieldValue(total);
-  return totalText === "--" ? rankText : `${rankText} / ${totalText}`;
-}
-
-function buildSimilarityReasonText(row: StockSimilarityRow) {
-  const parts: string[] = [];
-
-  if (row.matchedConcepts.length > 0) {
-    parts.push(`概念 ${row.matchedConcepts.join("、")}`);
-  }
-  if (row.sameIndustry && row.industry) {
-    parts.push(`行业 ${row.industry}`);
-  }
-  if (row.matchedSceneNames.length > 0) {
-    parts.push(`场景 ${row.matchedSceneNames.join("、")}`);
-  }
-
-  return parts.length > 0 ? parts.join(" | ") : "未命中可展示的相似标签";
-}
-
-function buildSceneRowKey(row: DetailSceneTriggerRow) {
-  return `${row.scene_name}-${row.hit_date ?? "none"}`;
-}
-
-function toSceneStageLabel(value: string | null | undefined) {
-  const normalized = value?.trim().toLowerCase() ?? "";
-  if (normalized === "observe") {
-    return "观察";
-  }
-  if (normalized === "trigger") {
-    return "触发";
-  }
-  if (normalized === "confirm") {
-    return "确认";
-  }
-  if (normalized === "fail") {
-    return "失效";
-  }
-  if (normalized === "idle") {
-    return "空闲";
-  }
-  if (normalized === "") {
-    return "未进入";
-  }
-  return value?.trim() ?? "未进入";
-}
-
-function getSceneStageToken(value: string | null | undefined) {
-  const normalized = value?.trim().toLowerCase() ?? "idle";
-  if (["observe", "trigger", "confirm", "fail"].includes(normalized)) {
-    return normalized;
-  }
-  return "idle";
-}
-
-function buildSceneStatusRows(
-  detail: StockDetailPageData | null | undefined,
-): DetailSceneTriggerRow[] {
-  const triggered = detail?.strategy_scenes?.triggered ?? EMPTY_SCENE_ROWS;
-  const untriggered = detail?.strategy_scenes?.untriggered ?? EMPTY_SCENE_ROWS;
-  return [...triggered, ...untriggered];
-}
-
-function buildSceneStatusStats(rows: DetailSceneTriggerRow[]) {
-  const counter = new Map<string, number>([
-    ["observe", 0],
-    ["trigger", 0],
-    ["confirm", 0],
-    ["fail", 0],
-    ["idle", 0],
-  ]);
-
-  rows.forEach((row) => {
-    const key = getSceneStageToken(row.stage);
-    counter.set(key, (counter.get(key) ?? 0) + 1);
-  });
-
-  const total = rows.length;
-  const colors: Record<string, string> = {
-    observe: "#f59e0b",
-    trigger: "#2563eb",
-    confirm: "#16a34a",
-    fail: "#dc2626",
-    idle: "#64748b",
-  };
-
-  return ["observe", "trigger", "confirm", "fail", "idle"].map((key) => {
-    const count = counter.get(key) ?? 0;
-    const ratio = total > 0 ? (count / total) * 100 : 0;
-    return {
-      key,
-      label: toSceneStageLabel(key),
-      count,
-      ratio,
-      color: colors[key],
-    };
-  });
-}
-
-type SceneOverviewItem = {
-  sceneName: string;
-  stage: string | null | undefined;
-  stageScore: number | null;
-  riskScore: number | null;
-  sceneRank: number | null;
-  hitDate: string;
-  lag: number | null;
-  sceneRuleScore: number | null;
-  sceneRuleTriggered: boolean;
-  contributionPct: number | null;
-  contributionPctDisplay: number | null;
-  color: string;
-  sceneRow: DetailSceneTriggerRow;
-};
-
-const SCENE_OVERVIEW_COLORS = [
-  "#2563eb",
-  "#dc2626",
-  "#16a34a",
-  "#d97706",
-  "#7c3aed",
-  "#0891b2",
-  "#c026d3",
-  "#92400e",
-  "#4b5563",
-  "#4d7c0f",
-] as const;
-
-function getSceneOverviewColor(index: number) {
-  return SCENE_OVERVIEW_COLORS[index % SCENE_OVERVIEW_COLORS.length];
-}
-
-function buildSceneRuleScoreBundle(rows: DetailStrategyTriggerRow[]) {
-  const byScene = new Map<string, number>();
-  const triggeredScenes = new Set<string>();
-
-  let assignedTotal = 0;
-  rows.forEach((row) => {
-    const sceneName = row.scene_name?.trim();
-    if (!sceneName) {
-      return;
-    }
-    if (isStrategyTriggered(row)) {
-      triggeredScenes.add(sceneName);
-    }
-    const ruleScore =
-      typeof row.rule_score === "number" && Number.isFinite(row.rule_score)
-        ? row.rule_score
-        : null;
-    if (ruleScore === null) {
-      return;
-    }
-    assignedTotal += ruleScore;
-    byScene.set(sceneName, (byScene.get(sceneName) ?? 0) + ruleScore);
-  });
-
-  return { byScene, triggeredScenes, assignedTotal };
-}
-
-function buildSceneRuleScoreMap(
-  detail: StockDetailPageData | null | undefined,
-) {
-  return buildSceneRuleScoreBundle([
-    ...(detail?.strategy_triggers?.triggered ?? []),
-    ...(detail?.strategy_triggers?.untriggered ?? []),
-  ]);
-}
-
-function buildSceneOverviewItems(
-  rows: DetailSceneTriggerRow[],
-  sceneRuleScoreMap: Map<string, number>,
-  triggeredSceneNames: Set<string>,
-  assignedRuleTotal: number,
-): SceneOverviewItem[] {
-  const sortedRows = [...rows].sort((left, right) => {
-    const leftRank =
-      typeof left.scene_rank === "number" ? left.scene_rank : null;
-    const rightRank =
-      typeof right.scene_rank === "number" ? right.scene_rank : null;
-    if (leftRank !== null && rightRank !== null && leftRank !== rightRank) {
-      return leftRank - rightRank;
-    }
-    if (leftRank !== null && rightRank === null) {
-      return -1;
-    }
-    if (leftRank === null && rightRank !== null) {
-      return 1;
-    }
-
-    const leftScore =
-      typeof left.stage_score === "number" && Number.isFinite(left.stage_score)
-        ? left.stage_score
-        : Number.NEGATIVE_INFINITY;
-    const rightScore =
-      typeof right.stage_score === "number" &&
-      Number.isFinite(right.stage_score)
-        ? right.stage_score
-        : Number.NEGATIVE_INFINITY;
-    if (leftScore !== rightScore) {
-      return rightScore - leftScore;
-    }
-    return left.scene_name.localeCompare(right.scene_name, "zh-Hans-CN");
-  });
-
-  const denominator = assignedRuleTotal !== 0 ? assignedRuleTotal : null;
-
-  const baseItems = sortedRows.map((row, index) => {
-    const stageScore =
-      typeof row.stage_score === "number" && Number.isFinite(row.stage_score)
-        ? row.stage_score
-        : null;
-    const normalizedSceneName = row.scene_name.trim();
-    const sceneRuleScore = sceneRuleScoreMap.get(normalizedSceneName) ?? null;
-
-    return {
-      sceneName: row.scene_name,
-      stage: row.stage,
-      stageScore,
-      riskScore:
-        typeof row.risk_score === "number" && Number.isFinite(row.risk_score)
-          ? row.risk_score
-          : null,
-      sceneRank: typeof row.scene_rank === "number" ? row.scene_rank : null,
-      hitDate: row.hit_date?.trim() ?? "",
-      lag:
-        typeof row.lag === "number" && Number.isFinite(row.lag)
-          ? row.lag
-          : null,
-      sceneRuleScore,
-      sceneRuleTriggered: triggeredSceneNames.has(normalizedSceneName),
-      contributionPct:
-        denominator !== null && sceneRuleScore !== null
-          ? (sceneRuleScore / denominator) * 100
-          : null,
-      contributionPctDisplay: null,
-      color: getSceneOverviewColor(index),
-      sceneRow: row,
-    } as SceneOverviewItem;
-  });
-
-  const validIndices = baseItems
-    .map((item, index) => ({ index, value: item.contributionPct }))
-    .filter(
-      (item): item is { index: number; value: number } => item.value !== null,
-    );
-
-  if (validIndices.length === 0) {
-    return baseItems;
-  }
-
-  const scaled = validIndices.map(({ index, value }) => {
-    const scaledValue = value * 10;
-    const floorInt = Math.floor(scaledValue);
-    return {
-      index,
-      floorInt,
-      remainder: scaledValue - floorInt,
-    };
-  });
-
-  const floorIntSum = scaled.reduce((acc, item) => acc + item.floorInt, 0);
-  const needSteps = Math.max(0, 1000 - floorIntSum);
-
-  scaled
-    .sort((a, b) => b.remainder - a.remainder)
-    .forEach((item, position) => {
-      const displayInt = item.floorInt + (position < needSteps ? 1 : 0);
-      baseItems[item.index].contributionPctDisplay = displayInt / 10;
-    });
-
-  return baseItems;
-}
-
-function StrategyTableSection({
-  title,
-  rows,
-  emptyText,
-  sectionKind,
-  compareRowMap,
-  compareTradeDate,
-  outReferenceTradeDate,
-}: {
-  title: string;
-  rows: DetailStrategyTriggerRow[] | undefined;
-  emptyText: string;
-  sectionKind: "triggered" | "untriggered" | "mixed";
-  compareRowMap?: Map<string, DetailStrategyTriggerRow> | null;
-  compareTradeDate?: string | null;
-  outReferenceTradeDate?: string | null;
-}) {
-  const showScoreColumn = sectionKind !== "untriggered";
-  const effectiveRows = useMemo(() => {
-    const nextRows = [...(rows ?? [])];
-    if (sectionKind !== "mixed" && sectionKind !== "untriggered") {
-      return nextRows;
-    }
-
-    nextRows.sort((left, right) => {
-      const leftOut = isStrategyOutRow(
-        left,
-        compareRowMap,
-        compareTradeDate,
-        outReferenceTradeDate,
-      );
-      const rightOut = isStrategyOutRow(
-        right,
-        compareRowMap,
-        compareTradeDate,
-        outReferenceTradeDate,
-      );
-      if (leftOut === rightOut) {
-        return 0;
-      }
-      return leftOut ? -1 : 1;
-    });
-
-    return nextRows;
-  }, [
-    compareRowMap,
-    compareTradeDate,
-    outReferenceTradeDate,
-    rows,
-    sectionKind,
-  ]);
-  const sortDefinitions = useMemo(
-    () =>
-      ({
-        ...(showScoreColumn
-          ? {
-              rule_score: {
-                value: (row: DetailStrategyTriggerRow) => row.rule_score,
-              },
-            }
-          : {}),
-        hit_date: { value: (row) => row.hit_date },
-        lag: { value: (row) => row.lag },
-      }) satisfies Partial<
-        Record<DetailStrategySortKey, SortDefinition<DetailStrategyTriggerRow>>
-      >,
-    [showScoreColumn],
-  );
-  const { sortKey, sortDirection, sortedRows, toggleSort } = useTableSort<
-    DetailStrategyTriggerRow,
-    DetailStrategySortKey
-  >(effectiveRows, sortDefinitions);
-
-  return (
-    <section className="details-subcard">
-      <h4 className="details-subcard-title">{title}</h4>
-      {effectiveRows.length === 0 ? (
-        <div className="details-empty details-empty-soft">{emptyText}</div>
-      ) : (
-        <div className="details-table-wrap">
-          <table className="details-table details-table-strategy">
-            <colgroup>
-              <col className="details-col-rule" />
-              {showScoreColumn ? <col className="details-col-score" /> : null}
-              <col className="details-col-date" />
-              <col className="details-col-lag" />
-              <col className="details-col-tag" />
-              <col className="details-col-explain" />
-            </colgroup>
-            <thead>
-              <tr>
-                <th>策略</th>
-                {showScoreColumn ? (
-                  <th
-                    aria-sort={getAriaSort(
-                      sortKey === "rule_score",
-                      sortDirection,
-                    )}
-                  >
-                    <TableSortButton
-                      label="分值"
-                      isActive={sortKey === "rule_score"}
-                      direction={sortDirection}
-                      onClick={() => toggleSort("rule_score")}
-                      title={`按${title}中的分值排序`}
-                    />
-                  </th>
-                ) : null}
-                <th
-                  aria-sort={getAriaSort(sortKey === "hit_date", sortDirection)}
-                >
-                  <TableSortButton
-                    label="最近命中"
-                    isActive={sortKey === "hit_date"}
-                    direction={sortDirection}
-                    onClick={() => toggleSort("hit_date")}
-                    title={`按${title}中的最近命中日期排序`}
-                  />
-                </th>
-                <th aria-sort={getAriaSort(sortKey === "lag", sortDirection)}>
-                  <TableSortButton
-                    label="距今"
-                    isActive={sortKey === "lag"}
-                    direction={sortDirection}
-                    onClick={() => toggleSort("lag")}
-                    title={`按${title}中的距今排序`}
-                  />
-                </th>
-                <th>标签</th>
-                <th>说明</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sortedRows.map((row) => {
-                const key = `${row.rule_name}-${row.hit_date ?? ""}-${row.tag ?? ""}`;
-                const currentScore = getStrategyRuleScore(row);
-                const normalizedCompareTradeDate =
-                  compareTradeDate?.trim() ?? "";
-                const normalizedOutReferenceTradeDate =
-                  outReferenceTradeDate?.trim() ?? "";
-                const compareScore =
-                  compareRowMap && normalizedCompareTradeDate !== ""
-                    ? getComparedStrategyRuleScore(row.rule_name, compareRowMap)
-                    : null;
-                const hasCompareScore = compareScore !== null;
-                const compareTriggered =
-                  compareRowMap && normalizedCompareTradeDate !== ""
-                    ? getComparedStrategyTriggered(row.rule_name, compareRowMap)
-                    : null;
-                const wasTriggered = compareTriggered === true;
-                const isTriggered = isStrategyTriggered(row);
-                const scoreDelta = currentScore - (compareScore ?? 0);
-                const rowIsOut = isStrategyOutRow(
-                  row,
-                  compareRowMap,
-                  normalizedCompareTradeDate,
-                  normalizedOutReferenceTradeDate,
-                );
-                let changeType = "";
-                let badgeText = "";
-                let badgeTitle = "";
-
-                if (rowIsOut) {
-                  changeType = "out";
-                  badgeText = "OUT";
-                  badgeTitle =
-                    normalizedCompareTradeDate !== ""
-                      ? `相对 ${normalizedCompareTradeDate} 由触发转为未触发`
-                      : `相对 ${normalizedOutReferenceTradeDate} 由触发转为未触发`;
-                } else if (hasCompareScore) {
-                  if (
-                    sectionKind !== "untriggered" &&
-                    isTriggered &&
-                    !wasTriggered
-                  ) {
-                    changeType = "new";
-                    badgeText = "NEW";
-                    badgeTitle = `相对 ${normalizedCompareTradeDate} 为新触发`;
-                  } else if (
-                    sectionKind !== "untriggered" &&
-                    isTriggered &&
-                    wasTriggered &&
-                    Math.abs(scoreDelta) >= Number.EPSILON
-                  ) {
-                    changeType = scoreDelta > 0 ? "up" : "down";
-                    badgeText = formatSignedNumber(scoreDelta);
-                    badgeTitle = `相对 ${normalizedCompareTradeDate} ${badgeText}`;
-                  }
-                }
-
-                return (
-                  <tr
-                    className={
-                      changeType
-                        ? `details-table-strategy-row details-table-strategy-row-${changeType}`
-                        : ""
-                    }
-                    key={key}
-                  >
-                    <td>{formatFieldValue(row.rule_name)}</td>
-                    {showScoreColumn ? (
-                      <td>
-                        <div className="details-strategy-score-cell">
-                          <span>{formatFieldValue(row.rule_score)}</span>
-                          {badgeText ? (
-                            <span
-                              className={`details-strategy-delta details-strategy-delta-${changeType}`}
-                              title={badgeTitle}
-                            >
-                              {badgeText}
-                            </span>
-                          ) : null}
-                        </div>
-                      </td>
-                    ) : null}
-                    <td>{formatFieldValue(row.hit_date)}</td>
-                    <td>{formatFieldValue(row.lag)}</td>
-                    <td>{formatFieldValue(row.tag)}</td>
-                    <td title={formatFieldValue(row.explain ?? row.when)}>
-                      {formatFieldValue(row.explain ?? row.when)}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </section>
-  );
-}
-
-function SceneOverviewTableSection({
-  items,
-  emptyText,
-  selectedKey,
-  onSelectRow,
-  compareRuleScoreMap,
-  compareTriggeredSceneNames,
-  compareTradeDate,
-}: {
-  items: SceneOverviewItem[];
-  emptyText: string;
-  selectedKey?: string | null;
-  onSelectRow?: (row: DetailSceneTriggerRow) => void;
-  compareRuleScoreMap?: Map<string, number> | null;
-  compareTriggeredSceneNames?: Set<string> | null;
-  compareTradeDate?: string | null;
-}) {
-  const sortDefinitions = useMemo(
-    () =>
-      ({
-        scene_name: { value: (item: SceneOverviewItem) => item.sceneName },
-        scene_rank: { value: (item: SceneOverviewItem) => item.sceneRank },
-        stage_score: { value: (item: SceneOverviewItem) => item.stageScore },
-        risk_score: { value: (item: SceneOverviewItem) => item.riskScore },
-        hit_date: { value: (item: SceneOverviewItem) => item.hitDate },
-        lag: { value: (item: SceneOverviewItem) => item.lag },
-        scene_rule_score: {
-          value: (item: SceneOverviewItem) => item.sceneRuleScore,
-        },
-        contribution_pct: {
-          value: (item: SceneOverviewItem) => item.contributionPctDisplay,
-        },
-      }) satisfies Partial<
-        Record<SceneOverviewSortKey, SortDefinition<SceneOverviewItem>>
-      >,
-    [],
-  );
-  const { sortKey, sortDirection, sortedRows, toggleSort } = useTableSort<
-    SceneOverviewItem,
-    SceneOverviewSortKey
-  >(items, sortDefinitions, { key: "scene_rank", direction: "asc" });
-
-  if (items.length === 0) {
-    return <div className="details-empty details-empty-soft">{emptyText}</div>;
-  }
-
-  return (
-    <div className="details-scene-overview-table-wrap">
-      <table className="details-table details-table-scene details-table-scene-overview">
-        <colgroup>
-          <col className="details-col-scene-name" />
-          <col className="details-col-scene-stage" />
-          <col className="details-col-scene-rank" />
-          <col className="details-col-scene-score" />
-          <col className="details-col-scene-score" />
-          <col className="details-col-date" />
-          <col className="details-col-lag" />
-          <col className="details-col-scene-score" />
-          <col className="details-col-scene-contrib" />
-        </colgroup>
-        <thead>
-          <tr>
-            <th
-              aria-sort={getAriaSort(sortKey === "scene_name", sortDirection)}
-            >
-              <TableSortButton
-                label="场景"
-                isActive={sortKey === "scene_name"}
-                direction={sortDirection}
-                onClick={() => toggleSort("scene_name")}
-                title="按场景名称排序"
-              />
-            </th>
-            <th>状态</th>
-            <th
-              aria-sort={getAriaSort(sortKey === "scene_rank", sortDirection)}
-            >
-              <TableSortButton
-                label="全市场截面排名"
-                isActive={sortKey === "scene_rank"}
-                direction={sortDirection}
-                onClick={() => toggleSort("scene_rank")}
-                title="按全市场截面排名排序"
-              />
-            </th>
-            <th
-              aria-sort={getAriaSort(sortKey === "stage_score", sortDirection)}
-            >
-              <TableSortButton
-                label="阶段分"
-                isActive={sortKey === "stage_score"}
-                direction={sortDirection}
-                onClick={() => toggleSort("stage_score")}
-                title="按阶段分排序"
-              />
-            </th>
-            <th
-              aria-sort={getAriaSort(sortKey === "risk_score", sortDirection)}
-            >
-              <TableSortButton
-                label="风险分"
-                isActive={sortKey === "risk_score"}
-                direction={sortDirection}
-                onClick={() => toggleSort("risk_score")}
-                title="按风险分排序"
-              />
-            </th>
-            <th aria-sort={getAriaSort(sortKey === "hit_date", sortDirection)}>
-              <TableSortButton
-                label="最近命中"
-                isActive={sortKey === "hit_date"}
-                direction={sortDirection}
-                onClick={() => toggleSort("hit_date")}
-                title="按最近命中排序"
-              />
-            </th>
-            <th aria-sort={getAriaSort(sortKey === "lag", sortDirection)}>
-              <TableSortButton
-                label="距今"
-                isActive={sortKey === "lag"}
-                direction={sortDirection}
-                onClick={() => toggleSort("lag")}
-                title="按距今排序"
-              />
-            </th>
-            <th
-              aria-sort={getAriaSort(
-                sortKey === "scene_rule_score",
-                sortDirection,
-              )}
-            >
-              <TableSortButton
-                label="scene得分"
-                isActive={sortKey === "scene_rule_score"}
-                direction={sortDirection}
-                onClick={() => toggleSort("scene_rule_score")}
-                title="按 scene 得分排序"
-              />
-            </th>
-            <th
-              aria-sort={getAriaSort(
-                sortKey === "contribution_pct",
-                sortDirection,
-              )}
-            >
-              <TableSortButton
-                label="scene贡献占比"
-                isActive={sortKey === "contribution_pct"}
-                direction={sortDirection}
-                onClick={() => toggleSort("contribution_pct")}
-                title="按 scene 贡献占比排序"
-              />
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {sortedRows.map((item) => {
-            const stageToken = getSceneStageToken(item.stage);
-            const rowKey = buildSceneRowKey(item.sceneRow);
-            const isSelected = selectedKey === rowKey;
-            const normalizedCompareTradeDate = compareTradeDate?.trim() ?? "";
-            const normalizedSceneName = item.sceneName.trim();
-            const hasComparison =
-              compareRuleScoreMap !== null &&
-              compareRuleScoreMap !== undefined &&
-              compareTriggeredSceneNames !== null &&
-              compareTriggeredSceneNames !== undefined &&
-              normalizedCompareTradeDate !== "";
-            const compareScore = hasComparison
-              ? (compareRuleScoreMap.get(normalizedSceneName) ?? 0)
-              : null;
-            const wasTriggered = hasComparison
-              ? compareTriggeredSceneNames.has(normalizedSceneName)
-              : false;
-            const currentScore = item.sceneRuleScore ?? 0;
-            const scoreDelta = currentScore - (compareScore ?? 0);
-            let changeType = "";
-            let badgeText = "";
-            let badgeTitle = "";
-
-            if (hasComparison) {
-              if (!item.sceneRuleTriggered && wasTriggered) {
-                changeType = "out";
-                badgeText = "OUT";
-                badgeTitle = `相对 ${normalizedCompareTradeDate} 由触发转为未触发`;
-              } else if (item.sceneRuleTriggered && !wasTriggered) {
-                changeType = "new";
-                badgeText = "NEW";
-                badgeTitle = `相对 ${normalizedCompareTradeDate} 为新触发`;
-              } else if (
-                item.sceneRuleTriggered &&
-                wasTriggered &&
-                Math.abs(scoreDelta) >= Number.EPSILON
-              ) {
-                changeType = scoreDelta > 0 ? "up" : "down";
-                badgeText = formatSignedNumber(scoreDelta);
-                badgeTitle = `相对 ${normalizedCompareTradeDate} ${badgeText}`;
-              }
-            }
-
-            return (
-              <tr
-                className={[
-                  isSelected ? "details-table-current-row" : "",
-                  changeType ? `details-table-strategy-row-${changeType}` : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
-                key={rowKey}
-                onClick={() => onSelectRow?.(item.sceneRow)}
-              >
-                <td>
-                  <button
-                    className="details-scene-link-btn"
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onSelectRow?.(item.sceneRow);
-                    }}
-                  >
-                    {formatFieldValue(item.sceneName)}
-                  </button>
-                </td>
-                <td>
-                  <span className={`details-scene-stage-chip is-${stageToken}`}>
-                    {toSceneStageLabel(item.stage)}
-                  </span>
-                </td>
-                <td>{item.sceneRank === null ? "--" : `#${item.sceneRank}`}</td>
-                <td>{formatFieldValue(item.stageScore)}</td>
-                <td>{formatFieldValue(item.riskScore)}</td>
-                <td>{formatFieldValue(item.hitDate)}</td>
-                <td>{formatFieldValue(item.lag)}</td>
-                <td>
-                  <div className="details-strategy-score-cell">
-                    <span>{formatFieldValue(item.sceneRuleScore)}</span>
-                    {badgeText ? (
-                      <span
-                        className={`details-strategy-delta details-strategy-delta-${changeType}`}
-                        title={badgeTitle}
-                      >
-                        {badgeText}
-                      </span>
-                    ) : null}
-                  </div>
-                </td>
-                <td>
-                  {item.contributionPctDisplay === null
-                    ? "--"
-                    : `${item.contributionPctDisplay.toFixed(1)}%`}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
 function renderFieldGrid(rows: FieldRow[]) {
   return (
     <div className="details-info-grid">
@@ -1306,93 +418,255 @@ function OverviewSummarySection({
   );
 }
 
-function SimilaritySection({
-  data,
+function formatOpportunityDate(value: string) {
+  return value.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+}
+
+function formatOpportunityGap(gap: number | null | undefined, isReferenceDate: boolean) {
+  if (isReferenceDate || gap === 0) {
+    return "参考日";
+  }
+  if (typeof gap === "number" && Number.isFinite(gap) && gap > 0) {
+    return `T-${gap}`;
+  }
+  return "";
+}
+
+function formatOpportunityFieldValue(
+  value: boolean | number | string | null | undefined,
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "boolean") {
+    return value ? "是" : "否";
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return null;
+    }
+    return Number.isInteger(value)
+      ? String(value)
+      : value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+  }
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+function PrevOpportunitiesSection({
+  days,
   loading,
   error,
-  tradeDate,
-  sourcePath,
-  intervalRestore,
-  navigationItems,
+  resolvedTradeDate,
+  onSelectTradeDate,
 }: {
-  data: StockSimilarityPageData | null | undefined;
+  days: DetailPrevOpportunityDay[];
   loading: boolean;
   error: string;
-  tradeDate: string | null;
-  sourcePath: string | null;
-  intervalRestore: IntervalRestoreRequest | null;
-  navigationItems: DetailsNavigationItem[];
+  resolvedTradeDate: string;
+  onSelectTradeDate: (tradeDate: string) => void;
 }) {
-  const items = data?.items ?? [];
+  const [selectedRule, setSelectedRule] = useState<string>("");
+
+  const ruleOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    days.forEach((day) => {
+      day.items.forEach((item) => {
+        counts.set(item.rule_name, (counts.get(item.rule_name) ?? 0) + 1);
+      });
+    });
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-Hans-CN"));
+  }, [days]);
+
+  const activeRule = useMemo(
+    () =>
+      selectedRule && ruleOptions.some((option) => option.name === selectedRule)
+        ? selectedRule
+        : "",
+    [ruleOptions, selectedRule],
+  );
+
+  const visibleDays = useMemo(() => {
+    if (!activeRule) {
+      return days;
+    }
+    return days
+      .map((day) => ({
+        ...day,
+        items: day.items.filter((item) => item.rule_name === activeRule),
+      }))
+      .filter((day) => day.items.length > 0);
+  }, [activeRule, days]);
+
+  const totalHits = useMemo(
+    () => visibleDays.reduce((acc, day) => acc + day.items.length, 0),
+    [visibleDays],
+  );
+  const referenceDay = days.find((day) => day.trade_date === resolvedTradeDate);
+
+  const renderOpportunityItem = (item: DetailPrevOpportunityItem) => {
+    const fieldEntries = Object.entries(item.fields ?? {})
+      .map(([key, raw]) => {
+        const formatted = formatOpportunityFieldValue(raw);
+        return formatted === null ? null : [key, formatted] as const;
+      })
+      .filter((entry): entry is readonly [string, string] => entry !== null);
+
+    return (
+      <div
+        className={`details-opp-item${item.streak > 1 ? " is-streak" : ""}`}
+        key={`${item.rule_id}-${item.rule_name}`}
+      >
+        <div className="details-opp-item-head">
+          <strong className="details-opp-rule-name">{item.rule_name}</strong>
+          <span
+            className={`details-opp-streak-badge${item.streak > 1 ? " is-hot" : ""}`}
+          >
+            {item.streak > 1 ? `连${item.streak}天` : "首触"}
+          </span>
+          {item.tags.map((tag) => (
+            <span className="details-opp-tag" key={tag}>
+              {tag}
+            </span>
+          ))}
+        </div>
+        {fieldEntries.length > 0 ? (
+          <div className="details-opp-fields">
+            {fieldEntries.map(([key, val]) => (
+              <span className="details-opp-field" key={key}>
+                <span>{key}</span>
+                <strong>{val}</strong>
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   return (
-    <section className="details-card details-rank-card details-similarity-card">
-      <div className="details-section-head details-section-head-strategy details-similarity-head">
+    <section className="details-card details-rank-card details-prev-opportunity-card">
+      <div className="details-section-head details-prev-opportunity-head">
         <div>
-          <h3 className="details-subtitle">相似股票</h3>
+          <h3 className="details-subtitle">前日机会</h3>
+          <p className="details-note">
+            按参考日及之前触发时间轴展示策略推进，点击日期切换参考日
+          </p>
         </div>
+        {!loading && !error && days.length > 0 ? (
+          <div className="details-opp-summary">
+            <span className="details-opp-summary-chip">
+              {visibleDays.length} 个触发日 · {totalHits} 次
+            </span>
+            {resolvedTradeDate !== "--" ? (
+              <span
+                className={`details-opp-summary-chip${referenceDay ? " is-hit" : " is-muted"}`}
+              >
+                {referenceDay
+                  ? `参考日命中 ${referenceDay.items.length} 项`
+                  : "参考日未触发"}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
       </div>
-      <div className="details-rank-card-body details-similarity-card-body">
+
+      {!loading && !error && ruleOptions.length > 1 ? (
+        <div
+          className="details-opp-filter-bar"
+          role="group"
+          aria-label="按机会策略筛选"
+        >
+          <button
+            type="button"
+            className={activeRule === "" ? "is-active" : ""}
+            aria-pressed={activeRule === ""}
+            onClick={() => setSelectedRule("")}
+          >
+            全部 ({days.reduce((acc, day) => acc + day.items.length, 0)})
+          </button>
+          {ruleOptions.map((option) => (
+            <button
+              key={option.name}
+              type="button"
+              className={activeRule === option.name ? "is-active" : ""}
+              aria-pressed={activeRule === option.name}
+              onClick={() =>
+                setSelectedRule((current) =>
+                  current === option.name ? "" : option.name,
+                )
+              }
+            >
+              {option.name} ({option.count})
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="details-rank-card-body details-prev-opportunity-card-body">
         {loading ? (
           <div className="details-empty details-empty-soft">
-            相似股票加载中...
+            前日机会加载中...
           </div>
         ) : error ? (
           <div className="details-empty details-empty-soft">{error}</div>
-        ) : items.length === 0 ? (
-          <div className="details-empty details-empty-soft">暂无相似股票</div>
+        ) : visibleDays.length === 0 ? (
+          <div className="details-empty details-empty-soft">
+            参考日及之前暂无机会触发记录
+          </div>
         ) : (
-          <div className="details-table-wrap details-similarity-table-wrap">
-            <table className="details-table details-similarity-table">
-              <thead>
-                <tr>
-                  <th>股票</th>
-                  <th>相似度</th>
-                  <th>总榜</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((row) => (
-                  <tr key={row.tsCode}>
-                    <td>
-                      <DetailsLink
-                        className="details-similarity-stock-btn"
-                        tsCode={row.tsCode}
-                        tradeDate={tradeDate}
-                        intervalStartTradeDate={
-                          intervalRestore?.startTradeDate ?? null
-                        }
-                        intervalEndTradeDate={
-                          intervalRestore?.endTradeDate ?? null
-                        }
-                        sourcePath={sourcePath}
-                        navigationItems={navigationItems}
-                        title={`查看 ${row.name?.trim() || splitTsCode(row.tsCode)} 详情`}
+          <div className="details-opp-timeline">
+            {visibleDays.map((day, index) => {
+              const isReferenceDate = day.trade_date === resolvedTradeDate;
+              const gapLabel = formatOpportunityGap(
+                day.gap_trading_days,
+                isReferenceDate,
+              );
+              const isLast = index === visibleDays.length - 1;
+              return (
+                <div
+                  key={day.trade_date}
+                  className={[
+                    "details-opp-day",
+                    isReferenceDate ? "is-reference" : "",
+                    isLast ? "is-last" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onSelectTradeDate(day.trade_date)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onSelectTradeDate(day.trade_date);
+                    }
+                  }}
+                >
+                  <div className="details-opp-rail" aria-hidden="true">
+                    <span className="details-opp-dot" />
+                    {!isLast ? <span className="details-opp-line" /> : null}
+                  </div>
+                  <div className="details-opp-date-col">
+                    <strong className="details-opp-date">
+                      {formatOpportunityDate(day.trade_date)}
+                    </strong>
+                    {gapLabel ? (
+                      <span
+                        className={`details-opp-gap${isReferenceDate ? " is-reference" : ""}`}
                       >
-                        <strong>
-                          {row.name?.trim() || splitTsCode(row.tsCode)}
-                        </strong>
-                        <span className="details-similarity-stock-code">
-                          {row.tsCode}
-                        </span>
-                      </DetailsLink>
-                      <div
-                        className="details-similarity-meta"
-                        title={buildSimilarityReasonText(row)}
-                      >
-                        {buildSimilarityReasonText(row)}
-                      </div>
-                    </td>
-                    <td>{formatNumber(row.similarityScore, 1)}</td>
-                    <td>
-                      {row.rank === null || row.rank === undefined
-                        ? "--"
-                        : `#${row.rank}`}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                        {gapLabel}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="details-opp-items-col">
+                    {day.items.map(renderOpportunityItem)}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -1405,7 +679,6 @@ export default function DetailsPage({
   navigationItems,
   evidenceSelection,
   evidenceNavigationItems,
-  strategyCompareSnapshot: externalStrategyCompareSnapshot = null,
 }: DetailsPageProps) {
   const [searchParams] = useSearchParams();
   const { excludedConcepts } = useConceptExclusions();
@@ -1436,11 +709,6 @@ export default function DetailsPage({
   const [dateOptionsLoading, setDateOptionsLoading] = useState(false);
   const [topError, setTopError] = useState("");
   const [detailError, setDetailError] = useState("");
-  const [strategySplitRatio, setStrategySplitRatio] = useState(
-    STRATEGY_SPLIT_DEFAULT,
-  );
-  const [strategySplitDragging, setStrategySplitDragging] = useState(false);
-  const [isStrategyStacked, setIsStrategyStacked] = useState(false);
   const [watchObserveItems, setWatchObserveItems] = useState<WatchObserveRow[]>(
     [],
   );
@@ -1463,12 +731,12 @@ export default function DetailsPage({
   );
   const [detailRealtimeLoading, setDetailRealtimeLoading] = useState(false);
   const [detailRealtimeNotice, setDetailRealtimeNotice] = useState("");
-  const [stockSimilarityLoading, setStockSimilarityLoading] = useState(false);
-  const [stockSimilarityError, setStockSimilarityError] = useState("");
-  const [detailStrategyLoading, setDetailStrategyLoading] = useState(false);
-  const [detailStrategyError, setDetailStrategyError] = useState("");
-  const [prevRanksLoading, setPrevRanksLoading] = useState(false);
-  const [prevRanksError, setPrevRanksError] = useState("");
+  const [prevOpportunities, setPrevOpportunities] = useState<
+    DetailPrevOpportunityDay[]
+  >(EMPTY_PREV_OPPORTUNITY_DAYS);
+  const [prevOpportunitiesLoading, setPrevOpportunitiesLoading] =
+    useState(false);
+  const [prevOpportunitiesError, setPrevOpportunitiesError] = useState("");
   const [detailRealtimePinned, setDetailRealtimePinned] = useState(false);
   const [detailsNavAutoDirection, setDetailsNavAutoDirection] =
     useState<DetailsAutoNavDirection | null>(null);
@@ -1476,13 +744,6 @@ export default function DetailsPage({
     detailsNavLongPressIntervalSeconds,
     setDetailsNavLongPressIntervalSeconds,
   ] = useState(() => readStoredDetailsNavLongPressIntervalSeconds());
-  const [strategyCompareSnapshot, setStrategyCompareSnapshot] =
-    useState<StrategyCompareSnapshot | null>(
-      externalStrategyCompareSnapshot ?? null,
-    );
-  const [sceneDetailModalOpen, setSceneDetailModalOpen] = useState(false);
-  const [sceneDetailTarget, setSceneDetailTarget] =
-    useState<DetailSceneTriggerRow | null>(null);
   const [activeIntervalContext, setActiveIntervalContext] =
     useState<IntervalRestoreRequest | null>(null);
   const [pendingIntervalRestore, setPendingIntervalRestore] =
@@ -1490,10 +751,6 @@ export default function DetailsPage({
   const detailChartRef = useRef<DetailChartHandle | null>(null);
   const chartCardRef = useRef<HTMLElement | null>(null);
   const overviewCardRef = useRef<HTMLElement | null>(null);
-  const strategyGridRef = useRef<HTMLDivElement | null>(null);
-  const strategyResizePointerIdRef = useRef<number | null>(null);
-  const currentRankRowRef = useRef<HTMLTableRowElement | null>(null);
-  const rankTableWrapRef = useRef<HTMLDivElement | null>(null);
   const pendingPageScrollRef = useRef<ScrollSnapshot | null>(null);
   const autoFillTopRef = useRef(true);
   const detailRealtimeLongPressTimerRef = useRef<number | null>(null);
@@ -1508,9 +765,7 @@ export default function DetailsPage({
   const detailIntradayPendingRef = useRef<Promise<TencentIntradayData> | null>(
     null,
   );
-  const stockSimilarityRequestKeyRef = useRef("");
-  const detailStrategyRequestKeyRef = useRef("");
-  const prevRanksRequestKeyRef = useRef("");
+  const prevOpportunitiesRequestKeyRef = useRef("");
   const detailsNavLongPressTimerRef = useRef<number | null>(null);
   const detailsNavLongPressHandledRef = useRef(false);
 
@@ -1580,10 +835,6 @@ export default function DetailsPage({
   );
   const [selectedEvidenceItem, setSelectedEvidenceItem] =
     useState<DetailsNavigationItem | null>(null);
-
-  useEffect(() => {
-    setStrategyCompareSnapshot(externalStrategyCompareSnapshot ?? null);
-  }, [externalStrategyCompareSnapshot]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1726,9 +977,7 @@ export default function DetailsPage({
 
       setDetailLoading(true);
       setDetailError("");
-      setStockSimilarityError("");
-      setDetailStrategyError("");
-      setPrevRanksError("");
+      setPrevOpportunitiesError("");
       try {
         if (routeAutoIntraday) {
           setDetailData(null);
@@ -2007,7 +1256,6 @@ export default function DetailsPage({
     setActiveIntervalContext(null);
     setPendingIntervalRestore(null);
     detailChartRef.current?.resetInterval(false);
-    setStrategyCompareSnapshot(null);
     void readDetail(sourcePathTrimmed, nextTradeDate, stdTsCode(nextCode));
   }, [lookupInput, readDetail, sourcePathTrimmed, topRows, tradeDateInput]);
 
@@ -2030,7 +1278,6 @@ export default function DetailsPage({
       setLookupInput(exactStockLookupMatch.name);
     }
     setDetailError("");
-    setStrategyCompareSnapshot(null);
     void readDetail(sourcePathTrimmed, tradeDateInput, readTargetCode);
   }
 
@@ -2052,7 +1299,6 @@ export default function DetailsPage({
     setPendingIntervalRestore(intervalRestore ?? null);
     detailChartRef.current?.resetInterval(Boolean(intervalRestore));
     setDetailError("");
-    setStrategyCompareSnapshot(null);
     void readDetail(
       sourcePathTrimmed,
       nextTradeDate,
@@ -2150,245 +1396,63 @@ export default function DetailsPage({
   );
   const conceptText = conceptItems.length > 0 ? conceptItems.join("、") : "--";
   const watermarkConcept = buildConceptPreview(conceptItems);
-  const prevRanks = detailData?.prev_ranks ?? EMPTY_PREV_RANK_ROWS;
-  const stockSimilarity = detailData?.stock_similarity ?? null;
-  const similarityTradeDate =
-    stockSimilarity?.resolvedTradeDate?.trim() ||
-    detailData?.resolved_trade_date?.trim() ||
-    tradeDateInput.trim() ||
-    null;
-  const similarityIntervalRestore = activeIntervalContext;
-  const similarityNavigationItems = useMemo(
-    () =>
-      stockSimilarity?.items.map((item) => ({
-        tsCode: item.tsCode,
-        tradeDate: similarityTradeDate,
-        intervalStartTradeDate:
-          similarityIntervalRestore?.startTradeDate ?? null,
-        intervalEndTradeDate: similarityIntervalRestore?.endTradeDate ?? null,
-        sourcePath: sourcePathTrimmed || null,
-        name: item.name?.trim() || splitTsCode(item.tsCode),
-      })) ?? [],
-    [
-      similarityIntervalRestore?.endTradeDate,
-      similarityIntervalRestore?.startTradeDate,
-      similarityTradeDate,
-      sourcePathTrimmed,
-      stockSimilarity,
-    ],
-  );
-
   useEffect(() => {
     const nextTsCode = detailData?.resolved_ts_code?.trim() ?? "";
     const nextTradeDate = detailData?.resolved_trade_date?.trim() ?? "";
     if (
       sourcePathTrimmed === "" ||
       nextTsCode === "" ||
-      nextTradeDate === "" ||
-      detailData?.stock_similarity
+      nextTradeDate === ""
     ) {
-      stockSimilarityRequestKeyRef.current = "";
-      setStockSimilarityLoading(false);
+      prevOpportunitiesRequestKeyRef.current = "";
+      setPrevOpportunities(EMPTY_PREV_OPPORTUNITY_DAYS);
+      setPrevOpportunitiesLoading(false);
+      setPrevOpportunitiesError("");
       return;
     }
 
     const requestKey = [sourcePathTrimmed, nextTsCode, nextTradeDate].join("|");
-    if (stockSimilarityRequestKeyRef.current === requestKey) {
+    if (prevOpportunitiesRequestKeyRef.current === requestKey) {
       return;
     }
 
-    stockSimilarityRequestKeyRef.current = requestKey;
+    prevOpportunitiesRequestKeyRef.current = requestKey;
     let cancelled = false;
-    setStockSimilarityLoading(true);
-    setStockSimilarityError("");
+    setPrevOpportunitiesLoading(true);
+    setPrevOpportunitiesError("");
 
-    const loadStockSimilarity = async () => {
+    const loadPrevOpportunities = async () => {
       try {
-        const data = await getStockSimilarityPage({
+        const data = await getStockDetailPrevOpportunities({
           sourcePath: sourcePathTrimmed,
           tradeDate: nextTradeDate,
           tsCode: nextTsCode,
-          limit: 12,
+          limitDays: 60,
         });
-        if (cancelled || stockSimilarityRequestKeyRef.current !== requestKey) {
+        if (cancelled || prevOpportunitiesRequestKeyRef.current !== requestKey) {
           return;
         }
-
-        setDetailData((current) => {
-          if (
-            current?.resolved_ts_code?.trim() !== nextTsCode ||
-            current?.resolved_trade_date?.trim() !== nextTradeDate
-          ) {
-            return current;
-          }
-          return {
-            ...current,
-            stock_similarity: data,
-            stock_similarity_error: null,
-          };
-        });
+        setPrevOpportunities(data.days ?? EMPTY_PREV_OPPORTUNITY_DAYS);
       } catch (error) {
-        if (!cancelled && stockSimilarityRequestKeyRef.current === requestKey) {
-          setStockSimilarityError(`读取相似股票失败: ${String(error)}`);
+        if (!cancelled && prevOpportunitiesRequestKeyRef.current === requestKey) {
+          setPrevOpportunities(EMPTY_PREV_OPPORTUNITY_DAYS);
+          setPrevOpportunitiesError(`读取前日机会失败: ${String(error)}`);
         }
       } finally {
-        if (stockSimilarityRequestKeyRef.current === requestKey) {
-          stockSimilarityRequestKeyRef.current = "";
-          setStockSimilarityLoading(false);
+        if (prevOpportunitiesRequestKeyRef.current === requestKey) {
+          prevOpportunitiesRequestKeyRef.current = "";
+          setPrevOpportunitiesLoading(false);
         }
       }
     };
 
-    void loadStockSimilarity();
+    void loadPrevOpportunities();
     return () => {
       cancelled = true;
     };
   }, [
     detailData?.resolved_trade_date,
     detailData?.resolved_ts_code,
-    detailData?.stock_similarity,
-    sourcePathTrimmed,
-  ]);
-
-  useEffect(() => {
-    const nextTsCode = detailData?.resolved_ts_code?.trim() ?? "";
-    const nextTradeDate = detailData?.resolved_trade_date?.trim() ?? "";
-    if (
-      sourcePathTrimmed === "" ||
-      nextTsCode === "" ||
-      nextTradeDate === "" ||
-      (detailData?.strategy_triggers && detailData?.strategy_scenes)
-    ) {
-      detailStrategyRequestKeyRef.current = "";
-      setDetailStrategyLoading(false);
-      return;
-    }
-
-    const requestKey = [sourcePathTrimmed, nextTsCode, nextTradeDate].join("|");
-    if (detailStrategyRequestKeyRef.current === requestKey) {
-      return;
-    }
-
-    detailStrategyRequestKeyRef.current = requestKey;
-    let cancelled = false;
-    setDetailStrategyLoading(true);
-    setDetailStrategyError("");
-
-    const loadDetailStrategySnapshot = async () => {
-      try {
-        const data = await getStockDetailStrategySnapshot({
-          sourcePath: sourcePathTrimmed,
-          tradeDate: nextTradeDate,
-          tsCode: nextTsCode,
-        });
-        if (cancelled || detailStrategyRequestKeyRef.current !== requestKey) {
-          return;
-        }
-
-        setDetailData((current) => {
-          if (
-            current?.resolved_ts_code?.trim() !== nextTsCode ||
-            current?.resolved_trade_date?.trim() !== nextTradeDate
-          ) {
-            return current;
-          }
-          return {
-            ...current,
-            strategy_triggers: data.strategy_triggers ?? null,
-            strategy_scenes: data.strategy_scenes ?? null,
-          };
-        });
-      } catch (error) {
-        if (!cancelled && detailStrategyRequestKeyRef.current === requestKey) {
-          setDetailStrategyError(`读取策略状态失败: ${String(error)}`);
-        }
-      } finally {
-        if (detailStrategyRequestKeyRef.current === requestKey) {
-          detailStrategyRequestKeyRef.current = "";
-          setDetailStrategyLoading(false);
-        }
-      }
-    };
-
-    void loadDetailStrategySnapshot();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    detailData?.resolved_trade_date,
-    detailData?.resolved_ts_code,
-    detailData?.strategy_scenes,
-    detailData?.strategy_triggers,
-    sourcePathTrimmed,
-  ]);
-
-  useEffect(() => {
-    const nextTsCode = detailData?.resolved_ts_code?.trim() ?? "";
-    const nextTradeDate = detailData?.resolved_trade_date?.trim() ?? "";
-    if (
-      sourcePathTrimmed === "" ||
-      nextTsCode === "" ||
-      nextTradeDate === "" ||
-      detailData?.prev_ranks
-    ) {
-      prevRanksRequestKeyRef.current = "";
-      setPrevRanksLoading(false);
-      return;
-    }
-
-    const requestKey = [sourcePathTrimmed, nextTsCode, nextTradeDate].join("|");
-    if (prevRanksRequestKeyRef.current === requestKey) {
-      return;
-    }
-
-    prevRanksRequestKeyRef.current = requestKey;
-    let cancelled = false;
-    setPrevRanksLoading(true);
-    setPrevRanksError("");
-
-    const loadPrevRanks = async () => {
-      try {
-        const data = await getStockDetailPrevRanks({
-          sourcePath: sourcePathTrimmed,
-          tradeDate: nextTradeDate,
-          tsCode: nextTsCode,
-        });
-        if (cancelled || prevRanksRequestKeyRef.current !== requestKey) {
-          return;
-        }
-
-        setDetailData((current) => {
-          if (
-            current?.resolved_ts_code?.trim() !== nextTsCode ||
-            current?.resolved_trade_date?.trim() !== nextTradeDate
-          ) {
-            return current;
-          }
-          return {
-            ...current,
-            prev_ranks: data.prev_ranks ?? [],
-          };
-        });
-      } catch (error) {
-        if (!cancelled && prevRanksRequestKeyRef.current === requestKey) {
-          setPrevRanksError(`读取历史排名失败: ${String(error)}`);
-        }
-      } finally {
-        if (prevRanksRequestKeyRef.current === requestKey) {
-          prevRanksRequestKeyRef.current = "";
-          setPrevRanksLoading(false);
-        }
-      }
-    };
-
-    void loadPrevRanks();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    detailData?.resolved_trade_date,
-    detailData?.resolved_ts_code,
-    detailData?.prev_ranks,
     sourcePathTrimmed,
   ]);
 
@@ -2400,224 +1464,6 @@ export default function DetailsPage({
       ["--details-side-stack-height" as const]: `${overviewCardHeight}px`,
     } as CSSProperties;
   }, [overviewCardHeight]);
-  const strategySnapshotTradeDate =
-    strategyCompareSnapshot?.tsCode === resolvedTsCode
-      ? strategyCompareSnapshot.relativeTradeDate
-      : "";
-  const strategyCompareRowMap = useMemo(() => {
-    if (
-      !strategyCompareSnapshot ||
-      strategyCompareSnapshot.tsCode !== resolvedTsCode
-    ) {
-      return null;
-    }
-    return new Map(
-      strategyCompareSnapshot.rows.map((row) => [row.rule_name, row]),
-    );
-  }, [resolvedTsCode, strategyCompareSnapshot]);
-  const strategyReferenceDates = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    dateOptions.forEach((value) => {
-      const tradeDate = value.trim();
-      if (!tradeDate || seen.has(tradeDate)) {
-        return;
-      }
-      seen.add(tradeDate);
-      out.push(tradeDate);
-    });
-    return out;
-  }, [dateOptions]);
-  const strategyReferenceDateIndex = strategyReferenceDates.findIndex(
-    (value) => value === resolvedTradeDate,
-  );
-  const previousStrategyTradeDate =
-    strategyReferenceDateIndex >= 0 &&
-    strategyReferenceDateIndex < strategyReferenceDates.length - 1
-      ? strategyReferenceDates[strategyReferenceDateIndex + 1]
-      : null;
-  const nextStrategyTradeDate =
-    strategyReferenceDateIndex > 0
-      ? strategyReferenceDates[strategyReferenceDateIndex - 1]
-      : null;
-  const strategyTriggeredRows =
-    detailData?.strategy_triggers?.triggered ?? undefined;
-  const strategyUntriggeredRows =
-    detailData?.strategy_triggers?.untriggered ?? EMPTY_STRATEGY_ROWS;
-  const strategyOutRows = useMemo(
-    () =>
-      strategyUntriggeredRows.filter((row) =>
-        isStrategyOutRow(
-          row,
-          strategyCompareRowMap,
-          strategySnapshotTradeDate,
-          previousStrategyTradeDate,
-        ),
-      ),
-    [
-      previousStrategyTradeDate,
-      strategyCompareRowMap,
-      strategySnapshotTradeDate,
-      strategyUntriggeredRows,
-    ],
-  );
-  const strategyActiveRows = useMemo(
-    () => [
-      ...strategyOutRows,
-      ...(strategyTriggeredRows ?? EMPTY_STRATEGY_ROWS),
-    ],
-    [strategyOutRows, strategyTriggeredRows],
-  );
-  const strategyIdleRows = useMemo(
-    () =>
-      strategyUntriggeredRows.filter(
-        (row) =>
-          !isStrategyOutRow(
-            row,
-            strategyCompareRowMap,
-            strategySnapshotTradeDate,
-            previousStrategyTradeDate,
-          ),
-      ),
-    [
-      previousStrategyTradeDate,
-      strategyCompareRowMap,
-      strategySnapshotTradeDate,
-      strategyUntriggeredRows,
-    ],
-  );
-  const strategyDisplayRelativeTradeDate =
-    strategySnapshotTradeDate || previousStrategyTradeDate || "";
-  const sceneFilterToken =
-    sceneDetailTarget?.scene_name?.trim().toLowerCase() ?? "";
-  const modalStrategyActiveRows = useMemo(() => {
-    if (sceneFilterToken === "") {
-      return strategyActiveRows;
-    }
-    return strategyActiveRows.filter((row) => {
-      const sceneName = row.scene_name?.trim().toLowerCase() ?? "";
-      return sceneName === sceneFilterToken;
-    });
-  }, [sceneFilterToken, strategyActiveRows]);
-  const modalStrategyIdleRows = useMemo(() => {
-    if (sceneFilterToken === "") {
-      return strategyIdleRows;
-    }
-    return strategyIdleRows.filter((row) => {
-      const sceneName = row.scene_name?.trim().toLowerCase() ?? "";
-      return sceneName === sceneFilterToken;
-    });
-  }, [sceneFilterToken, strategyIdleRows]);
-
-  useEffect(() => {
-    if (
-      sourcePathTrimmed === "" ||
-      !detailData?.resolved_ts_code ||
-      resolvedTsCode === "--" ||
-      resolvedTradeDate === "--" ||
-      !previousStrategyTradeDate ||
-      externalStrategyCompareSnapshot ||
-      (strategyCompareSnapshot?.tsCode === resolvedTsCode &&
-        strategyCompareSnapshot.relativeTradeDate.trim() !== "")
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    const loadStrategyCompareSnapshot = async () => {
-      try {
-        const compareDetail = await getStockDetailStrategySnapshot({
-          sourcePath: sourcePathTrimmed,
-          tradeDate: previousStrategyTradeDate,
-          tsCode: resolvedTsCode,
-        });
-        if (cancelled) return;
-
-        setStrategyCompareSnapshot({
-          tsCode: resolvedTsCode,
-          relativeTradeDate:
-            compareDetail.resolved_trade_date?.trim() ||
-            previousStrategyTradeDate,
-          rows: [
-            ...(compareDetail.strategy_triggers?.triggered ?? []),
-            ...(compareDetail.strategy_triggers?.untriggered ?? []),
-          ],
-        });
-      } catch {
-        if (!cancelled) setStrategyCompareSnapshot(null);
-      }
-    };
-
-    void loadStrategyCompareSnapshot();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    detailData?.resolved_ts_code,
-    previousStrategyTradeDate,
-    resolvedTradeDate,
-    resolvedTsCode,
-    sourcePathTrimmed,
-    externalStrategyCompareSnapshot,
-    strategyCompareSnapshot,
-  ]);
-
-  const sceneRows = useMemo(
-    () => buildSceneStatusRows(detailData),
-    [detailData],
-  );
-  const sceneStatusStats = useMemo(
-    () => buildSceneStatusStats(sceneRows),
-    [sceneRows],
-  );
-  const sceneTotalCount = sceneRows.length;
-  const sceneRuleScoreBundle = useMemo(
-    () => buildSceneRuleScoreMap(detailData),
-    [detailData],
-  );
-  const compareSceneRuleScoreBundle = useMemo(() => {
-    if (
-      !strategyCompareSnapshot ||
-      strategyCompareSnapshot.tsCode !== resolvedTsCode ||
-      strategySnapshotTradeDate === ""
-    ) {
-      return null;
-    }
-    return buildSceneRuleScoreBundle(strategyCompareSnapshot.rows);
-  }, [resolvedTsCode, strategyCompareSnapshot, strategySnapshotTradeDate]);
-  const sceneOverviewItems = useMemo(
-    () =>
-      buildSceneOverviewItems(
-        sceneRows,
-        sceneRuleScoreBundle.byScene,
-        sceneRuleScoreBundle.triggeredScenes,
-        sceneRuleScoreBundle.assignedTotal,
-      ),
-    [sceneRows, sceneRuleScoreBundle],
-  );
-  const selectedSceneRowKey = sceneDetailTarget
-    ? buildSceneRowKey(sceneDetailTarget)
-    : null;
-
-  const prevRankSortDefinitions = useMemo(
-    () =>
-      ({
-        trade_date: { value: (row) => row.trade_date },
-        rank: { value: (row) => row.rank },
-      }) satisfies Partial<
-        Record<PrevRankSortKey, SortDefinition<DetailPrevRankRow>>
-      >,
-    [],
-  );
-  const {
-    sortKey: prevRankSortKey,
-    sortDirection: prevRankSortDirection,
-    sortedRows: sortedPrevRanks,
-    toggleSort: togglePrevRankSort,
-  } = useTableSort<DetailPrevRankRow, PrevRankSortKey>(
-    prevRanks,
-    prevRankSortDefinitions,
-  );
   const matchedTopDate = topResolvedDate || "--";
   const defaultNavigationItems = useMemo(
     () =>
@@ -2677,15 +1523,6 @@ export default function DetailsPage({
   };
   const isPrevAutoLocked = detailsNavAutoDirection === "prev";
   const isNextAutoLocked = detailsNavAutoDirection === "next";
-  const strategyGridStyle = useMemo(
-    () =>
-      isStrategyStacked
-        ? undefined
-        : {
-            gridTemplateColumns: `minmax(0, ${strategySplitRatio}fr) 14px minmax(0, ${1 - strategySplitRatio}fr)`,
-          },
-    [isStrategyStacked, strategySplitRatio],
-  );
   useLayoutEffect(() => {
     const element = overviewCardRef.current;
     if (!element) {
@@ -2722,144 +1559,6 @@ export default function DetailsPage({
     window.addEventListener("storage", syncNavInterval);
     return () => window.removeEventListener("storage", syncNavInterval);
   }, []);
-
-  useEffect(() => {
-    const updateStrategyLayoutMode = () => {
-      const grid = strategyGridRef.current;
-      const gridWidth =
-        grid?.getBoundingClientRect().width ?? window.innerWidth;
-      const isPortraitViewport = window.innerHeight > window.innerWidth;
-      setIsStrategyStacked(
-        gridWidth <= STRATEGY_STACK_BREAKPOINT ||
-          (isPortraitViewport && gridWidth <= 1360),
-      );
-    };
-
-    updateStrategyLayoutMode();
-    window.addEventListener("resize", updateStrategyLayoutMode);
-
-    const grid = strategyGridRef.current;
-    const observer =
-      typeof ResizeObserver === "undefined" || !grid
-        ? null
-        : new ResizeObserver(() => {
-            updateStrategyLayoutMode();
-          });
-    if (observer && grid) {
-      observer.observe(grid);
-    }
-
-    return () => {
-      window.removeEventListener("resize", updateStrategyLayoutMode);
-      observer?.disconnect();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isStrategyStacked || !strategySplitDragging) {
-      return;
-    }
-
-    strategyResizePointerIdRef.current = null;
-    setStrategySplitDragging(false);
-  }, [isStrategyStacked, strategySplitDragging]);
-
-  useEffect(() => {
-    if (!strategySplitDragging) {
-      return;
-    }
-
-    const onPointerMove = (event: PointerEvent) => {
-      if (
-        strategyResizePointerIdRef.current !== null &&
-        event.pointerId !== strategyResizePointerIdRef.current
-      ) {
-        return;
-      }
-
-      const grid = strategyGridRef.current;
-      if (!grid) {
-        return;
-      }
-
-      const rect = grid.getBoundingClientRect();
-      if (rect.width <= 0) {
-        return;
-      }
-
-      const nextRatio = clampStrategySplitRatio(
-        (event.clientX - rect.left) / rect.width,
-      );
-      setStrategySplitRatio(nextRatio);
-    };
-
-    const stopDragging = (event?: PointerEvent) => {
-      if (
-        event &&
-        strategyResizePointerIdRef.current !== null &&
-        event.pointerId !== strategyResizePointerIdRef.current
-      ) {
-        return;
-      }
-
-      strategyResizePointerIdRef.current = null;
-      setStrategySplitDragging(false);
-    };
-
-    window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", stopDragging);
-    window.addEventListener("pointercancel", stopDragging);
-
-    return () => {
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", stopDragging);
-      window.removeEventListener("pointercancel", stopDragging);
-    };
-  }, [strategySplitDragging]);
-
-  useEffect(() => {
-    setSceneDetailTarget((current) => {
-      if (!current) {
-        return current;
-      }
-
-      const currentSceneName = current.scene_name.trim().toLowerCase();
-      if (currentSceneName === "") {
-        return current;
-      }
-
-      const matchedRow =
-        sceneRows.find(
-          (row) => row.scene_name.trim().toLowerCase() === currentSceneName,
-        ) ?? null;
-      if (!matchedRow) {
-        return current;
-      }
-
-      return matchedRow;
-    });
-  }, [sceneRows]);
-
-  useEffect(() => {
-    const row = currentRankRowRef.current;
-    const container = rankTableWrapRef.current;
-    if (!row || !container) {
-      return;
-    }
-
-    const rowRect = row.getBoundingClientRect();
-    const containerRect = container.getBoundingClientRect();
-    const rowTop = rowRect.top - containerRect.top + container.scrollTop;
-    const maxScrollTop = Math.max(
-      container.scrollHeight - container.clientHeight,
-      0,
-    );
-    const nextScrollTop = Math.min(
-      Math.max(rowTop - container.clientHeight / 2 + rowRect.height / 2, 0),
-      maxScrollTop,
-    );
-    container.scrollTo({ top: nextScrollTop });
-  }, [resolvedTradeDate, sortedPrevRanks]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2960,7 +1659,6 @@ export default function DetailsPage({
     setLookupInput(routeTsCode);
     setTopError("");
     setDetailError("");
-    setStrategyCompareSnapshot(null);
     void readDetail(
       nextSourcePath,
       routeEffectiveTradeDate,
@@ -3191,46 +1889,6 @@ export default function DetailsPage({
     sourcePathTrimmed,
   ]);
 
-  function onJumpStrategyTradeDate(nextTradeDate: string | null) {
-    if (
-      !nextTradeDate ||
-      sourcePathTrimmed === "" ||
-      resolvedTsCode === "--" ||
-      detailLoading
-    ) {
-      return;
-    }
-
-    pendingPageScrollRef.current = captureContentScroll(chartCardRef.current);
-    const nextCompareSnapshot =
-      detailData && resolvedTradeDate !== "--"
-        ? {
-            tsCode: resolvedTsCode,
-            relativeTradeDate: resolvedTradeDate,
-            rows: collectStrategyRows(detailData),
-          }
-        : null;
-    autoFillTopRef.current = false;
-    setTradeDateInput(nextTradeDate);
-    setLookupInput(
-      detailData?.overview?.name?.trim() || splitTsCode(resolvedTsCode),
-    );
-    setActiveIntervalContext(null);
-    setPendingIntervalRestore(null);
-    detailChartRef.current?.resetInterval(false);
-    setDetailError("");
-    void (async () => {
-      const nextDetail = await readDetail(
-        sourcePathTrimmed,
-        nextTradeDate,
-        resolvedTsCode,
-      );
-      if (nextDetail && nextCompareSnapshot) {
-        setStrategyCompareSnapshot(nextCompareSnapshot);
-      }
-    })();
-  }
-
   const onJumpNavigationTarget = useCallback(
     (target: DetailsNavigationItem | null) => {
       const nextSourcePath = target?.sourcePath?.trim() || sourcePathTrimmed;
@@ -3269,7 +1927,6 @@ export default function DetailsPage({
         setTradeDateInput(nextTradeDate);
       }
       setDetailError("");
-      setStrategyCompareSnapshot(null);
       void readDetail(
         nextSourcePath,
         nextTradeDate,
@@ -3407,18 +2064,6 @@ export default function DetailsPage({
     onJumpNavigationTarget,
     prevNavigationItem,
   ]);
-
-  function onStrategyResizePointerDown(
-    event: ReactPointerEvent<HTMLDivElement>,
-  ) {
-    if (event.pointerType === "mouse" && event.button !== 0) {
-      return;
-    }
-
-    event.preventDefault();
-    strategyResizePointerIdRef.current = event.pointerId;
-    setStrategySplitDragging(true);
-  }
 
   return (
     <div
@@ -3728,382 +2373,13 @@ export default function DetailsPage({
           overviewCardRef={overviewCardRef}
         />
 
-        <div className="details-side-stack">
-          <section className="details-card details-rank-card details-prev-rank-card">
-            <div className="details-section-head details-section-head-strategy details-prev-rank-head">
-              <div>
-                <h3 className="details-subtitle">前日排名</h3>
-              </div>
-            </div>
-            <div className="details-rank-card-body details-prev-rank-card-body">
-              {prevRanksLoading ? (
-                <div className="details-empty details-empty-soft">
-                  前日排名加载中...
-                </div>
-              ) : prevRanksError ? (
-                <div className="details-empty details-empty-soft">
-                  {prevRanksError}
-                </div>
-              ) : prevRanks.length === 0 ? (
-                <div className="details-empty details-empty-soft">
-                  暂无前日排名
-                </div>
-              ) : (
-                <div
-                  className="details-table-wrap details-prev-rank-table-wrap"
-                  ref={rankTableWrapRef}
-                >
-                  <table className="details-table details-prev-rank-table">
-                    <thead>
-                      <tr>
-                        <th
-                          aria-sort={getAriaSort(
-                            prevRankSortKey === "trade_date",
-                            prevRankSortDirection,
-                          )}
-                        >
-                          <TableSortButton
-                            label="日期"
-                            isActive={prevRankSortKey === "trade_date"}
-                            direction={prevRankSortDirection}
-                            onClick={() => togglePrevRankSort("trade_date")}
-                            title="按日期排序"
-                          />
-                        </th>
-                        <th
-                          aria-sort={getAriaSort(
-                            prevRankSortKey === "rank",
-                            prevRankSortDirection,
-                          )}
-                        >
-                          <TableSortButton
-                            label="排名"
-                            isActive={prevRankSortKey === "rank"}
-                            direction={prevRankSortDirection}
-                            onClick={() => togglePrevRankSort("rank")}
-                            title="按排名排序"
-                          />
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sortedPrevRanks.map((row) => {
-                        const isReferenceDate =
-                          row.trade_date === resolvedTradeDate;
-                        return (
-                          <tr
-                            className={[
-                              isReferenceDate
-                                ? "details-table-current-row"
-                                : "",
-                              "details-prev-rank-row",
-                            ]
-                              .filter(Boolean)
-                              .join(" ")}
-                            key={row.trade_date}
-                            ref={isReferenceDate ? currentRankRowRef : null}
-                            role="button"
-                            tabIndex={0}
-                            onClick={() =>
-                              onSelectPrevRankTradeDate(row.trade_date)
-                            }
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter" || event.key === " ") {
-                                event.preventDefault();
-                                onSelectPrevRankTradeDate(row.trade_date);
-                              }
-                            }}
-                          >
-                            <td>
-                              {row.trade_date}
-                              {isReferenceDate ? (
-                                <span className="details-current-date-chip">
-                                  参考日
-                                </span>
-                              ) : null}
-                            </td>
-                            <td>{buildRankValue(row.rank, row.total)}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </section>
-
-          <SimilaritySection
-            data={stockSimilarity}
-            loading={stockSimilarityLoading}
-            error={
-              stockSimilarityError || detailData?.stock_similarity_error || ""
-            }
-            tradeDate={similarityTradeDate}
-            sourcePath={sourcePathTrimmed || null}
-            intervalRestore={similarityIntervalRestore}
-            navigationItems={similarityNavigationItems}
-          />
-        </div>
-
-        <section className="details-card details-rank-card details-scene-overview-card">
-          <div className="details-section-head details-section-head-strategy details-scene-overview-head">
-            <div>
-              <h3 className="details-subtitle">Scene 状态总览</h3>
-            </div>
-            <div className="details-strategy-nav">
-              <button
-                className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
-                type="button"
-                disabled={
-                  !previousStrategyTradeDate ||
-                  detailLoading ||
-                  detailStrategyLoading
-                }
-                onClick={() =>
-                  onJumpStrategyTradeDate(previousStrategyTradeDate)
-                }
-                title={
-                  previousStrategyTradeDate
-                    ? `切换到 ${previousStrategyTradeDate}`
-                    : "没有更早的参考日"
-                }
-              >
-                上一天
-              </button>
-              <button
-                className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
-                type="button"
-                disabled={
-                  !nextStrategyTradeDate ||
-                  detailLoading ||
-                  detailStrategyLoading
-                }
-                onClick={() => onJumpStrategyTradeDate(nextStrategyTradeDate)}
-                title={
-                  nextStrategyTradeDate
-                    ? `切换到 ${nextStrategyTradeDate}`
-                    : "没有更新的参考日"
-                }
-              >
-                下一天
-              </button>
-            </div>
-          </div>
-          <div className="details-rank-card-body details-scene-overview-card-body">
-            {detailStrategyLoading ? (
-              <div className="details-empty details-empty-soft">
-                策略状态加载中...
-              </div>
-            ) : detailStrategyError ? (
-              <div className="details-empty details-empty-soft">
-                {detailStrategyError}
-              </div>
-            ) : sceneTotalCount === 0 ? (
-              <div className="details-empty details-empty-soft">
-                暂无 scene 状态数据
-              </div>
-            ) : (
-              <>
-                <div className="details-scene-charts-row">
-                  <div className="details-scene-status-panel">
-                    <h4 className="details-scene-panel-title">状态总览</h4>
-                    <div className="details-scene-donut-wrap">
-                      <svg
-                        className="details-scene-donut"
-                        viewBox="0 0 120 120"
-                        role="img"
-                        aria-label="scene 状态占比"
-                      >
-                        <circle
-                          cx="60"
-                          cy="60"
-                          r="44"
-                          fill="none"
-                          stroke="#e7edf4"
-                          strokeWidth="16"
-                        />
-                        {(() => {
-                          const radius = 44;
-                          const strokeWidth = 16;
-                          const center = 60;
-                          const circumference = 2 * Math.PI * radius;
-                          let offset = 0;
-
-                          return sceneStatusStats
-                            .filter((item) => item.count > 0)
-                            .map((item) => {
-                              const dash = (item.ratio / 100) * circumference;
-                              const node = (
-                                <circle
-                                  key={item.key}
-                                  cx={center}
-                                  cy={center}
-                                  r={radius}
-                                  fill="none"
-                                  stroke={item.color}
-                                  strokeWidth={strokeWidth}
-                                  strokeDasharray={`${dash} ${Math.max(circumference - dash, 0)}`}
-                                  strokeDashoffset={-offset}
-                                  strokeLinecap="butt"
-                                  transform="rotate(-90 60 60)"
-                                />
-                              );
-                              offset += dash;
-                              return node;
-                            });
-                        })()}
-                        <circle cx="60" cy="60" r="34" fill="#ffffff" />
-                        <text
-                          x="60"
-                          y="56"
-                          textAnchor="middle"
-                          className="details-scene-donut-total-label"
-                        >
-                          总场景
-                        </text>
-                        <text
-                          x="60"
-                          y="73"
-                          textAnchor="middle"
-                          className="details-scene-donut-total-value"
-                        >
-                          {sceneTotalCount}
-                        </text>
-                      </svg>
-
-                      <div className="details-scene-donut-legend">
-                        {sceneStatusStats.map((item) => (
-                          <div
-                            className="details-scene-donut-legend-item"
-                            key={item.key}
-                          >
-                            <span
-                              className="details-scene-donut-legend-dot"
-                              style={{ backgroundColor: item.color }}
-                            />
-                            <strong>{item.label}</strong>
-                            <span>{item.count}</span>
-                            <span>{item.ratio.toFixed(1)}%</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="details-scene-contrib-panel">
-                    <h4 className="details-scene-panel-title">Scene贡献占比</h4>
-                    <div className="details-scene-donut-wrap">
-                      <svg
-                        className="details-scene-donut"
-                        viewBox="0 0 120 120"
-                        role="img"
-                        aria-label="Scene贡献占比环图"
-                      >
-                        <circle
-                          cx="60"
-                          cy="60"
-                          r="44"
-                          fill="none"
-                          stroke="#e7edf4"
-                          strokeWidth="16"
-                        />
-                        {(() => {
-                          const radius = 44;
-                          const strokeWidth = 16;
-                          const center = 60;
-                          const circumference = 2 * Math.PI * radius;
-                          let offset = 0;
-
-                          return sceneOverviewItems
-                            .filter(
-                              (item) => (item.contributionPctDisplay ?? 0) > 0,
-                            )
-                            .map((item) => {
-                              const dash =
-                                ((item.contributionPctDisplay ?? 0) / 100) *
-                                circumference;
-                              const node = (
-                                <circle
-                                  key={`${item.sceneName}-contrib-ring`}
-                                  cx={center}
-                                  cy={center}
-                                  r={radius}
-                                  fill="none"
-                                  stroke={item.color}
-                                  strokeWidth={strokeWidth}
-                                  strokeDasharray={`${dash} ${Math.max(circumference - dash, 0)}`}
-                                  strokeDashoffset={-offset}
-                                  strokeLinecap="butt"
-                                  transform="rotate(-90 60 60)"
-                                />
-                              );
-                              offset += dash;
-                              return node;
-                            });
-                        })()}
-                        <circle cx="60" cy="60" r="34" fill="#ffffff" />
-                        <text
-                          x="60"
-                          y="56"
-                          textAnchor="middle"
-                          className="details-scene-donut-total-label"
-                        >
-                          贡献场景
-                        </text>
-                        <text
-                          x="60"
-                          y="73"
-                          textAnchor="middle"
-                          className="details-scene-donut-total-value"
-                        >
-                          {sceneOverviewItems.length}
-                        </text>
-                      </svg>
-
-                      <div className="details-scene-contrib-legend">
-                        {sceneOverviewItems.map((item) => (
-                          <div
-                            className="details-scene-contrib-legend-item"
-                            key={`${item.sceneName}-contrib`}
-                          >
-                            <span
-                              className="details-scene-donut-legend-dot"
-                              style={{ backgroundColor: item.color }}
-                            />
-                            <strong title={item.sceneName}>
-                              {item.sceneName}
-                            </strong>
-                            <span>
-                              {item.contributionPctDisplay === null
-                                ? "--"
-                                : `${item.contributionPctDisplay.toFixed(1)}%`}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <SceneOverviewTableSection
-                  items={sceneOverviewItems}
-                  emptyText="暂无 scene 状态数据"
-                  selectedKey={selectedSceneRowKey}
-                  compareRuleScoreMap={compareSceneRuleScoreBundle?.byScene}
-                  compareTriggeredSceneNames={
-                    compareSceneRuleScoreBundle?.triggeredScenes
-                  }
-                  compareTradeDate={strategySnapshotTradeDate}
-                  onSelectRow={(row) => {
-                    setSceneDetailTarget(row);
-                    setSceneDetailModalOpen(true);
-                  }}
-                />
-              </>
-            )}
-          </div>
-        </section>
+        <PrevOpportunitiesSection
+          days={prevOpportunities}
+          loading={prevOpportunitiesLoading}
+          error={prevOpportunitiesError}
+          resolvedTradeDate={resolvedTradeDate}
+          onSelectTradeDate={onSelectPrevRankTradeDate}
+        />
       </div>
 
       {sourcePathTrimmed && detailData?.resolved_ts_code ? (
@@ -4112,141 +2388,6 @@ export default function DetailsPage({
           sourcePath={sourcePathTrimmed}
           tsCode={detailData.resolved_ts_code}
         />
-      ) : null}
-
-      {sceneDetailModalOpen ? (
-        <div
-          className="details-scene-modal-backdrop"
-          onClick={() => setSceneDetailModalOpen(false)}
-        >
-          <section
-            className="details-card details-scene-modal"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="details-section-head details-section-head-strategy">
-              <div>
-                <h3 className="details-subtitle">
-                  策略变化明细（
-                  {formatFieldValue(sceneDetailTarget?.scene_name)}）
-                </h3>
-                <p className="details-note">
-                  查看该场景的策略变化，并可快速切换其他场景。
-                </p>
-              </div>
-              <div className="details-strategy-toolbar">
-                <div className="details-strategy-params">
-                  <span>
-                    名称：{formatFieldValue(detailData?.overview?.name)}
-                  </span>
-                  <span>代码：{formatFieldValue(resolvedTsCode)}</span>
-                  <span>当前参考日：{formatFieldValue(resolvedTradeDate)}</span>
-                  <span>
-                    相对日期：
-                    {formatFieldValue(strategyDisplayRelativeTradeDate)}
-                  </span>
-                  <span>
-                    状态：{toSceneStageLabel(sceneDetailTarget?.stage)}
-                  </span>
-                  <span>
-                    阶段分：{formatFieldValue(sceneDetailTarget?.stage_score)}
-                  </span>
-                  <span>
-                    风险分：{formatFieldValue(sceneDetailTarget?.risk_score)}
-                  </span>
-                </div>
-                <div className="details-strategy-nav">
-                  <button
-                    className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
-                    type="button"
-                    disabled={
-                      !previousStrategyTradeDate ||
-                      detailLoading ||
-                      detailStrategyLoading
-                    }
-                    onClick={() =>
-                      onJumpStrategyTradeDate(previousStrategyTradeDate)
-                    }
-                    title={
-                      previousStrategyTradeDate
-                        ? `切换到 ${previousStrategyTradeDate}`
-                        : "没有更早的参考日"
-                    }
-                  >
-                    上一天
-                  </button>
-                  <button
-                    className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
-                    type="button"
-                    disabled={
-                      !nextStrategyTradeDate ||
-                      detailLoading ||
-                      detailStrategyLoading
-                    }
-                    onClick={() =>
-                      onJumpStrategyTradeDate(nextStrategyTradeDate)
-                    }
-                    title={
-                      nextStrategyTradeDate
-                        ? `切换到 ${nextStrategyTradeDate}`
-                        : "没有更新的参考日"
-                    }
-                  >
-                    下一天
-                  </button>
-                  <button
-                    className="details-primary-btn details-primary-btn-alt details-strategy-nav-btn"
-                    type="button"
-                    onClick={() => setSceneDetailModalOpen(false)}
-                  >
-                    关闭
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div
-              className={[
-                "details-strategy-grid",
-                isStrategyStacked ? "is-stacked" : "",
-                strategySplitDragging ? "is-dragging" : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
-              ref={strategyGridRef}
-              style={strategyGridStyle}
-            >
-              <div className="details-strategy-panel">
-                <StrategyTableSection
-                  title="已触发"
-                  rows={modalStrategyActiveRows}
-                  emptyText="当前 scene 下暂无已触发策略"
-                  sectionKind="mixed"
-                  compareRowMap={strategyCompareRowMap}
-                  compareTradeDate={strategySnapshotTradeDate}
-                  outReferenceTradeDate={previousStrategyTradeDate}
-                />
-              </div>
-              {isStrategyStacked ? null : (
-                <div
-                  className="details-strategy-resize"
-                  onPointerDown={onStrategyResizePointerDown}
-                >
-                  <span className="details-strategy-resize-line" />
-                </div>
-              )}
-              <div className="details-strategy-panel">
-                <StrategyTableSection
-                  title="未触发"
-                  rows={modalStrategyIdleRows}
-                  emptyText="当前 scene 下暂无未触发策略"
-                  sectionKind="untriggered"
-                  compareRowMap={strategyCompareRowMap}
-                  compareTradeDate={strategySnapshotTradeDate}
-                />
-              </div>
-            </div>
-          </section>
-        </div>
       ) : null}
 
       <div className="details-float-nav">

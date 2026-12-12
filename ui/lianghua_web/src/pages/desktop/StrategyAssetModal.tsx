@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
-import { transferStrategyCloud, type WatchlistTransferMode, type CloudPreview } from '../../apis/cloudSync'
+import { transferCloudSlot, type TransferMode, type SlotPreview } from '../../apis/cloudSync'
 import {
   activateCyqChenStrategyBackup,
   backupCyqChenStrategyFile,
@@ -33,7 +33,7 @@ import {
   type ManagedStrategyBackupItem,
 } from '../../apis/strategyAssets'
 import ConfirmDialog from '../../shared/ConfirmDialog'
-import CloudDataReview from './components/CloudDataReview'
+import CloudSlotReview from './components/CloudSlotReview'
 import './css/CloudSync.css'
 import './css/StrategyAssetModal.css'
 
@@ -157,8 +157,8 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
   const [cloudOpen, setCloudOpen] = useState(false)
   const [cloudReviewBusy, setCloudReviewBusy] = useState(false)
   const [cloudReviewRevision, setCloudReviewRevision] = useState(0)
-  const [pendingCloudTransfer, setPendingCloudTransfer] = useState<WatchlistTransferMode | null>(null)
-  const [cloudMode, setCloudMode] = useState<WatchlistTransferMode | null>(null)
+  const [pendingCloudTransfer, setPendingCloudTransfer] = useState<TransferMode | null>(null)
+  const [cloudMode, setCloudMode] = useState<TransferMode | null>(null)
   const [cloudModified, setCloudModified] = useState<string | null>(null)
   const [cloudProgress, setCloudProgress] = useState('')
   const [cloudFeedback, setCloudFeedback] = useState('')
@@ -173,19 +173,19 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
     return () => { cancelled = true; void unlisten.then((stop) => stop()) }
   }, [open, cloudOpen])
 
-  const onCloudPreview = useCallback((preview: CloudPreview) => {
-    const dates = preview.sides.filter((side) => preview.heads.includes(side.id)).map((side) => side.createdAt).filter((value): value is string => value !== null).sort()
-    setCloudModified(dates.at(-1) ?? null)
+  const onCloudPreview = useCallback((preview: SlotPreview) => {
+    setCloudModified(preview.cloudUpdatedAt ?? null)
   }, [])
 
-  async function onCloudTransfer(mode: WatchlistTransferMode, label: string) {
+  async function onCloudTransfer(mode: TransferMode, label: string) {
     setBusyAction('cloud')
     setCloudMode(mode)
     setCloudFeedback('')
     setCloudProgress('准备中…')
     try {
-      const result = await transferStrategyCloud(mode)
-      setCloudModified(result.lastModified ?? null)
+      const result = await transferCloudSlot('strategies', mode)
+      const slotInfo = result.slots.find((s) => s.slot === 'strategies')
+      setCloudModified(slotInfo?.cloud?.updatedAt ?? null)
       setCloudReviewRevision((value) => value + 1)
       setCloudFeedback(`${label}完成${result.warnings.length ? `；${result.warnings.join('；')}` : ''}`)
       if (mode !== 'upload') {
@@ -756,7 +756,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
           <div className="strategy-asset-cloud-overlay" onClick={(event) => { if (event.target === event.currentTarget && !isBusy) setCloudOpen(false) }}>
             <section className="settings-modal cloud-watch-modal cloud-review-dialog" role="dialog" aria-modal="true" aria-label="策略资产同步">
               <div className="cloud-config-head">
-                <div><h3>策略资产同步</h3><p>排名策略、筹码策略与历史备份</p></div>
+                <div><h3>策略资产同步</h3><p>机会策略、筹码策略与历史备份</p></div>
                 <button className="cloud-config-close" type="button" aria-label="关闭策略同步" disabled={isBusy} onClick={() => setCloudOpen(false)}>×</button>
               </div>
               <div className="cloud-watch-modified"><span>云端最后修改</span><time dateTime={cloudModified ?? undefined}>{cloudReviewBusy ? '读取中…' : cloudModified ? new Date(cloudModified).toLocaleString('zh-CN', { hour12: false }) : '暂无云端策略'}</time></div>
@@ -767,7 +767,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
                   </button>
                 ))}
               </div>
-              <CloudDataReview key={cloudReviewRevision} path="bundles/strategies.zip" disabled={busyAction !== 'idle' || cloudMode !== null} onBusyChange={setCloudReviewBusy} onLoaded={onCloudPreview} onResolved={() => { void loadStatus(); onActivated?.() }} />
+              <CloudSlotReview key={cloudReviewRevision} slot="strategies" disabled={busyAction !== 'idle' || cloudMode !== null} onBusyChange={setCloudReviewBusy} onLoaded={onCloudPreview} onResolved={() => { void loadStatus(); onActivated?.() }} />
               <p className="cloud-watch-hint">两端都有改动时，先核对差异并分别选择策略来源。整包下载前自动备份本地当前策略，已有历史备份继续保留。</p>
               {cloudMode && cloudProgress ? <p className="cloud-notice cloud-progress" role="status">{cloudProgress}</p> : null}
               {cloudFeedback ? <p className="cloud-notice" role="status">{cloudFeedback}</p> : null}
@@ -787,7 +787,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
               setDiffData(null)
             }}
           >
-            <span>排名策略</span>
+            <span>机会策略</span>
             <strong>{backupCount}</strong>
           </button>
           <button
@@ -807,7 +807,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
 
         <div className="strategy-asset-summary">
           <article className="strategy-asset-summary-card">
-            <span>排名策略</span>
+            <span>机会策略</span>
             <strong>{status?.active.exists ? '已配置' : '缺少文件'}</strong>
             <small>{latestBackup ? `最近备份 ${formatTime(latestBackup.createdAt)}` : '暂无手动/导入备份'}</small>
           </article>
@@ -832,16 +832,16 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
           <div className="strategy-asset-workspace">
             <div className="strategy-asset-command-bar">
               <button className="strategy-asset-btn strategy-asset-btn-primary" type="button" onClick={() => void onImport()} disabled={isBusy}>
-                {busyAction === 'importing' ? '导入中...' : '导入排名策略'}
+                {busyAction === 'importing' ? '导入中...' : '导入机会策略'}
               </button>
               <button className="strategy-asset-btn" type="button" onClick={() => void onCreateEmptyStrategy()} disabled={isBusy}>
-                {busyAction === 'creating-empty' ? '创建中...' : '新增空白排名策略'}
+                {busyAction === 'creating-empty' ? '创建中...' : '新增空白机会策略'}
               </button>
               <button className="strategy-asset-btn" type="button" onClick={() => void onBackupActive()} disabled={isBusy || !status?.active.exists}>
-                {busyAction === 'backing-up' ? '备份中...' : '备份当前排名策略'}
+                {busyAction === 'backing-up' ? '备份中...' : '备份当前机会策略'}
               </button>
               <button className="strategy-asset-btn" type="button" onClick={() => void onExportActive()} disabled={isBusy || !status?.active.exists}>
-                {busyAction === 'exporting-active' ? '导出中...' : '导出当前排名策略'}
+                {busyAction === 'exporting-active' ? '导出中...' : '导出当前机会策略'}
               </button>
               <button className="strategy-asset-btn" type="button" onClick={() => void onExportBundle()} disabled={isBusy}>
                 {busyAction === 'exporting-bundle' ? '打包中...' : '导出资产包'}
@@ -859,7 +859,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
             <section className="strategy-asset-current">
               <div className="strategy-asset-section-head">
                 <div>
-                  <h4>当前排名策略</h4>
+                  <h4>当前机会策略</h4>
                   <p>score_rule.toml</p>
                 </div>
                 <span className={status?.active.exists ? 'strategy-asset-pill is-live' : 'strategy-asset-pill'}>
@@ -885,7 +885,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
             <section className="strategy-asset-backups">
               <div className="strategy-asset-section-head">
                 <div>
-                  <h4>{backupViewMode === 'auto' ? '自动备份' : '排名策略备份'}</h4>
+                  <h4>{backupViewMode === 'auto' ? '自动备份' : '机会策略备份'}</h4>
                   <p>{backupViewMode === 'auto' ? '进入策略管理页时生成。' : '导入、空白模板和手动备份。'}</p>
                 </div>
                 <span className="strategy-asset-pill">{visibleBackups.length} 份</span>
@@ -979,7 +979,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
                 <div className="strategy-asset-empty">
                   {backupViewMode === 'auto'
                     ? '还没有自动备份。'
-                    : '还没有排名策略备份。'}
+                    : '还没有机会策略备份。'}
                 </div>
               )}
             </section>

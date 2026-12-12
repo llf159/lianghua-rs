@@ -25,10 +25,9 @@ use duckdb::params;
 use duckdb::{Connection, OptionalExt};
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub(super) fn bucket_history_key(price_low: f64, price_high: f64) -> (u64, u64) {
     (
@@ -782,36 +781,48 @@ pub(super) fn compute_prepared_cyq_chen_stock_group_batch(
                 }
             }
 
-            let mut builder = CyqChenBatchBuilder::new(row.trade_dates.len(), 0, config);
-            if let Some(output_start) =
+            let Some(output_start) =
                 resolve_first_computable_output_date(&row, start_date, end_date, config.warmup_days)
-            {
-                let mut state = ChenChipFeatureState::default();
-                let mut last = None;
-                crate::data::cyq_chen::replay_chen_chip_snapshots(
-                    std::borrow::Cow::Owned(row),
-                    &output_start,
-                    chip_config,
-                    config,
-                    &mut state,
-                    None,
-                    None,
-                    |snapshot| {
-                        if snapshot
-                            .trade_date
-                            .as_deref()
-                            .is_some_and(|date| date >= start_date && date <= end_date)
-                        {
-                            if let Some(previous) = last.replace(snapshot) {
-                                builder.append_snapshot(ts_code, previous)?;
-                            }
+            else {
+                let mut batch = CyqChenBatchBuilder::new(0, 0, config).finish()?;
+                batch.completed_ts_codes = vec![ts_code.to_string()];
+                return Ok(batch);
+            };
+            let output_days = row
+                .trade_dates
+                .iter()
+                .filter(|date| {
+                    let date = date.as_str();
+                    date >= output_start.as_str() && date <= end_date
+                })
+                .count();
+            let mut builder =
+                CyqChenBatchBuilder::new(output_days, output_days.saturating_mul(64), config);
+            let mut state = ChenChipFeatureState::default();
+            let mut last = None;
+            crate::data::cyq_chen::replay_chen_chip_snapshots(
+                std::borrow::Cow::Owned(row),
+                &output_start,
+                chip_config,
+                config,
+                &mut state,
+                None,
+                None,
+                |snapshot| {
+                    if snapshot
+                        .trade_date
+                        .as_deref()
+                        .is_some_and(|date| date >= start_date && date <= end_date)
+                    {
+                        if let Some(previous) = last.replace(snapshot) {
+                            builder.append_snapshot(ts_code, previous)?;
                         }
-                        Ok(())
-                    },
-                )?;
-                if let Some(last) = last {
-                    builder.finish_stock(ts_code, last, Some(&state), false)?;
-                }
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some(last) = last {
+                builder.finish_stock(ts_code, last, Some(&state), false)?;
             }
             let mut batch = builder.finish()?;
             batch.completed_ts_codes = vec![ts_code.to_string()];
@@ -929,7 +940,7 @@ pub(super) fn append_prepared_cyq_chen_batch_rows(
                 .append_record_batch(bin_batch)
                 .map_err(|e| format!("批量写入cyq_chen_bin失败:{e}"))?;
         } else {
-            super::bin_write::append_bin_batch(conn, bin_batch)?;
+            super::bin_write::append_bin_batches(conn, vec![bin_batch])?;
         }
     }
     Ok((batch.snapshot_rows, batch.bin_rows))
@@ -1066,24 +1077,17 @@ pub(super) fn rewrite_unverified_cyq_batch(
         .map_err(|e| format!("重新提交当前筹码批次失败:{e}"))
 }
 
-pub(super) fn write_cyq_chen_batches_from_channel(
+pub(super) fn write_cyq_chen_wave_batches_from_channel(
     db_path: &str,
     rx: Receiver<CyqChenWriteMessage>,
-    config: ChenChipConfig,
-    strategy_hash: String,
+    #[cfg(test)] config: ChenChipConfig,
     written_stocks: Option<Arc<AtomicUsize>>,
-    write_stage: Option<Arc<Mutex<&'static str>>>,
 ) -> Result<(usize, usize), String> {
-    let set_stage = |message| {
-        if let Some(stage) = &write_stage {
-            *stage.lock().unwrap_or_else(|e| e.into_inner()) = message;
-        }
-    };
     let device = lianghua_model::resource::DeviceMemory::current();
     let db_config = duckdb::Config::default()
         .threads(device.cpus.clamp(1, 8) as i64)
         .map_err(|e| format!("配置筹码库线程失败:{e}"))?;
-    let mut conn = Connection::open_with_flags(db_path, db_config)
+    let conn = Connection::open_with_flags(db_path, db_config)
         .map_err(|e| format!("打开筹码库失败:{e}"))?;
     let occupied: bool = conn
         .query_row(
@@ -1095,10 +1099,18 @@ pub(super) fn write_cyq_chen_batches_from_channel(
             |row| row.get(0),
         )
         .map_err(|e| format!("检查新筹码临时库失败:{e}"))?;
-    let resumable = std::path::Path::new(db_path).file_name().and_then(|v| v.to_str())
+    let resumable = std::path::Path::new(db_path)
+        .file_name()
+        .and_then(|v| v.to_str())
         == Some(".cyq_chen.db.resume.tmp")
-        && conn.query_row("SELECT count(*) FROM information_schema.tables WHERE table_name = 'cyq_chen_rebuild_done'", [], |row| row.get::<_, usize>(0))
-            .map_err(|e| format!("检查重建进度表失败:{e}"))? == 1;
+        && conn
+            .query_row(
+                "SELECT count(*) FROM information_schema.tables WHERE table_name = 'cyq_chen_rebuild_done'",
+                [],
+                |row| row.get::<_, usize>(0),
+            )
+            .map_err(|e| format!("检查重建进度表失败:{e}"))?
+            == 1;
     if resumable {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cyq_chen_rebuild_error(ts_code VARCHAR PRIMARY KEY, error VARCHAR);
@@ -1170,16 +1182,60 @@ pub(super) fn write_cyq_chen_batches_from_channel(
         }
     }
     if let Some(error) = writer_error {
-        return Err(error);
+        return bulk.finish(&conn, Err(error));
     }
-    // 续算返回整库总量，而非仅本次新增行数。
+    // 每段写入结束后显式 CHECKPOINT，随即销毁本段 DuckDB 实例以彻底释放 Buffer Pool。
+    let started = Instant::now();
+    let result = conn
+        .execute_batch("CHECKPOINT")
+        .map_err(|e| format!("分段检查点新筹码库失败:{e}"))
+        .map(|()| (snapshot_rows, bin_rows));
+    if std::env::var_os("LIANGHUA_CYQ_WRITE_PROFILE").is_some() {
+        eprintln!(
+            "新筹码分段落盘 snapshots={snapshot_rows} bins={bin_rows} checkpoint_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
+    bulk.finish(&conn, result)
+}
+
+pub(super) fn finalize_cyq_chen_rebuild_db(
+    db_path: &str,
+    config: ChenChipConfig,
+    strategy_hash: String,
+    write_stage: Option<Arc<Mutex<&'static str>>>,
+) -> Result<(usize, usize), String> {
+    let set_stage = |message| {
+        if let Some(stage) = &write_stage {
+            *stage.lock().unwrap_or_else(|e| e.into_inner()) = message;
+        }
+    };
+    let device = lianghua_model::resource::DeviceMemory::current();
+    let db_config = duckdb::Config::default()
+        .threads(device.cpus.clamp(1, 8) as i64)
+        .map_err(|e| format!("配置筹码库线程失败:{e}"))?;
+    let mut conn = Connection::open_with_flags(db_path, db_config)
+        .map_err(|e| format!("打开筹码库失败:{e}"))?;
+    let resumable = std::path::Path::new(db_path)
+        .file_name()
+        .and_then(|v| v.to_str())
+        == Some(".cyq_chen.db.resume.tmp")
+        && conn
+            .query_row(
+                "SELECT count(*) FROM information_schema.tables WHERE table_name = 'cyq_chen_rebuild_done'",
+                [],
+                |row| row.get::<_, usize>(0),
+            )
+            .map_err(|e| format!("检查重建进度表失败:{e}"))?
+            == 1;
     set_stage("正在统计重建结果");
-    if resumable {
-        (snapshot_rows, bin_rows) = conn.query_row(
+    let (snapshot_rows, bin_rows) = conn
+        .query_row(
             "SELECT (SELECT count(*) FROM cyq_chen_snapshot), (SELECT count(*) FROM cyq_chen_bin)",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(|e| format!("统计重建结果失败:{e}"))?;
-    }
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| format!("统计重建结果失败:{e}"))?;
     set_stage("正在提交筹码元数据");
     let tx = conn
         .transaction()
@@ -1202,7 +1258,6 @@ pub(super) fn write_cyq_chen_batches_from_channel(
             started.elapsed().as_millis()
         );
     }
-    bulk.finish(&conn, Ok(()))?;
     // 全列解码只用于显式存储诊断，正常发布依靠事务提交和 CHECKPOINT。
     if std::env::var_os("LIANGHUA_CYQ_VERIFY_WRITE").is_some() {
         set_stage("正在诊断回读完整筹码结果");
@@ -1227,6 +1282,19 @@ pub(super) fn write_cyq_chen_batches_from_channel(
     Ok((snapshot_rows, bin_rows))
 }
 
+#[cfg(test)]
+pub(super) fn write_cyq_chen_batches_from_channel(
+    db_path: &str,
+    rx: Receiver<CyqChenWriteMessage>,
+    config: ChenChipConfig,
+    strategy_hash: String,
+    written_stocks: Option<Arc<AtomicUsize>>,
+    write_stage: Option<Arc<Mutex<&'static str>>>,
+) -> Result<(usize, usize), String> {
+    write_cyq_chen_wave_batches_from_channel(db_path, rx, config, written_stocks)?;
+    finalize_cyq_chen_rebuild_db(db_path, config, strategy_hash, write_stage)
+}
+
 fn write_cyq_chen_batch_groups(
     mut conn: Connection,
     rx: Arc<Mutex<Receiver<CyqChenWriteMessage>>>,
@@ -1244,13 +1312,25 @@ fn write_cyq_chen_batch_groups(
         if aborted.load(Ordering::Relaxed) {
             return Err("其他筹码批次失败，停止接收后续计算".into());
         }
+        let mut wait_time = Duration::ZERO;
+        let started = Instant::now();
+        let first_message = rx
+            .lock()
+            .map_err(|_| "新筹码写库接收队列异常".to_string())?
+            .recv();
+        wait_time += started.elapsed();
+        let Ok(first_message) = first_message else {
+            break;
+        };
+        let mut pending_message = Some(first_message);
         let tx = conn
             .transaction()
             .map_err(|e| format!("创建筹码批次事务失败:{e}"))?;
-        let mut wait_time = Duration::ZERO;
         let mut append_time = Duration::ZERO;
         let mut completed_codes = Vec::new();
         let mut checkpoints = Vec::new();
+        let mut bin_batches = Vec::new();
+        let mut group_permits = Vec::new();
         let (added_stocks, added_snapshot_rows, added_bin_rows, flush_time) = {
             let mut snapshot_app = tx
                 .appender(CYQ_CHEN_SNAPSHOT_TABLE)
@@ -1266,12 +1346,17 @@ fn write_cyq_chen_batch_groups(
                 if aborted.load(Ordering::Relaxed) {
                     return Err("其他筹码批次失败，当前未提交批次已回滚".into());
                 }
-                let started = Instant::now();
-                let message = rx
-                    .lock()
-                    .map_err(|_| "新筹码写库接收队列异常".to_string())?
-                    .recv();
-                wait_time += started.elapsed();
+                let message = if let Some(message) = pending_message.take() {
+                    Ok(message)
+                } else {
+                    let started = Instant::now();
+                    let message = rx
+                        .lock()
+                        .map_err(|_| "新筹码写库接收队列异常".to_string())?
+                        .recv();
+                    wait_time += started.elapsed();
+                    message
+                };
                 let Ok(message) = message else {
                     drained = true;
                     break;
@@ -1312,19 +1397,26 @@ fn write_cyq_chen_batch_groups(
                     batch.stock_count
                 };
                 let started = Instant::now();
-                let (snapshots, bins) = append_prepared_cyq_chen_batch_rows(
-                    &tx,
-                    &mut snapshot_app,
-                    None,
-                    batch,
-                    &mut checkpoints,
-                )?;
+                checkpoints.extend(batch.checkpoints);
+                if let Some(snapshot_batch) = batch.snapshot_batch {
+                    snapshot_app
+                        .append_record_batch(snapshot_batch)
+                        .map_err(|e| format!("批量写入cyq_chen_snapshot失败:{e}"))?;
+                }
+                if let Some(bin_batch) = batch.bin_batch {
+                    bin_batches.push(bin_batch);
+                    if let Some(permit) = batch.memory_permit {
+                        group_permits.push(permit);
+                    }
+                }
                 append_time += started.elapsed();
                 group_batches += 1;
-                group_snapshot_rows += snapshots;
-                group_bin_rows += bins;
+                group_snapshot_rows += batch.snapshot_rows;
+                group_bin_rows += batch.bin_rows;
             }
             let started = Instant::now();
+            super::bin_write::append_bin_batches(&tx, bin_batches)?;
+            drop(group_permits);
             if !completed_codes.is_empty() {
                 tx.execute(
                     &format!(

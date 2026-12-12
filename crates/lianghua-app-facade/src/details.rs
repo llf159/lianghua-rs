@@ -2,7 +2,7 @@ mod company;
 pub use company::{DetailCompanyDataset, get_stock_detail_company};
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
@@ -65,6 +65,29 @@ pub struct DetailPrevRankRow {
     pub trade_date: String,
     pub rank: Option<i64>,
     pub total: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DetailPrevOpportunityItem {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub streak: i32,
+    pub tags: Vec<String>,
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DetailPrevOpportunityDay {
+    pub trade_date: String,
+    pub gap_trading_days: Option<i64>,
+    pub items: Vec<DetailPrevOpportunityItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StockDetailPrevOpportunitiesData {
+    pub resolved_trade_date: Option<String>,
+    pub resolved_ts_code: Option<String>,
+    pub days: Vec<DetailPrevOpportunityDay>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1754,6 +1777,141 @@ pub fn get_stock_detail_prev_ranks(
         resolved_trade_date: Some(effective_trade_date),
         resolved_ts_code: Some(normalized_ts_code),
         prev_ranks: Some(prev_ranks),
+    })
+}
+
+pub fn get_stock_detail_prev_opportunities(
+    source_path: String,
+    trade_date: Option<String>,
+    ts_code: String,
+    limit_days: Option<u32>,
+) -> Result<StockDetailPrevOpportunitiesData, String> {
+    let normalized_ts_code = canonical_ts_code(&ts_code);
+    if !result_db_path(&source_path).exists() {
+        return Ok(StockDetailPrevOpportunitiesData {
+            resolved_trade_date: trade_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+            resolved_ts_code: Some(normalized_ts_code),
+            days: Vec::new(),
+        });
+    }
+
+    let result_conn = open_result_conn(&source_path)?;
+    let effective_trade_date = resolve_trade_date(&result_conn, trade_date)?;
+    let max_days = limit_days.unwrap_or(60).clamp(1, 365) as usize;
+
+    let mut rule_tags_by_id: HashMap<String, Vec<String>> = HashMap::new();
+    let mut rule_tags_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(cfg) = ScoreConfig::load(&source_path) {
+        for rule in cfg.rule {
+            rule_tags_by_id.insert(rule.effective_id().to_string(), rule.tags.clone());
+            rule_tags_by_name.insert(rule.name, rule.tags);
+        }
+    }
+
+    // Trading-day distance map relative to effective_trade_date (0 = reference day, 1 = T-1, ...)
+    let mut trading_day_gap: HashMap<String, i64> = HashMap::new();
+    {
+        let mut cal_stmt = result_conn
+            .prepare(
+                r#"
+                SELECT DISTINCT trade_date
+                FROM strategy_triggers
+                WHERE trade_date <= ?
+                ORDER BY trade_date DESC
+                "#,
+            )
+            .map_err(|e| format!("预编译机会交易日序失败: {e}"))?;
+        let mut cal_rows = cal_stmt
+            .query(params![&effective_trade_date])
+            .map_err(|e| format!("查询机会交易日序失败: {e}"))?;
+        let mut gap = 0i64;
+        let mut saw_ref = false;
+        while let Some(row) = cal_rows
+            .next()
+            .map_err(|e| format!("读取机会交易日序失败: {e}"))?
+        {
+            let td: String = row.get(0).map_err(|e| format!("读取交易日失败: {e}"))?;
+            if gap == 0 && td != effective_trade_date {
+                gap = 1;
+            }
+            if td == effective_trade_date {
+                saw_ref = true;
+            }
+            trading_day_gap.insert(td, gap);
+            gap += 1;
+        }
+        let _ = saw_ref;
+    }
+
+    let mut stmt = result_conn
+        .prepare(
+            r#"
+            SELECT trade_date, rule_id, rule_name, streak, fields_json
+            FROM strategy_triggers
+            WHERE ts_code = ? AND trade_date <= ?
+            ORDER BY trade_date DESC, rule_id ASC
+            "#,
+        )
+        .map_err(|e| format!("预编译前日机会查询失败: {e}"))?;
+    let mut rows = stmt
+        .query(params![&normalized_ts_code, &effective_trade_date])
+        .map_err(|e| format!("执行前日机会查询失败: {e}"))?;
+
+    let mut days: Vec<DetailPrevOpportunityDay> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("读取前日机会失败: {e}"))?
+    {
+        let td: String = row.get(0).map_err(|e| format!("读取 trade_date 失败: {e}"))?;
+        let rule_id: String = row.get(1).map_err(|e| format!("读取 rule_id 失败: {e}"))?;
+        let rule_name: String = row.get(2).map_err(|e| format!("读取 rule_name 失败: {e}"))?;
+        let streak: i32 = row.get(3).map_err(|e| format!("读取 streak 失败: {e}"))?;
+        let fields_json: Option<String> = row
+            .get(4)
+            .map_err(|e| format!("读取 fields_json 失败: {e}"))?;
+        let fields: BTreeMap<String, serde_json::Value> = fields_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let tags = rule_tags_by_id
+            .get(&rule_id)
+            .or_else(|| rule_tags_by_name.get(&rule_name))
+            .cloned()
+            .unwrap_or_default();
+
+        let item = DetailPrevOpportunityItem {
+            rule_id,
+            rule_name,
+            streak,
+            tags,
+            fields,
+        };
+
+        if let Some(last) = days.last_mut()
+            && last.trade_date == td
+        {
+            last.items.push(item);
+        } else {
+            if days.len() >= max_days {
+                break;
+            }
+            let gap_trading_days = trading_day_gap.get(&td).copied();
+            days.push(DetailPrevOpportunityDay {
+                trade_date: td,
+                gap_trading_days,
+                items: vec![item],
+            });
+        }
+    }
+
+    Ok(StockDetailPrevOpportunitiesData {
+        resolved_trade_date: Some(effective_trade_date),
+        resolved_ts_code: Some(normalized_ts_code),
+        days,
     })
 }
 

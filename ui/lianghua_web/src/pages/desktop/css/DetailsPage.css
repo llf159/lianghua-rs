@@ -784,12 +784,11 @@
 }
 
 .details-overview-grid {
-  --details-overview-card-height: 560px;
+  --details-overview-card-height: 500px;
   --details-side-stack-height: var(--details-overview-card-height);
-  --details-prev-rank-card-height: 288px;
   display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr) minmax(0, 1fr);
-  grid-template-areas: "overview side scene";
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
+  grid-template-areas: "overview opportunity";
   gap: 12px;
   min-width: 0;
   align-items: start;
@@ -807,41 +806,282 @@
   grid-template-rows: auto minmax(0, 1fr);
 }
 
-.details-scene-overview-card {
-  grid-area: scene;
+.details-prev-opportunity-card {
+  grid-area: opportunity;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  height: var(--details-side-stack-height);
+  max-height: var(--details-side-stack-height);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.details-prev-opportunity-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.details-opp-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.details-opp-summary-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: #f1f5f9;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.details-opp-summary-chip.is-hit {
+  background: #eaf2ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.details-opp-summary-chip.is-muted {
+  background: #f8fafc;
+  color: #94a3b8;
+  border: 1px solid #e2e8f0;
+}
+
+.details-opp-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #eef2f7;
+}
+
+.details-opp-filter-bar button {
+  border: 1px solid #dbe4ef;
+  background: #fff;
+  color: #475569;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.details-opp-filter-bar button:hover {
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.details-opp-filter-bar button.is-active {
+  background: #eaf2ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.details-prev-opportunity-card-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+
+.details-opp-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.details-opp-day {
+  display: grid;
+  grid-template-columns: 16px 96px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 10px 10px 12px 6px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.details-opp-day:hover,
+.details-opp-day:focus-visible {
+  background: #f8fbff;
+  border-color: #dbeafe;
+  outline: none;
+}
+
+.details-opp-day.is-reference {
+  background: #f0f7ff;
+  border-color: #bfdbfe;
+}
+
+.details-opp-rail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  align-self: stretch;
+  padding-top: 5px;
+}
+
+.details-opp-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #94a3b8;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1.5px #cbd5e1;
+  flex: 0 0 auto;
+  z-index: 1;
+}
+
+.details-opp-day.is-reference .details-opp-dot {
+  background: #2563eb;
+  box-shadow: 0 0 0 2px #bfdbfe;
+}
+
+.details-opp-line {
+  width: 1.5px;
+  flex: 1 1 auto;
+  min-height: 18px;
+  margin-top: 4px;
+  margin-bottom: -18px;
+  background: #e2e8f0;
+}
+
+.details-opp-date-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.details-opp-date {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.details-opp-gap {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+  background: #f1f5f9;
+  font-variant-numeric: tabular-nums;
+}
+
+.details-opp-gap.is-reference {
+  background: #2563eb;
+  color: #fff;
+  font-weight: 600;
+}
+
+.details-opp-items-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.details-opp-item {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.details-opp-item.is-streak {
+  border-color: #fed7aa;
+  background: #fffaf5;
+}
+
+.details-opp-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.details-opp-rule-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.details-opp-streak-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #eff6ff;
+  color: #2563eb;
+  font-variant-numeric: tabular-nums;
+}
+
+.details-opp-streak-badge.is-hot {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
+.details-opp-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.details-opp-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 11.5px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.details-opp-field {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.details-opp-field strong {
+  color: #334155;
+  font-weight: 600;
 }
 
 @media (min-width: 1501px) {
   .details-overview-grid {
-    --details-overview-card-height: 620px;
+    --details-overview-card-height: 540px;
   }
-
-  .details-scene-overview-card {
-    height: var(--details-side-stack-height);
-    max-height: var(--details-side-stack-height);
-  }
-
-  .details-scene-overview-card .details-rank-card-body {
-    min-height: 0;
-    height: auto;
-  }
-}
-
-.details-side-stack {
-  grid-area: side;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: 12px;
-  min-width: 0;
-  height: var(--details-side-stack-height);
-  max-height: var(--details-side-stack-height);
-}
-
-.details-prev-rank-card {
-  min-height: 0;
-  height: var(--details-prev-rank-card-height);
-  box-sizing: border-box;
-  overflow: hidden;
 }
 
 .details-overview-table-wrap {
@@ -2563,21 +2803,9 @@ body .details-prev-rank-table-wrap {
 
 @media (max-width: 1500px) {
   .details-overview-grid {
-    --details-overview-card-height: 600px;
-    --details-prev-rank-card-height: 320px;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    grid-template-areas:
-      "overview side"
-      "scene scene";
-  }
-
-  .details-scene-overview-card .details-rank-card-body {
-    min-height: auto;
-    height: auto;
-  }
-
-  .details-scene-overview-card-body {
-    overflow: visible;
+    --details-overview-card-height: 520px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr);
+    grid-template-areas: "overview opportunity";
   }
 }
 
@@ -2622,8 +2850,12 @@ body .details-prev-rank-table-wrap {
     grid-template-columns: 1fr;
     grid-template-areas:
       "overview"
-      "side"
-      "scene";
+      "opportunity";
+  }
+
+  .details-prev-opportunity-card {
+    height: auto;
+    max-height: 520px;
   }
 
   .details-strategy-grid {
@@ -2733,8 +2965,12 @@ body .details-prev-rank-table-wrap {
     grid-template-columns: 1fr;
     grid-template-areas:
       "overview"
-      "side"
-      "scene";
+      "opportunity";
+  }
+
+  .details-prev-opportunity-card {
+    height: auto;
+    max-height: 520px;
   }
 
   .details-info-grid {

@@ -344,7 +344,7 @@ export type DatabaseIssue = {
   stockName: string | null
   startDate: string | null
   endDate: string | null
-  repairAction: 'stock' | 'market' | 'index' | 'concept' | 'chip' | 'legacy-chip' | 'ranking' | 'similarity' | 'update' | null
+  repairAction: 'stock' | 'index' | 'panel' | 'concept' | null
   blocksDerived: boolean
 }
 

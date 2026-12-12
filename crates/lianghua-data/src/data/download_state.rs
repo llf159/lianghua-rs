@@ -182,13 +182,14 @@ pub fn clear_pending_chip_repairs(conn: &Connection, codes: &[String]) -> Result
             conn.execute("DELETE FROM pending_chip_repair WHERE ts_code=?", [code])
                 .map_err(|e| e.to_string())?;
         }
-        conn.execute_batch("DROP TABLE IF EXISTS completed_chip_repair; COMMIT")
-            .map_err(|e| e.to_string())
+        conn.execute_batch("COMMIT").map_err(|e| e.to_string())
     })();
     if result.is_err() {
         let _ = conn.execute_batch("ROLLBACK");
+        return result;
     }
-    result
+    let _ = conn.execute_batch("DROP TABLE IF EXISTS completed_chip_repair");
+    Ok(())
 }
 
 // 仅完整覆盖原始行情的重建可清除历史筹码待修记录。

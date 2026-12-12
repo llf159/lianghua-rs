@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MANIFEST_PATH: &str = "manifest_v2.json.gz";
+
 pub(super) struct Dav {
     client: Client,
     config: WebDavConfig,
@@ -66,9 +68,7 @@ impl Dav {
         let url = self.root.join(path).map_err(|e| e.to_string())?;
         for attempt in 0..3 {
             if !cfg!(test) {
-                // 所有连接共享预算，反复点击同步也不能重复领取突发额度。
-                // 冲突处理会跨多个命令连续读取目录和版本；突发额度需覆盖一整轮，
-                // 持续请求仍按 3.2 秒恢复一次，不突破每 30 分钟 600 次的预算。
+                // 坚果云每 30 分钟限制 600 次请求：共享 16 次突发额度，每 3.2 秒恢复 1 次。
                 static REQUEST_PACE: Mutex<(Option<Instant>, f64)> = Mutex::new((None, 16.0));
                 let mut pace = REQUEST_PACE
                     .lock()
@@ -90,13 +90,11 @@ impl Dav {
                 .basic_auth(&self.config.username, Some(&self.config.password));
             if let Some(body) = body {
                 request = request.body(body.to_vec());
-                // 包括重试和控制文件，保守计入实际请求携带的上传字节。
                 self.uploaded_bytes += body.len() as u64;
             }
             if let Some((name, value)) = condition {
                 request = request.header(name, value);
             }
-            // 不把 URL 或响应正文写入错误，避免凭据/服务端回显进入日志。
             let response = request
                 .send()
                 .map_err(|e| format!("WebDAV 请求失败：{}；可稍后重试", e.without_url()))?;
@@ -127,7 +125,7 @@ impl Dav {
     }
 
     pub fn read_manifest(&mut self) -> Result<(), String> {
-        let response = self.request(Method::GET, "manifest.json.gz", None, None)?;
+        let response = self.request(Method::GET, MANIFEST_PATH, None, None)?;
         if response.status() == StatusCode::NOT_FOUND {
             self.manifest = Manifest::default();
             self.etag = None;
@@ -160,8 +158,6 @@ impl Dav {
     pub fn acquire(&mut self) -> Result<(), String> {
         self.read_manifest()?;
         if self.etag.is_none() {
-            // 只在索引不存在时建目录；正常同步避免两次重复 MKCOL。
-            // 根目录必须是用户指定的子文件夹，绝不在 /dav/ 直接写文件。
             for path in ["", "objects/"] {
                 let response =
                     self.request(Method::from_bytes(b"MKCOL").unwrap(), path, Some(b""), None)?;
@@ -171,13 +167,10 @@ impl Dav {
                     return Err(Self::error(response.status()));
                 }
             }
-        }
-        // 坚果云忽略 PUT 的 If-None-Match，首次创建改用原子 MKCOL。
-        // 正式目录存在后继续由已验证有效的 If-Match 和租约保护并发写入。
-        if self.etag.is_none() {
+            // 坚果云忽略 PUT 的 If-None-Match，首次初始化用排他 MKCOL。
             let response = self.request(
                 Method::from_bytes(b"MKCOL").unwrap(),
-                ".bootstrap/",
+                ".bootstrap_v2/",
                 Some(b""),
                 None,
             )?;
@@ -187,13 +180,13 @@ impl Dav {
             } else if response.status() == StatusCode::METHOD_NOT_ALLOWED {
                 self.read_manifest()?;
                 if self.etag.is_none() {
-                    return Err("云端首次初始化正在进行，请稍后重试；若先前初始化意外退出且其他设备均已停止，可在坚果云删除同步文件夹内的 .bootstrap 子文件夹后重试".into());
+                    return Err("云端首次初始化正在进行，请稍后重试；若先前初始化意外退出且其他设备均已停止，可在坚果云删除同步文件夹内的 .bootstrap_v2 子文件夹后重试".into());
                 }
             } else {
                 return Err(Self::error(response.status()));
             }
             if self.etag.is_none() {
-                let path = ".bootstrap/probe";
+                let path = ".bootstrap_v2/probe";
                 let result = (|| {
                     let response = self.request(Method::PUT, path, Some(b"probe"), None)?;
                     if !response.status().is_success() {
@@ -218,7 +211,7 @@ impl Dav {
                         Some(("If-Match", "\"lianghua-invalid-etag\"")),
                     )?;
                     if response.status() != StatusCode::PRECONDITION_FAILED {
-                        return Err("WebDAV 不支持可靠的 If-Match，已停止同步以保护策略".into());
+                        return Err("WebDAV 不支持可靠的 If-Match，已停止同步以保护数据".into());
                     }
                     Ok(())
                 })();
@@ -251,12 +244,11 @@ impl Dav {
             return Err("首次写入缺少排他初始化锁，已停止同步".into());
         }
         let condition = etag.as_deref().map(|v| ("If-Match", v));
-        let response = self.request(Method::PUT, "manifest.json.gz", Some(&bytes), condition)?;
+        let response = self.request(Method::PUT, MANIFEST_PATH, Some(&bytes), condition)?;
         if !response.status().is_success() {
             self.locked = false;
             return Err(Self::error(response.status()));
         }
-        // PUT 返回强 ETag 时它已经代表刚提交的资源；不支持的 DAV 服务仍回读校验。
         if let Some(etag) = response
             .headers()
             .get(header::ETAG)
@@ -290,19 +282,24 @@ impl Dav {
 
     pub fn upload(&mut self, hash: &str, bytes: &[u8]) -> Result<(), String> {
         self.heartbeat()?;
-        let path = format!("objects/{hash}.gz");
-        // 对象按内容哈希寻址，重试覆盖同一对象不会改变内容；直接 PUT 省去一次
-        // HEAD。目录已引用的哈希由调用方跳过，只有中断残留时可能多传一次。
-        let response = self.request(Method::PUT, &path, Some(bytes), None)?;
+        let response = self.request(Method::PUT, &format!("objects/{hash}.gz"), Some(bytes), None)?;
         if !response.status().is_success() {
             return Err(Self::error(response.status()));
         }
         Ok(())
     }
 
+    pub fn delete_object(&mut self, hash: &str) {
+        if self.manifest.slots.values().any(|slot| slot.hash == hash) {
+            return;
+        }
+        let _ = self.heartbeat();
+        let _ = self.request(Method::DELETE, &format!("objects/{hash}.gz"), None, None);
+    }
+
     fn release_bootstrap(&mut self) -> Result<(), String> {
         if self.bootstrapping {
-            let response = self.request(Method::DELETE, ".bootstrap/", None, None)?;
+            let response = self.request(Method::DELETE, ".bootstrap_v2/", None, None)?;
             if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
                 return Err(Self::error(response.status()));
             }
@@ -319,27 +316,6 @@ impl Dav {
                     return Ok(raw);
                 }
             }
-        }
-        if let Some(pack) = self.manifest.packs.get(hash).cloned() {
-            let raw_pack = self.download(&pack, cache)?;
-            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw_pack))
-                .map_err(|e| format!("云端小文件包损坏：{e}"))?;
-            let entry = archive
-                .by_name(hash)
-                .map_err(|_| "云端小文件包缺少所选内容")?;
-            if entry.size() > 64 * 1024 {
-                return Err("云端小文件包成员超过大小限制".into());
-            }
-            let mut raw = Vec::new();
-            entry
-                .take(64 * 1024 + 1)
-                .read_to_end(&mut raw)
-                .map_err(|e| e.to_string())?;
-            if raw.len() > 64 * 1024 || digest(&raw) != hash {
-                return Err("小文件包内容校验失败，未替换本地数据".into());
-            }
-            atomic_write(&path, &super::encode(&raw)?)?;
-            return Ok(raw);
         }
         self.heartbeat()?;
         let response = self.request(Method::GET, &format!("objects/{hash}.gz"), None, None)?;
@@ -358,38 +334,6 @@ impl Dav {
         }
         atomic_write(&path, &bytes)?;
         Ok(raw)
-    }
-
-    pub fn garbage_collect(&mut self) -> Result<(), String> {
-        let referenced = self.manifest.hashes();
-        for hash in self.manifest.garbage.clone() {
-            if !referenced.contains(&hash) {
-                self.heartbeat()?;
-                let object_hash = if let Some(pack) = self.manifest.packs.remove(&hash) {
-                    if self.manifest.packs.values().any(|other| other == &pack) {
-                        self.manifest.garbage.remove(&hash);
-                        continue;
-                    }
-                    pack
-                } else {
-                    hash.clone()
-                };
-                self.manifest.garbage.insert(object_hash.clone());
-                let response = self.request(
-                    Method::DELETE,
-                    &format!("objects/{object_hash}.gz"),
-                    None,
-                    None,
-                )?;
-                if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
-                    self.manifest.garbage.insert(object_hash);
-                    continue;
-                }
-                self.manifest.garbage.remove(&object_hash);
-            }
-            self.manifest.garbage.remove(&hash);
-        }
-        Ok(())
     }
 
     pub fn release(&mut self) -> Result<(), String> {

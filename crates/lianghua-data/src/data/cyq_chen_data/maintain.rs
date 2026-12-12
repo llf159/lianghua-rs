@@ -3,10 +3,10 @@ use super::maintenance_stage::{
 };
 use crate::data::cyq_chen_data::compute::{
     compute_prepared_cyq_chen_incremental_stock_group_batch,
-    compute_prepared_cyq_chen_stock_group_batch, finish_cyq_chen_write,
+    compute_prepared_cyq_chen_stock_group_batch, finalize_cyq_chen_rebuild_db, finish_cyq_chen_write,
     query_source_trade_date_range, resolve_cyq_chen_load_start_date,
     resolve_cyq_chen_rebuild_trade_date_range, source_stock_data_exists,
-    write_cyq_chen_batches_from_channel,
+    write_cyq_chen_wave_batches_from_channel,
 };
 use crate::data::cyq_chen_data::store::replace_cyq_chen_db;
 use crate::data::cyq_chen_data::store::{
@@ -41,10 +41,12 @@ use std::path::Path;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
-fn cyq_chen_stock_groups(
+fn cyq_chen_stock_groups_with_max(
     mut remaining: &[String],
     compute_threads: usize,
+    max_group_size: usize,
 ) -> impl Iterator<Item = &[String]> {
+    let max_group_size = max_group_size.max(1);
     std::iter::from_fn(move || {
         if remaining.is_empty() {
             return None;
@@ -52,17 +54,24 @@ fn cyq_chen_stock_groups(
         // 以尚未分配的股票数缩小任务；par_bridge 按领取顺序取下一组，
         // 避免末尾小组被提前偷走，最后仍剩几个不可拆分的大组。
         let group_size = if compute_threads <= 1 {
-            128.min(remaining.len())
+            max_group_size.min(remaining.len())
         } else {
             remaining
                 .len()
                 .div_ceil(compute_threads.saturating_mul(2))
-                .clamp(1, 128)
+                .clamp(1, max_group_size)
         };
         let (group, rest) = remaining.split_at(group_size);
         remaining = rest;
         Some(group)
     })
+}
+
+fn cyq_chen_stock_groups(
+    remaining: &[String],
+    compute_threads: usize,
+) -> impl Iterator<Item = &[String]> {
+    cyq_chen_stock_groups_with_max(remaining, compute_threads, 128)
 }
 
 pub fn maintain_cyq_chen_incremental_if_db_exists(
@@ -1051,6 +1060,7 @@ pub fn rebuild_cyq_chen_all_with_progress(
     else {
         return Err("缺少可重建的行情或交易日历，新筹码旧结果保持不变".into());
     };
+    drop(source_conn);
     let chip_config = load_compiled_chip_change_config(source_dir)?;
     let strategy_hash = current_chip_change_strategy_hash(source_dir)?;
     let expression_warmup_need = estimate_chen_chip_expression_warmup(&chip_config)?;
@@ -1192,136 +1202,180 @@ pub fn rebuild_cyq_chen_all_with_progress(
         });
     }
 
-    let reader_template = std::sync::Mutex::new(reader);
     let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
     let compute_threads = compute_pool.current_num_threads().max(1);
-    let queue_memory = lianghua_model::resource::ByteBudget::new(32);
-    let (tx, rx) = sync_channel(4 * super::CyqChenWriteBudget::detect().queue_scale);
-    let abort_tx = tx.clone();
     let written_stocks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(resumed_stocks));
-    let writer_written_stocks = std::sync::Arc::clone(&written_stocks);
-    let write_stage = std::sync::Arc::new(std::sync::Mutex::new("正在写入并提交剩余筹码批次"));
-    let writer_stage = std::sync::Arc::clone(&write_stage);
-    let writer_handle = thread::spawn(move || {
-        write_cyq_chen_batches_from_channel(
-            &rebuild_db_str,
-            rx,
-            config,
-            strategy_hash,
-            Some(writer_written_stocks),
-            Some(writer_stage),
-        )
-    });
-
     let finished_stock_count = std::sync::atomic::AtomicUsize::new(resumed_stocks);
     let profile_writes = std::env::var_os("LIANGHUA_CYQ_WRITE_PROFILE").is_some();
-    let compute_result = compute_pool.install(|| {
-        cyq_chen_stock_groups(&ts_codes, compute_threads)
-            .par_bridge()
-            .try_for_each_init(
-            || reader_template.lock()
-                .map_err(|_| "行情读取模板连接锁异常".to_string())?.try_clone(),
-            |worker_reader, ts_group| -> Result<(), String> {
-                lianghua_model::task::checkpoint()?;
-                let worker_reader = worker_reader.as_ref().map_err(Clone::clone)?;
-                let progress_stock_done = |ts_code: &str| {
-                    if let Some(progress_cb) = progress_cb {
-                        let finished = finished_stock_count
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
-                        progress_cb(DownloadProgress {
-                            phase: "compute_cyq_chen".to_string(),
-                            finished,
-                            total: total_stocks,
-                            current_label: Some(ts_code.to_string()),
-                            message: format!(
-                                "新筹码计算中，已计算 {finished} / {} 只股票，已写入提交 {} 只。",
-                                total_stocks,
-                                written_stocks.load(std::sync::atomic::Ordering::Relaxed),
-                            ),
-                        });
-                    }
-                };
-                let started = std::time::Instant::now();
-                let mut send_wait_ms = 0u64;
-                let rows = compute_prepared_cyq_chen_stock_group_batch(
-                    worker_reader,
-                    &load_start_date,
-                    &start_date,
-                    &end_date,
-                    &chip_config,
-                    config,
-                    &st_list,
-                    &total_share_map,
-                    ts_group,
-                    Some(&progress_stock_done),
-                    true,
-                    &mut |mut batch| {
-                        let send_started = std::time::Instant::now();
-                        batch.reserve_memory(&queue_memory)?;
-                        let result = tx.send(CyqChenWriteMessage::PreparedBatch(batch))
-                            .map_err(|e| format!("发送筹码批次失败:{e}"));
-                        send_wait_ms += send_started.elapsed().as_millis() as u64;
-                        result
-                    },
-                )?;
-                let compute_and_send_ms = started.elapsed().as_millis();
-                if profile_writes {
-                    eprintln!("新筹码计算转列 stocks={} snapshots={} bins={} compute_and_send_ms={compute_and_send_ms} send_wait_ms={send_wait_ms}", ts_group.len(), rows.0, rows.1);
-                }
-                Ok(())
-            },
-        )
-    });
+    let mut wave_reader = Some(reader);
 
-    let compute_result = compute_result.and_then(|()| lianghua_model::task::checkpoint());
-    if let Err(err) = &compute_result {
-        let _ = abort_tx.send(CyqChenWriteMessage::Abort(err.clone()));
-    }
-    drop(abort_tx);
-    drop(tx);
-
-    let writer_result = thread::scope(|scope| {
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-        if compute_result.is_ok() {
-            if let Some(progress_cb) = progress_cb {
-                let written_stocks = &written_stocks;
-                let write_stage = &write_stage;
-                scope.spawn(move || {
-                    let started = std::time::Instant::now();
-                    loop {
-                        let stage = *write_stage.lock().unwrap_or_else(|e| e.into_inner());
-                        progress_cb(DownloadProgress {
-                            phase: "compute_cyq_chen".to_string(),
-                            finished: total_stocks,
-                            total: total_stocks,
-                            current_label: None,
-                            message: format!(
-                                "筹码计算已结束，已写入提交 {} / {total_stocks} 只股票；{stage}，收尾已耗时 {} 秒。",
-                                written_stocks.load(std::sync::atomic::Ordering::Relaxed),
-                                started.elapsed().as_secs(),
-                            ),
-                        });
-                        if !matches!(
-                            stop_rx.recv_timeout(std::time::Duration::from_millis(500)),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            break;
-                        }
-                    }
-                });
-            }
+    // 按段读写并在每段结束 CHECKPOINT 后彻底关闭读写 DuckDB 实例，
+    // 防止两个原生 Buffer Pool 随全市场进度持续累积。
+    for wave_codes in ts_codes.chunks(512) {
+        if let Err(error) = lianghua_model::task::checkpoint() {
+            return Err(format!(
+                "{error}；已提交的新筹码进度保留在 {}，磁盘恢复后以相同输入重试可自动续算",
+                rebuild_db.display()
+            ));
         }
-        let result = match writer_handle.join() {
+        let reader_template = std::sync::Mutex::new(match wave_reader.take() {
+            Some(existing) => existing,
+            None => DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?,
+        });
+        let queue_memory = lianghua_model::resource::ByteBudget::new(8);
+        let (tx, rx) = sync_channel(compute_threads.max(8) * 2);
+        let abort_tx = tx.clone();
+        let writer_db_str = rebuild_db_str.clone();
+        let writer_written_stocks = std::sync::Arc::clone(&written_stocks);
+        let writer_handle = thread::spawn(move || {
+            write_cyq_chen_wave_batches_from_channel(
+                &writer_db_str,
+                rx,
+                #[cfg(test)]
+                config,
+                Some(writer_written_stocks),
+            )
+        });
+
+        let compute_result = compute_pool.install(|| {
+            cyq_chen_stock_groups_with_max(wave_codes, compute_threads, 32)
+                .par_bridge()
+                .try_for_each_init(
+                    || {
+                        reader_template
+                            .lock()
+                            .map_err(|_| "行情读取模板连接锁异常".to_string())?
+                            .try_clone()
+                    },
+                    |worker_reader, ts_group| -> Result<(), String> {
+                        lianghua_model::task::checkpoint()?;
+                        let worker_reader = worker_reader.as_ref().map_err(Clone::clone)?;
+                        let progress_stock_done = |ts_code: &str| {
+                            if let Some(progress_cb) = progress_cb {
+                                let finished = finished_stock_count
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                progress_cb(DownloadProgress {
+                                    phase: "compute_cyq_chen".to_string(),
+                                    finished,
+                                    total: total_stocks,
+                                    current_label: Some(ts_code.to_string()),
+                                    message: format!(
+                                        "新筹码计算中，已计算 {finished} / {} 只股票，已写入提交 {} 只。",
+                                        total_stocks,
+                                        written_stocks.load(std::sync::atomic::Ordering::Relaxed),
+                                    ),
+                                });
+                            }
+                        };
+                        let started = std::time::Instant::now();
+                        let mut send_wait_ms = 0u64;
+                        let rows = compute_prepared_cyq_chen_stock_group_batch(
+                            worker_reader,
+                            &load_start_date,
+                            &start_date,
+                            &end_date,
+                            &chip_config,
+                            config,
+                            &st_list,
+                            &total_share_map,
+                            ts_group,
+                            Some(&progress_stock_done),
+                            true,
+                            &mut |mut batch| {
+                                let send_started = std::time::Instant::now();
+                                batch.reserve_memory(&queue_memory)?;
+                                let result = tx
+                                    .send(CyqChenWriteMessage::PreparedBatch(batch))
+                                    .map_err(|e| format!("发送筹码批次失败:{e}"));
+                                send_wait_ms += send_started.elapsed().as_millis() as u64;
+                                result
+                            },
+                        )?;
+                        let compute_and_send_ms = started.elapsed().as_millis();
+                        if profile_writes {
+                            eprintln!(
+                                "新筹码计算转列 stocks={} snapshots={} bins={} compute_and_send_ms={compute_and_send_ms} send_wait_ms={send_wait_ms}",
+                                ts_group.len(),
+                                rows.0,
+                                rows.1
+                            );
+                        }
+                        Ok(())
+                    },
+                )
+        });
+
+        let compute_result = compute_result.and_then(|()| lianghua_model::task::checkpoint());
+        if let Err(err) = &compute_result {
+            let _ = abort_tx.send(CyqChenWriteMessage::Abort(err.clone()));
+        }
+        drop(abort_tx);
+        drop(tx);
+        drop(reader_template);
+
+        let writer_result = match writer_handle.join() {
             Ok(result) => result,
             Err(_) => Err("筹码库写线程异常退出".to_string()),
         };
+        if let Err(error) = finish_cyq_chen_write(compute_result, writer_result) {
+            return Err(format!(
+                "{error}；已提交的新筹码进度保留在 {}，磁盘恢复后以相同输入重试可自动续算",
+                rebuild_db.display()
+            ));
+        }
+    }
+    drop(wave_reader);
+
+    if let Err(error) = lianghua_model::task::checkpoint() {
+        return Err(format!(
+            "{error}；已提交的新筹码进度保留在 {}，磁盘恢复后以相同输入重试可自动续算",
+            rebuild_db.display()
+        ));
+    }
+
+    let write_stage = std::sync::Arc::new(std::sync::Mutex::new("正在统计重建结果"));
+    let writer_stage = std::sync::Arc::clone(&write_stage);
+    let finalize_result = thread::scope(|scope| {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        if let Some(progress_cb) = progress_cb {
+            let written_stocks = &written_stocks;
+            let write_stage = &write_stage;
+            scope.spawn(move || {
+                let started = std::time::Instant::now();
+                loop {
+                    let stage = *write_stage.lock().unwrap_or_else(|e| e.into_inner());
+                    progress_cb(DownloadProgress {
+                        phase: "compute_cyq_chen".to_string(),
+                        finished: total_stocks,
+                        total: total_stocks,
+                        current_label: None,
+                        message: format!(
+                            "筹码计算已结束，已写入提交 {} / {total_stocks} 只股票；{stage}，收尾已耗时 {} 秒。",
+                            written_stocks.load(std::sync::atomic::Ordering::Relaxed),
+                            started.elapsed().as_secs(),
+                        ),
+                    });
+                    if !matches!(
+                        stop_rx.recv_timeout(std::time::Duration::from_millis(500)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+            });
+        }
+        let result = finalize_cyq_chen_rebuild_db(
+            &rebuild_db_str,
+            config,
+            strategy_hash,
+            Some(writer_stage),
+        );
         let _ = stop_tx.send(());
         result
     });
 
-    let write_rows = finish_cyq_chen_write(compute_result, writer_result);
-    let (snapshot_rows, bin_rows) = match write_rows {
+    let (snapshot_rows, bin_rows) = match finalize_result {
         Ok(rows) => rows,
         Err(error) => {
             return Err(format!(
@@ -1360,8 +1414,6 @@ pub fn rebuild_cyq_chen_all_with_progress(
             rebuild_db.display()
         ));
     }
-    drop(reader_template);
-    drop(source_conn);
     crate::data::download_state::complete_chip_rebuild(source_dir, &start_date, &end_date)?;
     if let Some(progress_cb) = progress_cb {
         progress_cb(DownloadProgress {

@@ -207,6 +207,23 @@ pub fn config_signature(_source: &str, definitions: &[IndData]) -> Result<String
     serde_json::to_string(&("panel-v2", definitions)).map_err(|e| e.to_string())
 }
 
+pub fn signature_matches(saved: &str, expected: &str) -> bool {
+    if saved == expected {
+        return true;
+    }
+    if let Ok((tag, old_defs, _groups)) = serde_json::from_str::<(
+        String,
+        Vec<IndData>,
+        BTreeMap<String, BTreeMap<String, String>>,
+    )>(saved)
+        && tag == "panel-v2-groups-v1"
+        && let Ok(unpacked) = serde_json::to_string(&("panel-v2", old_defs))
+    {
+        return unpacked == expected;
+    }
+    false
+}
+
 pub fn configured_fields(source: &str) -> Result<Vec<(String, IndicatorScope)>, String> {
     let mut fields = definitions(source)?
         .into_iter()
@@ -732,7 +749,7 @@ fn refresh_inner(
     if panel_defs.is_empty() && !has_values(conn)? {
         return Ok(0);
     }
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS indicator_panel_values(name VARCHAR,ts_code VARCHAR,trade_date VARCHAR,value DOUBLE,PRIMARY KEY(name,ts_code,trade_date)); CREATE TABLE IF NOT EXISTS indicator_panel_sessions(trade_date VARCHAR PRIMARY KEY); CREATE TABLE IF NOT EXISTS indicator_panel_state(id INTEGER PRIMARY KEY,version INTEGER,signature VARCHAR,dirty_from VARCHAR,listing_json VARCHAR,calendar_json VARCHAR,groups_json VARCHAR); INSERT INTO indicator_panel_state VALUES(1,1,'',NULL,'{}','[]','{}') ON CONFLICT DO NOTHING;").map_err(|e|e.to_string())?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS indicator_panel_values(name VARCHAR,ts_code VARCHAR,trade_date VARCHAR,value DOUBLE,PRIMARY KEY(name,ts_code,trade_date)); CREATE TABLE IF NOT EXISTS indicator_panel_sessions(trade_date VARCHAR PRIMARY KEY); CREATE TABLE IF NOT EXISTS indicator_panel_state(id INTEGER PRIMARY KEY,version INTEGER,signature VARCHAR,dirty_from VARCHAR,listing_json VARCHAR,calendar_json VARCHAR,groups_json VARCHAR);").map_err(|e|e.to_string())?;
     let has_groups_col: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='indicator_panel_state' AND column_name='groups_json')",
@@ -744,6 +761,8 @@ fn refresh_inner(
         conn.execute_batch("ALTER TABLE indicator_panel_state ADD COLUMN groups_json VARCHAR DEFAULT '{}'")
             .map_err(|e| e.to_string())?;
     }
+    conn.execute_batch("INSERT INTO indicator_panel_state(id,version,signature,dirty_from,listing_json,calendar_json,groups_json) VALUES(1,1,'',NULL,'{}','[]','{}') ON CONFLICT DO NOTHING;")
+        .map_err(|e| e.to_string())?;
     let signature = config_signature(source, &defs)?;
     let mut groups = load_group_labels(source, &defs)?;
     if panel_defs.is_empty() {
@@ -1937,12 +1956,14 @@ prec=12
         .unwrap();
         assert_eq!(refresh(&conn, source, false).unwrap(), 1);
 
-        // Simulate legacy panel-v2-groups-v1 combined signature on disk.
+        // Simulate legacy 6-column indicator_panel_state with panel-v2-groups-v1 combined signature.
         let defs = definitions(source).unwrap();
         let old_groups = load_group_labels(source, &defs).unwrap();
         let legacy_sig = serde_json::to_string(&("panel-v2-groups-v1", &defs, &old_groups)).unwrap();
+        conn.execute_batch("ALTER TABLE indicator_panel_state DROP COLUMN groups_json")
+            .unwrap();
         conn.execute(
-            "UPDATE indicator_panel_state SET signature=?, groups_json='{}' WHERE id=1",
+            "UPDATE indicator_panel_state SET signature=? WHERE id=1",
             [legacy_sig],
         )
         .unwrap();

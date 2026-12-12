@@ -99,14 +99,15 @@ use {
     },
     facade::details::{
         StockDetailCyqData, StockDetailIntradaySnapshotData, StockDetailKlineIndicatorsData,
-        StockDetailOverviewData, StockDetailPageData, StockDetailPrevRanksData,
-        StockDetailRealtimeData, StockDetailStrategySnapshotData,
+        StockDetailOverviewData, StockDetailPageData, StockDetailPrevOpportunitiesData,
+        StockDetailPrevRanksData, StockDetailRealtimeData, StockDetailStrategySnapshotData,
         get_stock_detail_cyq as core_get_stock_detail_cyq,
         get_stock_detail_intraday as core_get_stock_detail_intraday,
         get_stock_detail_intraday_snapshot as core_get_stock_detail_intraday_snapshot,
         get_stock_detail_kline_indicators as core_get_stock_detail_kline_indicators,
         get_stock_detail_overview as core_get_stock_detail_overview,
         get_stock_detail_page as core_get_stock_detail_page,
+        get_stock_detail_prev_opportunities as core_get_stock_detail_prev_opportunities,
         get_stock_detail_prev_ranks as core_get_stock_detail_prev_ranks,
         get_stock_detail_realtime as core_get_stock_detail_realtime,
         get_stock_detail_strategy_snapshot as core_get_stock_detail_strategy_snapshot,
@@ -923,6 +924,23 @@ async fn get_stock_detail_prev_ranks(
 }
 
 #[tauri::command]
+async fn get_stock_detail_prev_opportunities(
+    source_path: String,
+    trade_date: Option<String>,
+    ts_code: String,
+    limit_days: Option<u32>,
+) -> Result<StockDetailPrevOpportunitiesData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        core_get_stock_detail_prev_opportunities(source_path, trade_date, ts_code, limit_days)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn get_stock_detail_cyq(
     source_path: String,
     ts_code: String,
@@ -1370,7 +1388,7 @@ async fn run_ranking_score_calculation(
         move || {
             let started_at = Instant::now();
             let action = "score".to_string();
-            let action_label = "排名计算".to_string();
+            let action_label = "机会触发计算".to_string();
             if let Some(download_id) = download_id.as_deref() {
                 emit_ranking_compute_progress_event(
                     &app,
@@ -1383,7 +1401,7 @@ async fn run_ranking_score_calculation(
                         finished: 0,
                         total: 0,
                         current_label: None,
-                        message: "排名计算已启动，正在准备评分数据。".to_string(),
+                        message: "机会触发计算已启动，正在准备策略触发数据。".to_string(),
                     },
                 );
             }
@@ -2471,16 +2489,12 @@ pub fn run() {
             cloud_sync_bridge::get_cloud_sync_setting_keys,
             cloud_sync_bridge::save_cloud_sync_config,
             cloud_sync_bridge::test_cloud_sync_connection,
-            cloud_sync_bridge::run_cloud_sync,
-            cloud_sync_bridge::transfer_watchlist_cloud,
-            cloud_sync_bridge::transfer_strategy_cloud,
+            cloud_sync_bridge::list_cloud_sync_slots,
             cloud_sync_bridge::estimate_cloud_sync_upload,
-            cloud_sync_bridge::list_cloud_sync_data,
-            cloud_sync_bridge::preview_cloud_sync_data,
-            cloud_sync_bridge::resolve_cloud_strategy_conflicts,
-            cloud_sync_bridge::restore_cloud_sync_version,
-            cloud_sync_bridge::resolve_local_cloud_snapshot,
-            cloud_sync_bridge::delete_cloud_sync_version,
+            cloud_sync_bridge::run_cloud_sync,
+            cloud_sync_bridge::preview_cloud_sync_slot,
+            cloud_sync_bridge::resolve_cloud_sync_slot,
+            cloud_sync_bridge::transfer_cloud_sync_slot,
             warehouse::get_warehouse_root,
             warehouse::set_warehouse_root,
             warehouse::move_warehouse_source,
@@ -2550,6 +2564,7 @@ pub fn run() {
             get_stock_detail_company,
             get_stock_detail_strategy_snapshot,
             get_stock_detail_prev_ranks,
+            get_stock_detail_prev_opportunities,
             get_stock_detail_cyq,
             get_stock_detail_realtime,
             get_stock_detail_intraday,

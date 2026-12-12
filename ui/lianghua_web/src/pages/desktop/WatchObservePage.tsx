@@ -45,11 +45,12 @@ import "./css/WatchObservePage.css";
 import {
   checkWatchlistCloudAtStartup,
   getCloudConfig,
-  listCloudData,
+  listCloudSlots,
   readWatchlistSyncFingerprint,
   syncCloud,
+  transferCloudSlot,
   watchlistStartupPhase,
-  type WatchlistTransferMode,
+  type TransferMode,
 } from "../../apis/cloudSync";
 import { listen } from "@tauri-apps/api/event";
 import "./css/CloudSync.css";
@@ -172,9 +173,7 @@ export default function WatchObservePage() {
     null,
   );
   const [cloudProgress, setCloudProgress] = useState("");
-  const [cloudAction, setCloudAction] = useState<WatchlistTransferMode | null>(
-    null,
-  );
+  const [cloudAction, setCloudAction] = useState<TransferMode | null>(null);
   const [cloudFeedback, setCloudFeedback] = useState<{
     text: string;
     kind: "success" | "warning" | "error";
@@ -183,33 +182,11 @@ export default function WatchObservePage() {
   useEffect(() => {
     if (!cloudModalOpen) return;
     let cancelled = false;
-    void listCloudData()
-      .then((items) => {
+    void listCloudSlots()
+      .then((slots) => {
         if (cancelled) return;
-        if (
-          items.some(
-            (item) =>
-              item.isHead &&
-              item.conflict &&
-              (item.path === "bundles/watchlists.zip" ||
-                item.path === "app/watch_observe.json" ||
-                item.path === "settings/am_board_filter" ||
-                item.path.startsWith("settings/lh_intraday_monitor_watchlist")),
-          )
-        )
-          setCloudConflict(true);
-        const dates = items
-          .filter(
-            (item) =>
-              item.isHead &&
-              (item.path === "bundles/watchlists.zip" ||
-                item.path === "app/watch_observe.json" ||
-                item.path.startsWith("settings/lh_intraday_monitor_watchlist")),
-          )
-          .map((item) => item.version.createdAt)
-          .filter((value) => Number.isFinite(Date.parse(value)));
-        dates.sort((left, right) => Date.parse(right) - Date.parse(left));
-        setCloudLastModified(dates[0] ?? null);
+        const watch = slots.find((s) => s.slot === "watchlists");
+        setCloudLastModified(watch?.cloud?.updatedAt ?? null);
       })
       .catch((infoError) => {
         if (!cancelled) {
@@ -488,7 +465,7 @@ export default function WatchObservePage() {
           startupResult &&
           previous?.fingerprint === fingerprint
             ? startupResult
-            : await syncCloud(undefined, false, "watchlists");
+            : await syncCloud(false, "watchlists");
         cloudStartupHandled = true;
         if (cancelled) return;
         writeJsonStorage(
@@ -503,7 +480,8 @@ export default function WatchObservePage() {
           },
         );
         setCloudConflict(result.conflicts.length > 0);
-        setCloudLastModified(result.lastModified ?? null);
+        const watchSlot = result.slots.find((s) => s.slot === "watchlists");
+        setCloudLastModified(watchSlot?.cloud?.updatedAt ?? null);
         setCloudFeedback(
           result.conflicts.length > 0
             ? {
@@ -1371,15 +1349,13 @@ export default function WatchObservePage() {
                     setCloudProgress("准备中…");
                     const fingerprint = readWatchlistSyncFingerprint();
                     try {
-                      const result = await syncCloud(
-                        undefined,
-                        false,
-                        "watchlists",
-                        mode,
-                      );
+                      const result = await transferCloudSlot("watchlists", mode);
                       if (mode !== "upload")
                         await loadDatabaseRows({ showLoading: false });
-                      setCloudLastModified(result.lastModified ?? null);
+                      const watchSlot = result.slots.find(
+                        (s) => s.slot === "watchlists",
+                      );
+                      setCloudLastModified(watchSlot?.cloud?.updatedAt ?? null);
                       setCloudConflict(result.conflicts.length > 0);
                       writeJsonStorage(
                         localStorage,

@@ -24,7 +24,6 @@ import {
 import { normalizeTradeDates } from '../../shared/tradeDate'
 import StickyHorizontalTable from '../../shared/StickyHorizontalTable'
 import './css/StrategyTriggerSimilarityPage.css'
-import MarketStatePanel from './components/MarketStatePanel'
 import './css/OverviewScenePage.css'
 
 function formatNumber(value: number | null | undefined, digits = 1) {
@@ -260,13 +259,6 @@ export default function OverviewSimilarityRankingPage() {
 
   return (
     <div className="trigger-sim-page trigger-sim-overview-page">
-      {sourcePath ? (
-        <MarketStatePanel
-          sourcePath={sourcePath}
-          referenceTradeDate={tradeDate || data?.resolvedTradeDate || undefined}
-        />
-      ) : null}
-
       <section className="trigger-sim-card trigger-sim-query-card">
         <div className="trigger-sim-head">
           <div>

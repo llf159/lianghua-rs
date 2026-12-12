@@ -246,8 +246,7 @@ pub(super) fn apply_sell_for_day(
                         expression_caches.push((cached.key.clone(), value));
                     }
                 }
-                let mut main_biases = vec![0.0; bars.len()];
-                let mut retail_biases = vec![0.0; bars.len()];
+                let mut biases = vec![(0.0, 0.0); bars.len()];
                 let mut tail_triggers = Vec::new();
                 let mut dynamic_tail = false;
                 for (strategy_index, strategy) in chip_config
@@ -287,8 +286,8 @@ pub(super) fn apply_sell_for_day(
                     for (index, triggered) in triggers.iter().enumerate() {
                         if triggered.is_true() {
                             match strategy.holder {
-                                ChipHolder::Main => main_biases[index] += strategy.value,
-                                ChipHolder::Retail => retail_biases[index] += strategy.value,
+                                ChipHolder::Main => biases[index].0 += strategy.value,
+                                ChipHolder::Retail => biases[index].1 += strategy.value,
                             }
                         }
                     }
@@ -296,9 +295,13 @@ pub(super) fn apply_sell_for_day(
                 sell_bias_cache.insert(
                     cache_key,
                     SellBiasHistory {
-                        biases: main_biases.into_iter().zip(retail_biases).collect(),
+                        biases,
+                        expression_caches: if tail_triggers.is_empty() {
+                            Vec::new()
+                        } else {
+                            expression_caches
+                        },
                         tail_triggers,
-                        expression_caches,
                     },
                 );
             }
@@ -468,6 +471,13 @@ pub(super) fn apply_sell_for_day(
 
     bucket_runtime.vars.remove("MAIN_CHIP_RATIO");
     bucket_runtime.vars.remove("main_chip_ratio");
+    if !point_rates && !chip_config.sell_uses_bucket_dynamic_state {
+        for key in [
+            "RATEO", "rateo", "RATEH", "rateh", "RATEL", "ratel", "RATEC", "ratec",
+        ] {
+            bucket_runtime.vars.remove(key);
+        }
+    }
 
     let no_rule_entries = entries.is_empty();
     let mut remaining = if no_rule_entries

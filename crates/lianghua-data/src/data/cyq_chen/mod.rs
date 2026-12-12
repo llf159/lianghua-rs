@@ -576,7 +576,8 @@ pub(super) fn replay_chen_chip_snapshots(
     }
     let len = row_data.trade_dates.len();
     let point_rates = chip_config.sell_uses_point_rates_for_span(len, len - process_start_index);
-    let rate_fields = if point_rates {
+    // 非分桶动态状态模式中，每桶 RATE 仅在首次构造 sell_bias_cache 时用一次，按需计算后即释放。
+    let rate_fields = if point_rates || !chip_config.sell_uses_bucket_dynamic_state {
         [false; 4]
     } else {
         chip_config.sell_rate_fields
@@ -846,7 +847,7 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
     })(initial_bins)?;
     let len = row_data.trade_dates.len();
     let point_rates = chip_config.sell_uses_point_rates_for_span(len, len - output_start_index);
-    let rate_fields = if point_rates {
+    let rate_fields = if point_rates || !chip_config.sell_uses_bucket_dynamic_state {
         [false; 4]
     } else {
         chip_config.sell_rate_fields

@@ -304,6 +304,8 @@ pub fn scoring_all_to_db(
         resume,
     })
     .map_err(|e| format!("发送触发计算开始信号失败:{e}"))?;
+    tx.send(TriggerWriteMessage::StrategySnapshot(strategy_snapshot))
+        .map_err(|e| format!("发送策略快照失败:{e}"))?;
 
     let compute_started = time::Instant::now();
     let compute_result = if resume {
@@ -316,8 +318,6 @@ pub fn scoring_all_to_db(
         );
         Ok(())
     } else {
-        tx.send(TriggerWriteMessage::StrategySnapshot(strategy_snapshot))
-            .map_err(|e| format!("发送策略快照失败:{e}"))?;
         let progress_counter = Mutex::new(0_usize);
         let total_stock_count = tc_list.len();
         emit_scoring_progress(

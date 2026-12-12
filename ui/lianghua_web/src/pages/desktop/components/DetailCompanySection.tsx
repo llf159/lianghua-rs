@@ -16,14 +16,17 @@ type CompanyColumn = {
   key: string;
   label: string;
   unit?: "money" | "shares" | "percent" | "date" | "people" | "text";
+  neutralDelta?: boolean;
 };
 
-const COMPANY_TABS: {
+type CompanyTab = {
   key: string;
   label: string;
-  group: string;
+  group: "基本面" | "股东";
   columns: CompanyColumn[];
-}[] = [
+};
+
+const COMPANY_TABS: CompanyTab[] = [
   {
     key: "fina_indicator",
     label: "财务指标",
@@ -36,7 +39,12 @@ const COMPANY_TABS: {
       { key: "netprofit_margin", label: "销售净利率", unit: "percent" },
       { key: "or_yoy", label: "营收同比", unit: "percent" },
       { key: "netprofit_yoy", label: "归母净利同比", unit: "percent" },
-      { key: "debt_to_assets", label: "资产负债率", unit: "percent" },
+      {
+        key: "debt_to_assets",
+        label: "资产负债率",
+        unit: "percent",
+        neutralDelta: true,
+      },
     ],
   },
   {
@@ -57,15 +65,15 @@ const COMPANY_TABS: {
     group: "基本面",
     columns: [
       { key: "total_assets", label: "资产总计", unit: "money" },
-      { key: "total_liab", label: "负债合计", unit: "money" },
+      { key: "total_liab", label: "负债合计", unit: "money", neutralDelta: true },
       {
         key: "total_hldr_eqy_exc_min_int",
         label: "归母股东权益",
         unit: "money",
       },
       { key: "money_cap", label: "货币资金", unit: "money" },
-      { key: "accounts_receiv", label: "应收账款", unit: "money" },
-      { key: "inventories", label: "存货", unit: "money" },
+      { key: "accounts_receiv", label: "应收账款", unit: "money", neutralDelta: true },
+      { key: "inventories", label: "存货", unit: "money", neutralDelta: true },
     ],
   },
   {
@@ -87,7 +95,9 @@ const COMPANY_TABS: {
     key: "stk_holdernumber",
     label: "股东人数",
     group: "股东",
-    columns: [{ key: "holder_num", label: "股东户数", unit: "people" }],
+    columns: [
+      { key: "holder_num", label: "股东户数", unit: "people", neutralDelta: true },
+    ],
   },
   {
     key: "top10_holders",
@@ -119,86 +129,98 @@ function formatCompanyValue(
   unit?: CompanyColumn["unit"],
 ): string {
   if (value == null || value === "") return "—";
-  if (unit === "date")
+  if (unit === "date") {
     return String(value).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+  }
   if (unit === "text") return String(value);
   const number = Number(value);
   if (!Number.isFinite(number)) return "—";
   if (unit === "money" || unit === "shares") {
-    return `${(number / (Math.abs(number) >= 1e8 ? 1e8 : 1e4)).toLocaleString("zh-CN", { maximumFractionDigits: 2 })}${Math.abs(number) >= 1e8 ? "亿" : "万"}${unit === "shares" ? "股" : "元"}`;
+    const abs = Math.abs(number);
+    const divisor = abs >= 1e8 ? 1e8 : 1e4;
+    const scaleLabel = abs >= 1e8 ? "亿" : "万";
+    return `${(number / divisor).toLocaleString("zh-CN", {
+      maximumFractionDigits: 2,
+    })}${scaleLabel}${unit === "shares" ? "股" : "元"}`;
   }
-  return `${number.toLocaleString("zh-CN", { maximumFractionDigits: unit === "people" ? 0 : 2 })}${unit === "percent" ? "%" : unit === "people" ? "户" : ""}`;
+  return `${number.toLocaleString("zh-CN", {
+    maximumFractionDigits: unit === "people" ? 0 : 2,
+  })}${unit === "percent" ? "%" : unit === "people" ? "户" : ""}`;
+}
+
+function formatAxisTick(
+  value: number,
+  unit?: CompanyColumn["unit"],
+): string {
+  if (!Number.isFinite(value)) return "—";
+  if (unit === "money" || unit === "shares") {
+    const abs = Math.abs(value);
+    if (abs === 0) return "0";
+    const divisor = abs >= 1e8 ? 1e8 : 1e4;
+    const scaleLabel = abs >= 1e8 ? "亿" : "万";
+    return `${(value / divisor).toLocaleString("zh-CN", {
+      maximumFractionDigits: abs >= 1e9 ? 1 : 2,
+    })}${scaleLabel}`;
+  }
+  if (unit === "percent") {
+    return `${value.toLocaleString("zh-CN", { maximumFractionDigits: 1 })}%`;
+  }
+  if (unit === "people") {
+    const abs = Math.abs(value);
+    if (abs >= 1e4) {
+      return `${(value / 1e4).toLocaleString("zh-CN", {
+        maximumFractionDigits: 1,
+      })}万`;
+    }
+    return value.toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+  }
+  return value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+}
+
+function formatSignedPercent(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  const prefix = value > 0 ? "+" : "";
+  return `${prefix}${value.toLocaleString("zh-CN", {
+    maximumFractionDigits: 2,
+  })}%`;
+}
+
+function formatReportPeriodTag(raw: string | number | null | undefined): string {
+  const s = String(raw ?? "").replace(/-/g, "");
+  if (s.length !== 8) return formatCompanyValue(raw, "date");
+  const yy = s.slice(2, 4);
+  const mmdd = s.slice(4);
+  if (mmdd === "0331") return `${yy}Q1`;
+  if (mmdd === "0630") return `${yy}中报`;
+  if (mmdd === "0930") return `${yy}Q3`;
+  if (mmdd === "1231") return `${yy}年报`;
+  return `${yy}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 }
 
 function companyNumber(
   value: string | number | null | undefined,
 ): number | null {
   if (value == null || value === "") return null;
-  return Number.isFinite(Number(value)) ? Number(value) : null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
 }
 
 function companyScale(values: (number | null)[]) {
-  let min = Math.min(
-    0,
-    ...values.filter((value): value is number => value !== null),
-  );
-  let max = Math.max(
-    0,
-    ...values.filter((value): value is number => value !== null),
-  );
+  const nums = values.filter((value): value is number => value !== null);
+  let min = Math.min(0, ...nums);
+  let max = Math.max(0, ...nums);
   if (min === max) max = min + 1;
-  if (min < 0) min *= 1.12;
-  if (max > 0) max *= 1.12;
+  if (min < 0) min *= 1.14;
+  if (max > 0) max *= 1.14;
   return { min, max };
 }
 
-const CompanyDataChart = memo(function CompanyDataChart({
-  rows,
-  columns,
-  horizontal,
-  comparePrevious,
-}: {
-  rows: DetailCompanyDataset["rows"];
-  columns: CompanyColumn[];
-  horizontal: boolean;
-  comparePrevious: boolean;
-}) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(900);
-  const [primaryKey, setPrimaryKey] = useState("");
-  const [focus, setFocus] = useState<{
-    index: number;
-    position: number;
-  } | null>(null);
-  useEffect(() => {
-    if (!containerRef.current) return;
-    const observer = new ResizeObserver(([entry]) => {
-      setWidth(Math.max(1, entry.contentRect.width));
-      setFocus(null);
-    });
-    observer.observe(containerRef.current);
-    return () => observer.disconnect();
-  }, []);
-
-  const chartRows = useMemo(
-    () => (horizontal ? rows : [...rows].reverse()),
-    [rows, horizontal],
-  );
-  const numericColumns = columns.filter(
-    (column) =>
-      column.unit !== "text" &&
-      chartRows.some((row) => companyNumber(row[column.key]) !== null),
-  );
-  const primary =
-    (horizontal
-      ? columns.find((column) => column.key === "hold_amount")
-      : numericColumns.find((column) => column.key === primaryKey)) ??
-    numericColumns[0];
-  const primaryValues = chartRows.map((row) =>
-    primary ? companyNumber(row[primary.key]) : null,
-  );
-  const changeValues = chartRows.map((row, index) => {
-    if (horizontal) return null;
+function computeSeriesChangeRates(
+  chartRows: DetailCompanyDataset["rows"],
+  values: (number | null)[],
+  comparePrevious: boolean,
+): (number | null)[] {
+  return chartRows.map((row, index) => {
     const baseIndex = comparePrevious
       ? index - 1
       : chartRows.findIndex(
@@ -206,86 +228,151 @@ const CompanyDataChart = memo(function CompanyDataChart({
             String(candidate.end_date) ===
             `${Number(String(row.end_date).slice(0, 4)) - 1}${String(row.end_date).slice(4)}`,
         );
-    const current = primaryValues[index];
-    const base = primaryValues[baseIndex];
+    const current = values[index];
+    const base = values[baseIndex];
     if (current == null || base == null || base === 0) return null;
     const change = ((current - base) / Math.abs(base)) * 100;
     return Number.isFinite(change) ? change : null;
   });
-  const ratioColumns = columns.filter((column) => column.unit === "percent");
+}
+
+function deltaToneClass(
+  value: number | null | undefined,
+  neutral?: boolean,
+): string {
+  if (value == null || !Number.isFinite(value) || value === 0 || neutral) {
+    return "is-neutral";
+  }
+  return value > 0 ? "is-up" : "is-down";
+}
+
+const CompanyTrendChart = memo(function CompanyTrendChart({
+  rows,
+  columns,
+  comparePrevious,
+  selectedKey,
+  onSelectKey,
+}: {
+  rows: DetailCompanyDataset["rows"];
+  columns: CompanyColumn[];
+  comparePrevious: boolean;
+  selectedKey: string;
+  onSelectKey: (key: string) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(860);
+  const [focus, setFocus] = useState<{
+    index: number;
+    position: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!containerRef.current) return;
+    const observer = new ResizeObserver(([entry]) => {
+      setWidth(Math.max(320, Math.round(entry.contentRect.width)));
+      setFocus(null);
+    });
+    observer.observe(containerRef.current);
+    return () => observer.disconnect();
+  }, []);
+
+  const chartRows = useMemo(() => [...rows].reverse(), [rows]);
+  const numericColumns = useMemo(
+    () =>
+      columns.filter(
+        (column) =>
+          column.unit !== "text" &&
+          chartRows.some((row) => companyNumber(row[column.key]) !== null),
+      ),
+    [chartRows, columns],
+  );
+
+  const primary =
+    numericColumns.find((column) => column.key === selectedKey) ??
+    numericColumns[0];
+
+  const primaryValues = useMemo(
+    () =>
+      chartRows.map((row) =>
+        primary ? companyNumber(row[primary.key]) : null,
+      ),
+    [chartRows, primary],
+  );
+
+  const changeValues = useMemo(
+    () => computeSeriesChangeRates(chartRows, primaryValues, comparePrevious),
+    [chartRows, comparePrevious, primaryValues],
+  );
+
+  const hasChangeSeries = changeValues.some((v) => v !== null);
   const primaryScale =
     primary?.unit === "percent"
       ? { min: 0, max: 100 }
       : companyScale(primaryValues);
-  const changeScale = {
-    min: Math.min(
-      -100,
-      Math.floor(
-        Math.min(
-          0,
-          ...changeValues.filter((value): value is number => value !== null),
-        ) / 100,
-      ) * 100,
-    ),
-    max: Math.max(
-      100,
-      Math.ceil(
-        Math.max(
-          0,
-          ...changeValues.filter((value): value is number => value !== null),
-        ) / 100,
-      ) * 100,
-    ),
-  };
+
+  const changeScale = useMemo(() => {
+    const valid = changeValues.filter((v): v is number => v !== null);
+    return {
+      min: Math.min(
+        -100,
+        Math.floor(Math.min(0, ...valid) / 100) * 100,
+      ),
+      max: Math.max(
+        100,
+        Math.ceil(Math.max(0, ...valid) / 100) * 100,
+      ),
+    };
+  }, [changeValues]);
+
   const changeLabel = comparePrevious ? "较上期变化率" : "同比变化率";
-  const left = horizontal ? (width < 600 ? 112 : 190) : width < 420 ? 68 : 88;
-  const right = width - (!horizontal ? (width < 420 ? 68 : 88) : 140);
-  const height = horizontal
-    ? Math.max(300, chartRows.length * (ratioColumns.length > 1 ? 68 : 54) + 70)
-    : 310;
-  const top = 24;
-  const bottom = height - 48;
+  const isCompact = width < 520;
+  const left = isCompact ? 56 : 72;
+  const right = width - (hasChangeSeries ? (isCompact ? 54 : 68) : 20);
+  const height = 296;
+  const top = 30;
+  const bottom = height - 42;
+  const plotWidth = Math.max(1, right - left);
+  const plotHeight = Math.max(1, bottom - top);
+  const slotWidth = plotWidth / Math.max(1, chartRows.length);
+  const barWidth = Math.min(40, Math.max(14, slotWidth * 0.46));
+
   const y = (value: number, scale: { min: number; max: number }) =>
     bottom -
     ((Math.max(scale.min, Math.min(scale.max, value)) - scale.min) /
       (scale.max - scale.min)) *
-      (bottom - top);
-  const x = (index: number) =>
-    left + ((index + 0.5) * (right - left)) / chartRows.length;
-  const amountX = (value: number) =>
-    left +
-    ((value - primaryScale.min) / (primaryScale.max - primaryScale.min)) *
-      (right - left);
-  const rowY = (index: number) =>
-    top + ((index + 0.5) * (bottom - top)) / chartRows.length;
+      plotHeight;
+  const x = (index: number) => left + (index + 0.5) * slotWidth;
+
   const focusedIndex = Math.min(
-    focus?.index ?? (horizontal ? 0 : chartRows.length - 1),
-    chartRows.length - 1,
+    focus?.index ?? chartRows.length - 1,
+    Math.max(0, chartRows.length - 1),
   );
   const focusedRow = chartRows[focusedIndex];
+  const focusedValue = primaryValues[focusedIndex];
+  const focusedChange = changeValues[focusedIndex];
   const cursorValue = focus
-    ? horizontal
-      ? primaryScale.min +
-        ((focus.position - left) / (right - left)) *
-          (primaryScale.max - primaryScale.min)
-      : primaryScale.min +
-        ((bottom - focus.position) / (bottom - top)) *
-          (primaryScale.max - primaryScale.min)
+    ? primaryScale.min +
+      ((bottom - focus.position) / plotHeight) *
+        (primaryScale.max - primaryScale.min)
     : null;
-  let connected = false;
-  const changePath = changeValues
-    .map((value, index) => {
-      if (value === null) {
-        connected = false;
-        return "";
-      }
-      const command = connected ? "L" : "M";
-      connected = true;
-      return `${command}${x(index)},${y(value, changeScale)}`;
-    })
-    .join(" ");
+
+  const changePath = (() => {
+    let connected = false;
+    return changeValues
+      .map((value, index) => {
+        if (value === null) {
+          connected = false;
+          return "";
+        }
+        const command = connected ? "L" : "M";
+        connected = true;
+        return `${command}${x(index).toFixed(1)},${y(value, changeScale).toFixed(1)}`;
+      })
+      .join(" ");
+  })();
 
   const moveCursor = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (chartRows.length === 0) return;
     const rect = event.currentTarget.getBoundingClientRect();
     const pointerX = Math.max(
       left,
@@ -298,34 +385,30 @@ const CompanyDataChart = memo(function CompanyDataChart({
     setFocus({
       index: Math.min(
         chartRows.length - 1,
-        Math.max(
-          0,
-          Math.floor(
-            (horizontal
-              ? (pointerY - top) / (bottom - top)
-              : (pointerX - left) / (right - left)) * chartRows.length,
-          ),
-        ),
+        Math.max(0, Math.floor(((pointerX - left) / plotWidth) * chartRows.length)),
       ),
-      position: horizontal ? pointerX : pointerY,
+      position: pointerY,
     });
   };
+
+  if (!primary) {
+    return <div className="details-empty">当前分类暂无可绘制的数值</div>;
+  }
+
+  const gradPrefix = `cmp-${primary.key}`;
+
   return (
-    <div className="details-company-chart" ref={containerRef}>
-      {!horizontal && (
-        <div
-          className="details-company-chart-controls"
-          role="group"
-          aria-label="图表指标"
-        >
+    <div className="dc-chart-shell" ref={containerRef}>
+      {numericColumns.length > 1 ? (
+        <div className="dc-metric-pills" role="group" aria-label="图表指标">
           {numericColumns.map((column) => (
             <button
               key={column.key}
               type="button"
-              aria-pressed={primary?.key === column.key}
-              className={primary?.key === column.key ? "is-active" : ""}
+              aria-pressed={primary.key === column.key}
+              className={primary.key === column.key ? "is-active" : ""}
               onClick={() => {
-                setPrimaryKey(column.key);
+                onSelectKey(column.key);
                 setFocus(null);
               }}
             >
@@ -333,409 +416,508 @@ const CompanyDataChart = memo(function CompanyDataChart({
             </button>
           ))}
         </div>
-      )}
-      {!primary ? (
-        <div className="details-empty">当前分类暂无可绘制的数值</div>
-      ) : (
-        <>
-          <div className="details-company-chart-readout" aria-live="polite">
-            <div>
-              <strong>
-                {horizontal
-                  ? focusedRow?.holder_name
-                  : formatCompanyValue(focusedRow?.end_date, "date")}
-              </strong>
-              <span>
-                公告 {formatCompanyValue(focusedRow?.ann_date, "date")}
-              </span>
-            </div>
-            <div>
-              <span
-                className="details-company-legend-dot"
-                style={{ background: "#2563eb" }}
-              />
-              {primary.label}
-              <strong>
-                {formatCompanyValue(focusedRow?.[primary.key], primary.unit)}
-              </strong>
-            </div>
-            {!horizontal && (
-              <div>
-                <span
-                  className="details-company-legend-dot"
-                  style={{ background: "#ea8a23" }}
-                />
-                {changeLabel}
-                <strong>
-                  {formatCompanyValue(changeValues[focusedIndex], "percent")}
-                </strong>
-              </div>
-            )}
-            {horizontal &&
-              columns
-                .filter(
-                  (column) =>
-                    column.unit === "percent" && column.key !== primary.key,
-                )
-                .map((column) => (
-                  <div key={column.key}>
-                    {column.label}
-                    <strong>
-                      {formatCompanyValue(
-                        focusedRow?.[column.key],
-                        column.unit,
-                      )}
-                    </strong>
-                  </div>
-                ))}
+      ) : null}
+
+      <div className="dc-chart-surface">
+        <div className="dc-chart-readout" aria-live="polite">
+          <div className="dc-readout-period">
+            <strong>{formatCompanyValue(focusedRow?.end_date, "date")}</strong>
+            <span className="dc-readout-period-tag">
+              {formatReportPeriodTag(focusedRow?.end_date)}
+            </span>
+            <span className="dc-readout-ann">
+              公告 {formatCompanyValue(focusedRow?.ann_date, "date")}
+            </span>
           </div>
-          <svg
-            className="details-company-chart-svg"
-            viewBox={`0 0 ${width} ${height}`}
-            preserveAspectRatio="xMidYMid meet"
-            style={{ height }}
-            role="img"
-            aria-label={
-              horizontal
-                ? `${primary.label}股东对比，触摸查看详情`
-                : `${primary.label}历史趋势，左右方向键或触摸移动十字准星`
+          <div className="dc-readout-values">
+            <span className="dc-readout-item">
+              <span className="dc-dot is-primary" />
+              <span>{primary.label}</span>
+              <strong>{formatCompanyValue(focusedValue, primary.unit)}</strong>
+            </span>
+            {hasChangeSeries ? (
+              <span className="dc-readout-item">
+                <span className="dc-dot is-change" />
+                <span>{changeLabel}</span>
+                <strong
+                  className={deltaToneClass(
+                    focusedChange,
+                    primary.neutralDelta,
+                  )}
+                >
+                  {formatSignedPercent(focusedChange)}
+                </strong>
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <svg
+          className="dc-chart-svg"
+          viewBox={`0 0 ${width} ${height}`}
+          preserveAspectRatio="xMidYMid meet"
+          style={{ height }}
+          role="img"
+          aria-label={`${primary.label}历史趋势，左右方向键或触摸移动准星`}
+          tabIndex={0}
+          onPointerMove={moveCursor}
+          onPointerDown={(event) => {
+            event.currentTarget.setPointerCapture(event.pointerId);
+            moveCursor(event);
+          }}
+          onPointerLeave={(event) => {
+            if (
+              event.pointerType === "mouse" &&
+              !event.currentTarget.hasPointerCapture(event.pointerId)
+            ) {
+              setFocus(null);
             }
-            tabIndex={0}
-            onPointerMove={moveCursor}
-            onPointerDown={(event) => {
-              event.currentTarget.setPointerCapture(event.pointerId);
-              moveCursor(event);
-            }}
-            onPointerLeave={(event) => {
-              if (
-                event.pointerType === "mouse" &&
-                !event.currentTarget.hasPointerCapture(event.pointerId)
+          }}
+          onPointerUp={(event) => {
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (
+              ["ArrowLeft", "ArrowRight", "Home", "End", "Escape"].includes(
+                event.key,
               )
+            ) {
+              event.preventDefault();
+              if (event.key === "Escape") {
                 setFocus(null);
-            }}
-            onPointerUp={(event) => {
-              if (event.currentTarget.hasPointerCapture(event.pointerId))
-                event.currentTarget.releasePointerCapture(event.pointerId);
-            }}
-            onKeyDown={(event) => {
-              if (
-                [
-                  "ArrowLeft",
-                  "ArrowRight",
-                  "ArrowUp",
-                  "ArrowDown",
-                  "Home",
-                  "End",
-                  "Escape",
-                ].includes(event.key)
-              ) {
-                event.preventDefault();
-                if (event.key === "Escape") {
-                  setFocus(null);
-                  return;
-                }
-                const index = Math.max(
-                  0,
-                  Math.min(
-                    chartRows.length - 1,
-                    event.key === "Home"
-                      ? 0
-                      : event.key === "End"
-                        ? chartRows.length - 1
-                        : focusedIndex +
-                          (["ArrowLeft", "ArrowUp"].includes(event.key)
-                            ? -1
-                            : 1),
-                  ),
-                );
-                setFocus({
-                  index,
-                  position: horizontal
-                    ? amountX(primaryValues[index] ?? 0)
-                    : y(primaryValues[index] ?? 0, primaryScale),
-                });
+                return;
               }
-            }}
-          >
-            <title>
-              {primary.label}
-              {horizontal ? "股东持仓对比" : "最近八期变化"}
-            </title>
-            {Array.from({ length: 5 }, (_, index) => {
-              const value =
-                primaryScale.min +
-                ((primaryScale.max - primaryScale.min) * index) / 4;
-              return horizontal ? (
-                <g key={index}>
-                  <line
-                    className="details-company-chart-grid"
-                    x1={amountX(value)}
-                    x2={amountX(value)}
-                    y1={top}
-                    y2={bottom}
-                  />
-                  <text
-                    x={amountX(value)}
-                    y={bottom + 24}
-                    textAnchor={
-                      index === 0 ? "start" : index === 4 ? "end" : "middle"
-                    }
-                  >
-                    {formatCompanyValue(value, primary.unit)}
-                  </text>
-                </g>
-              ) : (
-                <g key={index}>
-                  <line
-                    className="details-company-chart-grid"
-                    x1={left}
-                    x2={right}
-                    y1={y(value, primaryScale)}
-                    y2={y(value, primaryScale)}
-                  />
-                  <text
-                    x={left - 10}
-                    y={y(value, primaryScale) + 4}
-                    textAnchor="end"
-                  >
-                    {formatCompanyValue(value, primary.unit)}
-                  </text>
-                  {!horizontal && (
-                    <text x={right + 10} y={y(value, primaryScale) + 4}>
-                      {formatCompanyValue(
-                        changeScale.min +
-                          ((changeScale.max - changeScale.min) * index) / 4,
-                        "percent",
-                      )}
-                    </text>
-                  )}
-                </g>
+              const nextIndex = Math.max(
+                0,
+                Math.min(
+                  chartRows.length - 1,
+                  event.key === "Home"
+                    ? 0
+                    : event.key === "End"
+                      ? chartRows.length - 1
+                      : focusedIndex + (event.key === "ArrowLeft" ? -1 : 1),
+                ),
               );
-            })}
-            {!horizontal && (
-              <line
-                className="details-company-chart-zero"
-                x1={left}
-                x2={right}
-                y1={y(0, primaryScale)}
-                y2={y(0, primaryScale)}
-              />
-            )}
-            {horizontal ? (
-              chartRows.map((row, index) => (
-                <g key={index}>
-                  <text x={left - 10} y={rowY(index) - 5} textAnchor="end">
-                    <title>{row.holder_name}</title>
-                    {String(row.holder_name ?? "—").length >
-                    (width < 600 ? 7 : 12)
-                      ? `${String(row.holder_name).slice(0, width < 600 ? 7 : 12)}…`
-                      : row.holder_name}
-                  </text>
-                  {primaryValues[index] !== null && (
-                    <rect
-                      x={Math.min(amountX(0), amountX(primaryValues[index]))}
-                      y={rowY(index) - 18}
-                      width={Math.max(
-                        1,
-                        Math.abs(amountX(primaryValues[index]) - amountX(0)),
-                      )}
-                      height={14}
-                      rx={3}
-                      fill={focusedIndex === index ? "#2563eb" : "#8bb8fb"}
-                    />
-                  )}
-                  <text x={right + 8} y={rowY(index) - 7}>
-                    {formatCompanyValue(primaryValues[index], "shares")}
-                  </text>
-                  {ratioColumns.map((column, ratioIndex) => (
-                    <text
-                      key={column.key}
-                      x={right + 8}
-                      y={rowY(index) + ratioIndex * 14 + 6}
-                    >
-                      {column.label}{" "}
-                      {formatCompanyValue(row[column.key], "percent")}
-                    </text>
-                  ))}
-                </g>
-              ))
-            ) : (
-              <>
-                {chartRows.map((row, index) => (
-                  <g key={index}>
-                    {primaryValues[index] !== null && (
-                      <rect
-                        x={
-                          x(index) -
-                          Math.min(
-                            22,
-                            ((right - left) / chartRows.length) * 0.27,
-                          )
-                        }
-                        y={Math.min(
-                          y(0, primaryScale),
-                          y(primaryValues[index], primaryScale),
-                        )}
-                        width={Math.min(
-                          44,
-                          ((right - left) / chartRows.length) * 0.54,
-                        )}
-                        height={Math.max(
-                          1,
-                          Math.abs(
-                            y(primaryValues[index], primaryScale) -
-                              y(0, primaryScale),
-                          ),
-                        )}
-                        rx={3}
-                        fill={
-                          primaryValues[index] < 0
-                            ? "#e89898"
-                            : focusedIndex === index
-                              ? "#2563eb"
-                              : "#8bb8fb"
-                        }
-                      />
-                    )}
-                    {primaryValues[index] === null && (
-                      <text x={x(index)} y={bottom - 6} textAnchor="middle">
-                        —
-                      </text>
-                    )}
-                    <text x={x(index)} y={bottom + 20} textAnchor="middle">
-                      {String(row.end_date ?? "").slice(0, 4)}
-                    </text>
-                    <text x={x(index)} y={bottom + 36} textAnchor="middle">
-                      {String(row.end_date ?? "")
-                        .slice(4)
-                        .replace(/^(\d{2})(\d{2})$/, "$1-$2")}
-                    </text>
-                  </g>
-                ))}
-                <path
-                  d={changePath}
-                  fill="none"
-                  stroke="#ea8a23"
-                  strokeWidth={2.5}
-                  strokeLinejoin="round"
-                />
-                {changeValues.map((value, index) =>
-                  value === null ? null : (
-                    <circle
-                      key={index}
-                      cx={x(index)}
-                      cy={y(value, changeScale)}
-                      r={focusedIndex === index ? 5 : 3.5}
-                      fill="#fff"
-                      stroke="#ea8a23"
-                      strokeWidth={2}
-                    />
-                  ),
-                )}
-                {primary?.unit === "percent" &&
-                  primaryValues.map((value, index) =>
-                    value !== null && (value < 0 || value > 100) ? (
-                      <text
-                        key={`value-${index}`}
-                        x={x(index)}
-                        y={value > 100 ? top + 26 : bottom - 5}
-                        textAnchor="middle"
-                        style={{ fill: "#2563eb", fontSize: 15 }}
-                      >
-                        <title>
-                          {primary.label} {formatCompanyValue(value, "percent")}
-                          ，超出固定轴范围
-                        </title>
-                        {value > 100 ? "↑" : "↓"}
-                      </text>
-                    ) : null,
-                  )}
-              </>
-            )}
-            {focus && (
-              <g
-                className="details-company-chart-crosshair"
-                pointerEvents="none"
-              >
+              setFocus({
+                index: nextIndex,
+                position: y(primaryValues[nextIndex] ?? 0, primaryScale),
+              });
+            }
+          }}
+        >
+          <defs>
+            <linearGradient id={`${gradPrefix}-pos`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#60a5fa" stopOpacity="0.92" />
+              <stop offset="100%" stopColor="#93c5fd" stopOpacity="0.72" />
+            </linearGradient>
+            <linearGradient
+              id={`${gradPrefix}-pos-active`}
+              x1="0"
+              y1="0"
+              x2="0"
+              y2="1"
+            >
+              <stop offset="0%" stopColor="#2563eb" />
+              <stop offset="100%" stopColor="#3b82f6" />
+            </linearGradient>
+            <linearGradient id={`${gradPrefix}-neg`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#fca5a5" stopOpacity="0.78" />
+              <stop offset="100%" stopColor="#f87171" stopOpacity="0.92" />
+            </linearGradient>
+            <linearGradient
+              id={`${gradPrefix}-neg-active`}
+              x1="0"
+              y1="0"
+              x2="0"
+              y2="1"
+            >
+              <stop offset="0%" stopColor="#ef4444" />
+              <stop offset="100%" stopColor="#dc2626" />
+            </linearGradient>
+          </defs>
+
+          <title>{primary.label}历史趋势</title>
+
+          {/* Axis unit hints */}
+          <text
+            className="dc-axis-title"
+            x={left - 10}
+            y={15}
+            textAnchor="end"
+          >
+            {primary.unit === "percent"
+              ? "原值(%)"
+              : primary.unit === "people"
+                ? "户数"
+                : "原值"}
+          </text>
+          {hasChangeSeries ? (
+            <text
+              className="dc-axis-title is-change"
+              x={right + 10}
+              y={15}
+              textAnchor="start"
+            >
+              {comparePrevious ? "环比%" : "同比%"}
+            </text>
+          ) : null}
+
+          {/* Horizontal grid & ticks */}
+          {Array.from({ length: 5 }, (_, index) => {
+            const val =
+              primaryScale.min +
+              ((primaryScale.max - primaryScale.min) * index) / 4;
+            const yPos = y(val, primaryScale);
+            const changeTick =
+              changeScale.min +
+              ((changeScale.max - changeScale.min) * index) / 4;
+            return (
+              <g key={index}>
                 <line
-                  x1={horizontal ? focus.position : x(focusedIndex)}
-                  x2={horizontal ? focus.position : x(focusedIndex)}
-                  y1={top}
-                  y2={bottom}
-                />
-                <line
+                  className="dc-chart-grid"
                   x1={left}
                   x2={right}
-                  y1={horizontal ? rowY(focusedIndex) : focus.position}
-                  y2={horizontal ? rowY(focusedIndex) : focus.position}
+                  y1={yPos}
+                  y2={yPos}
                 />
-                {!horizontal && (
-                  <>
-                    <rect
-                      x={0}
-                      y={focus.position - 11}
-                      width={left - 4}
-                      height={22}
-                      rx={4}
-                    />
-                    <text x={left - 10} y={focus.position + 4} textAnchor="end">
-                      {formatCompanyValue(cursorValue, primary.unit)}
-                    </text>
-                    <rect
-                      x={Math.max(
-                        left,
-                        Math.min(right - 90, x(focusedIndex) - 45),
-                      )}
-                      y={bottom + 4}
-                      width={90}
-                      height={22}
-                      rx={4}
-                    />
-                    <text
-                      x={
-                        Math.max(
-                          left,
-                          Math.min(right - 90, x(focusedIndex) - 45),
-                        ) + 45
-                      }
-                      y={bottom + 19}
-                      textAnchor="middle"
-                    >
-                      {formatCompanyValue(focusedRow?.end_date, "date")}
-                    </text>
-                  </>
-                )}
-                {horizontal && (
-                  <>
-                    <rect
-                      x={Math.max(
-                        left,
-                        Math.min(right - 110, focus.position - 55),
-                      )}
-                      y={bottom + 6}
-                      width={110}
-                      height={24}
-                      rx={4}
-                    />
-                    <text
-                      x={
-                        Math.max(
-                          left,
-                          Math.min(right - 110, focus.position - 55),
-                        ) + 55
-                      }
-                      y={bottom + 22}
-                      textAnchor="middle"
-                    >
-                      {formatCompanyValue(cursorValue, primary.unit)}
-                    </text>
-                  </>
-                )}
+                <text
+                  className="dc-axis-tick"
+                  x={left - 10}
+                  y={yPos + 4}
+                  textAnchor="end"
+                >
+                  {formatAxisTick(val, primary.unit)}
+                </text>
+                {hasChangeSeries ? (
+                  <text
+                    className="dc-axis-tick is-change"
+                    x={right + 10}
+                    y={yPos + 4}
+                    textAnchor="start"
+                  >
+                    {`${Math.round(changeTick)}%`}
+                  </text>
+                ) : null}
               </g>
-            )}
-          </svg>
-        </>
-      )}
+            );
+          })}
+
+          {/* Focused column highlight band */}
+          {chartRows.length > 0 ? (
+            <rect
+              className="dc-focus-band"
+              x={left + focusedIndex * slotWidth + 2}
+              y={top}
+              width={Math.max(0, slotWidth - 4)}
+              height={plotHeight}
+              rx={6}
+            />
+          ) : null}
+
+          {/* Zero baseline */}
+          <line
+            className="dc-chart-zero"
+            x1={left}
+            x2={right}
+            y1={y(0, primaryScale)}
+            y2={y(0, primaryScale)}
+          />
+
+          {/* Bars & X labels */}
+          {chartRows.map((row, index) => {
+            const val = primaryValues[index];
+            const isFocused = focusedIndex === index;
+            const cx = x(index);
+            const zeroY = y(0, primaryScale);
+            const valY = val !== null ? y(val, primaryScale) : zeroY;
+            const rectY = Math.min(zeroY, valY);
+            const rectH = Math.max(2, Math.abs(valY - zeroY));
+            const isNegative = val !== null && val < 0;
+            const fillId = isNegative
+              ? isFocused
+                ? `url(#${gradPrefix}-neg-active)`
+                : `url(#${gradPrefix}-neg)`
+              : isFocused
+                ? `url(#${gradPrefix}-pos-active)`
+                : `url(#${gradPrefix}-pos)`;
+
+            return (
+              <g key={`${row.end_date}-${index}`}>
+                {val !== null ? (
+                  <rect
+                    x={cx - barWidth / 2}
+                    y={rectY}
+                    width={barWidth}
+                    height={rectH}
+                    rx={4}
+                    fill={fillId}
+                  />
+                ) : (
+                  <text
+                    className="dc-axis-tick"
+                    x={cx}
+                    y={bottom - 8}
+                    textAnchor="middle"
+                  >
+                    —
+                  </text>
+                )}
+
+                {primary.unit === "percent" &&
+                val !== null &&
+                (val < 0 || val > 100) ? (
+                  <text
+                    className="dc-overflow-arrow"
+                    x={cx}
+                    y={val > 100 ? top + 16 : bottom - 6}
+                    textAnchor="middle"
+                  >
+                    <title>
+                      {primary.label} {formatCompanyValue(val, "percent")}
+                      ，超出 0~100% 固定轴范围
+                    </title>
+                    {val > 100 ? "↑" : "↓"}
+                  </text>
+                ) : null}
+
+                <text
+                  className={`dc-x-label${isFocused ? " is-active" : ""}`}
+                  x={cx}
+                  y={bottom + 22}
+                  textAnchor="middle"
+                >
+                  {formatReportPeriodTag(row.end_date)}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Change rate line & nodes */}
+          {hasChangeSeries ? (
+            <>
+              <path
+                d={changePath}
+                fill="none"
+                stroke="#f59e0b"
+                strokeWidth={2.25}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              {changeValues.map((value, index) => {
+                if (value === null) return null;
+                const isFocused = focusedIndex === index;
+                const cy = y(value, changeScale);
+                return (
+                  <g key={`pt-${index}`}>
+                    {isFocused ? (
+                      <circle
+                        cx={x(index)}
+                        cy={cy}
+                        r={8}
+                        fill="rgba(245, 158, 11, 0.18)"
+                      />
+                    ) : null}
+                    <circle
+                      cx={x(index)}
+                      cy={cy}
+                      r={isFocused ? 4.5 : 3.2}
+                      fill="#fff"
+                      stroke="#d97706"
+                      strokeWidth={2}
+                    />
+                  </g>
+                );
+              })}
+            </>
+          ) : null}
+
+          {/* Interactive crosshair */}
+          {focus ? (
+            <g className="dc-chart-crosshair" pointerEvents="none">
+              <line
+                x1={x(focusedIndex)}
+                x2={x(focusedIndex)}
+                y1={top}
+                y2={bottom}
+              />
+              <line
+                x1={left}
+                x2={right}
+                y1={focus.position}
+                y2={focus.position}
+              />
+              <rect
+                x={4}
+                y={focus.position - 10}
+                width={left - 10}
+                height={20}
+                rx={4}
+              />
+              <text x={left - 10} y={focus.position + 3.5} textAnchor="end">
+                {formatAxisTick(cursorValue ?? 0, primary.unit)}
+              </text>
+            </g>
+          ) : null}
+        </svg>
+      </div>
+    </div>
+  );
+});
+
+const CompanyHoldersBreakdown = memo(function CompanyHoldersBreakdown({
+  rows,
+  columns,
+}: {
+  rows: DetailCompanyDataset["rows"];
+  columns: CompanyColumn[];
+}) {
+  const ratioColumns = useMemo(
+    () => columns.filter((col) => col.unit === "percent"),
+    [columns],
+  );
+  const typeColumn = useMemo(
+    () =>
+      columns.find(
+        (col) => col.key === "holder_type" || col.key === "share_type",
+      ),
+    [columns],
+  );
+
+  const amounts = useMemo(
+    () => rows.map((row) => companyNumber(row.hold_amount) ?? 0),
+    [rows],
+  );
+  const maxAmount = useMemo(() => Math.max(1, ...amounts), [amounts]);
+
+  // Concentration segments based on primary ratio column (hold_ratio)
+  const concentration = useMemo(() => {
+    const primaryRatioCol = ratioColumns[0];
+    if (!primaryRatioCol) return null;
+    const ratios = rows.map((row) => companyNumber(row[primaryRatioCol.key]) ?? 0);
+    const total = ratios.reduce((acc, v) => acc + v, 0);
+    if (total <= 0) return null;
+    const top1 = ratios[0] ?? 0;
+    const top2to5 = ratios.slice(1, 5).reduce((acc, v) => acc + v, 0);
+    const top6to10 = ratios.slice(5, 10).reduce((acc, v) => acc + v, 0);
+    const clampedTotal = Math.min(100, total);
+    const rest = Math.max(0, 100 - clampedTotal);
+    return {
+      label: primaryRatioCol.label,
+      top1,
+      top2to5,
+      top6to10,
+      total,
+      rest,
+    };
+  }, [ratioColumns, rows]);
+
+  if (rows.length === 0) {
+    return <div className="details-empty">暂无股东持仓明细</div>;
+  }
+
+  return (
+    <div className="dc-holders-shell">
+      {concentration ? (
+        <div className="dc-holders-concentration">
+          <div className="dc-holders-conc-head">
+            <span className="dc-holders-conc-title">
+              持股集中度（按{concentration.label}）
+            </span>
+            <div className="dc-holders-conc-legend">
+              <span>
+                <i className="is-top1" />
+                第一大 {concentration.top1.toFixed(2)}%
+              </span>
+              {concentration.top2to5 > 0 ? (
+                <span>
+                  <i className="is-top5" />
+                  第2-5大 {concentration.top2to5.toFixed(2)}%
+                </span>
+              ) : null}
+              {concentration.top6to10 > 0 ? (
+                <span>
+                  <i className="is-top10" />
+                  第6-10大 {concentration.top6to10.toFixed(2)}%
+                </span>
+              ) : null}
+              <strong className="dc-holders-conc-total">
+                前十合计 {concentration.total.toFixed(2)}%
+              </strong>
+            </div>
+          </div>
+          <div
+            className="dc-holders-conc-bar"
+            role="img"
+            aria-label={`前十大股东合计${concentration.label}${concentration.total.toFixed(2)}%`}
+          >
+            <span
+              className="is-top1"
+              style={{ width: `${Math.min(100, concentration.top1)}%` }}
+            />
+            <span
+              className="is-top5"
+              style={{ width: `${Math.min(100, concentration.top2to5)}%` }}
+            />
+            <span
+              className="is-top10"
+              style={{ width: `${Math.min(100, concentration.top6to10)}%` }}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      <div className="dc-holders-list" role="list">
+        {rows.map((row, index) => {
+          const amount = amounts[index];
+          const barPct = Math.max(2, (amount / maxAmount) * 100);
+          const holderName = String(row.holder_name ?? "—");
+          const holderType = typeColumn
+            ? String(row[typeColumn.key] ?? "").trim()
+            : "";
+          return (
+            <div
+              className={`dc-holder-row${index < 3 ? " is-top3" : ""}`}
+              key={`${holderName}-${index}`}
+              role="listitem"
+            >
+              <span className={`dc-holder-rank${index < 3 ? " is-top3" : ""}`}>
+                {index + 1}
+              </span>
+              <div className="dc-holder-main">
+                <div className="dc-holder-title-line">
+                  <strong className="dc-holder-name" title={holderName}>
+                    {holderName}
+                  </strong>
+                  {holderType ? (
+                    <span className="dc-holder-type">{holderType}</span>
+                  ) : null}
+                </div>
+                <div className="dc-holder-bar-track" aria-hidden="true">
+                  <span
+                    className={`dc-holder-bar-fill${index === 0 ? " is-first" : index < 3 ? " is-top3" : ""}`}
+                    style={{ width: `${barPct}%` }}
+                  />
+                </div>
+              </div>
+              <div className="dc-holder-stats">
+                <strong className="dc-holder-shares">
+                  {formatCompanyValue(row.hold_amount, "shares")}
+                </strong>
+                <div className="dc-holder-ratios">
+                  {ratioColumns.map((col) => (
+                    <span className="dc-holder-ratio-chip" key={col.key}>
+                      <span>{col.label}</span>
+                      <strong>{formatCompanyValue(row[col.key], "percent")}</strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 });
@@ -750,6 +932,11 @@ export default memo(function DetailCompanySection({
   const [data, setData] = useState<DetailCompanyDataset[] | null>(null);
   const [error, setError] = useState("");
   const [activeKey, setActiveKey] = useState("");
+  const [selectedMetricByTab, setSelectedMetricByTab] = useState<
+    Record<string, string>
+  >({});
+  const [tableOpen, setTableOpen] = useState(false);
+
   useEffect(() => {
     let cancelled = false;
     getStockDetailCompany({ sourcePath, tsCode })
@@ -767,29 +954,211 @@ export default memo(function DetailCompanySection({
     };
   }, [sourcePath, tsCode]);
 
-  const availableTabs = COMPANY_TABS.filter((tab) =>
-    data?.some(
-      (item) => item.key === tab.key && (item.rows.length > 0 || item.error),
-    ),
+  const availableTabs = useMemo(
+    () =>
+      COMPANY_TABS.filter((tab) =>
+        data?.some(
+          (item) => item.key === tab.key && (item.rows.length > 0 || item.error),
+        ),
+      ),
+    [data],
   );
+
+  const fundamentalTabs = useMemo(
+    () => availableTabs.filter((tab) => tab.group === "基本面"),
+    [availableTabs],
+  );
+  const shareholderTabs = useMemo(
+    () => availableTabs.filter((tab) => tab.group === "股东"),
+    [availableTabs],
+  );
+
   const selected =
     availableTabs.find((tab) => tab.key === activeKey) ?? availableTabs[0];
   const dataset = data?.find((item) => item.key === selected?.key);
-  const latest = dataset?.rows[0];
+  const rows = useMemo(() => dataset?.rows ?? [], [dataset]);
+  const latest = rows[0];
+  const isTop10Tab = Boolean(selected?.key.startsWith("top10_"));
+  const isHolderNumberTab = selected?.key === "stk_holdernumber";
+
+  const activeMetricKey = useMemo(() => {
+    if (!selected || isTop10Tab) return "";
+    const saved = selectedMetricByTab[selected.key];
+    const numericCols = selected.columns.filter(
+      (col) =>
+        col.unit !== "text" &&
+        rows.some((row) => companyNumber(row[col.key]) !== null),
+    );
+    if (saved && numericCols.some((col) => col.key === saved)) {
+      return saved;
+    }
+    return numericCols[0]?.key ?? "";
+  }, [isTop10Tab, rows, selected, selectedMetricByTab]);
+
+  // Compute KPI cards adapted to each tab category
+  const kpiCards = useMemo(() => {
+    if (!selected || rows.length === 0) return [];
+
+    if (isTop10Tab) {
+      const totalShares = rows.reduce(
+        (acc, row) => acc + (companyNumber(row.hold_amount) ?? 0),
+        0,
+      );
+      const totalRatio = rows.reduce(
+        (acc, row) => acc + (companyNumber(row.hold_ratio) ?? 0),
+        0,
+      );
+      const hasFloatRatio = selected.columns.some(
+        (col) => col.key === "hold_float_ratio",
+      );
+      const totalFloatRatio = hasFloatRatio
+        ? rows.reduce(
+            (acc, row) => acc + (companyNumber(row.hold_float_ratio) ?? 0),
+            0,
+          )
+        : null;
+      const top1Ratio = companyNumber(latest?.hold_ratio);
+      const top1Name = String(latest?.holder_name ?? "—");
+
+      return [
+        {
+          key: "sum_shares",
+          label: "前十大合计持股",
+          value: formatCompanyValue(totalShares, "shares"),
+          sub: `共披露 ${rows.length} 家`,
+          delta: null as string | null,
+          tone: "is-neutral",
+          clickableKey: null as string | null,
+        },
+        {
+          key: "sum_ratio",
+          label:
+            selected.key === "top10_holders"
+              ? "前十大占总股本"
+              : "前十大持股比例",
+          value: `${totalRatio.toFixed(2)}%`,
+          sub:
+            totalFloatRatio != null && totalFloatRatio > 0
+              ? `占流通股本 ${totalFloatRatio.toFixed(2)}%`
+              : `报告期 ${formatReportPeriodTag(latest?.end_date)}`,
+          delta: null as string | null,
+          tone: "is-neutral",
+          clickableKey: null as string | null,
+        },
+        {
+          key: "top1",
+          label: "第一大股东占比",
+          value: top1Ratio != null ? `${top1Ratio.toFixed(2)}%` : "—",
+          sub: top1Name,
+          delta: null as string | null,
+          tone: "is-neutral",
+          clickableKey: null as string | null,
+        },
+      ];
+    }
+
+    if (isHolderNumberTab) {
+      const nums = rows
+        .map((row) => companyNumber(row.holder_num))
+        .filter((v): v is number => v !== null);
+      const current = companyNumber(rows[0]?.holder_num);
+      const prev = companyNumber(rows[1]?.holder_num);
+      const diff = current != null && prev != null ? current - prev : null;
+      const pct =
+        diff != null && prev != null && prev !== 0
+          ? (diff / Math.abs(prev)) * 100
+          : null;
+      const minVal = nums.length > 0 ? Math.min(...nums) : null;
+      const maxVal = nums.length > 0 ? Math.max(...nums) : null;
+      return [
+        {
+          key: "holder_num",
+          label: "最新股东户数",
+          value: formatCompanyValue(current, "people"),
+          sub: `报告期 ${formatCompanyValue(latest?.end_date, "date")}`,
+          delta: pct != null ? `较上期 ${formatSignedPercent(pct)}` : null,
+          tone: deltaToneClass(pct, true),
+          clickableKey: null as string | null,
+        },
+        {
+          key: "holder_diff",
+          label: "较上期增减",
+          value:
+            diff != null
+              ? `${diff > 0 ? "+" : ""}${diff.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}户`
+              : "—",
+          sub:
+            rows[1]?.end_date != null
+              ? `对比 ${formatCompanyValue(rows[1].end_date, "date")}`
+              : "暂无上期数据",
+          delta: null as string | null,
+          tone: "is-neutral",
+          clickableKey: null as string | null,
+        },
+        {
+          key: "holder_range",
+          label: `近 ${rows.length} 期区间`,
+          value:
+            minVal != null && maxVal != null
+              ? `${formatAxisTick(minVal, "people")} ~ ${formatAxisTick(maxVal, "people")}`
+              : "—",
+          sub: "历史低位至高位",
+          delta: null as string | null,
+          tone: "is-neutral",
+          clickableKey: null as string | null,
+        },
+      ];
+    }
+
+    const chronological = [...rows].reverse();
+    return selected.columns
+      .filter((column) => column.unit !== "text")
+      .slice(0, 4)
+      .map((column) => {
+        const values = chronological.map((row) =>
+          companyNumber(row[column.key]),
+        );
+        const changes = computeSeriesChangeRates(chronological, values, false);
+        const latestChange = changes[changes.length - 1];
+        return {
+          key: column.key,
+          label: column.label,
+          value: formatCompanyValue(latest?.[column.key], column.unit),
+          sub: null as string | null,
+          delta:
+            latestChange != null
+              ? `同比 ${formatSignedPercent(latestChange)}`
+              : null,
+          tone: deltaToneClass(latestChange, column.neutralDelta),
+          clickableKey: column.key,
+        };
+      });
+  }, [isHolderNumberTab, isTop10Tab, latest, rows, selected]);
+
   if (!error && data && availableTabs.length === 0) return null;
+
   return (
     <section
       className="details-card details-company-section"
       aria-label="基本面与股东"
     >
-      <div className="details-company-heading">
-        <div>
+      <div className="dc-header">
+        <div className="dc-header-left">
           <h3 className="details-subtitle">基本面与股东</h3>
-          <p className="details-note">
-            本地已下载 · 最新披露数据，独立于上方行情参考日
-          </p>
+          <span className="dc-header-badge">最新披露 · 独立于参考日</span>
         </div>
+        {selected && latest ? (
+          <div className="dc-period-chips">
+            <span>
+              报告期 <strong>{formatCompanyValue(latest.end_date, "date")}</strong>
+            </span>
+            <span>
+              公告日 <strong>{formatCompanyValue(latest.ann_date, "date")}</strong>
+            </span>
+          </div>
+        ) : null}
       </div>
+
       {error ? (
         <div className="details-empty" role="alert">
           {error}
@@ -801,29 +1170,65 @@ export default memo(function DetailCompanySection({
       ) : selected ? (
         <>
           <div
-            className="details-company-tabs"
+            className="dc-tabs-bar"
             role="tablist"
             aria-label="公司数据分类"
           >
-            {availableTabs.map((tab, index) => (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                id={`company-tab-${tab.key}`}
-                aria-selected={selected.key === tab.key}
-                aria-controls="company-data-panel"
-                className={`${selected.key === tab.key ? "is-active" : ""} ${index > 0 && availableTabs[index - 1].group !== tab.group ? "is-group-start" : ""}`}
-                onClick={() => setActiveKey(tab.key)}
-              >
-                {tab.label}
-              </button>
-            ))}
+            {fundamentalTabs.length > 0 ? (
+              <div className="dc-tab-group">
+                <span className="dc-tab-group-label">基本面</span>
+                <div className="dc-tab-pills">
+                  {fundamentalTabs.map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      role="tab"
+                      id={`company-tab-${tab.key}`}
+                      aria-selected={selected.key === tab.key}
+                      aria-controls="company-data-panel"
+                      className={selected.key === tab.key ? "is-active" : ""}
+                      onClick={() => {
+                        setActiveKey(tab.key);
+                        setTableOpen(false);
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {shareholderTabs.length > 0 ? (
+              <div className="dc-tab-group">
+                <span className="dc-tab-group-label">股东</span>
+                <div className="dc-tab-pills">
+                  {shareholderTabs.map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      role="tab"
+                      id={`company-tab-${tab.key}`}
+                      aria-selected={selected.key === tab.key}
+                      aria-controls="company-data-panel"
+                      className={selected.key === tab.key ? "is-active" : ""}
+                      onClick={() => {
+                        setActiveKey(tab.key);
+                        setTableOpen(false);
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </div>
+
           <div
             id="company-data-panel"
             role="tabpanel"
             aria-labelledby={`company-tab-${selected.key}`}
+            className="dc-panel"
           >
             {dataset?.error ? (
               <div className="details-empty" role="alert">
@@ -831,94 +1236,156 @@ export default memo(function DetailCompanySection({
               </div>
             ) : (
               <>
-                <div className="details-company-period">
-                  <strong>{selected.label}</strong>
-                  <span>
-                    报告期 {formatCompanyValue(latest?.end_date, "date")}
-                  </span>
-                  <span>
-                    公告日 {formatCompanyValue(latest?.ann_date, "date")}
-                  </span>
-                </div>
-                <div className="details-company-metrics">
-                  {selected.columns
-                    .filter((column) => column.unit !== "text")
-                    .slice(0, 4)
-                    .map((column) => (
-                      <div key={column.key}>
-                        <span>
-                          {column.label}
-                          {selected.key.startsWith("top10_")
-                            ? "（第一大股东）"
-                            : ""}
-                        </span>
-                        <strong>
-                          {formatCompanyValue(
-                            latest?.[column.key],
-                            column.unit,
-                          )}
-                        </strong>
-                      </div>
-                    ))}
-                </div>
-                {dataset && (
-                  <CompanyDataChart
+                {kpiCards.length > 0 ? (
+                  <div
+                    className={`dc-kpi-grid${kpiCards.length <= 3 ? " is-three" : ""}`}
+                  >
+                    {kpiCards.map((card) => {
+                      const isSelectedMetric =
+                        card.clickableKey !== null &&
+                        card.clickableKey === activeMetricKey;
+                      const content = (
+                        <>
+                          <div className="dc-kpi-top">
+                            <span className="dc-kpi-label">{card.label}</span>
+                            {card.delta ? (
+                              <span className={`dc-kpi-delta ${card.tone}`}>
+                                {card.delta}
+                              </span>
+                            ) : null}
+                          </div>
+                          <strong className="dc-kpi-value">{card.value}</strong>
+                          {card.sub ? (
+                            <span className="dc-kpi-sub" title={card.sub}>
+                              {card.sub}
+                            </span>
+                          ) : null}
+                        </>
+                      );
+
+                      if (card.clickableKey) {
+                        const targetKey = card.clickableKey;
+                        return (
+                          <button
+                            key={card.key}
+                            type="button"
+                            className={`dc-kpi-card is-interactive${isSelectedMetric ? " is-selected" : ""}`}
+                            onClick={() =>
+                              setSelectedMetricByTab((prev) => ({
+                                ...prev,
+                                [selected.key]: targetKey,
+                              }))
+                            }
+                          >
+                            {content}
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <div className="dc-kpi-card" key={card.key}>
+                          {content}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {isTop10Tab ? (
+                  <CompanyHoldersBreakdown
                     key={selected.key}
-                    rows={dataset.rows}
+                    rows={rows}
                     columns={selected.columns}
-                    horizontal={selected.key.startsWith("top10_")}
-                    comparePrevious={selected.key === "stk_holdernumber"}
+                  />
+                ) : (
+                  <CompanyTrendChart
+                    key={selected.key}
+                    rows={rows}
+                    columns={selected.columns}
+                    comparePrevious={isHolderNumberTab}
+                    selectedKey={activeMetricKey}
+                    onSelectKey={(nextKey) =>
+                      setSelectedMetricByTab((prev) => ({
+                        ...prev,
+                        [selected.key]: nextKey,
+                      }))
+                    }
                   />
                 )}
-                <details className="details-company-table-details">
-                  <summary>
-                    查看数据明细（{dataset?.rows.length ?? 0} 条）
-                  </summary>
-                  <div className="details-company-table-wrap">
-                    <table className="details-company-table">
-                      <thead>
-                        <tr>
-                          <th>
-                            {selected.key.startsWith("top10_")
-                              ? "序号"
-                              : "报告期"}
-                          </th>
-                          {selected.columns.map((column) => (
-                            <th key={column.key}>{column.label}</th>
-                          ))}
-                          <th>公告日</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {dataset?.rows.map((row, index) => (
-                          <tr
-                            key={`${row.end_date}-${row.holder_name ?? index}`}
-                          >
-                            <th scope="row">
-                              {selected.key.startsWith("top10_")
-                                ? index + 1
-                                : formatCompanyValue(row.end_date, "date")}
-                            </th>
+
+                <div className="dc-table-section">
+                  <button
+                    type="button"
+                    className="dc-table-toggle"
+                    aria-expanded={tableOpen}
+                    onClick={() => setTableOpen((prev) => !prev)}
+                  >
+                    <span>
+                      {tableOpen ? "收起数据明细" : "展开完整数据明细"}（
+                      {rows.length} 条）
+                    </span>
+                    <span
+                      className={`dc-table-chevron${tableOpen ? " is-open" : ""}`}
+                      aria-hidden="true"
+                    >
+                      ▾
+                    </span>
+                  </button>
+
+                  {tableOpen ? (
+                    <div className="dc-table-wrap">
+                      <table className="dc-table">
+                        <thead>
+                          <tr>
+                            <th>{isTop10Tab ? "序号" : "报告期"}</th>
                             {selected.columns.map((column) => (
-                              <td
+                              <th
                                 key={column.key}
                                 className={
                                   column.unit === "text" ? "is-text" : undefined
                                 }
                               >
-                                {formatCompanyValue(
-                                  row[column.key],
-                                  column.unit,
-                                )}
-                              </td>
+                                {column.label}
+                              </th>
                             ))}
-                            <td>{formatCompanyValue(row.ann_date, "date")}</td>
+                            <th>公告日</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </details>
+                        </thead>
+                        <tbody>
+                          {rows.map((row, index) => (
+                            <tr
+                              key={`${row.end_date}-${row.holder_name ?? index}`}
+                            >
+                              <th scope="row">
+                                {isTop10Tab
+                                  ? index + 1
+                                  : formatCompanyValue(row.end_date, "date")}
+                              </th>
+                              {selected.columns.map((column) => (
+                                <td
+                                  key={column.key}
+                                  className={
+                                    column.unit === "text"
+                                      ? "is-text"
+                                      : undefined
+                                  }
+                                >
+                                  {formatCompanyValue(
+                                    row[column.key],
+                                    column.unit,
+                                  )}
+                                </td>
+                              ))}
+                              <td>
+                                {formatCompanyValue(row.ann_date, "date")}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : null}
+                </div>
               </>
             )}
           </div>

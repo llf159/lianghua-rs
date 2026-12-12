@@ -11,13 +11,17 @@ import RankingComputePage, { type RankingComputePageHandle } from './RankingComp
 import './css/DownloadComputePage.css'
 
 type DailyWorkflowStage = 'idle' | 'download' | 'ranking' | 'similarity' | 'completed' | 'skipped' | 'failed' | 'stopped'
+type WorkspaceTab = 'download' | 'compute' | 'maintenance'
 
 type DailyCompletion = {
   loading: boolean
   targetTradeDate: string | null
   download: boolean
+  downloadDate: string | null
   ranking: boolean
+  rankingDate: string | null
   similarity: boolean
+  similarityDate: string | null
   rankingStrategyChanged: boolean
   error: string
 }
@@ -26,8 +30,11 @@ const EMPTY_DAILY_COMPLETION: DailyCompletion = {
   loading: true,
   targetTradeDate: null,
   download: false,
+  downloadDate: null,
   ranking: false,
+  rankingDate: null,
   similarity: false,
+  similarityDate: null,
   rankingStrategyChanged: false,
   error: '',
 }
@@ -47,12 +54,13 @@ function formatElapsedMs(value: number) {
 }
 
 export default function DownloadComputePage() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('download')
   const [rankingStatusRefreshSignal, setRankingStatusRefreshSignal] = useState(0)
   const [sharedToken, setSharedToken] = useState(
     () => readStoredDragonTigerDownloadSettings().token,
   )
   const [dailyWorkflowStage, setDailyWorkflowStage] = useState<DailyWorkflowStage>('idle')
-  const [dailyWorkflowMessage, setDailyWorkflowMessage] = useState('依次执行增量更新、当日排名和走势相似度排名。')
+  const [dailyWorkflowMessage, setDailyWorkflowMessage] = useState('顺序执行增量更新、最新交易日机会触发计算和走势相似度排名。')
   const [dailyWorkflowStartedAt, setDailyWorkflowStartedAt] = useState<number | null>(null)
   const [dailyWorkflowElapsedMs, setDailyWorkflowElapsedMs] = useState(0)
   const [dailyCompletion, setDailyCompletion] = useState<DailyCompletion>(EMPTY_DAILY_COMPLETION)
@@ -79,26 +87,20 @@ export default function DownloadComputePage() {
       const targetTradeDate = downloadStatus.dailyTargetTradeDate
       const reachesTarget = (latestTradeDate: string | null | undefined) =>
         Boolean(targetTradeDate && latestTradeDate && latestTradeDate >= targetTradeDate)
-      const latestSimilarityDate = rankingStatus.similarityRankDb.maxTradeDate
-      const targetRankingInvalidated = downloadStatus.rankingResultsInvalidated &&
-        (downloadStatus.pendingDerivedRebuilds ?? []).some((item) =>
-          item.component === 'ranking' && targetTradeDate &&
-          item.startDate <= targetTradeDate && item.endDate >= targetTradeDate,
-        )
-      const targetSimilarityInvalidated = downloadStatus.similarityResultsInvalidated &&
-        (downloadStatus.pendingDerivedRebuilds ?? []).some((item) =>
-          item.component === 'similarity' && targetTradeDate &&
-          item.startDate <= targetTradeDate && item.endDate >= targetTradeDate,
-        )
+      const downloadDate = downloadStatus.sourceDb.maxTradeDate ?? null
+      const rankingDate = rankingStatus.resultDb.maxTradeDate ?? null
+      const similarityDate = rankingStatus.similarityRankDb.maxTradeDate ?? null
       setDailyCompletion({
         loading: false,
         targetTradeDate,
         download:
-          reachesTarget(downloadStatus.sourceDb.maxTradeDate) &&
+          reachesTarget(downloadDate) &&
           downloadStatus.missingStockRepair.missingCount === 0,
-        ranking: !rankingStrategyChanged && !targetRankingInvalidated && reachesTarget(rankingStatus.resultDb.maxTradeDate),
-        similarity:
-          !rankingStrategyChanged && !targetRankingInvalidated && !targetSimilarityInvalidated && reachesTarget(latestSimilarityDate),
+        downloadDate,
+        ranking: !rankingStrategyChanged && reachesTarget(rankingDate),
+        rankingDate,
+        similarity: !rankingStrategyChanged && reachesTarget(similarityDate),
+        similarityDate,
         rankingStrategyChanged,
         error: '',
       })
@@ -128,7 +130,7 @@ export default function DownloadComputePage() {
 
   const dailyStageIndex =
     dailyWorkflowStage === 'download' ? 0 : dailyWorkflowStage === 'ranking' ? 1 : 2
-  const dailyStageLabels = ['增量更新', '排名计算', '相似度计算']
+  const dailyStageLabels = ['增量更新', '机会触发计算', '相似度计算']
   const dailyProgressPercent = dailyWorkflowRunning
     ? Math.round((dailyStageIndex / dailyStageLabels.length) * 100)
     : null
@@ -164,7 +166,7 @@ export default function DownloadComputePage() {
 
       setDailyWorkflowStage('ranking')
       setDailyWorkflowMessage(
-        `${downloadResult.chipStrategySkipped ? '检测到新筹码策略变化，已走跳过路径；' : ''}正在检查排名策略并把排名补算到 ${downloadResult.latestTradeDate}。`,
+        `${downloadResult.chipStrategySkipped ? '检测到新筹码策略变化，已走跳过路径；' : ''}正在检查机会策略并把机会触发补算到 ${downloadResult.latestTradeDate}。`,
       )
       const rankingResult = await rankingPageRef.current.runDailyRankingWorkflow(
         downloadResult.latestTradeDate,
@@ -172,7 +174,7 @@ export default function DownloadComputePage() {
           setDailyWorkflowStage(stage)
           if (stage === 'similarity') {
             setDailyWorkflowMessage(
-              `排名计算已完成，正在计算 ${downloadResult.latestTradeDate} 的走势相似度排名。`,
+              `机会触发计算已完成，正在计算 ${downloadResult.latestTradeDate} 的走势相似度排名。`,
             )
           }
         },
@@ -180,13 +182,13 @@ export default function DownloadComputePage() {
       )
       if (rankingResult.strategyChanged) {
         setDailyWorkflowStage('skipped')
-        setDailyWorkflowMessage('检测到排名策略变化，已按规则跳过排名和后续走势相似度计算。')
+        setDailyWorkflowMessage('检测到机会策略变化，已按规则跳过机会触发和后续走势相似度计算。')
         return
       }
 
       setDailyWorkflowStage('completed')
       setDailyWorkflowMessage(
-        `每日工作流完成：增量更新、${downloadResult.latestTradeDate} 排名和走势相似度排名均已完成${downloadResult.chipStrategySkipped ? '；新筹码维护因策略变化已跳过' : ''}。`,
+        `每日工作流完成：增量更新、${downloadResult.latestTradeDate} 机会触发计算和走势相似度排名均已完成${downloadResult.chipStrategySkipped ? '；新筹码维护因策略变化已跳过' : ''}。`,
       )
     } catch (workflowError) {
       setDailyWorkflowStage(String(workflowError).includes('已停止') ? 'stopped' : 'failed')
@@ -208,44 +210,78 @@ export default function DownloadComputePage() {
 
   return (
     <div className="download-compute-page">
-      <section className="download-compute-token-card" aria-labelledby="shared-token-title">
-        <div>
-          <span>公共参数</span>
-          <h1 id="shared-token-title">Tushare Token</h1>
-          <p>行情、基本面、股东人数和龙虎榜下载共用，并自动保存在当前浏览器。</p>
-        </div>
-        <label>
-          <span>Token</span>
-          <input
-            type="password"
-            value={sharedToken}
-            onChange={(event) => setSharedToken(event.target.value)}
-            placeholder="请输入 Tushare Token"
-          />
-        </label>
-      </section>
+      <section className="download-compute-hero" aria-labelledby="daily-workflow-title">
+        <div className="download-compute-hero-top">
+          <div className="download-compute-hero-title">
+            <div>
+              <h1 id="daily-workflow-title">数据下载与计算中心</h1>
+              <p>目标交易日：{formatCompactTradeDate(dailyCompletion.targetTradeDate)}</p>
+            </div>
+          </div>
 
-      <section className="download-compute-section download-compute-section-daily" aria-labelledby="daily-workflow-title">
-        <header className="download-compute-section-head">
-          <span className="download-compute-section-index">00 · 每日工作流</span>
-          <div>
-            <h1 id="daily-workflow-title">一键完成每日更新</h1>
-            <p>顺序执行增量更新、最新交易日排名和走势相似度排名，并按策略变化自动短路。</p>
+          <div className="download-compute-hero-controls">
+            <label className="download-compute-token-inline" title="行情、基本面、股东人数和龙虎榜下载共用，自动缓存在当前浏览器">
+              <span>Token</span>
+              <input
+                type="password"
+                value={sharedToken}
+                onChange={(event) => setSharedToken(event.target.value)}
+                placeholder="Tushare Token"
+              />
+            </label>
+            <button
+              className="download-compute-daily-btn"
+              type="button"
+              onClick={() => void runDailyWorkflow()}
+              disabled={dailyWorkflowRunning}
+            >
+              {dailyWorkflowRunning ? '执行中...' : dailyAllCompleted ? '重新执行每日工作流' : '开始每日工作流'}
+            </button>
+          </div>
+        </div>
+
+        <div className="download-compute-steps-bar">
+          <div className={`download-compute-step-pill${dailyCompletion.download ? ' is-done' : ''}`}>
+            <span className="download-compute-step-dot" />
+            <div>
+              <strong>1. 行情增量</strong>
+              <small>{formatCompactTradeDate(dailyCompletion.downloadDate)} · {dailyCompletion.download ? '已完成' : '待更新'}</small>
+            </div>
+          </div>
+          <div className={`download-compute-step-pill${dailyCompletion.ranking ? ' is-done' : dailyCompletion.rankingStrategyChanged ? ' is-warn' : ''}`}>
+            <span className="download-compute-step-dot" />
+            <div>
+              <strong>2. 机会触发计算</strong>
+              <small>
+                {formatCompactTradeDate(dailyCompletion.rankingDate)} · {dailyCompletion.rankingStrategyChanged ? '策略变化' : dailyCompletion.ranking ? '已完成' : '待计算'}
+              </small>
+            </div>
+          </div>
+          <div className={`download-compute-step-pill${dailyCompletion.similarity ? ' is-done' : ''}`}>
+            <span className="download-compute-step-dot" />
+            <div>
+              <strong>3. 走势相似度</strong>
+              <small>{formatCompactTradeDate(dailyCompletion.similarityDate)} · {dailyCompletion.similarity ? '已完成' : '待计算'}</small>
+            </div>
           </div>
           <button
-            className="download-compute-daily-btn"
+            className="download-compute-refresh-btn"
             type="button"
-            onClick={() => void runDailyWorkflow()}
-            disabled={dailyWorkflowRunning}
+            onClick={() => void refreshDailyCompletion()}
+            disabled={dailyCompletion.loading || dailyWorkflowRunning}
           >
-            {dailyWorkflowRunning ? '每日工作流执行中...' : '开始每日工作流'}
+            {dailyCompletion.loading ? '检测中...' : '刷新'}
           </button>
-        </header>
-        {!dailyWorkflowRunning ? (
+        </div>
+
+        {dailyCompletion.error ? (
+          <div className="download-compute-daily-status is-failed">{dailyCompletion.error}</div>
+        ) : !dailyWorkflowRunning && dailyWorkflowStage !== 'idle' ? (
           <div className={`download-compute-daily-status is-${dailyWorkflowStage}`}>
             {dailyWorkflowMessage}
           </div>
         ) : null}
+
         {dailyWorkflowRunning ? (
           <DataTaskProgress
             onCancel={() => void workflowControl.stop()}
@@ -264,41 +300,39 @@ export default function DownloadComputePage() {
             fallbackMessage="每日工作流正在执行。"
           />
         ) : null}
-        <div className={`download-compute-daily-check${dailyAllCompleted ? ' is-completed' : ''}`}>
-          <div>
-            <strong>
-              {dailyCompletion.loading
-                ? '正在检测当日完成状态...'
-                : dailyCompletion.error
-                  ? dailyCompletion.error
-                  : dailyAllCompleted
-                    ? '当日工作已全部完成'
-                    : '当日工作尚未全部完成'}
-            </strong>
-            <span>
-              目标交易日：{formatCompactTradeDate(dailyCompletion.targetTradeDate)}
-              {dailyCompletion.rankingStrategyChanged ? '；排名策略有变化' : ''}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void refreshDailyCompletion()}
-            disabled={dailyCompletion.loading || dailyWorkflowRunning}
-          >
-            {dailyCompletion.loading ? '检测中...' : '重新检测'}
-          </button>
-        </div>
       </section>
 
-      <section className="download-compute-section download-compute-section-download" aria-labelledby="download-task-title">
-        <header className="download-compute-section-head">
-          <span className="download-compute-section-index">01 · 数据获取</span>
-          <div>
-            <h1 id="download-task-title">下载任务</h1>
-            <p>按需启动行情、基本面、股东人数、龙虎榜和概念下载。行情、基本面和股东人数可同时运行，分别显示进度。</p>
-          </div>
-        </header>
+      <nav className="download-compute-tabs" role="tablist" aria-label="下载与计算分区">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'download'}
+          className={`download-compute-tab${activeTab === 'download' ? ' is-active' : ''}`}
+          onClick={() => setActiveTab('download')}
+        >
+          数据下载与检测
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'compute'}
+          className={`download-compute-tab${activeTab === 'compute' ? ' is-active' : ''}`}
+          onClick={() => setActiveTab('compute')}
+        >
+          机会触发与相似度
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'maintenance'}
+          className={`download-compute-tab${activeTab === 'maintenance' ? ' is-active' : ''}`}
+          onClick={() => setActiveTab('maintenance')}
+        >
+          库维护与指标配置
+        </button>
+      </nav>
 
+      <div className="download-compute-tab-panel" hidden={activeTab !== 'download'}>
         <DataDownloadPage
           ref={downloadPageRef}
           mergedMode
@@ -307,23 +341,21 @@ export default function DownloadComputePage() {
           hideSharedTokenSection
           onMainTaskComplete={() => {
             if (!dailyWorkflowRunningRef.current) {
+              void refreshDailyCompletion()
               setRankingStatusRefreshSignal((current) => current + 1)
             }
           }}
         />
-      </section>
+      </div>
 
-      <section className="download-compute-section download-compute-section-compute" aria-labelledby="compute-task-title">
-        <header className="download-compute-section-head">
-          <span className="download-compute-section-index">02 · 本地处理</span>
-          <div>
-            <h1 id="compute-task-title">计算任务</h1>
-            <p>基于已下载的本地数据执行排名、概念表现、筹码和指标列计算。</p>
-          </div>
-        </header>
-
-        <RankingComputePage ref={rankingPageRef} mergedMode statusRefreshSignal={rankingStatusRefreshSignal} />
-      </section>
+      <div className="download-compute-tab-panel" hidden={activeTab === 'download'}>
+        <RankingComputePage
+          ref={rankingPageRef}
+          mergedMode
+          sectionMode={activeTab === 'maintenance' ? 'maintenance' : 'compute'}
+          statusRefreshSignal={rankingStatusRefreshSignal}
+        />
+      </div>
     </div>
   )
 }

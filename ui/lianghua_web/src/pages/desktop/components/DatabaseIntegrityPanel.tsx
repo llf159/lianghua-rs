@@ -12,7 +12,7 @@ export default function DatabaseIntegrityPanel({ report, busy, checking, error, 
   const [visibleCounts, setVisibleCounts] = useState<Record<string, number>>({})
   const issues = report?.issues ?? []
   const statusLabels = {
-    passed: '通过', warning: '差异', error: '异常', incomplete: '未完成', skipped: '未检查',
+    passed: '正常', warning: '需关注', error: '异常', incomplete: '未完成', skipped: '未启用',
   }
   return (
     <section className="data-download-card database-integrity-panel" aria-labelledby="database-integrity-title">
@@ -23,41 +23,39 @@ export default function DatabaseIntegrityPanel({ report, busy, checking, error, 
         </button>
       </div>
       {error ? <div className="data-download-error" role="alert">{error}</div> : null}
-      {checking ? <p role="status">正在检查…</p> : null}
-      {!report && !checking ? <p className="database-integrity-hint">检查未完成修复、历史覆盖缺口及已有结果的重算状态。</p> : null}
+      {checking ? <p role="status">正在只读扫描数据库…</p> : null}
+      {!report && !checking ? <p className="database-integrity-hint">只读检查行情完整性、断点/缺失股票、指数、跨股票指标及各派生库同步水位。</p> : null}
       {report ? <>
         <div className={`database-integrity-summary ${report.sourceReady ? 'is-ready' : 'is-blocked'}`} role="status">
-          <strong>{report.sourceReady ? '原始行情检查通过' : '原始行情检查未通过，暂停后续重算'}</strong>
-          <span>{report.checks.length} 个检测项目 · {report.stockCount.toLocaleString()} 只股票 · {report.rowCount.toLocaleString()} 行行情</span>
+          <strong>{report.sourceReady ? '原始行情可用' : '原始行情存在阻塞修复项'}</strong>
+          <span>{report.checks.length} 项检查 · {report.stockCount.toLocaleString()} 只股票 · {report.rowCount.toLocaleString()} 行前复权行情</span>
           <small>检查时间：{new Date(report.checkedAt).toLocaleString()} · 有效交易日：{report.targetTradeDate ?? '未知'}</small>
         </div>
-        <details className="database-integrity-hint">
-          <summary>检测范围与判断依据</summary>
-          {report.limitations.map((limitation) => <p key={limitation}>{limitation}</p>)}
-        </details>
         <div className="database-integrity-checks">
           {report.checks.map((check) => {
             const checkIssues = issues.filter((issue) => issue.checkId === check.id)
             const repairIssues = checkIssues.filter((issue) => issue.repairAction !== null)
             const requiresSource = repairIssues.some((issue) => issue.repairAction !== null && !['stock', 'index'].includes(issue.repairAction))
-            const disabled = busy || !repairIssues.length || (requiresSource && !report.sourceReady)
-            const repairButton = <button
-              type="button"
-              className="data-download-secondary-btn database-integrity-repair"
-              aria-label={`修复${check.title}`}
-              disabled={disabled}
-              onClick={() => onRepair(repairIssues)}
-            >修复</button>
+            const showRepair = repairIssues.length > 0
+            const repairDisabled = busy || (requiresSource && !report.sourceReady)
+            const repairButton = showRepair ? (
+              <button
+                type="button"
+                className="data-download-secondary-btn database-integrity-repair"
+                aria-label={`修复${check.title}`}
+                disabled={repairDisabled}
+                onClick={() => onRepair(repairIssues)}
+              >修复</button>
+            ) : null
             const visibleCount = visibleCounts[check.id] ?? 50
             const heading = <>
               <span className="database-integrity-check-title">{check.title}</span>
-              <span className="database-integrity-check-meta">{check.summary}{checkIssues.length ? ` · ${checkIssues.length} 项问题` : ''}</span>
+              <span className="database-integrity-check-meta">{check.summary}{checkIssues.length ? ` · ${checkIssues.length} 项` : ''}</span>
               <span className={`database-integrity-check-status is-${check.status}`}>{statusLabels[check.status]}</span>
             </>
             if (!checkIssues.length) {
               return <div key={`${report.checkedAt}:${check.id}`} className="database-integrity-check-row">
                 <div className="database-integrity-check-heading">{heading}</div>
-                {repairButton}
               </div>
             }
             return <div key={`${report.checkedAt}:${check.id}`} className="database-integrity-check-row">
@@ -66,7 +64,9 @@ export default function DatabaseIntegrityPanel({ report, busy, checking, error, 
                 <div className="database-integrity-issues">
                   {checkIssues.slice(0, visibleCount).map((issue) => <article key={issue.id} className="database-integrity-issue">
                     <div className="database-integrity-issue-content">
-                      {issue.tsCode ? <div className="database-integrity-meta">{issue.stockName} <code>{issue.tsCode}</code></div> : null}
+                      <div className="database-integrity-meta">
+                        {issue.tsCode ? <>{issue.stockName} <code>{issue.tsCode}</code></> : issue.title}
+                      </div>
                       {issue.comparisons.map((comparison, index) => <div key={index} className="database-integrity-comparison">
                         <div className="database-integrity-comparison-label">{comparison.label}</div>
                         <dl>

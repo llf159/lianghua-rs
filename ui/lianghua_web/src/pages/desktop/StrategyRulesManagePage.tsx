@@ -12,8 +12,10 @@ import {
   type StrategyManageRuleDraft,
   type StrategyManageRuleItem,
 } from "../../apis/strategyManage";
+import { autoBackupManagedActiveStrategyOnEntry } from "../../apis/strategyAssets";
 import ConfirmDialog from "../../shared/ConfirmDialog";
 import { readStoredSourcePath } from "../../shared/storage";
+import StrategyAssetModal from "./StrategyAssetModal";
 import StrategyExpressionPreview from "./StrategyExpressionPreview";
 import StrategySyntaxGuideModal from "./components/StrategySyntaxGuideModal";
 import "./css/StrategyManagePage.css";
@@ -62,11 +64,20 @@ export default function StrategyRulesManagePage() {
   const [form, setForm] = useState(emptyDraft);
   const [rawDraft, setRawDraft] = useState("");
   const [syntaxGuideOpen, setSyntaxGuideOpen] = useState(false);
+  const [isAssetModalOpen, setIsAssetModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   useEffect(() => {
-    void ensureManagedSourcePath().then((p) => {
+    void ensureManagedSourcePath().then(async (p) => {
       if (p) setSourcePath(p);
+      try {
+        const backedUp = await autoBackupManagedActiveStrategyOnEntry();
+        if (backedUp) {
+          setMessage("已自动备份当前机会策略");
+        }
+      } catch {
+        // 入页自动备份失败不阻塞策略浏览与编辑
+      }
     });
   }, []);
 
@@ -328,6 +339,13 @@ export default function StrategyRulesManagePage() {
                 TOML 源码
               </button>
             </div>
+            <button
+              type="button"
+              className="rules-manage-btn rules-manage-btn-primary"
+              onClick={() => setIsAssetModalOpen(true)}
+            >
+              策略资产中心
+            </button>
             <button
               type="button"
               className="rules-manage-btn"
@@ -762,6 +780,16 @@ export default function StrategyRulesManagePage() {
           </div>
         </div>
       ) : null}
+
+      <StrategyAssetModal
+        open={isAssetModalOpen}
+        sourcePath={sourcePath}
+        initialAssetKind="rank"
+        onClose={() => setIsAssetModalOpen(false)}
+        onActivated={() => {
+          void load();
+        }}
+      />
 
       <StrategySyntaxGuideModal
         open={syntaxGuideOpen}

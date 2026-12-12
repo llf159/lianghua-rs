@@ -335,14 +335,22 @@ fn delete_managed_result_db_inner(data_root: &Path, source_dir: &str) -> Result<
     }
 
     let result_db_path = source_root.join("scoring_result.db");
-    match std::fs::remove_file(&result_db_path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "删除结果库失败: path={}, err={error}",
-            result_db_path.display()
-        )),
+    for path in [
+        result_db_path.clone(),
+        source_root.join("scoring_result.db.wal"),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "删除结果库失败: path={}, err={error}",
+                    path.display()
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -736,7 +744,7 @@ pub(crate) fn snapshot_rank_compute_strategy(
         created_at: Utc::now().to_rfc3339(),
         source_kind: "rank_compute".to_string(),
         source_file_name: Some(file_name),
-        description: Some(format!("排名计算快照：{range_text}")),
+        description: Some(format!("机会触发计算快照：{range_text}")),
     })
     .map_err(|error| error.to_string())?;
     let meta_path = managed_rank_compute_snapshot_meta_path(&source_root, &backup_id);
@@ -796,11 +804,19 @@ fn latest_published_rank_strategy(source_root: &Path) -> Result<Option<(String, 
         return Ok(None);
     }
     let conn = lianghua_data::data::open_db_readonly(&db).map_err(|e| e.to_string())?;
-    let exists: bool = conn.query_row("SELECT COUNT(*)=2 FROM information_schema.tables WHERE table_name IN ('score_summary','rank_compute_strategy')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*)=2 FROM information_schema.tables WHERE table_name IN ('strategy_triggers','rank_compute_strategy')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
     if !exists {
         return Ok(None);
     }
-    let mut stmt = conn.prepare("SELECT trade_date, strategy_text FROM rank_compute_strategy WHERE trade_date=(SELECT MAX(trade_date) FROM score_summary)").map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT trade_date, strategy_text FROM rank_compute_strategy WHERE trade_date=(SELECT MAX(trade_date) FROM strategy_triggers)")
+        .map_err(|e| e.to_string())?;
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
     rows.next()
         .map_err(|e| e.to_string())?
@@ -856,7 +872,7 @@ fn get_managed_strategy_assets_status_inner(
             size_bytes: text.len() as u64,
             source_kind: "rank_compute".into(),
             source_file_name: Some(STRATEGY_RULE_FILE_NAME.into()),
-            description: Some(format!("最新结果日 {date} 实际使用的策略")),
+            description: Some(format!("最新结果日 {date} 实际使用的机会策略")),
         });
     }
 
@@ -1809,7 +1825,7 @@ pub async fn get_managed_strategy_backup_diff(
             let normalized_backup_id = validate_strategy_backup_id(&backup_id)?.to_string();
             let backup_text = if normalized_backup_id == "rank-published" {
                 latest_published_rank_strategy(&source_root)?
-                    .ok_or("最新排名结果的策略来源未知，请重新计算以记录来源")?
+                    .ok_or("最新机会触发结果的策略来源未知，请重新计算以记录来源")?
                     .1
             } else {
                 let backup_file_path = locate_strategy_asset(&source_root, &normalized_backup_id)
