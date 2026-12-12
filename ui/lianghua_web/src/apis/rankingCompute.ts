@@ -75,24 +75,13 @@ export type RankComputeTimingItem = {
 }
 
 export type RankingComputeRunResult = {
-  action: 'score' | 'tiebreak' | string
+  action: 'score' | string
   startDate?: string | null
   endDate?: string | null
   elapsedMs: number
   timings: RankComputeTimingItem[]
   warnings: string[]
   status: RankingComputeStatus
-}
-
-export type ConvolutionRankComputeResult = {
-  action: string
-  kernelName: string
-  windowSize: number
-  startDate: string
-  endDate: string
-  elapsedMs: number
-  savedRows: number
-  tradeDates: number
 }
 
 export async function getRankingComputeStatus(sourcePath: string, strategyPath?: string) {
@@ -159,18 +148,6 @@ export async function runRankingScoreCalculation(
   })
 }
 
-export async function runConvolutionRankCompute(
-  sourcePath: string,
-  startDate: string,
-  endDate: string,
-) {
-  return invoke<ConvolutionRankComputeResult>('run_convolution_rank_compute', {
-    sourcePath,
-    startDate,
-    endDate,
-  })
-}
-
 export async function runConceptPerformanceCompute(sourcePath: string) {
   return invoke<ConceptPerformanceComputeResult>('run_concept_performance_compute', { sourcePath })
 }
@@ -211,22 +188,4 @@ export async function runCyqChenCompute(
     downloadId,
     taskGroup,
   })
-}
-
-export async function runRankingTiebreakFill(sourcePath: string, strategyPath?: string) {
-  return invoke<RankingComputeRunResult>('run_ranking_tiebreak_fill', { sourcePath, strategyPath })
-}
-
-
-export type RankingSortSettings = {
-  indicator: string
-  descending: boolean
-}
-
-export async function getRankingSortSettings(sourcePath: string) {
-  return invoke<[RankingSortSettings, string[]]>('get_ranking_sort_settings', { sourcePath })
-}
-
-export async function saveRankingSortSettings(sourcePath: string, settings: RankingSortSettings) {
-  return invoke<void>('save_ranking_sort_settings', { sourcePath, settings })
 }

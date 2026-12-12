@@ -1,6 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useState } from 'react'
 import { ensureManagedSourcePath } from '../../apis/managedSource'
-import { listRankTradeDates, listStockLookupRows, type StockLookupRow } from '../../apis/reader'
+import { listStockLookupRows, type StockLookupRow } from '../../apis/reader'
+import { getTriggerTradeDateOptions } from '../../apis/strategyTriggers'
 import {
   getStrategyTriggerSimilarityPage,
   getStrategyTriggerSimilarityRankingPage,
@@ -213,7 +214,7 @@ export default function StrategyTriggerSimilarityPage() {
         }
         setSourcePath(resolvedSourcePath)
         const [dates, stocks, indexCodes] = await Promise.all([
-          listRankTradeDates(resolvedSourcePath),
+          getTriggerTradeDateOptions(resolvedSourcePath),
           listStockLookupRows(resolvedSourcePath),
           listStrategyTriggerSimilarityBenchmarkIndexCodes(),
         ])

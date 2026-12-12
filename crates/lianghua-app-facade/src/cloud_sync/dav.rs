@@ -282,7 +282,12 @@ impl Dav {
 
     pub fn upload(&mut self, hash: &str, bytes: &[u8]) -> Result<(), String> {
         self.heartbeat()?;
-        let response = self.request(Method::PUT, &format!("objects/{hash}.gz"), Some(bytes), None)?;
+        let response = self.request(
+            Method::PUT,
+            &format!("objects/{hash}.gz"),
+            Some(bytes),
+            None,
+        )?;
         if !response.status().is_success() {
             return Err(Self::error(response.status()));
         }

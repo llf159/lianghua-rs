@@ -636,11 +636,6 @@ export async function ensureManagedSourcePath(_sourceDirInput?: string) {
   return sourcePath
 }
 
-export async function updateManagedSourceDirectory(_sourceDirInput: string) {
-  await ensureManagedSourcePath()
-  return inspectManagedSourceStatus()
-}
-
 export async function inspectManagedSourceStatus(_sourceDirInput?: string): Promise<ManagedSourceStatus> {
   const sourceDir = DEFAULT_MANAGED_SOURCE_DIR
   const sourcePath = await ensureManagedSourcePath(sourceDir)
@@ -662,25 +657,6 @@ export async function inspectManagedSourceStatus(_sourceDirInput?: string): Prom
     isReady: items.every((item) => item.isImported),
     items,
   }
-}
-
-export async function previewManagedSourceStockData(
-  _sourceDirInput?: string,
-  filters?: {
-    tradeDate?: string
-    tsCode?: string
-    limit?: number
-  },
-) {
-  const sourceDir = DEFAULT_MANAGED_SOURCE_DIR
-  await ensureManagedSourcePath(sourceDir)
-
-  return invoke<ManagedSourceDbPreviewResult>('preview_managed_source_stock_data', {
-    sourceDir,
-    tradeDate: filters?.tradeDate?.trim() ? filters.tradeDate.trim() : null,
-    tsCode: filters?.tsCode?.trim() ? filters.tsCode.trim().toUpperCase() : null,
-    limit: filters?.limit ?? null,
-  })
 }
 
 export async function previewManagedSourceDataset(

@@ -571,11 +571,7 @@ impl ChipChangeConfig {
                 ChipDirection::Sell => &sell_validator,
             };
             validator.validate_program(&program).map_err(|error| {
-                format!(
-                    "第{}个strategy({})：{error}",
-                    index + 1,
-                    strategy.name
-                )
+                format!("第{}个strategy({})：{error}", index + 1, strategy.name)
             })?;
             if let Some(response) = strategy.market_response {
                 if strategy.direction != ChipDirection::Buy {

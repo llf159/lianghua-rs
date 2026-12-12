@@ -525,17 +525,16 @@ pub fn sync_scoped(
             let hash = digest(bytes);
             let compressed = encode(bytes)?;
             dav.upload(&hash, &compressed)?;
-            atomic_write(&local.join("objects").join(format!("{hash}.gz")), &compressed)?;
+            atomic_write(
+                &local.join("objects").join(format!("{hash}.gz")),
+                &compressed,
+            )?;
             if let Some(old) = dav.manifest.slots.get(&slot_str)
                 && old.hash != hash
             {
                 obsolete_hashes.insert(old.hash.clone());
             }
-            let next_rev = dav
-                .manifest
-                .slots
-                .get(&slot_str)
-                .map_or(1, |r| r.rev + 1);
+            let next_rev = dav.manifest.slots.get(&slot_str).map_or(1, |r| r.rev + 1);
             dav.manifest.slots.insert(
                 slot_str.clone(),
                 SlotRecord {
@@ -752,8 +751,8 @@ pub fn resolve_slot(
                 }
             }
             let post_settings = merge_settings_view(&settings, &result.settings);
-            let post_hash = export_local_slot(slot, app_data, source, &post_settings)?
-                .map(|(b, _)| digest(&b));
+            let post_hash =
+                export_local_slot(slot, app_data, source, &post_settings)?.map(|(b, _)| digest(&b));
             state.base.insert(
                 slot.to_string(),
                 BaseRecord {
@@ -776,7 +775,10 @@ pub fn resolve_slot(
             let hash = digest(&bytes);
             let compressed = encode(&bytes)?;
             dav.upload(&hash, &compressed)?;
-            atomic_write(&local.join("objects").join(format!("{hash}.gz")), &compressed)?;
+            atomic_write(
+                &local.join("objects").join(format!("{hash}.gz")),
+                &compressed,
+            )?;
             let old_hash = dav
                 .manifest
                 .slots
@@ -831,7 +833,10 @@ pub fn resolve_slot(
             let hash = digest(&bytes);
             let compressed = encode(&bytes)?;
             dav.upload(&hash, &compressed)?;
-            atomic_write(&local.join("objects").join(format!("{hash}.gz")), &compressed)?;
+            atomic_write(
+                &local.join("objects").join(format!("{hash}.gz")),
+                &compressed,
+            )?;
             let old_hash = dav
                 .manifest
                 .slots
@@ -871,7 +876,8 @@ pub fn resolve_slot(
             }
             progress("正在合并两端自选");
             dav.acquire()?;
-            let local_files = bundle::collect_slot_files("watchlists", app_data, source, &settings)?;
+            let local_files =
+                bundle::collect_slot_files("watchlists", app_data, source, &settings)?;
             let cloud_files = match dav.manifest.slots.get("watchlists").cloned() {
                 Some(rec) => {
                     let raw = dav.download(&rec.hash, &local.join("objects"))?;
@@ -886,14 +892,21 @@ pub fn resolve_slot(
             let hash = digest(&bytes);
             let compressed = encode(&bytes)?;
             dav.upload(&hash, &compressed)?;
-            atomic_write(&local.join("objects").join(format!("{hash}.gz")), &compressed)?;
+            atomic_write(
+                &local.join("objects").join(format!("{hash}.gz")),
+                &compressed,
+            )?;
             let old_hash = dav
                 .manifest
                 .slots
                 .get("watchlists")
                 .filter(|r| r.hash != hash)
                 .map(|r| r.hash.clone());
-            let next_rev = dav.manifest.slots.get("watchlists").map_or(1, |r| r.rev + 1);
+            let next_rev = dav
+                .manifest
+                .slots
+                .get("watchlists")
+                .map_or(1, |r| r.rev + 1);
             dav.manifest.slots.insert(
                 "watchlists".to_string(),
                 SlotRecord {

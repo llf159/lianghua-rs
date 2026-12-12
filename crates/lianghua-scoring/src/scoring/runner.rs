@@ -113,11 +113,20 @@ pub fn scoring_compute_resume_key(
     end_date: &str,
 ) -> Result<String, String> {
     let mut hash = DefaultHasher::new();
-    ("trigger-compute-v3-pure-rules", adj_type, start_date, end_date).hash(&mut hash);
-    std::fs::read_to_string(crate::data::resolve_strategy_path(source_dir, strategy_path))
-        .map_err(|e| e.to_string())?
-        .replace("\r\n", "\n")
+    (
+        "trigger-compute-v3-pure-rules",
+        adj_type,
+        start_date,
+        end_date,
+    )
         .hash(&mut hash);
+    std::fs::read_to_string(crate::data::resolve_strategy_path(
+        source_dir,
+        strategy_path,
+    ))
+    .map_err(|e| e.to_string())?
+    .replace("\r\n", "\n")
+    .hash(&mut hash);
     let mut inputs = std::fs::read_dir(source_dir)
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
@@ -268,10 +277,12 @@ pub fn scoring_all_to_db(
     let out_db_path = out_db
         .to_str()
         .ok_or_else(|| "结果数据库路径不是有效UTF-8".to_string())?;
-    let strategy_snapshot =
-        std::fs::read_to_string(crate::data::resolve_strategy_path(source_dir, strategy_path))
-            .map_err(|e| format!("读取策略快照失败:{e}"))?
-            .replace("\r\n", "\n");
+    let strategy_snapshot = std::fs::read_to_string(crate::data::resolve_strategy_path(
+        source_dir,
+        strategy_path,
+    ))
+    .map_err(|e| format!("读取策略快照失败:{e}"))?
+    .replace("\r\n", "\n");
     let compute_resume_key =
         || scoring_compute_resume_key(source_dir, strategy_path, adj_type, start_date, end_date);
     let resume_key = compute_resume_key()?;

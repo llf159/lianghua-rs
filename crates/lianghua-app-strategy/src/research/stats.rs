@@ -50,7 +50,9 @@ impl ResearchHit {
             "CYQ_Q" => self.cyq_q(panel),
             "CYQ_G" => self.cyq_g(panel),
             "CYQ_U" => self.cyq_u(panel),
-            "progress" => self.progress.or_else(|| self.extra_fields.get("progress").copied()),
+            "progress" => self
+                .progress
+                .or_else(|| self.extra_fields.get("progress").copied()),
             "PCT_CHG" => panel.stocks[self.stock_idx].pct_chg[self.day_idx],
             other => {
                 if let Some(&v) = self.extra_fields.get(other) {
@@ -174,8 +176,11 @@ pub fn compute_q4_minus_q1(pairs: &mut [(f64, f64)]) -> Option<f64> {
         return None;
     }
     let q1_mean = pairs[..q_size].iter().map(|x| x.1).sum::<f64>() / (q_size as f64);
-    let q4_mean =
-        pairs[pairs.len() - q_size..].iter().map(|x| x.1).sum::<f64>() / (q_size as f64);
+    let q4_mean = pairs[pairs.len() - q_size..]
+        .iter()
+        .map(|x| x.1)
+        .sum::<f64>()
+        / (q_size as f64);
     Some(q4_mean - q1_mean)
 }
 
@@ -440,8 +445,12 @@ pub fn compute_factor_scan(
             continue;
         }
         let non_null: Vec<f64> = p_vals.iter().copied().flatten().collect();
-        let all_pos = !non_null.is_empty() && non_null.len() == periods.len() && non_null.iter().all(|&v| v > 0.0);
-        let all_neg = !non_null.is_empty() && non_null.len() == periods.len() && non_null.iter().all(|&v| v < 0.0);
+        let all_pos = !non_null.is_empty()
+            && non_null.len() == periods.len()
+            && non_null.iter().all(|&v| v > 0.0);
+        let all_neg = !non_null.is_empty()
+            && non_null.len() == periods.len()
+            && non_null.iter().all(|&v| v < 0.0);
         let direction = if all_pos {
             "全期正向".to_string()
         } else if all_neg {
@@ -474,7 +483,11 @@ pub fn build_samples(
     let has_base = baseline_keys.is_some();
 
     let track_keys = has_base || hits.len() <= 200_000;
-    let mut current_keys = Vec::with_capacity(if track_keys { hits.len().min(50_000) } else { 0 });
+    let mut current_keys = Vec::with_capacity(if track_keys {
+        hits.len().min(50_000)
+    } else {
+        0
+    });
     let mut current_set = HashSet::with_capacity(if has_base { hits.len() } else { 0 });
 
     let mut swap_in_idx = Vec::new();
@@ -585,7 +598,11 @@ pub fn build_period_board_mv_splits(
     labels: &ObjectiveLabels,
     obj: &ResearchObjectiveConfig,
     periods: &[ResearchPeriod],
-) -> (Vec<SplitMetricRow>, Vec<SplitMetricRow>, Vec<SplitMetricRow>) {
+) -> (
+    Vec<SplitMetricRow>,
+    Vec<SplitMetricRow>,
+    Vec<SplitMetricRow>,
+) {
     let mut period_rows = Vec::with_capacity(periods.len());
     for period in periods {
         let sub: Vec<&ResearchHit> = hits
@@ -611,7 +628,13 @@ pub fn build_period_board_mv_splits(
         .collect();
     let board_rows = vec![
         compute_split_metrics("主板".to_string(), &main_hits, panel, labels, obj),
-        compute_split_metrics("宽幅板 (创业/科创/北)".to_string(), &wide_hits, panel, labels, obj),
+        compute_split_metrics(
+            "宽幅板 (创业/科创/北)".to_string(),
+            &wide_hits,
+            panel,
+            labels,
+            obj,
+        ),
     ];
 
     let small_hits: Vec<&ResearchHit> = hits
@@ -627,9 +650,27 @@ pub fn build_period_board_mv_splits(
         .filter(|h| matches!(panel.stocks[h.stock_idx].total_mv_yi, Some(mv) if mv >= 200.0))
         .collect();
     let mv_rows = vec![
-        compute_split_metrics("小市值 (<50亿)".to_string(), &small_hits, panel, labels, obj),
-        compute_split_metrics("中市值 (50~200亿)".to_string(), &mid_hits, panel, labels, obj),
-        compute_split_metrics("大市值 (≥200亿)".to_string(), &large_hits, panel, labels, obj),
+        compute_split_metrics(
+            "小市值 (<50亿)".to_string(),
+            &small_hits,
+            panel,
+            labels,
+            obj,
+        ),
+        compute_split_metrics(
+            "中市值 (50~200亿)".to_string(),
+            &mid_hits,
+            panel,
+            labels,
+            obj,
+        ),
+        compute_split_metrics(
+            "大市值 (≥200亿)".to_string(),
+            &large_hits,
+            panel,
+            labels,
+            obj,
+        ),
     ];
 
     (period_rows, board_rows, mv_rows)
@@ -685,7 +726,8 @@ pub fn compute_chip_zones(
         let matched: Vec<&ResearchHit> = hits
             .iter()
             .filter(|h| {
-                if let (Some(q), Some(g), Some(u)) = (h.cyq_q(panel), h.cyq_g(panel), h.cyq_u(panel))
+                if let (Some(q), Some(g), Some(u)) =
+                    (h.cyq_q(panel), h.cyq_g(panel), h.cyq_u(panel))
                 {
                     pred(q, g, u)
                 } else {

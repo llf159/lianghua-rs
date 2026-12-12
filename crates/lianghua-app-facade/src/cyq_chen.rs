@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::details::DetailKlinePayload;
 use crate::{
+    data::tools::{inject_stock_extra_fields, load_st_list, load_total_share_map},
     data::{
         DataReader, RowData, chip_change_rule_path,
         cyq_chen::{
@@ -20,7 +21,6 @@ use crate::{
         },
         load_trade_date_list, source_db_path,
     },
-    data::tools::{inject_stock_extra_fields, load_st_list, load_total_share_map},
 };
 use lianghua_app_shared::normalize_ts_code;
 

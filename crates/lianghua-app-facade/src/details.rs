@@ -3,8 +3,6 @@ pub use company::{DetailCompanyDataset, get_stock_detail_company};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs,
-    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -14,20 +12,19 @@ use serde::Serialize;
 
 use crate::{
     crawler::{
-        SinaQuote,
         intraday::{
             TencentIntradayData, fetch_tencent_intraday_text, normalize_eastmoney_intraday_text,
             parse_tencent_intraday_text,
         },
         volume_ratio::parse_tencent_volume_ratio,
     },
+    data::tools::{SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list},
     data::{RowData, ScoreConfig},
     data::{
-        cyq_chen_db_path, cyq_db_path, result_db_path, score_rule_path, source_db_path,
-        stock_list_path, ths_concepts_path,
+        cyq_chen_db_path, cyq_db_path, result_db_path, source_db_path, stock_list_path,
+        ths_concepts_path,
     },
     download::ind_calc::{cache_ind_build, calc_inds_with_cache},
-    data::tools::{SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list},
     utils::utils::board_category,
 };
 use lianghua_app_chart::indicator::{
@@ -318,51 +315,6 @@ pub struct StockDetailCyqData {
     pub snapshots: Vec<DetailCyqSnapshot>,
     pub has_earlier_snapshots: bool,
     pub has_later_snapshots: bool,
-}
-
-#[derive(Debug)]
-struct RuleMeta {
-    rule_name: String,
-    scene_name: String,
-    explain: String,
-    when: String,
-}
-
-#[derive(Debug)]
-struct SceneMeta {
-    scene_name: String,
-    direction: String,
-    observe_threshold: f64,
-    trigger_threshold: f64,
-    confirm_threshold: f64,
-    fail_threshold: f64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CurrentRuleState {
-    rule_score: f64,
-    is_triggered: bool,
-}
-
-#[derive(Debug, Clone)]
-struct CurrentSceneState {
-    direction: Option<String>,
-    stage: Option<String>,
-    stage_score: f64,
-    risk_score: f64,
-    confirm_strength: f64,
-    risk_intensity: f64,
-    scene_rank: Option<i64>,
-    is_triggered: bool,
-}
-
-#[derive(Debug, Default)]
-struct DetailTriggerSnapshot {
-    current_rule_state_map: HashMap<String, CurrentRuleState>,
-    latest_rule_hit_date_map: HashMap<String, String>,
-    current_scene_state_map: HashMap<String, CurrentSceneState>,
-    latest_scene_hit_date_map: HashMap<String, String>,
-    trade_day_index_map: HashMap<String, usize>,
 }
 
 #[derive(Debug, Default)]
@@ -1261,17 +1213,6 @@ fn merge_realtime_kline(
     (kline, false)
 }
 
-fn calc_lag(
-    trade_day_index_map: &HashMap<String, usize>,
-    effective_trade_date: &str,
-    hit_date: Option<&String>,
-) -> Option<i64> {
-    let hit_date = hit_date?;
-    let current_index = trade_day_index_map.get(effective_trade_date)?;
-    let hit_index = trade_day_index_map.get(hit_date)?;
-    Some((*current_index as i64) - (*hit_index as i64))
-}
-
 pub fn get_stock_detail_page(
     source_path: String,
     trade_date: Option<String>,
@@ -1328,81 +1269,8 @@ pub fn get_stock_detail_overview(
         return Err("详情交易日为空".to_string());
     }
     let source_meta = DetailSourceMeta::load(&source_path, &normalized_ts_code);
-    let overview = if result_db_path(&source_path).exists() {
-        open_result_conn(&source_path)
-            .and_then(|conn| {
-                (|conn: &Connection,
-                  source_meta: &DetailSourceMeta,
-                  effective_trade_date: &str,
-                  ts_code: &str|
-                 -> Result<DetailOverview, String> {
-                    let mut stmt = conn
-                        .prepare(
-                            r#"
-            SELECT
-                s.total_score,
-                s.rank,
-                (
-                    SELECT COUNT(*)
-                    FROM score_summary AS totals
-                    WHERE totals.trade_date = s.trade_date
-                ) AS total
-            FROM score_summary AS s
-            WHERE s.trade_date = ? AND s.ts_code = ?
-            LIMIT 1
-            "#,
-                        )
-                        .map_err(|e| format!("预编译详情总览失败: {e}"))?;
-                    let mut rows = stmt
-                        .query(params![effective_trade_date, ts_code])
-                        .map_err(|e| format!("查询详情总览失败: {e}"))?;
-
-                    let Some(row) = rows.next().map_err(|e| format!("读取详情总览失败: {e}"))?
-                    else {
-                        return Err(format!(
-                            "未找到 {} 在 {} 的排名结果",
-                            ts_code, effective_trade_date
-                        ));
-                    };
-
-                    Ok(DetailOverview {
-                        ts_code: ts_code.to_string(),
-                        name: source_meta.name.clone(),
-                        board: Some(
-                            board_category(ts_code, source_meta.name.as_deref()).to_string(),
-                        ),
-                        area: source_meta.area.clone(),
-                        industry: source_meta.industry.clone(),
-                        trade_date: Some(effective_trade_date.to_string()),
-                        total_score: row
-                            .get(0)
-                            .map_err(|e| format!("读取详情 total_score 失败: {e}"))?,
-                        rank: row.get(1).map_err(|e| format!("读取详情 rank 失败: {e}"))?,
-                        total: row
-                            .get(2)
-                            .map_err(|e| format!("读取详情 total 失败: {e}"))?,
-                        total_mv_yi: source_meta.total_mv_yi,
-                        circ_mv_yi: source_meta.circ_mv_yi,
-                        most_related_concept: source_meta.most_related_concept.clone(),
-                        concept: source_meta.concept.clone(),
-                    })
-                })(
-                    &conn,
-                    &source_meta,
-                    &effective_trade_date,
-                    &normalized_ts_code,
-                )
-            })
-            .unwrap_or_else(|_| {
-                build_basic_detail_overview(
-                    &source_meta,
-                    &effective_trade_date,
-                    &normalized_ts_code,
-                )
-            })
-    } else {
-        build_basic_detail_overview(&source_meta, &effective_trade_date, &normalized_ts_code)
-    };
+    let overview =
+        build_basic_detail_overview(&source_meta, &effective_trade_date, &normalized_ts_code);
 
     Ok(StockDetailOverviewData {
         resolved_trade_date: effective_trade_date,
@@ -1430,353 +1298,6 @@ pub fn get_stock_detail_kline_indicators(
     Ok(StockDetailKlineIndicatorsData {
         resolved_ts_code: normalized_ts_code,
         kline,
-    })
-}
-
-pub fn get_stock_detail_strategy_snapshot(
-    source_path: String,
-    trade_date: Option<String>,
-    ts_code: String,
-) -> Result<StockDetailStrategySnapshotData, String> {
-    let normalized_ts_code = canonical_ts_code(&ts_code);
-    let result_conn = open_result_conn(&source_path)?;
-    let effective_trade_date = resolve_trade_date(&result_conn, trade_date)?;
-    let trigger_snapshot = (|conn: &Connection,
-                             ts_code: &str,
-                             effective_trade_date: &str|
-     -> Result<DetailTriggerSnapshot, String> {
-        let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT
-                'rule' AS item_type,
-                rule_name AS item_name,
-                CAST(streak AS DOUBLE) AS rule_score,
-                CAST(NULL AS VARCHAR) AS direction,
-                CAST(NULL AS VARCHAR) AS stage,
-                CAST(NULL AS DOUBLE) AS stage_score,
-                CAST(NULL AS DOUBLE) AS risk_score,
-                CAST(NULL AS DOUBLE) AS confirm_strength,
-                CAST(NULL AS DOUBLE) AS risk_intensity,
-                CAST(NULL AS BIGINT) AS scene_rank,
-                CAST(NULL AS VARCHAR) AS hit_date
-            FROM strategy_triggers
-            WHERE ts_code = ? AND trade_date = ?
-            "#,
-        )
-        .map_err(|e| format!("预编译当前策略触发查询失败: {e}"))?;
-        let mut rows = stmt
-            .query(params![ts_code, effective_trade_date])
-            .map_err(|e| format!("执行当前策略触发查询失败: {e}"))?;
-
-        let mut snapshot = DetailTriggerSnapshot {
-            trade_day_index_map: (|conn: &Connection| -> Result<HashMap<String, usize>, String> {
-                let mut stmt = conn
-                    .prepare(
-                        r#"
-            SELECT DISTINCT trade_date
-            FROM strategy_triggers
-            ORDER BY trade_date ASC
-            "#,
-                    )
-                    .map_err(|e| format!("预编译交易日索引失败: {e}"))?;
-                let mut rows = stmt
-                    .query([])
-                    .map_err(|e| format!("查询交易日索引失败: {e}"))?;
-
-                let mut out = HashMap::new();
-                let mut index = 0usize;
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| format!("读取交易日索引失败: {e}"))?
-                {
-                    let trade_date: String =
-                        row.get(0).map_err(|e| format!("读取交易日字段失败: {e}"))?;
-                    out.insert(trade_date, index);
-                    index += 1;
-                }
-
-                Ok(out)
-            })(conn)?,
-            ..DetailTriggerSnapshot::default()
-        };
-
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("读取当前策略/场景合并查询失败: {e}"))?
-        {
-            let item_type: String = row
-                .get(0)
-                .map_err(|e| format!("读取 item_type 失败: {e}"))?;
-            let item_name: String = row
-                .get(1)
-                .map_err(|e| format!("读取 item_name 失败: {e}"))?;
-
-            match item_type.as_str() {
-                "rule" => {
-                    let rule_score: Option<f64> = row
-                        .get(2)
-                        .map_err(|e| format!("读取 rule_score 失败: {e}"))?;
-                    if let Some(score) = rule_score {
-                        snapshot.current_rule_state_map.insert(
-                            item_name.clone(),
-                            CurrentRuleState {
-                                rule_score: score,
-                                is_triggered: true,
-                            },
-                        );
-                    }
-                }
-                "scene" => {
-                    let direction: Option<String> = row
-                        .get(3)
-                        .map_err(|e| format!("读取 direction 失败: {e}"))?;
-                    let stage: Option<String> =
-                        row.get(4).map_err(|e| format!("读取 stage 失败: {e}"))?;
-                    let stage_score: Option<f64> = row
-                        .get(5)
-                        .map_err(|e| format!("读取 stage_score 失败: {e}"))?;
-                    let risk_score: Option<f64> = row
-                        .get(6)
-                        .map_err(|e| format!("读取 risk_score 失败: {e}"))?;
-                    let confirm_strength: Option<f64> = row
-                        .get(7)
-                        .map_err(|e| format!("读取 confirm_strength 失败: {e}"))?;
-                    let risk_intensity: Option<f64> = row
-                        .get(8)
-                        .map_err(|e| format!("读取 risk_intensity 失败: {e}"))?;
-                    let scene_rank: Option<i64> = row
-                        .get(9)
-                        .map_err(|e| format!("读取 scene_rank 失败: {e}"))?;
-                    if direction.is_some()
-                        || stage.is_some()
-                        || stage_score.is_some()
-                        || risk_score.is_some()
-                        || confirm_strength.is_some()
-                        || risk_intensity.is_some()
-                        || scene_rank.is_some()
-                    {
-                        snapshot.current_scene_state_map.insert(
-                            item_name.clone(),
-                            CurrentSceneState {
-                                direction,
-                                stage,
-                                stage_score: stage_score.unwrap_or(0.0),
-                                risk_score: risk_score.unwrap_or(0.0),
-                                confirm_strength: confirm_strength.unwrap_or(0.0),
-                                risk_intensity: risk_intensity.unwrap_or(0.0),
-                                scene_rank,
-                                is_triggered: true,
-                            },
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        snapshot.latest_rule_hit_date_map = (|conn: &Connection,
-                                              ts_code: &str,
-                                              effective_trade_date: &str|
-         -> Result<HashMap<String, String>, String> {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-            SELECT rule_name, MAX(trade_date) AS hit_date
-            FROM strategy_triggers
-            WHERE ts_code = ? AND trade_date <= ?
-            GROUP BY rule_name
-            "#,
-                )
-                .map_err(|e| format!("预编译最近规则命中日期失败: {e}"))?;
-            let mut rows = stmt
-                .query(params![ts_code, effective_trade_date])
-                .map_err(|e| format!("查询最近规则命中日期失败: {e}"))?;
-
-            let mut out = HashMap::new();
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("读取最近规则命中日期失败: {e}"))?
-            {
-                let rule_name: String = row
-                    .get(0)
-                    .map_err(|e| format!("读取 rule_name 失败: {e}"))?;
-                let hit_date: String =
-                    row.get(1).map_err(|e| format!("读取 hit_date 失败: {e}"))?;
-                out.insert(rule_name, hit_date);
-            }
-
-            Ok(out)
-        })(conn, ts_code, effective_trade_date)?;
-        snapshot.latest_scene_hit_date_map = HashMap::new();
-
-        Ok(snapshot)
-    })(&result_conn, &normalized_ts_code, &effective_trade_date)?;
-    let strategy_triggers = (|source_path: &str,
-                              effective_trade_date: &str,
-                              snapshot: &DetailTriggerSnapshot|
-     -> Result<DetailStrategyPayload, String> {
-        let rule_meta_list = (|source_path: &str| -> Result<Vec<RuleMeta>, String> {
-            let imported_rule_path = score_rule_path(source_path);
-            let project_rule_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("source")
-                .join("score_rule.toml");
-            let rule_path = if imported_rule_path.exists() {
-                imported_rule_path
-            } else {
-                project_rule_path
-            };
-            let text = fs::read_to_string(&rule_path)
-                .map_err(|e| format!("读取规则文件失败: path={}, err={e}", rule_path.display()))?;
-            let config: ScoreConfig =
-                toml::from_str(&text).map_err(|e| format!("解析规则文件失败: {e}"))?;
-
-            let metadata = config
-                .rule
-                .iter()
-                .map(|rule| RuleMeta {
-                    rule_name: rule.name.clone(),
-                    scene_name: rule.tags.join(" / "),
-                    explain: rule.explain.clone(),
-                    when: rule.when.clone(),
-                })
-                .collect::<Vec<_>>();
-            Ok(metadata)
-        })(source_path)?;
-
-        let mut triggered = Vec::new();
-        let mut untriggered = Vec::new();
-
-        for meta in rule_meta_list {
-            let current_state = snapshot
-                .current_rule_state_map
-                .get(&meta.rule_name)
-                .copied()
-                .unwrap_or(CurrentRuleState {
-                    rule_score: 0.0,
-                    is_triggered: false,
-                });
-            let hit_date = snapshot
-                .latest_rule_hit_date_map
-                .get(&meta.rule_name)
-                .cloned();
-            let row = DetailStrategyTriggerRow {
-                rule_name: meta.rule_name.clone(),
-                scene_name: Some(meta.scene_name.clone()),
-                rule_score: Some(current_state.rule_score),
-                is_triggered: Some(current_state.is_triggered),
-                hit_date: hit_date.clone(),
-                lag: calc_lag(
-                    &snapshot.trade_day_index_map,
-                    effective_trade_date,
-                    hit_date.as_ref(),
-                ),
-                explain: Some(meta.explain),
-                when: Some(meta.when),
-            };
-
-            if current_state.is_triggered {
-                triggered.push(row);
-            } else {
-                untriggered.push(row);
-            }
-        }
-
-        Ok(DetailStrategyPayload {
-            triggered: Some(triggered),
-            untriggered: Some(untriggered),
-        })
-    })(&source_path, &effective_trade_date, &trigger_snapshot)?;
-    let strategy_scenes = (|source_path: &str,
-                            effective_trade_date: &str,
-                            snapshot: &DetailTriggerSnapshot|
-     -> Result<DetailScenePayload, String> {
-        let scene_meta_list: Vec<SceneMeta> = Vec::new();
-        let _ = source_path;
-
-        let mut triggered = Vec::new();
-        let mut untriggered = Vec::new();
-
-        for meta in scene_meta_list {
-            let current_state = snapshot
-                .current_scene_state_map
-                .get(&meta.scene_name)
-                .cloned()
-                .unwrap_or(CurrentSceneState {
-                    direction: None,
-                    stage: None,
-                    stage_score: 0.0,
-                    risk_score: 0.0,
-                    confirm_strength: 0.0,
-                    risk_intensity: 0.0,
-                    scene_rank: None,
-                    is_triggered: false,
-                });
-            let hit_date = snapshot
-                .latest_scene_hit_date_map
-                .get(&meta.scene_name)
-                .cloned();
-            let row = DetailSceneTriggerRow {
-                scene_name: meta.scene_name.clone(),
-                direction: current_state
-                    .direction
-                    .clone()
-                    .or_else(|| Some(meta.direction.clone())),
-                stage: current_state.stage.clone(),
-                stage_score: Some(current_state.stage_score),
-                risk_score: Some(current_state.risk_score),
-                confirm_strength: Some(current_state.confirm_strength),
-                risk_intensity: Some(current_state.risk_intensity),
-                scene_rank: current_state.scene_rank,
-                hit_date: hit_date.clone(),
-                lag: calc_lag(
-                    &snapshot.trade_day_index_map,
-                    effective_trade_date,
-                    hit_date.as_ref(),
-                ),
-                observe_threshold: Some(meta.observe_threshold),
-                trigger_threshold: Some(meta.trigger_threshold),
-                confirm_threshold: Some(meta.confirm_threshold),
-                fail_threshold: Some(meta.fail_threshold),
-            };
-
-            if current_state.is_triggered {
-                triggered.push(row);
-            } else {
-                untriggered.push(row);
-            }
-        }
-
-        Ok(DetailScenePayload {
-            triggered: Some(triggered),
-            untriggered: Some(untriggered),
-        })
-    })(&source_path, &effective_trade_date, &trigger_snapshot)?;
-
-    Ok(StockDetailStrategySnapshotData {
-        resolved_trade_date: Some(effective_trade_date),
-        resolved_ts_code: Some(normalized_ts_code),
-        strategy_triggers: Some(strategy_triggers),
-        strategy_scenes: Some(strategy_scenes),
-    })
-}
-
-pub fn get_stock_detail_prev_ranks(
-    source_path: String,
-    trade_date: Option<String>,
-    ts_code: String,
-    prev_rank_days: Option<u32>,
-) -> Result<StockDetailPrevRanksData, String> {
-    let normalized_ts_code = canonical_ts_code(&ts_code);
-    let result_conn = open_result_conn(&source_path)?;
-    let effective_trade_date = resolve_trade_date(&result_conn, trade_date)?;
-    let _ = prev_rank_days;
-    let prev_ranks: Vec<DetailPrevRankRow> = Vec::new();
-
-    Ok(StockDetailPrevRanksData {
-        resolved_trade_date: Some(effective_trade_date),
-        resolved_ts_code: Some(normalized_ts_code),
-        prev_ranks: Some(prev_ranks),
     })
 }
 
@@ -1862,13 +1383,14 @@ pub fn get_stock_detail_prev_opportunities(
         .map_err(|e| format!("执行前日机会查询失败: {e}"))?;
 
     let mut days: Vec<DetailPrevOpportunityDay> = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| format!("读取前日机会失败: {e}"))?
-    {
-        let td: String = row.get(0).map_err(|e| format!("读取 trade_date 失败: {e}"))?;
+    while let Some(row) = rows.next().map_err(|e| format!("读取前日机会失败: {e}"))? {
+        let td: String = row
+            .get(0)
+            .map_err(|e| format!("读取 trade_date 失败: {e}"))?;
         let rule_id: String = row.get(1).map_err(|e| format!("读取 rule_id 失败: {e}"))?;
-        let rule_name: String = row.get(2).map_err(|e| format!("读取 rule_name 失败: {e}"))?;
+        let rule_name: String = row
+            .get(2)
+            .map_err(|e| format!("读取 rule_name 失败: {e}"))?;
         let streak: i32 = row.get(3).map_err(|e| format!("读取 streak 失败: {e}"))?;
         let fields_json: Option<String> = row
             .get(4)
@@ -2474,73 +1996,6 @@ pub fn get_stock_detail_intraday(
         Err(error) => intraday.volume_ratio_error = Some(error),
     }
     Ok(intraday)
-}
-
-pub fn get_stock_detail_intraday_snapshot(
-    source_path: String,
-    ts_code: String,
-    chart_window_days: Option<u32>,
-) -> Result<StockDetailIntradaySnapshotData, String> {
-    let intraday = get_stock_detail_intraday(source_path.clone(), ts_code)?;
-    let realtime_result = (|| {
-        let summary = intraday
-            .summary
-            .as_ref()
-            .ok_or_else(|| "分时响应缺少汇总行情，无法生成实时日K".to_string())?;
-        let quote_time = summary
-            .refreshed_at
-            .as_deref()
-            .and_then(|value| value.split_whitespace().nth(1))
-            .map(str::to_string)
-            .or_else(|| intraday.points.last().map(|point| point.time.clone()))
-            .unwrap_or_else(|| "00:00:00".to_string());
-        let refreshed_at = summary
-            .refreshed_at
-            .clone()
-            .or_else(|| Some(format!("{} {}", intraday.trade_date, quote_time)));
-        let quote = SinaQuote {
-            date: intraday.trade_date.clone(),
-            time: quote_time.clone(),
-            ts_code: intraday.ts_code.clone(),
-            name: summary.name.clone(),
-            open: summary.open,
-            high: summary.high,
-            low: summary.low,
-            pre_close: summary.pre_close,
-            price: summary.latest_price,
-            vol: summary.total_vol,
-            amount: summary.total_amount,
-            change_pct: summary.change_pct,
-        };
-        let mut quote_map = HashMap::with_capacity(1);
-        quote_map.insert(intraday.ts_code.clone(), quote);
-        let fetch_meta = RealtimeFetchMeta {
-            requested_count: 1,
-            effective_count: 1,
-            fetched_count: 1,
-            truncated: false,
-            refreshed_at,
-            quote_trade_date: Some(intraday.trade_date.clone()),
-            quote_time: Some(quote_time),
-        };
-        build_stock_detail_realtime_from_quote_map(
-            source_path,
-            intraday.ts_code.clone(),
-            chart_window_days,
-            quote_map,
-            fetch_meta,
-        )
-    })();
-
-    let (realtime, realtime_error) = match realtime_result {
-        Ok(realtime) => (Some(realtime), None),
-        Err(error) => (None, Some(error)),
-    };
-    Ok(StockDetailIntradaySnapshotData {
-        intraday,
-        realtime,
-        realtime_error,
-    })
 }
 
 pub fn build_stock_detail_realtime_from_quote_map(

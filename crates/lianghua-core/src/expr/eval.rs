@@ -1832,7 +1832,10 @@ impl Runtime {
             | ExpressionFunction::CsSpearman
             | ExpressionFunction::CsWmean
             | ExpressionFunction::CsTopshare => Err(EvalErr {
-                msg: format!("{}需要全市场上下文，请在指标管理中选择市场或横截面范围后补算", function.name()),
+                msg: format!(
+                    "{}需要全市场上下文，请在指标管理中选择市场或横截面范围后补算",
+                    function.name()
+                ),
             }),
             ExpressionFunction::Abs => self.impl_abs(args),
             ExpressionFunction::Max => self.impl_max(args),

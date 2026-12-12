@@ -59,8 +59,12 @@ fn build_backtest_sample_eligibility(
         .map(|value| value.trim().to_string())
         .collect::<Vec<_>>();
     let (Some(ts_code_idx), Some(list_date_idx)) = (
-        headers.iter().position(|h| h.eq_ignore_ascii_case("ts_code")),
-        headers.iter().position(|h| h.eq_ignore_ascii_case("list_date")),
+        headers
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case("ts_code")),
+        headers
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case("list_date")),
     ) else {
         return Ok(BacktestSampleEligibility {
             trade_date_to_index,
@@ -72,8 +76,12 @@ fn build_backtest_sample_eligibility(
     for row_result in reader.records() {
         let row = row_result.map_err(|e| format!("解析stock_list.csv失败:{e}"))?;
         let (Some(ts_code), Some(list_date)) = (
-            row.get(ts_code_idx).map(str::trim).filter(|v| !v.is_empty()),
-            row.get(list_date_idx).map(str::trim).filter(|v| !v.is_empty()),
+            row.get(ts_code_idx)
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            row.get(list_date_idx)
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
         ) else {
             continue;
         };

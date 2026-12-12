@@ -1,18 +1,16 @@
 use lianghua_app_strategy::research::{
-    ChipResearchRequest, ChipStockTraceRequest, ChipStockTraceResult, CrossDayChainRow,
-    CrossDayMatrixRequest, MarketExprStudyRequest, MarketExprStudyResult, MarketResearchRequest,
-    OpportunityResearchRequest, ResearchInitMeta, ResearchPreset, ResearchRunResult,
-    ResearchSampleKlineData, SampleKlineRequest,
     delete_research_preset as core_delete_research_preset,
     get_research_init_meta as core_get_research_init_meta,
     get_research_sample_kline as core_get_research_sample_kline,
-    run_chip_research as core_run_chip_research,
-    run_chip_stock_trace as core_run_chip_stock_trace,
+    run_chip_research as core_run_chip_research, run_chip_stock_trace as core_run_chip_stock_trace,
     run_cross_day_matrix as core_run_cross_day_matrix,
     run_market_expr_study as core_run_market_expr_study,
     run_market_research as core_run_market_research,
     run_opportunity_research as core_run_opportunity_research,
-    save_research_preset as core_save_research_preset,
+    save_research_preset as core_save_research_preset, ChipResearchRequest, ChipStockTraceRequest,
+    ChipStockTraceResult, CrossDayChainRow, CrossDayMatrixRequest, MarketExprStudyRequest,
+    MarketExprStudyResult, MarketResearchRequest, OpportunityResearchRequest, ResearchInitMeta,
+    ResearchPreset, ResearchRunResult, ResearchSampleKlineData, SampleKlineRequest,
 };
 
 #[tauri::command]

@@ -123,12 +123,17 @@ pub fn ensure_stock_data_ready_for_derived(source_dir: &str) -> Result<(), Strin
 }
 
 // 调用方须与行情写入共用事务，避免源数据与筹码待修记录只提交一方。
-pub fn mark_chip_repairs_required(conn: &Connection, codes: &HashSet<String>) -> Result<(), String> {
+pub fn mark_chip_repairs_required(
+    conn: &Connection,
+    codes: &HashSet<String>,
+) -> Result<(), String> {
     if codes.is_empty() {
         return Ok(());
     }
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS pending_chip_repair(ts_code VARCHAR PRIMARY KEY)")
-        .map_err(|e| format!("创建筹码修复记录失败: {e}"))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending_chip_repair(ts_code VARCHAR PRIMARY KEY)",
+    )
+    .map_err(|e| format!("创建筹码修复记录失败: {e}"))?;
     for code in codes {
         conn.execute(
             "INSERT INTO pending_chip_repair(ts_code) VALUES (?) ON CONFLICT(ts_code) DO NOTHING",

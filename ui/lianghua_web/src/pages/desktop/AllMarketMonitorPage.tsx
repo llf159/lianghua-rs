@@ -63,18 +63,12 @@ const DEFAULT_VOLUME_RATIO_THRESHOLD = 10;
 const DEFAULT_RANK_HIGHLIGHT_THRESHOLD = 300;
 const DEFAULT_TOP_LIMIT = 50;
 const SPEED_PERIOD_OPTIONS = [10, 30, 60] as const;
-const SCENE_STAGE_THRESHOLD_OPTIONS = [
-  { value: "observe", label: "观察" },
-  { value: "trigger", label: "触发" },
-  { value: "confirm", label: "确认" },
-] as const;
 
 const LS_KEY_SPEED_PERIOD = "am_speed_period";
 const LS_KEY_SPEED_THRESHOLD = "am_speed_threshold";
 const LS_KEY_SPEED_MIN_TICKS = "am_speed_min_ticks";
 const LS_KEY_VOLUME_RATIO_THRESHOLD = "am_volume_ratio_threshold";
 const LS_KEY_RANK_HIGHLIGHT_THRESHOLD = "am_rank_highlight_threshold";
-const LS_KEY_SCENE_STAGE_THRESHOLD = "am_scene_stage_threshold";
 const LS_KEY_TOP_LIMIT = "am_top_limit";
 const LS_KEY_OTHER_SORT_EXPRESSION = "am_other_sort_expression";
 const LS_KEY_OTHER_SORT_DIRECTION = "am_other_sort_direction";
@@ -149,21 +143,6 @@ function readStoredTemplates() {
     .filter((item): item is IntradayMonitorTemplate => item !== null);
 }
 
-type SceneStageThreshold =
-  (typeof SCENE_STAGE_THRESHOLD_OPTIONS)[number]["value"];
-
-function readLocalStorageSceneStageThreshold(): SceneStageThreshold {
-  try {
-    const raw = localStorage.getItem(LS_KEY_SCENE_STAGE_THRESHOLD);
-    if (raw === "observe" || raw === "trigger" || raw === "confirm") {
-      return raw;
-    }
-  } catch {
-    // localStorage unavailable
-  }
-  return "trigger";
-}
-
 type PrimarySortKey =
   | "other_sort_value"
   | "realtime_change_pct"
@@ -192,7 +171,6 @@ type PriceSnapshot = {
 };
 
 type MonitorRefreshConfig = {
-  sceneStageThreshold: SceneStageThreshold;
   templateEnabled: boolean;
   templates: IntradayMonitorTemplate[];
   otherSortExpression: string;
@@ -234,7 +212,6 @@ function fingerprintMonitorRefreshConfig(
   );
   return JSON.stringify({
     realtimeProvider,
-    sceneStageThreshold: config.sceneStageThreshold,
     templateEnabled: config.templateEnabled,
     templates: config.templateEnabled ? enabledTemplates : [],
     otherSortExpression: config.otherSortExpression.trim(),
@@ -643,8 +620,6 @@ export default function AllMarketMonitorPage() {
         ),
       ),
   );
-  const [sceneStageThreshold, setSceneStageThreshold] =
-    useState<SceneStageThreshold>(() => readLocalStorageSceneStageThreshold());
   const [boardFilter, setBoardFilter] = useState<BoardFilter>(() => {
     try {
       const stored = localStorage.getItem(
@@ -839,7 +814,6 @@ export default function AllMarketMonitorPage() {
   const lastProcessedConfigFingerprintRef = useRef<string | null>(null);
   const forceProcessLatestRef = useRef(false);
   const refreshConfigRef = useRef<MonitorRefreshConfig>({
-    sceneStageThreshold,
     templateEnabled,
     templates,
     otherSortExpression,
@@ -853,7 +827,6 @@ export default function AllMarketMonitorPage() {
   >(new Map());
 
   refreshConfigRef.current = {
-    sceneStageThreshold,
     templateEnabled,
     templates,
     otherSortExpression,
@@ -984,14 +957,6 @@ export default function AllMarketMonitorPage() {
       // localStorage unavailable
     }
   }, [rankHighlightThresholdText]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LS_KEY_SCENE_STAGE_THRESHOLD, sceneStageThreshold);
-    } catch {
-      // localStorage unavailable
-    }
-  }, [sceneStageThreshold]);
 
   useEffect(() => {
     try {
@@ -1159,7 +1124,6 @@ export default function AllMarketMonitorPage() {
       const result = await getAllMarketMonitorSnapshot(
         sourcePathTrimmed,
         realtimeProvider,
-        config.sceneStageThreshold,
         config.templateEnabled,
         config.templateEnabled
           ? config.templates.filter((template) => template.enabled)
@@ -2255,13 +2219,7 @@ export default function AllMarketMonitorPage() {
                   >
                     {formatPercent(row.realtime_change_open_pct)}
                   </td>
-                  <td
-                    className="all-market-scene-marker-cell all-market-info-group-start all-market-scene-col all-market-basic-col"
-                    title={row.scene_marker ?? "--"}
-                  >
-                    {row.scene_marker ?? "--"}
-                  </td>
-                  <td className="all-market-template-cell all-market-template-col all-market-basic-col">
+                  <td className="all-market-template-cell all-market-info-group-start all-market-template-col all-market-basic-col">
                     {getTemplateHits(row).length > 0 ? (
                       <>
                         <button
@@ -2323,13 +2281,7 @@ export default function AllMarketMonitorPage() {
                 <td className="all-market-compact-basic-cell">
                   <div className="all-market-compact-basic-list">
                     <span
-                      className="all-market-compact-item all-market-compact-group-start"
-                      title={row.scene_marker ?? "--"}
-                    >
-                      场景 {row.scene_marker ?? "--"}
-                    </span>
-                    <span
-                      className="all-market-compact-item all-market-compact-template-hits"
+                      className="all-market-compact-item all-market-compact-group-start all-market-compact-template-hits"
                       title={
                         getTemplateHits(row).length > 0
                           ? getTemplateHits(row)
@@ -2872,13 +2824,7 @@ export default function AllMarketMonitorPage() {
                       {renderSortHeader("实体涨幅", "realtime_change_open_pct")}
                     </th>
                     <th
-                      className="all-market-info-group-start all-market-scene-col all-market-basic-col"
-                      aria-sort="none"
-                    >
-                      场景标记
-                    </th>
-                    <th
-                      className="all-market-template-col all-market-basic-col"
+                      className="all-market-info-group-start all-market-template-col all-market-basic-col"
                       aria-sort="none"
                     >
                       模板触发
@@ -3557,24 +3503,6 @@ export default function AllMarketMonitorPage() {
                       setRankHighlightThresholdText(event.target.value)
                     }
                   />
-                </label>
-
-                <label className="settings-field">
-                  <span>场景等级阈值</span>
-                  <select
-                    value={sceneStageThreshold}
-                    onChange={(event) =>
-                      setSceneStageThreshold(
-                        event.target.value as SceneStageThreshold,
-                      )
-                    }
-                  >
-                    {SCENE_STAGE_THRESHOLD_OPTIONS.map((item) => (
-                      <option key={item.value} value={item.value}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
                 </label>
 
                 <label className="settings-field">

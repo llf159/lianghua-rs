@@ -187,9 +187,8 @@ fn append_rows_to_table(
         None => Vec::new(),
     };
 
-    let param_capacity = STOCK_DATA_KEY_COLUMN_DEFS.len()
-        + STOCK_DATA_RUNTIME_FIELDS.len()
-        + indicator_slices.len();
+    let param_capacity =
+        STOCK_DATA_KEY_COLUMN_DEFS.len() + STOCK_DATA_RUNTIME_FIELDS.len() + indicator_slices.len();
 
     for (row_idx, row) in rows.iter().enumerate() {
         let runtime_values = STOCK_DATA_RUNTIME_FIELDS.map(|field| {

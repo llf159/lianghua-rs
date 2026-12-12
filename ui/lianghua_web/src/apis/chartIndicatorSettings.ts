@@ -119,7 +119,3 @@ export async function saveChartIndicatorSettings(sourcePath: string, text: strin
     text,
   })
 }
-
-export async function resetChartIndicatorSettings(sourcePath: string) {
-  return invoke<ChartIndicatorSettingsPayload>('reset_chart_indicator_settings', { sourcePath })
-}

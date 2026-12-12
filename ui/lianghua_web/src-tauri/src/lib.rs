@@ -1,7 +1,6 @@
 mod cloud_sync_bridge;
 mod data_download_bridge;
 mod data_source_session;
-mod eastmoney_session;
 mod managed_source_bridge;
 mod research_bridge;
 mod task_control;
@@ -56,35 +55,32 @@ use lianghua_app_facade as facade;
 use lianghua_app_market as market;
 use lianghua_app_strategy as strategy;
 use lianghua_app_strategy::stock_pick::{
-    ExpressionStockPickTemplateValidationData,
-    StockPickResultData as ExpressionStockPickResultData,
-    run_expression_stock_pick as core_run_expression_stock_pick,
-    validate_expression_stock_pick_template_expression as core_validate_expression_stock_pick_template_expression,
+    run_concept_stock_pick as core_run_concept_stock_pick,
+    StockPickResultData as ConceptStockPickResultData,
 };
 use lianghua_app_strategy::stock_pick::{
-    StockPickResultData as ConceptStockPickResultData,
-    run_concept_stock_pick as core_run_concept_stock_pick,
+    run_expression_stock_pick as core_run_expression_stock_pick,
+    validate_expression_stock_pick_template_expression as core_validate_expression_stock_pick_template_expression,
+    ExpressionStockPickTemplateValidationData,
+    StockPickResultData as ExpressionStockPickResultData,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tauri_plugin_fs::{FilePath, FsExt};
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 use {
     chart::indicator_settings::{
-        ChartIndicatorSettingsPayload, ChartIndicatorValidationResult,
         get_chart_indicator_settings as core_get_chart_indicator_settings,
-        reset_chart_indicator_settings as core_reset_chart_indicator_settings,
         save_chart_indicator_settings as core_save_chart_indicator_settings,
         validate_chart_indicator_settings as core_validate_chart_indicator_settings,
+        ChartIndicatorSettingsPayload, ChartIndicatorValidationResult,
     },
     data::download::get_data_download_status as core_get_data_download_status,
-    data::viewer::{StockLookupRow, list_stock_lookup_rows as core_list_stock_lookup_rows},
+    data::viewer::{list_stock_lookup_rows as core_list_stock_lookup_rows, StockLookupRow},
     expression::{
-        ExpressionCapabilitiesData, get_expression_capabilities as core_get_expression_capabilities,
+        get_expression_capabilities as core_get_expression_capabilities, ExpressionCapabilitiesData,
     },
     facade::cyq_chen::{
-        CyqChenSingleStockData, CyqChenSingleStockRequest, CyqChenStrategyBackupDiff,
-        CyqChenStrategyFileDraft, CyqChenStrategyFileExportResult, CyqChenStrategyPageData,
         activate_cyq_chen_strategy_backup as core_activate_cyq_chen_strategy_backup,
         auto_backup_cyq_chen_strategy_file_on_entry as core_auto_backup_cyq_chen_strategy_file_on_entry,
         backup_cyq_chen_strategy_file as core_backup_cyq_chen_strategy_file,
@@ -96,98 +92,93 @@ use {
         get_cyq_chen_strategy_page as core_get_cyq_chen_strategy_page,
         import_cyq_chen_strategy_backup_from_text as core_import_cyq_chen_strategy_backup_from_text,
         run_cyq_chen_single_stock_test as core_run_cyq_chen_single_stock_test,
-        save_cyq_chen_strategy_file as core_save_cyq_chen_strategy_file,
+        save_cyq_chen_strategy_file as core_save_cyq_chen_strategy_file, CyqChenSingleStockData,
+        CyqChenSingleStockRequest, CyqChenStrategyBackupDiff, CyqChenStrategyFileDraft,
+        CyqChenStrategyFileExportResult, CyqChenStrategyPageData,
     },
     facade::details::{
-        StockDetailCyqData, StockDetailIntradaySnapshotData, StockDetailKlineIndicatorsData,
-        StockDetailOverviewData, StockDetailPageData, StockDetailPrevOpportunitiesData,
-        StockDetailPrevRanksData, StockDetailRealtimeData, StockDetailStrategySnapshotData,
         get_stock_detail_cyq as core_get_stock_detail_cyq,
         get_stock_detail_intraday as core_get_stock_detail_intraday,
-        get_stock_detail_intraday_snapshot as core_get_stock_detail_intraday_snapshot,
         get_stock_detail_kline_indicators as core_get_stock_detail_kline_indicators,
         get_stock_detail_overview as core_get_stock_detail_overview,
         get_stock_detail_page as core_get_stock_detail_page,
         get_stock_detail_prev_opportunities as core_get_stock_detail_prev_opportunities,
-        get_stock_detail_prev_ranks as core_get_stock_detail_prev_ranks,
-        get_stock_detail_realtime as core_get_stock_detail_realtime,
-        get_stock_detail_strategy_snapshot as core_get_stock_detail_strategy_snapshot,
+        get_stock_detail_realtime as core_get_stock_detail_realtime, StockDetailCyqData,
+        StockDetailKlineIndicatorsData, StockDetailOverviewData, StockDetailPageData,
+        StockDetailPrevOpportunitiesData, StockDetailRealtimeData,
     },
     market::all_market_monitor::{
-        AllMarketMonitorSnapshotData,
         get_all_market_monitor_snapshot as core_get_all_market_monitor_snapshot,
+        AllMarketMonitorSnapshotData,
     },
     market::dragon_tiger::{
-        DragonTigerMarketData, DragonTigerSeatStatisticsData, DragonTigerStockDetailData,
         get_dragon_tiger_market_data as core_get_dragon_tiger_market_data,
         get_dragon_tiger_seat_statistics as core_get_dragon_tiger_seat_statistics,
-        get_dragon_tiger_stock_detail as core_get_dragon_tiger_stock_detail,
+        get_dragon_tiger_stock_detail as core_get_dragon_tiger_stock_detail, DragonTigerMarketData,
+        DragonTigerSeatStatisticsData, DragonTigerStockDetailData,
     },
     market::intraday_monitor::{
-        IntradayMonitorPageData, IntradayMonitorRankModeConfig, IntradayMonitorRow,
-        IntradayMonitorTemplate, IntradayMonitorTemplateValidationData,
-        get_intraday_monitor_page as core_get_intraday_monitor_page,
-        refresh_intraday_monitor_realtime as core_refresh_intraday_monitor_realtime,
-        refresh_intraday_monitor_template_tags as core_refresh_intraday_monitor_template_tags,
         validate_intraday_monitor_template_expression as core_validate_intraday_monitor_template_expression,
+        IntradayMonitorTemplate, IntradayMonitorTemplateValidationData,
     },
     market::watch_observe::{
-        WatchObserveRow as CoreWatchObserveRow, WatchObserveSnapshotData, WatchObserveStoredRow,
         hydrate_watch_observe_rows as core_hydrate_watch_observe_rows,
         list_watch_observe_reference_dates as core_list_watch_observe_reference_dates,
         normalize_trade_date as core_normalize_watch_observe_trade_date,
         normalize_ts_code as core_normalize_watch_observe_ts_code,
         refresh_watch_observe_rows as core_refresh_watch_observe_rows,
         resolve_current_watch_date as core_resolve_current_watch_observe_date,
+        WatchObserveRow as CoreWatchObserveRow, WatchObserveSnapshotData, WatchObserveStoredRow,
     },
     strategy::manage::{
-        StrategyManagePageData, StrategyManageRuleDraft,
         check_strategy_manage_rule_draft as core_check_strategy_manage_rule_draft,
         create_strategy_manage_rule as core_create_strategy_manage_rule,
         get_strategy_manage_page as core_get_strategy_manage_page,
         remove_strategy_manage_rules as core_remove_strategy_manage_rules,
         save_strategy_manage_raw_toml as core_save_strategy_manage_raw_toml,
         set_strategy_manage_rule_enabled as core_set_strategy_manage_rule_enabled,
-        update_strategy_manage_rule as core_update_strategy_manage_rule,
+        update_strategy_manage_rule as core_update_strategy_manage_rule, StrategyManagePageData,
+        StrategyManageRuleDraft,
     },
     strategy::overview::{
-        StrategyTriggerOverviewPageData,
         get_strategy_trigger_overview_page as core_get_strategy_trigger_overview_page,
         get_trigger_trade_date_options as core_get_trigger_trade_date_options,
+        StrategyTriggerOverviewPageData,
     },
     strategy::ranking_compute::{
-        ConceptPerformanceComputeResult, CyqChenComputeResult, CyqComputeResult,
-        RankComputeRunResult, RankComputeStatus,
         get_ranking_compute_status as core_get_ranking_compute_status,
         preview_ranking_score_calculation_warnings as core_preview_ranking_score_calculation_warnings,
         run_concept_performance_compute as core_run_concept_performance_compute,
         run_cyq_chen_compute_with_range_and_progress as core_run_cyq_chen_compute,
         run_cyq_compute_with_range_and_progress as core_run_cyq_compute,
         run_ranking_score_calculation as core_run_ranking_score_calculation,
+        ConceptPerformanceComputeResult, CyqChenComputeResult, CyqComputeResult,
+        RankComputeRunResult, RankComputeStatus,
     },
     strategy::statistics::{
-        MarketAnalysisData, MarketContributionData, MarketPanelConfig, MarketPanelConfigData,
-        MarketStatePanelData, get_market_analysis as core_get_market_analysis,
+        get_market_analysis as core_get_market_analysis,
         get_market_contribution as core_get_market_contribution,
         get_market_panel_config as core_get_market_panel_config,
         get_market_state_panel as core_get_market_state_panel,
         reset_market_panel_config as core_reset_market_panel_config,
         save_market_panel_config as core_save_market_panel_config,
         save_market_panel_config_structured as core_save_market_panel_config_structured,
+        MarketAnalysisData, MarketContributionData, MarketPanelConfig, MarketPanelConfigData,
+        MarketStatePanelData,
     },
     strategy::stock_pick::{
-        StockPickOptionsData, get_stock_pick_options as core_get_stock_pick_options,
+        get_stock_pick_options as core_get_stock_pick_options, StockPickOptionsData,
     },
     strategy::trigger_similarity::{
-        StrategyTriggerSimilarityPageData,
         get_strategy_trigger_similarity_page as core_get_strategy_trigger_similarity_page,
         list_strategy_trigger_similarity_benchmark_index_codes as core_list_strategy_trigger_similarity_benchmark_index_codes,
         ranking::{
-            StrategyTriggerRankingPageData, StrategyTriggerRankingProgress,
             get_strategy_trigger_similarity_ranking_page as core_get_strategy_trigger_similarity_ranking_page,
             get_strategy_trigger_similarity_ranking_progress as core_get_strategy_trigger_similarity_ranking_progress,
             run_strategy_trigger_similarity_ranking as core_run_strategy_trigger_similarity_ranking,
+            StrategyTriggerRankingPageData, StrategyTriggerRankingProgress,
         },
+        StrategyTriggerSimilarityPageData,
     },
 };
 
@@ -257,11 +248,10 @@ impl Drop for SimilarityDisplaySleepInhibitor {
 
 use data_download_bridge::{
     check_databases, get_data_download_status, get_indicator_manage_page, repair_database_issues,
-    run_company_fundamentals_download, run_concept_most_related_repair,
-    run_concept_performance_repair, run_data_download, run_dragon_tiger_download,
-    run_missing_stock_repair, run_panel_indicators_rebuild, run_shareholder_count_download,
-    run_stock_data_indicator_columns_delete, run_stock_data_indicator_columns_rebuild,
-    run_ths_concept_download, save_indicator_manage_page,
+    run_company_fundamentals_download, run_concept_most_related_repair, run_data_download,
+    run_dragon_tiger_download, run_missing_stock_repair, run_panel_indicators_rebuild,
+    run_shareholder_count_download, run_stock_data_indicator_columns_delete,
+    run_stock_data_indicator_columns_rebuild, run_ths_concept_download, save_indicator_manage_page,
 };
 use managed_source_bridge::{
     activate_managed_strategy_backup, allow_import_path,
@@ -272,12 +262,12 @@ use managed_source_bridge::{
     export_managed_source_file, export_managed_strategy_backup_file,
     export_managed_strategy_bundle, get_managed_strategy_assets_status,
     get_managed_strategy_backup_diff, import_managed_source_zip, import_managed_strategy_backup,
-    preview_managed_source_dataset, preview_managed_source_stock_data,
-    snapshot_rank_compute_strategy, update_managed_strategy_backup_description,
+    preview_managed_source_dataset, snapshot_rank_compute_strategy,
+    update_managed_strategy_backup_description,
 };
 
 #[cfg(target_os = "android")]
-use jni::{JNIEnv, objects::JObject, sys::jboolean};
+use jni::{objects::JObject, sys::jboolean, JNIEnv};
 
 #[cfg(target_os = "android")]
 use rustls_platform_verifier;
@@ -392,59 +382,6 @@ fn read_watch_observe_storage(
     serde_json::from_str(&raw).map_err(|error| format!("解析自选观察存储失败: {error}"))
 }
 
-fn write_watch_observe_storage(
-    app: &tauri::AppHandle,
-    rows: &[WatchObserveStoredRow],
-) -> Result<(), String> {
-    let path = resolve_watch_observe_storage_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-
-    let payload = serde_json::to_string_pretty(rows)
-        .map_err(|error| format!("序列化自选观察存储失败: {error}"))?;
-    fs::write(path, payload).map_err(|error| error.to_string())
-}
-
-fn merge_stored_watch_observe_row(
-    incoming: WatchObserveStoredRow,
-    existing: Option<&WatchObserveStoredRow>,
-) -> WatchObserveStoredRow {
-    let existing = existing.cloned().unwrap_or(WatchObserveStoredRow {
-        ts_code: incoming.ts_code.clone(),
-        name: String::new(),
-        watch_date: String::new(),
-        tag: String::new(),
-        concept: String::new(),
-        marked_date: None,
-    });
-
-    WatchObserveStoredRow {
-        ts_code: incoming.ts_code,
-        name: if incoming.name.trim().is_empty() {
-            existing.name
-        } else {
-            incoming.name
-        },
-        watch_date: if incoming.watch_date.trim().is_empty() {
-            existing.watch_date
-        } else {
-            incoming.watch_date
-        },
-        tag: if incoming.tag.trim().is_empty() {
-            existing.tag
-        } else {
-            incoming.tag
-        },
-        concept: if incoming.concept.trim().is_empty() {
-            existing.concept
-        } else {
-            incoming.concept
-        },
-        marked_date: incoming.marked_date.or(existing.marked_date),
-    }
-}
-
 fn normalize_watch_observe_upsert_payload(
     row: WatchObserveUpsertPayload,
 ) -> Result<WatchObserveStoredRow, String> {
@@ -524,16 +461,6 @@ fn save_chart_indicator_settings(
         .read()
         .unwrap_or_else(|e| e.into_inner());
     core_save_chart_indicator_settings(&source_path, &text)
-}
-
-#[tauri::command]
-fn reset_chart_indicator_settings(
-    source_path: String,
-) -> Result<ChartIndicatorSettingsPayload, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_reset_chart_indicator_settings(&source_path)
 }
 
 #[tauri::command]
@@ -640,80 +567,6 @@ fn get_strategy_trigger_overview_page(
 }
 
 #[tauri::command]
-fn get_intraday_monitor_page(
-    source_path: String,
-    rank_mode: Option<String>,
-    rank_date: Option<String>,
-    scene_name: Option<String>,
-    limit: Option<u32>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
-) -> Result<IntradayMonitorPageData, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    core_get_intraday_monitor_page(
-        &source_path,
-        rank_mode,
-        rank_date,
-        scene_name,
-        limit,
-        board,
-        exclude_st_board,
-        total_mv_min,
-        total_mv_max,
-    )
-}
-
-#[tauri::command]
-async fn refresh_intraday_monitor_realtime(
-    source_path: String,
-    rows: Vec<IntradayMonitorRow>,
-    templates: Vec<IntradayMonitorTemplate>,
-    rank_mode_configs: Vec<IntradayMonitorRankModeConfig>,
-    realtime_provider: Option<String>,
-) -> Result<IntradayMonitorPageData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_refresh_intraday_monitor_realtime(
-            &source_path,
-            rows,
-            templates,
-            rank_mode_configs,
-            realtime_provider,
-        )
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn refresh_intraday_monitor_template_tags(
-    source_path: String,
-    rows: Vec<IntradayMonitorRow>,
-    templates: Vec<IntradayMonitorTemplate>,
-    rank_mode_configs: Vec<IntradayMonitorRankModeConfig>,
-) -> Result<IntradayMonitorPageData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_refresh_intraday_monitor_template_tags(
-            &source_path,
-            rows,
-            templates,
-            rank_mode_configs,
-        )
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 fn get_expression_capabilities() -> ExpressionCapabilitiesData {
     let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
         .read()
@@ -764,7 +617,6 @@ async fn manage_volume_ratio_cache(
 async fn get_all_market_monitor_snapshot(
     source_path: String,
     realtime_provider: Option<String>,
-    scene_stage_threshold: Option<String>,
     template_enabled: Option<bool>,
     templates: Option<Vec<IntradayMonitorTemplate>>,
     ts_codes: Option<Vec<String>>,
@@ -780,7 +632,6 @@ async fn get_all_market_monitor_snapshot(
         core_get_all_market_monitor_snapshot(
             &source_path,
             realtime_provider,
-            scene_stage_threshold,
             template_enabled,
             templates,
             ts_codes,
@@ -892,39 +743,6 @@ async fn get_stock_detail_overview(
 }
 
 #[tauri::command]
-async fn get_stock_detail_strategy_snapshot(
-    source_path: String,
-    trade_date: Option<String>,
-    ts_code: String,
-) -> Result<StockDetailStrategySnapshotData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_stock_detail_strategy_snapshot(source_path, trade_date, ts_code)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_stock_detail_prev_ranks(
-    source_path: String,
-    trade_date: Option<String>,
-    ts_code: String,
-    prev_rank_days: Option<u32>,
-) -> Result<StockDetailPrevRanksData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_stock_detail_prev_ranks(source_path, trade_date, ts_code, prev_rank_days)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 async fn get_stock_detail_prev_opportunities(
     source_path: String,
     trade_date: Option<String>,
@@ -985,22 +803,6 @@ async fn get_stock_detail_intraday(
             .read()
             .unwrap_or_else(|e| e.into_inner());
         core_get_stock_detail_intraday(source_path, ts_code)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-async fn get_stock_detail_intraday_snapshot(
-    source_path: String,
-    ts_code: String,
-    chart_window_days: Option<u32>,
-) -> Result<StockDetailIntradaySnapshotData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_get_stock_detail_intraday_snapshot(source_path, ts_code, chart_window_days)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2282,135 +2084,6 @@ async fn refresh_watch_observe_rows(
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-fn upsert_watch_observe_row(
-    app: tauri::AppHandle,
-    source_path: Option<String>,
-    row: WatchObserveUpsertPayload,
-) -> Result<Vec<CoreWatchObserveRow>, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    let incoming = normalize_watch_observe_upsert_payload(row)?;
-    let mut rows = read_watch_observe_storage(&app)?;
-    if let Some(existing_index) = rows
-        .iter()
-        .position(|item| item.ts_code == incoming.ts_code)
-    {
-        let existing = rows.get(existing_index).cloned();
-        rows[existing_index] = merge_stored_watch_observe_row(incoming, existing.as_ref());
-    } else {
-        rows.insert(0, incoming);
-    }
-
-    write_watch_observe_storage(&app, &rows)?;
-    core_hydrate_watch_observe_rows(source_path.as_deref(), &rows)
-}
-
-#[tauri::command]
-fn merge_watch_observe_rows(
-    app: tauri::AppHandle,
-    source_path: Option<String>,
-    rows: Vec<WatchObserveUpsertPayload>,
-) -> Result<Vec<CoreWatchObserveRow>, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut saved_rows = read_watch_observe_storage(&app)?;
-
-    for incoming in rows {
-        let normalized = normalize_watch_observe_upsert_payload(incoming)?;
-        if let Some(existing_index) = saved_rows
-            .iter()
-            .position(|item| item.ts_code == normalized.ts_code)
-        {
-            let existing = saved_rows.get(existing_index).cloned();
-            saved_rows[existing_index] =
-                merge_stored_watch_observe_row(normalized, existing.as_ref());
-        } else {
-            saved_rows.push(normalized);
-        }
-    }
-
-    write_watch_observe_storage(&app, &saved_rows)?;
-    core_hydrate_watch_observe_rows(source_path.as_deref(), &saved_rows)
-}
-
-#[tauri::command]
-fn update_watch_observe_tag(
-    app: tauri::AppHandle,
-    source_path: Option<String>,
-    ts_code: String,
-    tag: String,
-) -> Result<Vec<CoreWatchObserveRow>, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    let normalized_ts_code =
-        core_normalize_watch_observe_ts_code(&ts_code).ok_or_else(|| "自选代码无效".to_string())?;
-    let mut rows = read_watch_observe_storage(&app)?;
-    let Some(existing_row) = rows
-        .iter_mut()
-        .find(|item| item.ts_code == normalized_ts_code)
-    else {
-        return Err(format!("未找到自选记录: {normalized_ts_code}"));
-    };
-
-    existing_row.tag = tag.trim().to_string();
-    write_watch_observe_storage(&app, &rows)?;
-    core_hydrate_watch_observe_rows(source_path.as_deref(), &rows)
-}
-
-#[tauri::command]
-fn update_watch_observe_marked_date(
-    app: tauri::AppHandle,
-    source_path: Option<String>,
-    ts_code: String,
-    marked_date: String,
-) -> Result<Vec<CoreWatchObserveRow>, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    let normalized_ts_code =
-        core_normalize_watch_observe_ts_code(&ts_code).ok_or_else(|| "自选代码无效".to_string())?;
-    let normalized_marked_date = core_normalize_watch_observe_trade_date(&marked_date)
-        .ok_or_else(|| "标记日期无效".to_string())?;
-    let mut rows = read_watch_observe_storage(&app)?;
-    let Some(existing_row) = rows
-        .iter_mut()
-        .find(|item| item.ts_code == normalized_ts_code)
-    else {
-        return Err(format!("未找到自选记录: {normalized_ts_code}"));
-    };
-
-    existing_row.marked_date = Some(normalized_marked_date);
-    write_watch_observe_storage(&app, &rows)?;
-    core_hydrate_watch_observe_rows(source_path.as_deref(), &rows)
-}
-
-#[tauri::command]
-fn remove_watch_observe_rows(
-    app: tauri::AppHandle,
-    source_path: Option<String>,
-    ts_codes: Vec<String>,
-) -> Result<Vec<CoreWatchObserveRow>, String> {
-    let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    let normalized_codes: Vec<String> = ts_codes
-        .into_iter()
-        .filter_map(|value| core_normalize_watch_observe_ts_code(&value))
-        .collect();
-    let mut rows = read_watch_observe_storage(&app)?;
-    rows.retain(|item| {
-        !normalized_codes
-            .iter()
-            .any(|ts_code| ts_code == &item.ts_code)
-    });
-    write_watch_observe_storage(&app, &rows)?;
-    core_hydrate_watch_observe_rows(source_path.as_deref(), &rows)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().setup(|app| {
@@ -2429,8 +2102,8 @@ pub fn run() {
             use std::{cell::Cell, time::Duration};
             use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
             use webkit2gtk::{
-                WebViewExt,
                 glib::{self, prelude::ObjectExt},
+                WebViewExt,
             };
 
             let app = app.handle().clone();
@@ -2505,7 +2178,6 @@ pub fn run() {
             warehouse::pick_android_warehouse_directory,
             allow_import_path,
             copy_import_file_to_appdata,
-            preview_managed_source_stock_data,
             preview_managed_source_dataset,
             export_managed_source_directory,
             export_managed_source_directory_mobile,
@@ -2539,14 +2211,10 @@ pub fn run() {
             run_shareholder_count_download,
             run_missing_stock_repair,
             run_ths_concept_download,
-            run_concept_performance_repair,
             run_concept_most_related_repair,
             list_stock_lookup_rows,
             get_trigger_trade_date_options,
             get_strategy_trigger_overview_page,
-            get_intraday_monitor_page,
-            refresh_intraday_monitor_realtime,
-            refresh_intraday_monitor_template_tags,
             get_expression_capabilities,
             validate_intraday_monitor_template_expression,
             get_all_market_monitor_snapshot,
@@ -2556,20 +2224,14 @@ pub fn run() {
             data_source_session::use_data_source_session,
             data_source_session::stop_data_source_session,
             data_source_session::data_source_sessions,
-            eastmoney_session::open_eastmoney_verification,
-            eastmoney_session::use_eastmoney_verified_session,
-            eastmoney_session::stop_eastmoney_verified_session,
             get_stock_detail_page,
             get_stock_detail_kline_indicators,
             get_stock_detail_overview,
             get_stock_detail_company,
-            get_stock_detail_strategy_snapshot,
-            get_stock_detail_prev_ranks,
             get_stock_detail_prev_opportunities,
             get_stock_detail_cyq,
             get_stock_detail_realtime,
             get_stock_detail_intraday,
-            get_stock_detail_intraday_snapshot,
             list_strategy_trigger_similarity_benchmark_index_codes,
             get_strategy_trigger_similarity_page,
             get_strategy_trigger_similarity_ranking_page,
@@ -2616,19 +2278,13 @@ pub fn run() {
             get_chart_indicator_settings,
             validate_chart_indicator_settings,
             save_chart_indicator_settings,
-            reset_chart_indicator_settings,
             validate_expression_stock_pick_template_expression,
             run_expression_stock_pick,
             run_concept_stock_pick,
             list_watch_observe_reference_dates,
             list_watch_observe_rows,
             refresh_watch_observe_rows,
-            upsert_watch_observe_row,
-            merge_watch_observe_rows,
-            update_watch_observe_tag,
-            update_watch_observe_marked_date,
             resolve_watch_observe_watch_date,
-            remove_watch_observe_rows,
             research_bridge::get_research_init_meta,
             research_bridge::run_opportunity_research,
             research_bridge::run_chip_research,

@@ -290,7 +290,8 @@ fn get_rank_compute_status_inner(
     let cyq_db = cyq_db_path(source_path);
     let cyq_chen_db = cyq_chen_db_path(source_path);
     let source_db_range = query_trade_date_range(&source_db, "stock_data.db", "stock_data")?;
-    let result_db_range = query_trade_date_range(&result_db, "scoring_result.db", "strategy_triggers")?;
+    let result_db_range =
+        query_trade_date_range(&result_db, "scoring_result.db", "strategy_triggers")?;
     let checkpoint = if result_db.exists() {
         let conn = crate::data::open_db_readonly(&result_db)
             .map_err(|e| format!("打开评分断点失败:{e}"))?;
@@ -992,7 +993,10 @@ mod tests {
         assert_eq!(status.result_db_continuity.expected_trade_dates, 3);
         let results = duckdb::Connection::open(result_db_path(source)).unwrap();
         results
-            .execute("DELETE FROM strategy_triggers WHERE trade_date='20260106'", [])
+            .execute(
+                "DELETE FROM strategy_triggers WHERE trade_date='20260106'",
+                [],
+            )
             .unwrap();
         drop(results);
         let status = get_ranking_compute_status(source, None).unwrap();

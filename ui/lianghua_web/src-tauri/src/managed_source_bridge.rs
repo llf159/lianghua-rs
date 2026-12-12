@@ -12,9 +12,8 @@ use lianghua_app_data::{
         resolve_managed_source_file_path, resolve_source_root, validate_target_relative_path,
     },
     viewer::{
-        ManagedSourceDatasetPreviewResult, ManagedSourceDbPreviewResult,
         preview_managed_source_dataset as core_preview_managed_source_dataset,
-        preview_managed_source_stock_data as core_preview_managed_source_stock_data,
+        ManagedSourceDatasetPreviewResult,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -54,7 +53,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 use tauri_plugin_fs::{FilePath, FsExt};
-use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const IMPORT_BUFFER_SIZE: usize = 1024 * 1024;
 const IMPORT_PROGRESS_STEP_BYTES: u64 = 32 * 1024 * 1024;
@@ -1091,26 +1090,6 @@ pub async fn copy_import_file_to_appdata(
 }
 
 #[tauri::command]
-pub async fn preview_managed_source_stock_data(
-    app: tauri::AppHandle,
-    source_dir: String,
-    trade_date: Option<String>,
-    ts_code: Option<String>,
-    limit: Option<usize>,
-) -> Result<ManagedSourceDbPreviewResult, String> {
-    let limit = limit.unwrap_or(100).clamp(20, 500);
-    let data_root = crate::warehouse::warehouse_root(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        core_preview_managed_source_stock_data(&data_root, source_dir, trade_date, ts_code, limit)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 pub async fn preview_managed_source_dataset(
     app: tauri::AppHandle,
     source_dir: String,
@@ -1549,9 +1528,9 @@ pub async fn import_managed_strategy_backup(
 #[cfg(test)]
 mod tests {
     use super::{
-        StrategyBackupMeta, delete_managed_result_db_inner, managed_rank_compute_snapshot_root,
-        normalize_archive_root, snapshot_rank_compute_strategy, strip_archive_root,
-        write_strategy_backup_meta_atomically,
+        delete_managed_result_db_inner, managed_rank_compute_snapshot_root, normalize_archive_root,
+        snapshot_rank_compute_strategy, strip_archive_root, write_strategy_backup_meta_atomically,
+        StrategyBackupMeta,
     };
     use std::{
         path::Path,

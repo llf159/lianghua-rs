@@ -11,32 +11,27 @@ use duckdb::{Connection, params};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    data::{
-        DataReader, IndsData,
-        concept_performance_data::{
-            rebuild_concept_performance_all, rebuild_most_related_concept_csv,
-        },
-        concept_performance_db_path,
-        cyq_chen_data::{
-            maintain_cyq_chen_incremental_if_db_exists, query_cyq_chen_strategy_maintenance_status,
-            repair_cyq_chen_stocks_if_db_exists,
-        },
-        cyq_data::{maintain_cyq_incremental_if_db_exists, repair_cyq_stocks_if_db_exists},
-        download_data::{
-            append_stock_data_indicator_stage_rows_with_appender,
-            create_stock_data_indicator_stage_appender_for_columns, drop_stock_data_columns,
-            ensure_indicator_columns, flush_stock_data_indicator_stage_table,
-            list_stock_data_indicator_columns, reset_stock_data_indicator_stage_table,
-        },
-        download_state::{
-            ensure_stock_data_ready_for_derived, load_missing_stock_codes,
-            load_pending_stock_repairs, open_source_db_readonly,
-        },
-        dragon_tiger_db_path, ind_toml_path, load_stock_list, load_ths_concepts_list,
-        load_trade_date_list, source_db_path, stock_list_path, ths_concepts_path,
-        trade_calendar_path,
+use crate::data::{
+    DataReader, IndsData,
+    concept_performance_data::{rebuild_concept_performance_all, rebuild_most_related_concept_csv},
+    concept_performance_db_path,
+    cyq_chen_data::{
+        maintain_cyq_chen_incremental_if_db_exists, query_cyq_chen_strategy_maintenance_status,
+        repair_cyq_chen_stocks_if_db_exists,
     },
+    cyq_data::{maintain_cyq_incremental_if_db_exists, repair_cyq_stocks_if_db_exists},
+    download_data::{
+        append_stock_data_indicator_stage_rows_with_appender,
+        create_stock_data_indicator_stage_appender_for_columns, drop_stock_data_columns,
+        ensure_indicator_columns, flush_stock_data_indicator_stage_table,
+        list_stock_data_indicator_columns, reset_stock_data_indicator_stage_table,
+    },
+    download_state::{
+        ensure_stock_data_ready_for_derived, load_missing_stock_codes, load_pending_stock_repairs,
+        open_source_db_readonly,
+    },
+    dragon_tiger_db_path, ind_toml_path, load_stock_list, load_ths_concepts_list,
+    load_trade_date_list, source_db_path, stock_list_path, ths_concepts_path, trade_calendar_path,
 };
 
 use lianghua_app_shared::normalize_trade_date;
@@ -2625,28 +2620,31 @@ fn ensure_default_indicator_manage_file(source_path: &str) -> Result<(), String>
         }
     }
 
-    let text = build_indicator_manage_toml(&(|| -> Vec<IndicatorManageDraft> {
-        vec![
-            IndicatorManageDraft {
-                scope: crate::data::IndicatorScope::Stock,
-                name: "J".to_string(),
-                expr: (r#"RSV1 := RSV(C, H, L, 9);
+    let text = build_indicator_manage_toml(
+        &(|| -> Vec<IndicatorManageDraft> {
+            vec![
+                IndicatorManageDraft {
+                    scope: crate::data::IndicatorScope::Stock,
+                    name: "J".to_string(),
+                    expr: (r#"RSV1 := RSV(C, H, L, 9);
 K1 := SMA(RSV1, 3, 1);
 D1 := SMA(K1, 3, 1);
 3 * K1 - 2 * D1;"#)
-                    .to_string(),
-                prec: 2,
-            },
-            IndicatorManageDraft {
-                scope: crate::data::IndicatorScope::Stock,
-                name: "ER".to_string(),
-                expr: (r#"N := 20;
+                        .to_string(),
+                    prec: 2,
+                },
+                IndicatorManageDraft {
+                    scope: crate::data::IndicatorScope::Stock,
+                    name: "ER".to_string(),
+                    expr: (r#"N := 20;
 (C - REF(C, N)) / SUM(ABS(C - REF(C, 1)), N);"#)
-                    .to_string(),
-                prec: 6,
-            },
-        ]
-    })(), None)?;
+                        .to_string(),
+                    prec: 6,
+                },
+            ]
+        })(),
+        None,
+    )?;
     fs::write(&path, text)
         .map_err(|e| format!("写入默认指标配置失败: path={}, err={e}", path.display()))?;
     Ok(())

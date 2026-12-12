@@ -4,9 +4,8 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc, Arc, Condvar, Mutex, OnceLock,
     },
 };
 use tauri::Emitter;

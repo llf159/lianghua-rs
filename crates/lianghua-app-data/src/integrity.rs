@@ -8,9 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::data::download_state::{
     load_missing_stock_codes, load_pending_chip_repairs, load_pending_stock_repairs,
 };
-use crate::data::{
-    IndicatorScope, load_stock_list, load_trade_date_list, panel, source_db_path,
-};
+use crate::data::{IndicatorScope, load_stock_list, load_trade_date_list, panel, source_db_path};
 use lianghua_download::download::runner::INDEX_TS_CODES;
 
 #[derive(Clone, Serialize)]
@@ -73,11 +71,7 @@ fn format_date_sample(dates: &[String], limit: usize) -> String {
     if dates.len() <= limit {
         dates.join("、")
     } else {
-        format!(
-            "{} 等 {} 天",
-            dates[..limit].join("、"),
-            dates.len()
-        )
+        format!("{} 等 {} 天", dates[..limit].join("、"), dates.len())
     }
 }
 
@@ -155,7 +149,11 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
         "error"
     };
     let mut source_summary = match (&first, &last) {
-        (Some(f), Some(l)) => format!("{f} 至 {l} · {} 个交易日 · {} 只股票", qfq_dates.len(), report.stock_count),
+        (Some(f), Some(l)) => format!(
+            "{f} 至 {l} · {} 个交易日 · {} 只股票",
+            qfq_dates.len(),
+            report.stock_count
+        ),
         _ => "没有前复权行情，请先下载".to_string(),
     };
 
@@ -595,7 +593,10 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
             status: "passed".to_string(),
             summary: match (panel_first, panel_last) {
                 (Some(pf), Some(pl)) => {
-                    format!("{pf} 至 {pl} · {} 个交易日 · {panel_defs_count} 项指标", saved_sessions.len())
+                    format!(
+                        "{pf} 至 {pl} · {} 个交易日 · {panel_defs_count} 项指标",
+                        saved_sessions.len()
+                    )
                 }
                 _ => format!("已配置 {panel_defs_count} 项，暂无已发布交易日"),
             },
@@ -632,7 +633,9 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
     }
 
     // 5. 派生库可读性与同步水位
-    let pending_chip_count = load_pending_chip_repairs(&source).map(|v| v.len()).unwrap_or(0);
+    let pending_chip_count = load_pending_chip_repairs(&source)
+        .map(|v| v.len())
+        .unwrap_or(0);
     for (component, file, table, label, can_repair_lag) in [
         (
             "concept",
@@ -1081,12 +1084,18 @@ mod tests {
         // Detects missing qfq date (20260806), NULL tor on 20260807, missing stock 000002.SZ,
         // missing/lagging indices, missing panel, lagging concept, unreadable scoring_result.
         assert!(report.issues.iter().any(|i| i.id == "source:missing-dates"));
-        assert!(report.issues.iter().any(|i| i.id == "source:nulls:20260807"));
         assert!(
             report
                 .issues
                 .iter()
-                .any(|i| i.id == "missing-stock:000002.SZ" && i.repair_action.as_deref() == Some("stock"))
+                .any(|i| i.id == "source:nulls:20260807")
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.id == "missing-stock:000002.SZ"
+                    && i.repair_action.as_deref() == Some("stock"))
         );
         assert!(
             report

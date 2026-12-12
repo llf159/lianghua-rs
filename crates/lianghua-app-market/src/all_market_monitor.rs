@@ -16,6 +16,10 @@ use serde::Serialize;
 
 use crate::{
     crawler::{SinaQuote, default_realtime_index_ts_codes},
+    data::tools::{
+        CyqChenFieldInjector, SimilarityRankFieldInjector, inject_empty_optional_cyq_chen_fields,
+        inject_latest_num_fields, inject_stock_extra_fields, load_total_share_map, rt_max_len,
+    },
     data::{
         DataReader, RowData, ind_toml_path, load_stock_list, load_trade_date_list, result_db_path,
         runtime::row_into_rt, source_db_path,
@@ -26,10 +30,6 @@ use crate::{
     expr::{
         eval::{Runtime, Value},
         parser::{Expr, Stmt, Stmts},
-    },
-    data::tools::{
-        CyqChenFieldInjector, SimilarityRankFieldInjector, inject_empty_optional_cyq_chen_fields,
-        inject_latest_num_fields, inject_stock_extra_fields, load_total_share_map, rt_max_len,
     },
     utils::utils::board_category,
 };
@@ -51,8 +51,6 @@ use lianghua_app_expression::{
     RT_VOLUME_RATIO,
 };
 use lianghua_app_shared::build_concepts_map;
-
-use super::scene_stage::{level as scene_stage_level, threshold as parse_scene_stage_threshold};
 
 #[derive(Debug, Clone)]
 struct StockMeta {
@@ -82,14 +80,6 @@ struct RankContext {
 struct RankCacheEntry {
     rank_date: String,
     ranks: Arc<HashMap<String, RankContext>>,
-    scene_candidates: Arc<HashMap<String, Vec<SceneMarkerCandidate>>>,
-}
-
-#[derive(Debug, Clone)]
-struct SceneMarkerCandidate {
-    scene_name: String,
-    scene_rank: Option<i64>,
-    stage_level: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,7 +115,6 @@ pub struct AllMarketMonitorRow {
     pub realtime_vol_ratio_opening_high: Option<f64>,
     pub return_5d_pct: Option<f64>,
     pub other_sort_value: Option<f64>,
-    pub scene_marker: Option<String>,
     pub template_hits: Option<Vec<AllMarketTemplateHit>>,
     pub total_mv_yi: Option<f64>,
     pub refreshed_at: Option<String>,
@@ -303,104 +292,43 @@ fn load_rank_context(conn: &Connection) -> Result<RankCacheEntry, String> {
     ).unwrap_or(false);
     let similarity_board = similarity_board
         && crate::data::similarity_algorithm_is_current(conn, "similarity_db").unwrap_or(false);
-    let latest_sim_cte = if similarity_board {
-        r#",
-        latest_sim AS (
-            SELECT ts_code, rank AS similarity_rank
-            FROM similarity_db.main.strategy_trigger_similarity_summary
-            WHERE trade_date = (SELECT MAX(trade_date) FROM similarity_db.main.strategy_trigger_similarity_summary)
-                AND rank IS NOT NULL
-        )"#
-    } else {
-        ""
-    };
-    let (ts_code_column, sim_column, sim_join) = if similarity_board {
-        (
-            "COALESCE(agg.ts_code, sim.ts_code)",
-            "sim.similarity_rank",
-            "FULL OUTER JOIN latest_sim sim ON sim.ts_code = agg.ts_code",
-        )
-    } else {
-        ("agg.ts_code", "CAST(NULL AS BIGINT)", "")
-    };
-    let sql = format!(
-        r#"
-        WITH recent_dates AS (
-            SELECT DISTINCT trade_date FROM score_summary
-            ORDER BY trade_date DESC LIMIT 5
-        ), latest AS (
-            SELECT MAX(trade_date) AS rd FROM recent_dates
-        ), agg AS (
-            SELECT s.ts_code,
-                MAX(CASE WHEN s.trade_date = latest.rd THEN s.rank END) AS current_rank,
-                MIN(s.rank) AS best_rank_5d,
-                MAX(CASE WHEN s.trade_date = latest.rd THEN s.total_score END) AS current_total_score
-            FROM score_summary s
-            INNER JOIN recent_dates d ON s.trade_date = d.trade_date
-            CROSS JOIN latest
-            GROUP BY s.ts_code
-        ){latest_sim_cte}
-        SELECT latest.rd, {ts_code_column}, agg.current_rank, agg.best_rank_5d,
-            agg.current_total_score, {sim_column},
-            CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR), CAST(NULL AS BIGINT)
-        FROM agg {sim_join} CROSS JOIN latest
-        UNION ALL
-        SELECT latest.rd, ts_code, NULL, NULL, NULL, NULL, scene_name, stage, scene_rank
-        FROM scene_details CROSS JOIN latest
-        WHERE trade_date = latest.rd AND scene_name IS NOT NULL AND TRIM(scene_name) <> ''
-        "#,
-    );
-    // 两类记录直接拼接，避免同股多条场景重复展开排名。
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("预编译监控排名与场景失败: {e}"))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("查询监控排名与场景失败: {e}"))?;
     let mut rank_date = String::new();
     let mut ranks = HashMap::new();
-    let mut scene_candidates = HashMap::<String, Vec<SceneMarkerCandidate>>::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| format!("读取监控排名与场景失败: {e}"))?
-    {
-        let ts_code: String = row.get(1).map_err(|e| format!("读取排名代码失败: {e}"))?;
-        if ts_code.trim().is_empty() {
-            continue;
-        }
-        if rank_date.is_empty() {
-            rank_date = row
-                .get::<_, Option<String>>(0)
-                .map_err(|e| format!("读取最新总榜日期失败: {e}"))?
-                .unwrap_or_default();
-        }
-        let scene_name: Option<String> = row
-            .get(6)
-            .map_err(|e| format!("读取场景标记名称失败: {e}"))?;
-        if let Some(scene_name) = scene_name {
-            let stage: Option<String> = row
-                .get(7)
-                .map_err(|e| format!("读取场景标记等级失败: {e}"))?;
-            scene_candidates
-                .entry(ts_code)
-                .or_default()
-                .push(SceneMarkerCandidate {
-                    scene_name: scene_name.trim().to_string(),
-                    scene_rank: row
-                        .get(8)
-                        .map_err(|e| format!("读取场景标记排名失败: {e}"))?,
-                    stage_level: scene_stage_level(stage.as_deref()),
-                });
-        } else {
+    if similarity_board {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT trade_date, ts_code, rank
+                FROM similarity_db.main.strategy_trigger_similarity_summary
+                WHERE trade_date = (SELECT MAX(trade_date) FROM similarity_db.main.strategy_trigger_similarity_summary)
+                    AND rank IS NOT NULL
+                "#,
+            )
+            .map_err(|e| format!("预编译监控相似排名失败: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("查询监控相似排名失败: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("读取监控相似排名失败: {e}"))?
+        {
+            let ts_code: String = row.get(1).map_err(|e| format!("读取排名代码失败: {e}"))?;
+            if ts_code.trim().is_empty() {
+                continue;
+            }
+            if rank_date.is_empty() {
+                rank_date = row
+                    .get::<_, Option<String>>(0)
+                    .map_err(|e| format!("读取最新相似榜日期失败: {e}"))?
+                    .unwrap_or_default();
+            }
             ranks.insert(
                 ts_code,
                 RankContext {
-                    rank: row.get(2).map_err(|e| format!("读取排名失败: {e}"))?,
-                    best_rank_5d: row
-                        .get(3)
-                        .map_err(|e| format!("读取五日最优排名失败: {e}"))?,
-                    total_score: row.get(4).map_err(|e| format!("读取总分失败: {e}"))?,
-                    similarity_rank: row.get(5).map_err(|e| format!("读取相似排名失败: {e}"))?,
+                    rank: None,
+                    best_rank_5d: None,
+                    total_score: None,
+                    similarity_rank: row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?,
                 },
             );
         }
@@ -408,7 +336,6 @@ fn load_rank_context(conn: &Connection) -> Result<RankCacheEntry, String> {
     Ok(RankCacheEntry {
         rank_date,
         ranks: Arc::new(ranks),
-        scene_candidates: Arc::new(scene_candidates),
     })
 }
 
@@ -712,57 +639,7 @@ fn cached_template_runtime(
                 .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())?;
             Ok((start_date, end_date))
         })(&reader.conn, need_rows)?;
-    let rank_score_map = if uses_rank_score {
-        (|conn: &Connection,
-          start_date: &str,
-          end_date: &str|
-         -> Result<HashMap<String, HashMap<String, TemplateRankScoreInfo>>, String> {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-            SELECT ts_code, trade_date, rank, total_score
-            FROM score_summary
-            WHERE trade_date >= ?
-              AND trade_date <= ?
-            "#,
-                )
-                .map_err(|e| format!("预编译全市场模板总榜序列失败: {e}"))?;
-            let mut rows = stmt
-                .query(params![start_date, end_date])
-                .map_err(|e| format!("查询全市场模板总榜序列失败: {e}"))?;
-            let mut out = HashMap::<String, HashMap<String, TemplateRankScoreInfo>>::new();
-
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("读取全市场模板总榜序列失败: {e}"))?
-            {
-                let ts_code: String = row
-                    .get(0)
-                    .map_err(|e| format!("读取全市场模板总榜代码失败: {e}"))?;
-                let trade_date: String = row
-                    .get(1)
-                    .map_err(|e| format!("读取全市场模板总榜日期失败: {e}"))?;
-                let rank = row
-                    .get::<_, Option<i64>>(2)
-                    .map_err(|e| format!("读取全市场模板总榜排名失败: {e}"))?
-                    .map(|value| value as f64);
-                let score = row
-                    .get::<_, Option<f64>>(3)
-                    .map_err(|e| format!("读取全市场模板总榜得分失败: {e}"))?;
-                if ts_code.trim().is_empty() || trade_date.trim().is_empty() {
-                    continue;
-                }
-                out.entry(ts_code)
-                    .or_default()
-                    .insert(trade_date, TemplateRankScoreInfo { rank, score });
-            }
-
-            Ok(out)
-        })(&open_result_conn(source_path)?, &start_date, &end_date)
-        .unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
+    let _ = uses_rank_score;
     let raw_rows = reader.load_batch(&ts_codes, DEFAULT_ADJ_TYPE, &start_date, &end_date)?;
     let stock_board_map = stocks
         .iter()
@@ -785,7 +662,7 @@ fn cached_template_runtime(
             is_st,
             total_share_map.get(&ts_code).copied(),
         )?;
-        inject_template_rank_score_series(&mut row_data, rank_score_map.get(&ts_code))?;
+        inject_template_rank_score_series(&mut row_data, None)?;
         if uses_similarity_rank {
             similarity_rank_injector.inject(&mut row_data, &ts_code)?;
         }
@@ -946,7 +823,6 @@ fn build_rows(
     volume_ratio_map: &HashMap<String, f64>,
     avg_price_map: &HashMap<String, f64>,
     return_5d_map: &HashMap<String, DailyBaseline>,
-    scene_marker_map: &HashMap<String, String>,
     fetch_meta: &RealtimeFetchMeta,
 ) -> Vec<AllMarketMonitorRow> {
     meta.stocks
@@ -1002,7 +878,6 @@ fn build_rows(
                 realtime_vol_ratio_opening_high: None,
                 return_5d_pct,
                 other_sort_value: None,
-                scene_marker: scene_marker_map.get(&stock.ts_code).cloned(),
                 template_hits: None,
                 total_mv_yi: stock.total_mv_yi,
                 refreshed_at: fetch_meta.refreshed_at.clone(),
@@ -1029,7 +904,6 @@ fn has_new_realtime_data(last_data_version: Option<&str>, data_version: Option<&
 pub fn get_all_market_monitor_snapshot(
     source_path: &str,
     realtime_provider: Option<String>,
-    scene_stage_threshold: Option<String>,
     template_enabled: Option<bool>,
     templates: Option<Vec<IntradayMonitorTemplate>>,
     ts_codes: Option<Vec<String>>,
@@ -1308,7 +1182,7 @@ pub fn get_all_market_monitor_snapshot(
     let rank_context = (|| -> Result<RankCacheEntry, String> {
         let mut cache = rank_context_cache()
             .lock()
-            .map_err(|_| "排名与场景缓存锁已损坏".to_string())?;
+            .map_err(|_| "排名缓存锁已损坏".to_string())?;
         if let Some(entry) = cache.get(source_path) {
             return Ok(entry.clone());
         }
@@ -1318,33 +1192,6 @@ pub fn get_all_market_monitor_snapshot(
         }
         Ok(entry)
     })()?;
-    let scene_marker_map = (|candidates: &HashMap<String, Vec<SceneMarkerCandidate>>,
-                             threshold_level: i32|
-     -> HashMap<String, String> {
-        let mut out = HashMap::new();
-        for (ts_code, items) in candidates {
-            let best = items
-                .iter()
-                .filter(|item| item.stage_level >= threshold_level)
-                .min_by(|left, right| {
-                    left.scene_rank
-                        .unwrap_or(i64::MAX)
-                        .cmp(&right.scene_rank.unwrap_or(i64::MAX))
-                        .then_with(|| left.scene_name.cmp(&right.scene_name))
-                });
-            if let Some(item) = best {
-                let marker = match item.scene_rank {
-                    Some(rank) => format!("{} #{}", item.scene_name, rank),
-                    None => item.scene_name.clone(),
-                };
-                out.insert(ts_code.clone(), marker);
-            }
-        }
-        out
-    })(
-        &rank_context.scene_candidates,
-        parse_scene_stage_threshold(scene_stage_threshold.as_deref()),
-    );
     let daily_baselines = daily_baseline::load(
         source_path,
         fetch_meta
@@ -1396,7 +1243,6 @@ pub fn get_all_market_monitor_snapshot(
         &volume_ratio_map,
         &avg_price_map,
         &daily_baselines.rows,
-        &scene_marker_map,
         &fetch_meta,
     );
     if let Some(snapshot) = &volume_ratios {
@@ -1581,16 +1427,16 @@ pub fn get_all_market_monitor_snapshot(
                                 row_data.cols.insert(name, series);
                             }
                         }
-                        let runtime =
-                            match row_data.validate().and_then(|_| row_into_rt(row_data)) {
-                                Ok(runtime) => runtime,
-                                Err(error) => {
-                                    return Some(Err(format!(
-                                        "{}: runtime 构建失败: {}",
-                                        stock.ts_code, error
-                                    )));
-                                }
-                            };
+                        let runtime = match row_data.validate().and_then(|_| row_into_rt(row_data))
+                        {
+                            Ok(runtime) => runtime,
+                            Err(error) => {
+                                return Some(Err(format!(
+                                    "{}: runtime 构建失败: {}",
+                                    stock.ts_code, error
+                                )));
+                            }
+                        };
                         Some(
                             eval_other_sort_value(&runtime, &compiled.ast)
                                 .map(|value| (stock.ts_code.clone(), value))
@@ -1729,81 +1575,40 @@ mod tests {
     }
 
     #[test]
-    fn combined_ranks_and_scenes_preserve_dates_and_independent_records() {
+    fn similarity_ranks_load_and_respect_algorithm_version() {
         let conn = Connection::open_in_memory().unwrap();
+        let empty = load_rank_context(&conn).unwrap();
+        assert!(empty.rank_date.is_empty());
+        assert!(empty.ranks.is_empty());
+
         conn.execute_batch(
-            "CREATE TABLE score_summary(trade_date VARCHAR, ts_code VARCHAR, rank BIGINT, total_score DOUBLE);
-            CREATE TABLE scene_details(trade_date VARCHAR, ts_code VARCHAR, scene_name VARCHAR,
-                stage VARCHAR, scene_rank BIGINT);
-            INSERT INTO score_summary VALUES
-                ('20261007','a',1,999), ('20261008','a',5,150),
-                ('20261009','a',7,200), ('20261010','a',10,100),
-                ('20261011','a',30,110), ('20261012','a',50,120),
-                ('20261007','old',2,200), ('20261011','previous',8,80);
-            INSERT INTO scene_details VALUES
-                ('20261012','a',' observe ','observe',2),
-                ('20261012','a','confirmed','confirm',9),
-                ('20261012','scene_only','triggered','trigger',3),
-                ('20261011','a','old_scene','confirm',1),
-                ('20261012','a','  ','confirm',1);",
-        ).unwrap();
-        for similarity_board in [false, true] {
-            if similarity_board {
-                conn.execute_batch(
-                    "ATTACH ':memory:' AS similarity_db;
-                    CREATE TABLE similarity_db.strategy_trigger_similarity_summary
-                        (trade_date VARCHAR, ts_code VARCHAR, rank BIGINT);
-                    INSERT INTO similarity_db.strategy_trigger_similarity_summary VALUES
-                        ('20261012','a',99), ('20261013','a',7),
-                        ('20261013','similarity_only',1);",
-                )
-                .unwrap();
-                conn.execute_batch("CREATE TABLE similarity_db.strategy_trigger_similarity_active_config(id INTEGER, algorithm_version VARCHAR)").unwrap();
-                conn.execute("INSERT INTO similarity_db.strategy_trigger_similarity_active_config VALUES (1, ?)", [crate::data::SIMILARITY_ALGORITHM_VERSION]).unwrap();
-            }
-            let context = load_rank_context(&conn).unwrap();
-            assert_eq!(context.rank_date, "20261012");
-            assert_eq!(context.ranks["a"].rank, Some(50));
-            assert_eq!(context.ranks["a"].best_rank_5d, Some(5));
-            if similarity_board {
-                conn.execute("UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version='old'", []).unwrap();
-                assert_eq!(
-                    load_rank_context(&conn).unwrap().ranks["a"].similarity_rank,
-                    None
-                );
-                conn.execute("UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version=?", [crate::data::SIMILARITY_ALGORITHM_VERSION]).unwrap();
-            }
-            assert_eq!(context.ranks["a"].total_score, Some(120.0));
-            assert_eq!(
-                context.ranks["a"].similarity_rank,
-                similarity_board.then_some(7)
-            );
-            assert_eq!(context.ranks["previous"].rank, None);
-            assert_eq!(context.ranks["previous"].best_rank_5d, Some(8));
-            assert!(!context.ranks.contains_key("old"));
-            assert!(!context.ranks.contains_key("scene_only"));
-            assert_eq!(context.scene_candidates["a"].len(), 2);
-            let observed = context.scene_candidates["a"]
-                .iter()
-                .find(|candidate| candidate.scene_name == "observe")
-                .unwrap();
-            assert_eq!(observed.stage_level, 1);
-            assert_eq!(observed.scene_rank, Some(2));
-            assert_eq!(
-                context.scene_candidates["scene_only"][0].scene_name,
-                "triggered"
-            );
-            if similarity_board {
-                assert_eq!(context.ranks["similarity_only"].rank, None);
-                assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
-            }
-        }
-        conn.execute_batch("DELETE FROM score_summary; DELETE FROM scene_details;")
-            .unwrap();
+            "ATTACH ':memory:' AS similarity_db;
+            CREATE TABLE similarity_db.strategy_trigger_similarity_summary
+                (trade_date VARCHAR, ts_code VARCHAR, rank BIGINT);
+            INSERT INTO similarity_db.strategy_trigger_similarity_summary VALUES
+                ('20261012','a',99), ('20261013','a',7),
+                ('20261013','similarity_only',1);
+            CREATE TABLE similarity_db.strategy_trigger_similarity_active_config(id INTEGER, algorithm_version VARCHAR);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO similarity_db.strategy_trigger_similarity_active_config VALUES (1, ?)",
+            [crate::data::SIMILARITY_ALGORITHM_VERSION],
+        )
+        .unwrap();
+
         let context = load_rank_context(&conn).unwrap();
-        assert!(context.rank_date.is_empty());
-        assert!(context.scene_candidates.is_empty());
+        assert_eq!(context.rank_date, "20261013");
         assert_eq!(context.ranks["a"].similarity_rank, Some(7));
+        assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
+
+        conn.execute(
+            "UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version='old'",
+            [],
+        )
+        .unwrap();
+        let stale = load_rank_context(&conn).unwrap();
+        assert!(stale.ranks.is_empty());
     }
 
     #[test]
@@ -2047,7 +1852,6 @@ mod tests {
             })(),
             &ranks,
             &quotes,
-            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),

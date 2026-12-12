@@ -328,7 +328,10 @@ fn syncs_strategy_triggers_db_and_protects_different_strategy_history() {
     let preview = preview_slot(app_b.path(), src_b.path(), "triggers", &BTreeMap::new()).unwrap();
     assert!(preview.replace_all);
     assert_eq!(preview.local_dates, vec!["20260901"]);
-    assert_eq!(preview.cloud_dates, vec!["20261003", "20261002", "20261001"]);
+    assert_eq!(
+        preview.cloud_dates,
+        vec!["20261003", "20261002", "20261001"]
+    );
 
     // 明确确认整库替换
     resolve_slot(

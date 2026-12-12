@@ -60,7 +60,10 @@ pub struct ObjectiveLabels {
 static PANEL_CACHE: OnceLock<Mutex<HashMap<(String, String), Arc<ResearchPanel>>>> =
     OnceLock::new();
 
-pub fn get_or_load_panel(source_path: &str, sample_tier: &str) -> Result<Arc<ResearchPanel>, String> {
+pub fn get_or_load_panel(
+    source_path: &str,
+    sample_tier: &str,
+) -> Result<Arc<ResearchPanel>, String> {
     let key = (source_path.to_string(), sample_tier.to_string());
     let cache = PANEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -186,7 +189,8 @@ fn build_panel(source_path: &str, sample_tier: &str) -> Result<ResearchPanel, St
         }
         let name = name_map.get(ts).cloned().unwrap_or_default();
         let board = board_category(ts, Some(name.as_str())).to_string();
-        let is_wide_board = board.contains("创业") || board.contains("科创") || board.contains("北");
+        let is_wide_board =
+            board.contains("创业") || board.contains("科创") || board.contains("北");
         let total_mv_yi = total_mv_map.get(ts).copied();
         let idx = stocks.len();
         ts_to_idx.insert(ts.clone(), idx);
@@ -434,7 +438,12 @@ pub fn load_stock_date_bounds(source_path: &str) -> (Option<String>, Option<Stri
     conn.query_row(
         "SELECT MIN(trade_date), MAX(trade_date) FROM stock_data WHERE adj_type = ?",
         params!["qfq"],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        },
     )
     .unwrap_or((None, None))
 }

@@ -92,8 +92,8 @@ pub(super) fn snapshot_dates_from_bytes(slot: &str, bytes: &[u8]) -> Result<Vec<
     if entry.size() > 1024 {
         return Err("数据库快照日期清单过大".into());
     }
-    let dates: Vec<String> = serde_json::from_reader(entry)
-        .map_err(|e| format!("数据库快照日期清单无效：{e}"))?;
+    let dates: Vec<String> =
+        serde_json::from_reader(entry).map_err(|e| format!("数据库快照日期清单无效：{e}"))?;
     if dates.is_empty()
         || dates.len() > if similarity { 1 } else { 5 }
         || dates.iter().collect::<BTreeSet<_>>().len() != dates.len()
@@ -242,7 +242,10 @@ pub(super) fn triggers_require_replace_all(source: &Path, bytes: &[u8]) -> Resul
     .map_err(|e| e.to_string())
 }
 
-pub(super) fn export_slot(source: &Path, slot: &str) -> Result<Option<(Vec<u8>, Vec<String>)>, String> {
+pub(super) fn export_slot(
+    source: &Path,
+    slot: &str,
+) -> Result<Option<(Vec<u8>, Vec<String>)>, String> {
     let similarity = is_similarity(slot);
     let db = db_path(source, similarity);
     if !db.exists() {
@@ -341,7 +344,9 @@ fn pack(conn: &Connection, similarity: bool, dates: &[String]) -> Result<Vec<u8>
             )
             .map_err(|e| e.to_string())?;
         if !present {
-            return Err(format!("结果库缺少 {table}，请先完成计算；未上传不完整日期"));
+            return Err(format!(
+                "结果库缺少 {table}，请先完成计算；未上传不完整日期"
+            ));
         }
         let target = temp.path().join(format!("{table}.parquet"));
         let filter = if table.ends_with("active_config") {

@@ -206,7 +206,9 @@ fn eval_const_binary(op: &BinaryOp, a: f64, b: f64) -> StaticValue {
 
 fn require_scalar_arg(fn_name: &str, arg_pos: usize, value: StaticValue) -> Result<(), String> {
     if value == StaticValue::Series {
-        return Err(format!("{fn_name}的第{arg_pos}个参数必须是标量常数，不能是序列"));
+        return Err(format!(
+            "{fn_name}的第{arg_pos}个参数必须是标量常数，不能是序列"
+        ));
     }
     Ok(())
 }
@@ -477,7 +479,9 @@ fn validate_expr(
                 | ExpressionFunction::CsRank
                 | ExpressionFunction::CsZscore => {
                     if !(1..=3).contains(&arg_values.len()) {
-                        return Err(format!("{canonical}需要1至3个参数：数据、可选筛选、可选分组"));
+                        return Err(format!(
+                            "{canonical}需要1至3个参数：数据、可选筛选、可选分组"
+                        ));
                     }
                     Ok(StaticValue::Series)
                 }

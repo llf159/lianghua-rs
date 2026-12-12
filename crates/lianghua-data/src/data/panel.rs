@@ -793,8 +793,10 @@ fn refresh_inner(
         )
         .map_err(|e| e.to_string())?;
     if !has_groups_col {
-        conn.execute_batch("ALTER TABLE indicator_panel_state ADD COLUMN groups_json VARCHAR DEFAULT '{}'")
-            .map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "ALTER TABLE indicator_panel_state ADD COLUMN groups_json VARCHAR DEFAULT '{}'",
+        )
+        .map_err(|e| e.to_string())?;
     }
     conn.execute_batch("INSERT INTO indicator_panel_state(id,version,signature,dirty_from,listing_json,calendar_json,groups_json) VALUES(1,1,'',NULL,'{}','[]','{}') ON CONFLICT DO NOTHING;")
         .map_err(|e| e.to_string())?;
@@ -913,9 +915,9 @@ fn refresh_inner(
                 .any(|(code, label)| cur_map.get(code) != Some(label))
                 || cur_map.keys().any(|code| {
                     !old_map.contains_key(code)
-                        && listing
-                            .get(code)
-                            .is_none_or(|listed| listed.is_empty() || listed.as_str() <= end.as_str())
+                        && listing.get(code).is_none_or(|listed| {
+                            listed.is_empty() || listed.as_str() <= end.as_str()
+                        })
                 })
         })
     });
@@ -1994,7 +1996,8 @@ prec=12
         // Simulate legacy 6-column indicator_panel_state with panel-v2-groups-v1 combined signature.
         let defs = definitions(source).unwrap();
         let old_groups = load_group_labels(source, &defs).unwrap();
-        let legacy_sig = serde_json::to_string(&("panel-v2-groups-v1", &defs, &old_groups)).unwrap();
+        let legacy_sig =
+            serde_json::to_string(&("panel-v2-groups-v1", &defs, &old_groups)).unwrap();
         conn.execute_batch("ALTER TABLE indicator_panel_state DROP COLUMN groups_json")
             .unwrap();
         conn.execute(
@@ -2016,7 +2019,10 @@ prec=12
         )
         .unwrap();
         // Incremental refresh must succeed for 20240103 without falsely claiming strategy change.
-        assert_eq!(refresh_new_dates_with_progress(&conn, source, None).unwrap(), 1);
+        assert_eq!(
+            refresh_new_dates_with_progress(&conn, source, None).unwrap(),
+            1
+        );
 
         // Changing an existing historical stock's industry still flags historical group change.
         std::fs::write(

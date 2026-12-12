@@ -16,17 +16,21 @@ use crate::{
         DataReader, RowData, RuntimeKeyCollectOptions, ScoreConfig, ScoreRule,
         chip_change_rule_path, collect_runtime_keys_from_expr_programs,
         cyq_chen::{
-            ChenChipConfig, ChipChangeConfig, ChipSellFallback,
-            collect_chen_chip_runtime_keys, compute_chen_chip_snapshots_with_compiled_config,
+            ChenChipConfig, ChipChangeConfig, ChipSellFallback, collect_chen_chip_runtime_keys,
+            compute_chen_chip_snapshots_with_compiled_config,
         },
-        cyq_chen_db_path, open_db_readonly, runtime::row_into_rt, source_db_path,
+        cyq_chen_db_path, open_db_readonly,
+        runtime::row_into_rt,
+        source_db_path,
         tools::{
             CyqChenFieldInjector, collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names,
             inject_stock_extra_fields, load_st_list, load_total_share_map,
         },
     },
     research::{
-        panel::{ResearchPanel, compute_objective_labels, get_or_load_panel, load_stock_date_bounds},
+        panel::{
+            ResearchPanel, compute_objective_labels, get_or_load_panel, load_stock_date_bounds,
+        },
         stats::{
             ResearchHit, build_period_board_mv_splits, build_samples, compute_chip_zones,
             compute_factor_scan, compute_heatmap_2d, compute_response_1d, compute_split_metrics,
@@ -38,7 +42,7 @@ use crate::{
             MarketDistSummary, MarketExprStudyRequest, MarketExprStudyResult, MarketLinkageRow,
             MarketProfileStatRow, MarketResearchRequest, MarketReturnDistRow, MarketTimelinePoint,
             OpportunityResearchRequest, ResearchInitMeta, ResearchObjectiveConfig, ResearchPeriod,
-            ResearchPreset, ResearchRunResult, ResearchRuleSummary, ResearchSampleKlineData,
+            ResearchPreset, ResearchRuleSummary, ResearchRunResult, ResearchSampleKlineData,
             RuleOverlapRow, SampleKlineBar, SampleKlineRequest,
         },
     },
@@ -73,8 +77,8 @@ pub fn save_research_preset(
         presets.push(preset);
     }
     let path = presets_path(source_path);
-    let text = serde_json::to_string_pretty(&presets)
-        .map_err(|e| format!("序列化研究方案失败: {e}"))?;
+    let text =
+        serde_json::to_string_pretty(&presets).map_err(|e| format!("序列化研究方案失败: {e}"))?;
     fs::write(&path, text).map_err(|e| format!("写入研究方案失败: {e}"))?;
     Ok(presets)
 }
@@ -86,8 +90,8 @@ pub fn delete_research_preset(
     let mut presets = load_presets(source_path);
     presets.retain(|p| p.id != preset_id);
     let path = presets_path(source_path);
-    let text = serde_json::to_string_pretty(&presets)
-        .map_err(|e| format!("序列化研究方案失败: {e}"))?;
+    let text =
+        serde_json::to_string_pretty(&presets).map_err(|e| format!("序列化研究方案失败: {e}"))?;
     fs::write(&path, text).map_err(|e| format!("写入研究方案失败: {e}"))?;
     Ok(presets)
 }
@@ -357,7 +361,10 @@ pub fn run_opportunity_research(
             return Err("触发表达式 when 不能为空".to_string());
         }
         let draft_rule = ScoreRule {
-            id: req.rule_id.clone().or_else(|| Some("draft_rule".to_string())),
+            id: req
+                .rule_id
+                .clone()
+                .or_else(|| Some("draft_rule".to_string())),
             name: req
                 .rule_name
                 .clone()
@@ -787,7 +794,8 @@ pub fn run_market_research(req: MarketResearchRequest) -> Result<ResearchRunResu
     // Cross-tab stored opportunity rules on these matched market dates
     let mut market_linkage = Vec::new();
     if let Ok(conn) = open_result_conn(&req.source_path)
-        && let Ok(mut stmt) = conn.prepare("SELECT ts_code, trade_date, rule_name FROM strategy_triggers")
+        && let Ok(mut stmt) =
+            conn.prepare("SELECT ts_code, trade_date, rule_name FROM strategy_triggers")
         && let Ok(mut rows) = stmt.query([])
     {
         let mut by_rule: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
@@ -846,8 +854,7 @@ pub fn run_market_research(req: MarketResearchRequest) -> Result<ResearchRunResu
                 count: pairs.len(),
                 period_res: p_res,
                 period_surge: p_surge,
-                big_loss_rate: (raw_cnt > 0)
-                    .then(|| (big_loss as f64) * 100.0 / (raw_cnt as f64)),
+                big_loss_rate: (raw_cnt > 0).then(|| (big_loss as f64) * 100.0 / (raw_cnt as f64)),
             });
         }
         market_linkage.sort_by(|a, b| {
@@ -1037,8 +1044,14 @@ pub fn run_cross_day_matrix(req: CrossDayMatrixRequest) -> Result<Vec<CrossDayCh
         let is_true_gain = all_p_pos && matches!(lift_vs_max, Some(l) if l > 0.15);
 
         out.push(CrossDayChainRow {
-            pre_rule_name: rule_names.get(&pre_id).cloned().unwrap_or_else(|| pre_id.clone()),
-            target_rule_name: rule_names.get(&tgt_id).cloned().unwrap_or_else(|| tgt_id.clone()),
+            pre_rule_name: rule_names
+                .get(&pre_id)
+                .cloned()
+                .unwrap_or_else(|| pre_id.clone()),
+            target_rule_name: rule_names
+                .get(&tgt_id)
+                .cloned()
+                .unwrap_or_else(|| tgt_id.clone()),
             pre_rule_id: pre_id,
             target_rule_id: tgt_id,
             count: hits.len(),
@@ -1053,13 +1066,11 @@ pub fn run_cross_day_matrix(req: CrossDayMatrixRequest) -> Result<Vec<CrossDayCh
     }
 
     out.sort_by(|a, b| {
-        b.is_true_gain
-            .cmp(&a.is_true_gain)
-            .then_with(|| {
-                b.lift_vs_max
-                    .unwrap_or(-999.0)
-                    .total_cmp(&a.lift_vs_max.unwrap_or(-999.0))
-            })
+        b.is_true_gain.cmp(&a.is_true_gain).then_with(|| {
+            b.lift_vs_max
+                .unwrap_or(-999.0)
+                .total_cmp(&a.lift_vs_max.unwrap_or(-999.0))
+        })
     });
     out.truncate(30);
     Ok(out)
@@ -1266,8 +1277,14 @@ fn build_final_result(
 
     // Pre-collect recent rules for up to 160 candidate samples
     let mut sample_pairs = Vec::new();
-    let (mut samples, swap_in_count, swap_out_count, hit_keys) =
-        build_samples(hits, panel, labels, baseline_keys, drill_indices, &HashMap::new());
+    let (mut samples, swap_in_count, swap_out_count, hit_keys) = build_samples(
+        hits,
+        panel,
+        labels,
+        baseline_keys,
+        drill_indices,
+        &HashMap::new(),
+    );
     for s in &samples {
         sample_pairs.push((s.ts_code.clone(), s.trade_date.clone()));
     }
@@ -1471,7 +1488,8 @@ pub fn run_chip_stock_trace(req: ChipStockTraceRequest) -> Result<ChipStockTrace
         .ok_or_else(|| "可用交易日不足以完成预热期".to_string())?
         .clone();
 
-    let snaps = compute_chen_chip_snapshots_with_compiled_config(&row, &out_start, &compiled, chen_cfg)?;
+    let snaps =
+        compute_chen_chip_snapshots_with_compiled_config(&row, &out_start, &compiled, chen_cfg)?;
     let base_map: HashMap<String, (Option<f64>, Option<f64>)> = if let Some(ref bc) = compiled_base
     {
         compute_chen_chip_snapshots_with_compiled_config(&row, &out_start, bc, chen_cfg)
@@ -1536,11 +1554,21 @@ pub fn run_chip_stock_trace(req: ChipStockTraceRequest) -> Result<ChipStockTrace
         let Some(&idx) = date_to_idx.get(td.as_str()) else {
             continue;
         };
-        let close = closes.and_then(|c| c.get(idx).copied().flatten()).unwrap_or(snap.close);
-        let open = opens.and_then(|c| c.get(idx).copied().flatten()).unwrap_or(close);
-        let high = highs.and_then(|c| c.get(idx).copied().flatten()).unwrap_or(close);
-        let low = lows.and_then(|c| c.get(idx).copied().flatten()).unwrap_or(close);
-        let vol = vols.and_then(|c| c.get(idx).copied().flatten()).unwrap_or(0.0);
+        let close = closes
+            .and_then(|c| c.get(idx).copied().flatten())
+            .unwrap_or(snap.close);
+        let open = opens
+            .and_then(|c| c.get(idx).copied().flatten())
+            .unwrap_or(close);
+        let high = highs
+            .and_then(|c| c.get(idx).copied().flatten())
+            .unwrap_or(close);
+        let low = lows
+            .and_then(|c| c.get(idx).copied().flatten())
+            .unwrap_or(close);
+        let vol = vols
+            .and_then(|c| c.get(idx).copied().flatten())
+            .unwrap_or(0.0);
         let (base_q, base_mac) = base_map.get(&td).copied().unwrap_or((None, None));
         let main_net_buy = snap.flow.as_ref().map(|f| f.main_bought - f.main_sold);
         out_rows.push(ChipTraceDayRow {
@@ -1582,10 +1610,7 @@ fn eval_market_val_to_f64(val: Value, n_days: usize) -> Vec<Option<f64>> {
             .into_iter()
             .map(|o| o.filter(|v| v.is_finite()))
             .collect(),
-        Value::SharedNumSeries(xs) => xs
-            .iter()
-            .map(|o| o.filter(|v| v.is_finite()))
-            .collect(),
+        Value::SharedNumSeries(xs) => xs.iter().map(|o| o.filter(|v| v.is_finite())).collect(),
         Value::NumWindow { values, range } => values[range]
             .iter()
             .map(|o| o.filter(|v| v.is_finite()))
@@ -1755,7 +1780,8 @@ pub fn run_market_expr_study(req: MarketExprStudyRequest) -> Result<MarketExprSt
     let mut edges = Vec::new();
     if !valid_vals.is_empty() {
         for i in 1..n_bins {
-            let idx = ((valid_vals.len() - 1) as f64 * (i as f64) / (n_bins as f64)).round() as usize;
+            let idx =
+                ((valid_vals.len() - 1) as f64 * (i as f64) / (n_bins as f64)).round() as usize;
             edges.push(valid_vals[idx]);
         }
     }
@@ -1842,8 +1868,8 @@ pub fn run_market_expr_study(req: MarketExprStudyRequest) -> Result<MarketExprSt
         .enumerate()
         .map(|(bi, lb)| make_bin_row(lb, &bin_idxs[bi]))
         .collect();
-    let condition_summary = (!matched_idxs.is_empty())
-        .then(|| make_bin_row("条件命中日".to_string(), &matched_idxs));
+    let condition_summary =
+        (!matched_idxs.is_empty()).then(|| make_bin_row("条件命中日".to_string(), &matched_idxs));
 
     // Load real index OHLC for benchmark comparison (adj_type = 'ind')
     let bench_code = if req.benchmark_code.trim().is_empty() {
@@ -1916,7 +1942,12 @@ pub fn run_market_expr_study(req: MarketExprStudyRequest) -> Result<MarketExprSt
         ("大小盘风格", "MKT_LARGE_RET10", "大盘10日累计收益", "%"),
         ("大小盘风格", "MKT_SIZE_EFF10", "10日大小盘相对效率", ""),
         ("主线延续", "MKT_CON_LEAD_KEEP10", "概念10日领先保留率", "%"),
-        ("主线延续", "MKT_CON_FORMER_EXCESS10", "概念原领先相对优势", "pp"),
+        (
+            "主线延续",
+            "MKT_CON_FORMER_EXCESS10",
+            "概念原领先相对优势",
+            "pp",
+        ),
         ("主线延续", "MKT_CON_UP10", "概念当段上涨组比例", "%"),
         ("主线延续", "MKT_IND_UP10", "行业当段上涨组比例", "%"),
         ("活跃与风险", "MKT_AMT_REL10", "10日典型股相对量能", "倍"),
@@ -1984,10 +2015,8 @@ pub fn run_market_expr_study(req: MarketExprStudyRequest) -> Result<MarketExprSt
         let m_med = (!mv.is_empty()).then(|| mv[mv.len() / 2]);
         let m_win = (!mv.is_empty())
             .then(|| mv.iter().filter(|&&x| x > 0.0).count() as f64 * 100.0 / (mv.len() as f64));
-        let m_p10 = (!mv.is_empty())
-            .then(|| mv[((mv.len() - 1) as f64 * 0.10).round() as usize]);
-        let m_p90 = (!mv.is_empty())
-            .then(|| mv[((mv.len() - 1) as f64 * 0.90).round() as usize]);
+        let m_p10 = (!mv.is_empty()).then(|| mv[((mv.len() - 1) as f64 * 0.10).round() as usize]);
+        let m_p90 = (!mv.is_empty()).then(|| mv[((mv.len() - 1) as f64 * 0.90).round() as usize]);
         let a_mean = (!av.is_empty()).then(|| av.iter().sum::<f64>() / (av.len() as f64));
         let a_win = (!av.is_empty())
             .then(|| av.iter().filter(|&&x| x > 0.0).count() as f64 * 100.0 / (av.len() as f64));
@@ -2008,8 +2037,16 @@ pub fn run_market_expr_study(req: MarketExprStudyRequest) -> Result<MarketExprSt
         build_ret_dist("未来 15 日全市场等权收益", &lab15.date_pool_ret),
     ];
 
-    let tl_start = req.start_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let tl_end = req.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let tl_start = req
+        .start_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tl_end = req
+        .end_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut timeline = Vec::new();
     for i in 0..n_days {
         let d = &dates[i];
@@ -2071,13 +2108,12 @@ pub fn run_market_expr_study(req: MarketExprStudyRequest) -> Result<MarketExprSt
     };
 
     let mut valid_idx: Vec<usize> = (0..n_days).filter(|&i| expr_series[i].is_some()).collect();
-    valid_idx.sort_by(|&a, &b| {
-        expr_series[b]
-            .unwrap()
-            .total_cmp(&expr_series[a].unwrap())
-    });
-    let top_dates: Vec<MarketDateSampleRow> =
-        valid_idx.iter().take(20).map(|&i| make_date_row(i)).collect();
+    valid_idx.sort_by(|&a, &b| expr_series[b].unwrap().total_cmp(&expr_series[a].unwrap()));
+    let top_dates: Vec<MarketDateSampleRow> = valid_idx
+        .iter()
+        .take(20)
+        .map(|&i| make_date_row(i))
+        .collect();
     let bottom_dates: Vec<MarketDateSampleRow> = valid_idx
         .iter()
         .rev()
@@ -2280,7 +2316,12 @@ mod tests {
         println!(
             "[6] cross_day_matrix: chains={}, top={:?}",
             cross.len(),
-            cross.first().map(|c| (&c.pre_rule_name, &c.target_rule_name, c.count, c.is_true_gain))
+            cross.first().map(|c| (
+                &c.pre_rule_name,
+                &c.target_rule_name,
+                c.count,
+                c.is_true_gain
+            ))
         );
 
         // 7. Sample K-line
@@ -2357,7 +2398,10 @@ mod tests {
             combo.avg_daily_hits,
             combo.overall_mean_ret,
             combo.overlap_rows.len(),
-            combo.overlap_rows.first().map(|o| (&o.rule_name, o.window3_cover_pct))
+            combo
+                .overlap_rows
+                .first()
+                .map(|o| (&o.rule_name, o.window3_cover_pct))
         );
         assert!(combo.total_hits > 0);
 

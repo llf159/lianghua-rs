@@ -428,7 +428,9 @@ impl CyqChenFieldInjector {
                     }
                 }
                 if !self.age_fields.is_empty() {
-                    let raw = age_col.filter(|col| !col.is_null(idx)).map(|col| col.value(idx));
+                    let raw = age_col
+                        .filter(|col| !col.is_null(idx))
+                        .map(|col| col.value(idx));
                     apply_age_summary_fields(row_data, row_index, &self.age_fields, raw);
                 }
             }
@@ -550,7 +552,9 @@ impl CyqChenFieldInjector {
                     }
                 }
                 if !self.age_fields.is_empty() {
-                    let raw = age_col.filter(|col| !col.is_null(idx)).map(|col| col.value(idx));
+                    let raw = age_col
+                        .filter(|col| !col.is_null(idx))
+                        .map(|col| col.value(idx));
                     apply_age_summary_fields(row_data, row_index, &self.age_fields, raw);
                 }
             }

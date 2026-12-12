@@ -705,7 +705,16 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
         DEFAULT_ADJ_TYPE,
         load_start_date,
         end_date,
-        |ts_code, row| handle_row(ts_code, row, true, &mut seen, &mut deferred, &mut checkpoints),
+        |ts_code, row| {
+            handle_row(
+                ts_code,
+                row,
+                true,
+                &mut seen,
+                &mut deferred,
+                &mut checkpoints,
+            )
+        },
     )?;
     for ts_code in ts_group {
         if !seen.contains(ts_code) {
@@ -739,7 +748,14 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
         } else {
             Ok(row)
         };
-        handle_row(ts_code, row, false, &mut seen, &mut deferred, &mut checkpoints)?;
+        handle_row(
+            ts_code,
+            row,
+            false,
+            &mut seen,
+            &mut deferred,
+            &mut checkpoints,
+        )?;
     }
     Ok(())
 }
@@ -762,72 +778,73 @@ pub(super) fn compute_prepared_cyq_chen_stock_group_batch(
         .warmup_days
         .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
         .max(estimate_chen_chip_expression_warmup(chip_config)?);
-    let compute_stock =
-        |ts_code: &str, mut row: RowData| -> Result<PreparedCyqChenWriteBatch, String> {
-            inject_stock_extra_fields(
-                &mut row,
-                ts_code,
-                st_list.contains(ts_code),
-                total_share_map.get(ts_code).copied(),
-            )?;
-            if let Some(last_missing) = row
-                .cols
-                .get("TOR")
-                .and_then(|series| series.iter().rposition(Option::is_none))
-            {
-                row.trade_dates.drain(..=last_missing);
-                for series in row.cols.values_mut() {
-                    series.drain(..=last_missing);
-                }
+    let compute_stock = |ts_code: &str,
+                         mut row: RowData|
+     -> Result<PreparedCyqChenWriteBatch, String> {
+        inject_stock_extra_fields(
+            &mut row,
+            ts_code,
+            st_list.contains(ts_code),
+            total_share_map.get(ts_code).copied(),
+        )?;
+        if let Some(last_missing) = row
+            .cols
+            .get("TOR")
+            .and_then(|series| series.iter().rposition(Option::is_none))
+        {
+            row.trade_dates.drain(..=last_missing);
+            for series in row.cols.values_mut() {
+                series.drain(..=last_missing);
             }
+        }
 
-            let Some(output_start) =
-                resolve_first_computable_output_date(&row, start_date, end_date, config.warmup_days)
-            else {
-                let mut batch = CyqChenBatchBuilder::new(0, 0, config).finish()?;
-                batch.completed_ts_codes = vec![ts_code.to_string()];
-                return Ok(batch);
-            };
-            let output_days = row
-                .trade_dates
-                .iter()
-                .filter(|date| {
-                    let date = date.as_str();
-                    date >= output_start.as_str() && date <= end_date
-                })
-                .count();
-            let mut builder =
-                CyqChenBatchBuilder::new(output_days, output_days.saturating_mul(64), config);
-            let mut state = ChenChipFeatureState::default();
-            let mut last = None;
-            crate::data::cyq_chen::replay_chen_chip_snapshots(
-                std::borrow::Cow::Owned(row),
-                &output_start,
-                chip_config,
-                config,
-                &mut state,
-                None,
-                None,
-                |snapshot| {
-                    if snapshot
-                        .trade_date
-                        .as_deref()
-                        .is_some_and(|date| date >= start_date && date <= end_date)
-                    {
-                        if let Some(previous) = last.replace(snapshot) {
-                            builder.append_snapshot(ts_code, previous)?;
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-            if let Some(last) = last {
-                builder.finish_stock(ts_code, last, Some(&state), false)?;
-            }
-            let mut batch = builder.finish()?;
+        let Some(output_start) =
+            resolve_first_computable_output_date(&row, start_date, end_date, config.warmup_days)
+        else {
+            let mut batch = CyqChenBatchBuilder::new(0, 0, config).finish()?;
             batch.completed_ts_codes = vec![ts_code.to_string()];
-            Ok(batch)
+            return Ok(batch);
         };
+        let output_days = row
+            .trade_dates
+            .iter()
+            .filter(|date| {
+                let date = date.as_str();
+                date >= output_start.as_str() && date <= end_date
+            })
+            .count();
+        let mut builder =
+            CyqChenBatchBuilder::new(output_days, output_days.saturating_mul(64), config);
+        let mut state = ChenChipFeatureState::default();
+        let mut last = None;
+        crate::data::cyq_chen::replay_chen_chip_snapshots(
+            std::borrow::Cow::Owned(row),
+            &output_start,
+            chip_config,
+            config,
+            &mut state,
+            None,
+            None,
+            |snapshot| {
+                if snapshot
+                    .trade_date
+                    .as_deref()
+                    .is_some_and(|date| date >= start_date && date <= end_date)
+                {
+                    if let Some(previous) = last.replace(snapshot) {
+                        builder.append_snapshot(ts_code, previous)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if let Some(last) = last {
+            builder.finish_stock(ts_code, last, Some(&state), false)?;
+        }
+        let mut batch = builder.finish()?;
+        batch.completed_ts_codes = vec![ts_code.to_string()];
+        Ok(batch)
+    };
     let mut seen = HashSet::with_capacity(ts_group.len());
     let mut deferred = Vec::new();
     let mut snapshot_rows = 0usize;

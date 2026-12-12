@@ -22,11 +22,9 @@ pub fn cache_rules(rules: Vec<ScoreRule>) -> Result<Vec<CachedRule>, String> {
             if rule.when.trim().is_empty() {
                 return Err(format!("策略 {} 的 when 表达式不能为空", rule.name));
             }
-            let when_prog = lianghua_core::tracking::TrackExpression::compile(
-                &rule.when,
-                &HashSet::new(),
-            )
-            .map_err(|error| format!("策略 {} when：{error}", rule.name))?;
+            let when_prog =
+                lianghua_core::tracking::TrackExpression::compile(&rule.when, &HashSet::new())
+                    .map_err(|error| format!("策略 {} when：{error}", rule.name))?;
             let when_ast = when_prog.program().clone();
             let when_assigned_names = collect_assigned_names_from_expr_program(&when_ast);
 
@@ -36,11 +34,9 @@ pub fn cache_rules(rules: Vec<ScoreRule>) -> Result<Vec<CachedRule>, String> {
                 if expr_src.trim().is_empty() {
                     return Err(format!("策略 {} fields.{key} 不能为空", rule.name));
                 }
-                let field_prog = lianghua_core::tracking::TrackExpression::compile(
-                    &expr_src,
-                    &HashSet::new(),
-                )
-                .map_err(|error| format!("策略 {} fields.{key}：{error}", rule.name))?;
+                let field_prog =
+                    lianghua_core::tracking::TrackExpression::compile(&expr_src, &HashSet::new())
+                        .map_err(|error| format!("策略 {} fields.{key}：{error}", rule.name))?;
                 let ast = field_prog.program().clone();
                 let assigned_names = collect_assigned_names_from_expr_program(&ast);
                 cached_fields.push(CachedRuleField {

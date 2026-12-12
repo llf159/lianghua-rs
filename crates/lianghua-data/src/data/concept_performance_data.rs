@@ -130,8 +130,8 @@ pub fn sync_concept_performance_incremental(source_dir: &str) -> Result<usize, S
     };
     let bx_db = concept_performance_db_path(source_dir);
     let last_saved: Option<String> = if bx_db.exists() {
-        let bx_conn = crate::data::open_db_readonly(&bx_db)
-            .map_err(|e| format!("打开概念表现库失败:{e}"))?;
+        let bx_conn =
+            crate::data::open_db_readonly(&bx_db).map_err(|e| format!("打开概念表现库失败:{e}"))?;
         let exists: bool = bx_conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'concept_performance')",
@@ -141,9 +141,11 @@ pub fn sync_concept_performance_incremental(source_dir: &str) -> Result<usize, S
             .map_err(|e| format!("检查概念表现表失败:{e}"))?;
         if exists {
             bx_conn
-                .query_row("SELECT MAX(trade_date) FROM concept_performance", [], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT MAX(trade_date) FROM concept_performance",
+                    [],
+                    |row| row.get(0),
+                )
                 .map_err(|e| format!("读取概念表现最新日期失败:{e}"))?
         } else {
             None

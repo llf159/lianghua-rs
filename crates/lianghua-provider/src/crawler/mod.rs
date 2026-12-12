@@ -216,7 +216,12 @@ fn fetch_tencent_real_time_data(
     http: &reqwest::blocking::Client,
     list: &str,
 ) -> Result<String, String> {
-    fetch_gbk_realtime_data(http, tencent_realtime_url(list), "https://gu.qq.com", "腾讯")
+    fetch_gbk_realtime_data(
+        http,
+        tencent_realtime_url(list),
+        "https://gu.qq.com",
+        "腾讯",
+    )
 }
 
 fn parse_tencent_datetime(raw: &str) -> Result<(String, String), String> {

@@ -15,8 +15,7 @@ use super::{
 
 const INDEX_PREFIXES: &[&str] = &["I", "ISZ", "I300", "I500", "ICY", "I50", "I1000"];
 
-const INTRADAY_REALTIME_FIELD_NAMES: &[&str] =
-    &["RT_OP", "RT_FH", "RT_VR", "RT_VR5H", "RT_AVG"];
+const INTRADAY_REALTIME_FIELD_NAMES: &[&str] = &["RT_OP", "RT_FH", "RT_VR", "RT_VR5H", "RT_AVG"];
 
 const CHIP_RATE_FIELDS: &[&str] = &["RATEO", "RATEH", "RATEL", "RATEC"];
 
@@ -47,7 +46,10 @@ const SCOPED_FIELD_HINTS: &[(&str, &str)] = &[
     ("CYQ_MAIN_RECENT20_COST", "筹码变动策略"),
     ("AGE", "筹码变动卖方策略"),
     ("ZHANG", "机会策略 / 选股 / 实时监控 / 筹码策略 / 详情图表"),
-    ("BOARD_ID", "机会策略 / 选股 / 实时监控 / 筹码策略 / 详情图表"),
+    (
+        "BOARD_ID",
+        "机会策略 / 选股 / 实时监控 / 筹码策略 / 详情图表",
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,20 +260,21 @@ fn load_source_runtime_columns(source_dir: &str) -> Option<(HashSet<String>, Has
         return None;
     }
     let conn = download_state::open_source_db_readonly(source_dir).ok()?;
-    let db_cols = read_with_retry("读取行情表结构", || -> Result<Vec<String>, String> {
-        let mut stmt = conn
-            .prepare("DESCRIBE stock_data")
-            .map_err(|e| format!("预编译SQL失败:{e}"))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("执行查询失败:{e}"))?;
-        let mut names = Vec::with_capacity(128);
-        while let Some(row) = rows.next().map_err(|e| format!("读取列名失败:{e}"))? {
-            let name: String = row.get(0).map_err(|e| format!("读取列名失败:{e}"))?;
-            names.push(name);
-        }
-        Ok(names)
-    })
+    let db_cols = read_with_retry(
+        "读取行情表结构",
+        || -> Result<Vec<String>, String> {
+            let mut stmt = conn
+                .prepare("DESCRIBE stock_data")
+                .map_err(|e| format!("预编译SQL失败:{e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("执行查询失败:{e}"))?;
+            let mut names = Vec::with_capacity(128);
+            while let Some(row) = rows.next().map_err(|e| format!("读取列名失败:{e}"))? {
+                let name: String = row.get(0).map_err(|e| format!("读取列名失败:{e}"))?;
+                names.push(name);
+            }
+            Ok(names)
+        },
+    )
     .ok()?;
 
     let mut runtime_keys = HashSet::new();
@@ -368,8 +371,16 @@ mod tests {
         assert!(ctx.validate_expression("HHVD(C, 5, 0)").is_err());
 
         let market = RegionValidationContext::new(ExpressionRegion::IndicatorMarket, None, None);
-        assert!(market.validate_expression("CS_QUANTILE(PCT_CHG, 1.5)").is_err());
-        assert!(market.validate_expression("CS_GROUP_RANK(PCT_CHG, 1)").is_err());
+        assert!(
+            market
+                .validate_expression("CS_QUANTILE(PCT_CHG, 1.5)")
+                .is_err()
+        );
+        assert!(
+            market
+                .validate_expression("CS_GROUP_RANK(PCT_CHG, 1)")
+                .is_err()
+        );
         assert!(
             market
                 .validate_expression("CS_MEAN(PCT_CHG, LISTED_DAYS >= 60, INDUSTRY_ID)")
@@ -381,7 +392,10 @@ mod tests {
     fn distinguishes_chip_buy_and_sell_regions() {
         let buy = RegionValidationContext::new(ExpressionRegion::ChipChangeBuy, None, None);
         let sell = RegionValidationContext::new(ExpressionRegion::ChipChangeSell, None, None);
-        assert!(buy.validate_expression("RATEC > 5 AND MAIN_CHIP_RATIO > 0.5").is_ok());
+        assert!(
+            buy.validate_expression("RATEC > 5 AND MAIN_CHIP_RATIO > 0.5")
+                .is_ok()
+        );
         assert!(buy.validate_expression("AGE >= 3 AND RATEC > 0").is_err());
         assert!(sell.validate_expression("AGE >= 3 AND RATEC > 0").is_ok());
     }

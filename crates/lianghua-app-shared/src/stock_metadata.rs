@@ -123,7 +123,10 @@ fn stock_list_stamp(source_dir: &str) -> String {
         .unwrap_or_else(|| "missing".to_string())
 }
 
-fn build_stock_list_mv_map(source_dir: &str, col_index: usize) -> Result<HashMap<String, f64>, String> {
+fn build_stock_list_mv_map(
+    source_dir: &str,
+    col_index: usize,
+) -> Result<HashMap<String, f64>, String> {
     let stock_list = load_stock_list(source_dir)?;
     let mut out = HashMap::with_capacity(stock_list.len());
     for cols in stock_list {

@@ -871,29 +871,31 @@ impl DataReader {
             let mut current_dates: Vec<String> = Vec::new();
             let mut current_cols: Vec<Vec<Option<f64>>> = Vec::new();
 
-            let flush_current =
-                |code: &mut String,
-                 dates: &mut Vec<String>,
-                 cols: &mut Vec<Vec<Option<f64>>>,
-                 target: &mut HashMap<String, (Vec<String>, Vec<Vec<Option<f64>>>)>| {
-                    if code.is_empty() {
-                        return;
-                    }
-                    let moved_code = std::mem::take(code);
-                    let moved_dates = std::mem::take(dates);
-                    let moved_cols = std::mem::take(cols);
-                    match target.get_mut(&moved_code) {
-                        Some((existing_dates, existing_cols)) => {
-                            existing_dates.extend(moved_dates);
-                            for (dst, src) in existing_cols.iter_mut().zip(moved_cols) {
-                                dst.extend(src);
-                            }
-                        }
-                        None => {
-                            target.insert(moved_code, (moved_dates, moved_cols));
+            let flush_current = |code: &mut String,
+                                 dates: &mut Vec<String>,
+                                 cols: &mut Vec<Vec<Option<f64>>>,
+                                 target: &mut HashMap<
+                String,
+                (Vec<String>, Vec<Vec<Option<f64>>>),
+            >| {
+                if code.is_empty() {
+                    return;
+                }
+                let moved_code = std::mem::take(code);
+                let moved_dates = std::mem::take(dates);
+                let moved_cols = std::mem::take(cols);
+                match target.get_mut(&moved_code) {
+                    Some((existing_dates, existing_cols)) => {
+                        existing_dates.extend(moved_dates);
+                        for (dst, src) in existing_cols.iter_mut().zip(moved_cols) {
+                            dst.extend(src);
                         }
                     }
-                };
+                    None => {
+                        target.insert(moved_code, (moved_dates, moved_cols));
+                    }
+                }
+            };
 
             // SQL above fixes numeric columns to DOUBLE; decode each Arrow column
             // once per batch rather than redispatching types for every cell.
@@ -1505,14 +1507,9 @@ impl ScoreConfig {
         Self::validate_with_source(cfg, None)
     }
 
-    pub fn validate_with_source(
-        cfg: &ScoreConfig,
-        source_dir: Option<&str>,
-    ) -> Result<(), String> {
+    pub fn validate_with_source(cfg: &ScoreConfig, source_dir: Option<&str>) -> Result<(), String> {
         if cfg.version != 3 {
-            return Err(
-                "策略配置仅支持 version=3（纯 [[rule]] 的 when + fields 协议）".into(),
-            );
+            return Err("策略配置仅支持 version=3（纯 [[rule]] 的 when + fields 协议）".into());
         }
         let validator = expr_validation::RegionValidationContext::new(
             expr_validation::ExpressionRegion::StrategyRule,
@@ -1552,19 +1549,13 @@ impl ScoreConfig {
                     return Err(format!("第{n}条规则({name}) fields 存在空列名"));
                 }
                 if field_expr.trim().is_empty() {
-                    return Err(format!(
-                        "第{n}条规则({name}) fields.{field_name} 不能为空"
-                    ));
+                    return Err(format!("第{n}条规则({name}) fields.{field_name} 不能为空"));
                 }
                 validator
                     .validate_expression(field_expr)
-                    .map_err(|error| {
-                        format!("第{n}条规则({name}) fields.{field_name}：{error}")
-                    })?;
+                    .map_err(|error| format!("第{n}条规则({name}) fields.{field_name}：{error}"))?;
                 lianghua_core::tracking::TrackExpression::compile(field_expr, &HashSet::new())
-                    .map_err(|error| {
-                        format!("第{n}条规则({name}) fields.{field_name}：{error}")
-                    })?;
+                    .map_err(|error| format!("第{n}条规则({name}) fields.{field_name}：{error}"))?;
             }
         }
         Ok(())

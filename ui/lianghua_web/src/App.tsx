@@ -103,32 +103,12 @@ function AppRoutes() {
               <Route index element={<Navigate to="/overview/triggers" replace />} />
               <Route path="triggers" element={<pages.StrategyTriggers />} />
               <Route
-                path="raw"
-                element={<Navigate to="/overview/triggers" replace />}
-              />
-              <Route
-                path="scene"
-                element={<Navigate to="/overview/triggers" replace />}
-              />
-              <Route
                 path="convolution"
                 element={<pages.OverviewSimilarityRanking />}
               />
             </Route>
             <Route path="details" element={<LegacyDetailsRedirect />} />
             <Route path="details-linked" element={<pages.DetailsLinked />} />
-            <Route
-              path="data-import"
-              element={<Navigate to="/raw-data/data-import" replace />}
-            />
-            <Route
-              path="data-viewer"
-              element={<Navigate to="/raw-data/data-viewer" replace />}
-            />
-            <Route
-              path="data-download"
-              element={<Navigate to="/raw-data/download-compute" replace />}
-            />
             <Route path="stock-pick" element={<pages.StockPick />}>
               <Route
                 index
@@ -140,17 +120,9 @@ function AppRoutes() {
               />
               <Route path="concept" element={<pages.ConceptStockPick />} />
             </Route>
-            <Route
-              path="cyq-chen"
-              element={<Navigate to="/research/chip" replace />}
-            />
             <Route path="strategy">
               <Route
                 index
-                element={<Navigate to="/strategy/rules" replace />}
-              />
-              <Route
-                path="manage"
                 element={<Navigate to="/strategy/rules" replace />}
               />
               <Route
@@ -164,10 +136,6 @@ function AppRoutes() {
               <Route
                 path="market-indicators"
                 element={<pages.MarketIndicators />}
-              />
-              <Route
-                path="cyq-chen"
-                element={<Navigate to="/research/chip" replace />}
               />
             </Route>
             <Route
@@ -185,18 +153,6 @@ function AppRoutes() {
               <Route
                 path="download-compute"
                 element={<pages.DownloadCompute />}
-              />
-              <Route
-                path="data-download"
-                element={<Navigate to="/raw-data/download-compute" replace />}
-              />
-              <Route
-                path="ranking-compute"
-                element={<Navigate to="/raw-data/download-compute" replace />}
-              />
-              <Route
-                path="strategy-manage"
-                element={<Navigate to="/strategy/rules" replace />}
               />
             </Route>
             <Route

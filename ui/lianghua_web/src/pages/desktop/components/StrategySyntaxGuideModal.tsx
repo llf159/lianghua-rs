@@ -184,23 +184,6 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
       { name: '已落库指标列 / 自定义数值列', scope: '按数据源实际情况', description: '已落库逐股指标和配置中的市场／横截面指标都可按名称引用；配置变更或修复待补算时为空。', example: 'MY_IND > MA(MY_IND, 5)' },
     ],
   },
-  {
-    title: '10. 实时监控模板附加字段',
-    note: '下面这些字段只在“实时监控”页面的模板表达式中可用，策略打分、选股或统计表达式里不要直接写。',
-    fields: [
-      { name: 'RANK', scope: '实时监控', description: '按当前榜单模式注入的历史排名序列；总榜读取 score_summary.rank，场景榜读取 scene_details.scene_rank；runtime 最新一根固定留空。', example: 'RANK <= 100 AND RT_OP >= 2' },
-    ],
-  },
-  {
-    title: '11. 表达式选股 / 模拟盘附加字段',
-    note: 'RANK 在表达式选股与模拟盘买点方程中按交易日对齐；模拟盘卖点方程额外注入持仓相关字段。',
-    fields: [
-      { name: 'RANK', scope: '表达式选股 / 模拟盘买点', description: '个股在 score_summary 中按交易日对齐后的排名序列；1 表示当日排名第一。', example: 'RANK <= 100 AND C > MA(C, 20)' },
-      { name: 'TIME', scope: '模拟盘卖点', description: '买入后经过的交易日数，买入当日为 0。', example: 'TIME >= 5' },
-      { name: 'RATEO', scope: '模拟盘卖点', description: '当日开盘价相对买入成本的收益率，单位是百分比。', example: 'RATEO <= -3' },
-      { name: 'RATEH', scope: '模拟盘卖点', description: '当日最高价相对买入成本的收益率，单位是百分比。', example: 'RATEH >= 8' },
-    ],
-  },
 ]
 
 type StrategySyntaxGuideModalProps = {

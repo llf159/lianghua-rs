@@ -5,6 +5,11 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::{
+    data::tools::{
+        CyqChenFieldInjector, SimilarityRankFieldInjector, calc_query_need_rows,
+        calc_query_start_date, collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names,
+        inject_stock_extra_fields, load_st_list, load_total_share_map, rt_max_len,
+    },
     data::{
         DataReader, RuntimeKeyCollectOptions, ScoreRule, collect_runtime_keys_from_expr_programs,
         expr_program_uses_runtime_key, load_ths_concepts_list, result_db_path,
@@ -16,11 +21,6 @@ use crate::{
         validation::{
             estimate_expression_warmup, parse_expression_program, validate_expression_functions,
         },
-    },
-    data::tools::{
-        CyqChenFieldInjector, SimilarityRankFieldInjector, calc_query_need_rows,
-        calc_query_start_date, collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names,
-        inject_stock_extra_fields, load_st_list, load_total_share_map, rt_max_len,
     },
     utils::utils::board_category,
 };
@@ -196,7 +196,9 @@ pub fn get_stock_pick_options(source_path: &str) -> Result<StockPickOptionsData,
             let conn = crate::data::open_db_readonly(result_db_str)
                 .map_err(|e| format!("打开结果库失败: {e}"))?;
             let mut stmt = conn
-                .prepare("SELECT DISTINCT trade_date FROM strategy_triggers ORDER BY trade_date ASC")
+                .prepare(
+                    "SELECT DISTINCT trade_date FROM strategy_triggers ORDER BY trade_date ASC",
+                )
                 .map_err(|e| format!("预编译评分交易日查询失败: {e}"))?;
             let mut rows = stmt
                 .query([])
@@ -466,173 +468,192 @@ pub fn run_expression_stock_pick(
         SimilarityRankFieldInjector::new(source_path, needs_similarity_rank),
     ));
     let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
-    let rows = compute_pool.install(|| {
-        filtered_ts_codes
-            .par_chunks(128)
-            .map_init(
-                || -> Result<_, String> {
-                    let sources = worker_sources.lock().map_err(|e| e.to_string())?;
-                    Ok((
-                        sources.0.try_clone()?,
-                        sources.1.try_clone()?,
-                        sources.2.try_clone()?,
-                    ))
-                },
-                |worker, ts_group| -> Result<Vec<StockPickRow>, String> {
-                    lianghua_model::task::checkpoint()?;
-                    let (worker_reader, cyq_chen_injector, similarity_rank_injector) =
-                        worker.as_ref().map_err(Clone::clone)?;
-                    let mut loaded = worker_reader.load_batch_tail_rows(
-                        ts_group,
-                        DEFAULT_ADJ_TYPE,
-                        &resolved_end_date,
-                        need_rows,
-                    )?;
-                    let mut stock_rows = ts_group
-                        .iter()
-                        .filter_map(|ts_code| {
-                            loaded
-                                .remove(ts_code)
-                                .map(|row_data| (ts_code.clone(), row_data))
-                        })
-                        .collect::<Vec<_>>();
-                    let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
-                    if needs_similarity_rank {
-                        similarity_rank_injector.inject_batch(&mut stock_rows)?;
-                    }
-                    let mut group_rows = Vec::new();
-
-                    for (ts_code, mut row_data) in stock_rows {
-                        let ts_code = &ts_code;
-                        inject_stock_extra_fields(
-                            &mut row_data,
-                            ts_code,
-                            st_list.contains(ts_code),
-                            total_share_map.get(ts_code).copied(),
+    let rows = compute_pool
+        .install(|| {
+            filtered_ts_codes
+                .par_chunks(128)
+                .map_init(
+                    || -> Result<_, String> {
+                        let sources = worker_sources.lock().map_err(|e| e.to_string())?;
+                        Ok((
+                            sources.0.try_clone()?,
+                            sources.1.try_clone()?,
+                            sources.2.try_clone()?,
+                        ))
+                    },
+                    |worker, ts_group| -> Result<Vec<StockPickRow>, String> {
+                        lianghua_model::task::checkpoint()?;
+                        let (worker_reader, cyq_chen_injector, similarity_rank_injector) =
+                            worker.as_ref().map_err(Clone::clone)?;
+                        let mut loaded = worker_reader.load_batch_tail_rows(
+                            ts_group,
+                            DEFAULT_ADJ_TYPE,
+                            &resolved_end_date,
+                            need_rows,
                         )?;
-                        if needs_rank_score {
-                            inject_runtime_rank_score_series(
+                        let mut stock_rows = ts_group
+                            .iter()
+                            .filter_map(|ts_code| {
+                                loaded
+                                    .remove(ts_code)
+                                    .map(|row_data| (ts_code.clone(), row_data))
+                            })
+                            .collect::<Vec<_>>();
+                        let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
+                        if needs_similarity_rank {
+                            similarity_rank_injector.inject_batch(&mut stock_rows)?;
+                        }
+                        let mut group_rows = Vec::new();
+
+                        for (ts_code, mut row_data) in stock_rows {
+                            let ts_code = &ts_code;
+                            inject_stock_extra_fields(
                                 &mut row_data,
                                 ts_code,
-                                &rank_score_series_map,
+                                st_list.contains(ts_code),
+                                total_share_map.get(ts_code).copied(),
                             )?;
-                        }
-                let trade_dates = row_data.trade_dates.clone();
-                let keep_from = trade_dates
-                    .binary_search_by(|d| d.as_str().cmp(&resolved_start_date))
-                    .unwrap_or_else(|index| index);
-                if keep_from >= trade_dates.len() {
-                    continue;
-                }
+                            if needs_rank_score {
+                                inject_runtime_rank_score_series(
+                                    &mut row_data,
+                                    ts_code,
+                                    &rank_score_series_map,
+                                )?;
+                            }
+                            let trade_dates = row_data.trade_dates.clone();
+                            let keep_from = trade_dates
+                                .binary_search_by(|d| d.as_str().cmp(&resolved_start_date))
+                                .unwrap_or_else(|index| index);
+                            if keep_from >= trade_dates.len() {
+                                continue;
+                            }
 
-                let mut runtime = row_into_rt(row_data)?;
-                let value = runtime
-                    .eval_program(&stmts)
-                    .map_err(|e| format!("表达式计算错误:{}", e.msg))?;
-                let len = rt_max_len(&runtime);
-                let bool_series = Value::as_bool_series(&value, len)
-                    .map_err(|e| format!("表达式返回值非布尔:{}", e.msg))?;
-                let kept_series = &bool_series[keep_from..];
-                let hit = (|scope_way: PickScopeWay, bs: &[bool]| -> ScopeHit {
-                    if bs.is_empty() {
-                        return match scope_way {
-                            PickScopeWay::Each => ScopeHit::Count(0),
-                            PickScopeWay::Recent => ScopeHit::Recent(None),
-                            _ => ScopeHit::Bool(false),
-                        };
-                    }
-
-                    match scope_way {
-                        PickScopeWay::Last => ScopeHit::Bool(bs.last().copied().unwrap_or(false)),
-                        PickScopeWay::Any => ScopeHit::Bool(bs.iter().any(|item| *item)),
-                        PickScopeWay::Each => {
-                            ScopeHit::Count(bs.iter().filter(|item| **item).count())
-                        }
-                        PickScopeWay::Recent => {
-                            let end_index = bs.len() - 1;
-                            for index in (0..=end_index).rev() {
-                                if bs[index] {
-                                    return ScopeHit::Recent(Some(end_index - index));
+                            let mut runtime = row_into_rt(row_data)?;
+                            let value = runtime
+                                .eval_program(&stmts)
+                                .map_err(|e| format!("表达式计算错误:{}", e.msg))?;
+                            let len = rt_max_len(&runtime);
+                            let bool_series = Value::as_bool_series(&value, len)
+                                .map_err(|e| format!("表达式返回值非布尔:{}", e.msg))?;
+                            let kept_series = &bool_series[keep_from..];
+                            let hit = (|scope_way: PickScopeWay, bs: &[bool]| -> ScopeHit {
+                                if bs.is_empty() {
+                                    return match scope_way {
+                                        PickScopeWay::Each => ScopeHit::Count(0),
+                                        PickScopeWay::Recent => ScopeHit::Recent(None),
+                                        _ => ScopeHit::Bool(false),
+                                    };
                                 }
-                            }
-                            ScopeHit::Recent(None)
-                        }
-                        PickScopeWay::Consec(threshold) => {
-                            let mut best = 0usize;
-                            let mut current = 0usize;
-                            for item in bs {
-                                if *item {
-                                    current += 1;
-                                    best = best.max(current);
-                                } else {
-                                    current = 0;
+
+                                match scope_way {
+                                    PickScopeWay::Last => {
+                                        ScopeHit::Bool(bs.last().copied().unwrap_or(false))
+                                    }
+                                    PickScopeWay::Any => {
+                                        ScopeHit::Bool(bs.iter().any(|item| *item))
+                                    }
+                                    PickScopeWay::Each => {
+                                        ScopeHit::Count(bs.iter().filter(|item| **item).count())
+                                    }
+                                    PickScopeWay::Recent => {
+                                        let end_index = bs.len() - 1;
+                                        for index in (0..=end_index).rev() {
+                                            if bs[index] {
+                                                return ScopeHit::Recent(Some(end_index - index));
+                                            }
+                                        }
+                                        ScopeHit::Recent(None)
+                                    }
+                                    PickScopeWay::Consec(threshold) => {
+                                        let mut best = 0usize;
+                                        let mut current = 0usize;
+                                        for item in bs {
+                                            if *item {
+                                                current += 1;
+                                                best = best.max(current);
+                                            } else {
+                                                current = 0;
+                                            }
+                                        }
+                                        ScopeHit::Bool(best >= threshold)
+                                    }
                                 }
+                            })(parsed_scope_way, kept_series);
+                            if !(|hit: &ScopeHit| -> bool {
+                                match hit {
+                                    ScopeHit::Bool(value) => *value,
+                                    ScopeHit::Count(value) => *value > 0,
+                                    ScopeHit::Recent(value) => value.is_some(),
+                                }
+                            })(&hit)
+                            {
+                                continue;
                             }
-                            ScopeHit::Bool(best >= threshold)
-                        }
-                    }
-                })(parsed_scope_way, kept_series);
-                if !(|hit: &ScopeHit| -> bool {
-                    match hit {
-                        ScopeHit::Bool(value) => *value,
-                        ScopeHit::Count(value) => *value > 0,
-                        ScopeHit::Recent(value) => value.is_some(),
-                    }
-                })(&hit)
-                {
-                    continue;
-                }
-                let latest_trigger_trade_date =
-                    (|trade_dates: &[String], keep_from: usize, bs: &[bool]| -> Option<String> {
-                        if keep_from >= trade_dates.len() || trade_dates.len() != bs.len() {
-                            return None;
+                            let latest_trigger_trade_date =
+                                (|trade_dates: &[String],
+                                  keep_from: usize,
+                                  bs: &[bool]|
+                                 -> Option<String> {
+                                    if keep_from >= trade_dates.len()
+                                        || trade_dates.len() != bs.len()
+                                    {
+                                        return None;
+                                    }
+
+                                    for index in (keep_from..bs.len()).rev() {
+                                        if bs[index] {
+                                            return trade_dates.get(index).cloned();
+                                        }
+                                    }
+
+                                    None
+                                })(
+                                    &trade_dates, keep_from, &bool_series
+                                );
+
+                            group_rows.push(StockPickRow {
+                                ts_code: ts_code.clone(),
+                                name: name_map.get(ts_code).cloned(),
+                                board: board_category(
+                                    ts_code,
+                                    name_map.get(ts_code).map(|value| value.as_str()),
+                                )
+                                .to_string(),
+                                concept: concept_map.get(ts_code).cloned(),
+                                latest_trigger_trade_date,
+                                pick_note: (|hit: &ScopeHit, scope_way: PickScopeWay| -> String {
+                                    match (scope_way, hit) {
+                                        (PickScopeWay::Last, ScopeHit::Bool(true)) => {
+                                            "当日命中".to_string()
+                                        }
+                                        (PickScopeWay::Any, ScopeHit::Bool(true)) => {
+                                            "周期内命中".to_string()
+                                        }
+                                        (PickScopeWay::Consec(threshold), ScopeHit::Bool(true)) => {
+                                            format!("连续命中>={threshold}")
+                                        }
+                                        (PickScopeWay::Each, ScopeHit::Count(value)) => {
+                                            format!("命中 {value} 次")
+                                        }
+                                        (PickScopeWay::Recent, ScopeHit::Recent(Some(value))) => {
+                                            format!("最近命中距今 {value} 个交易日")
+                                        }
+                                        _ => "--".to_string(),
+                                    }
+                                })(
+                                    &hit, parsed_scope_way
+                                ),
+                            });
                         }
 
-                        for index in (keep_from..bs.len()).rev() {
-                            if bs[index] {
-                                return trade_dates.get(index).cloned();
-                            }
-                        }
-
-                        None
-                    })(&trade_dates, keep_from, &bool_series);
-
-                group_rows.push(StockPickRow {
-                    ts_code: ts_code.clone(),
-                    name: name_map.get(ts_code).cloned(),
-                    board: board_category(
-                        ts_code,
-                        name_map.get(ts_code).map(|value| value.as_str()),
-                    )
-                    .to_string(),
-                    concept: concept_map.get(ts_code).cloned(),
-                    latest_trigger_trade_date,
-                    pick_note: (|hit: &ScopeHit, scope_way: PickScopeWay| -> String {
-                        match (scope_way, hit) {
-                            (PickScopeWay::Last, ScopeHit::Bool(true)) => "当日命中".to_string(),
-                            (PickScopeWay::Any, ScopeHit::Bool(true)) => "周期内命中".to_string(),
-                            (PickScopeWay::Consec(threshold), ScopeHit::Bool(true)) => {
-                                format!("连续命中>={threshold}")
-                            }
-                            (PickScopeWay::Each, ScopeHit::Count(value)) => {
-                                format!("命中 {value} 次")
-                            }
-                            (PickScopeWay::Recent, ScopeHit::Recent(Some(value))) => {
-                                format!("最近命中距今 {value} 个交易日")
-                            }
-                            _ => "--".to_string(),
-                        }
-                    })(&hit, parsed_scope_way),
-                });
-            }
-
-            Ok(group_rows)
-        })
-        .collect::<Result<Vec<_>, _>>()
-    })?
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
+                        Ok(group_rows)
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()
+        })?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
 
     let mut rows = rows;
     rows.sort_by(|left, right| left.ts_code.cmp(&right.ts_code));

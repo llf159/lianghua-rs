@@ -47,12 +47,10 @@ import { ensureManagedSourcePath } from "../../apis/managedSource";
 import { readStoredRealtimeQuoteProvider } from "../../shared/realtimeSettings";
 
 import {
-  listRankTradeDates,
   listStockLookupRows,
-  rankOverview,
-  type OverviewRow,
   type StockLookupRow,
 } from "../../apis/reader";
+import { getTriggerTradeDateOptions } from "../../apis/strategyTriggers";
 
 import {
   sanitizeCodeInput,
@@ -99,8 +97,6 @@ import type { DetailsStrategyCompareSnapshot } from "../../shared/detailsLinkSta
 
 import "./css/DetailsPage.css";
 
-const DEFAULT_TOP_LIMIT = "100";
-
 const DETAIL_CHART_WINDOW_DAYS = 280;
 
 const WATERMARK_CONCEPT_LIMIT = 3;
@@ -134,57 +130,6 @@ export type DetailsPageProps = {
   evidenceNavigationItems?: DetailsNavigationItem[] | null;
   strategyCompareSnapshot?: DetailsStrategyCompareSnapshot | null;
 };
-
-function buildTopOptionLabel(row: OverviewRow) {
-  const rankText =
-    typeof row.rank === "number" && Number.isFinite(row.rank)
-      ? `#${Math.round(row.rank)}`
-      : "#--";
-  const scoreText =
-    typeof row.total_score === "number" && Number.isFinite(row.total_score)
-      ? row.total_score.toFixed(2)
-      : "--";
-  const nameText =
-    typeof row.name === "string" && row.name.trim() !== ""
-      ? row.name
-      : "未命名";
-  return `${rankText} ${row.ts_code} ${nameText} 分数 ${scoreText}`;
-}
-
-function toPositiveInt(raw: string) {
-  const parsed = Number(raw.trim());
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    return null;
-  }
-  return parsed;
-}
-
-function findMatchingTopValue(rows: OverviewRow[], codeInput: string) {
-  const hit = rows.find((row) => splitTsCode(row.ts_code) === codeInput);
-  return hit?.ts_code ?? "";
-}
-
-function buildNavigationItemFromOverviewRow(
-  row: OverviewRow,
-  fallbackTradeDate: string,
-  sourcePath: string,
-): DetailsNavigationItem {
-  const tradeDate =
-    typeof row.trade_date === "string" && row.trade_date.trim() !== ""
-      ? row.trade_date.trim()
-      : fallbackTradeDate.trim() || undefined;
-  const name =
-    typeof row.name === "string" && row.name.trim() !== ""
-      ? row.name.trim()
-      : undefined;
-
-  return {
-    tsCode: row.ts_code,
-    tradeDate,
-    sourcePath: sourcePath.trim() || undefined,
-    name,
-  };
-}
 
 function normalizeIntervalRestoreRequest(
   startTradeDate: string,
@@ -685,11 +630,8 @@ export default function DetailsPage({
   const [sourcePath, setSourcePath] = useState(() => readStoredSourcePath());
   const [tradeDateInput, setTradeDateInput] = useState("");
   const [lookupInput, setLookupInput] = useState("");
-  const [topLimitInput, setTopLimitInput] = useState(DEFAULT_TOP_LIMIT);
 
-  const [topRows, setTopRows] = useState<OverviewRow[]>([]);
   const [stockLookupRows, setStockLookupRows] = useState<StockLookupRow[]>([]);
-  const [topResolvedDate, setTopResolvedDate] = useState("");
   const [detailData, setDetailData] = useState<StockDetailPageData | null>(
     null,
   );
@@ -702,12 +644,10 @@ export default function DetailsPage({
     null,
   );
 
-  const [topLoading, setTopLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailIndicatorsLoading, setDetailIndicatorsLoading] = useState(false);
   const [detailIndicatorsNotice, setDetailIndicatorsNotice] = useState("");
   const [dateOptionsLoading, setDateOptionsLoading] = useState(false);
-  const [topError, setTopError] = useState("");
   const [detailError, setDetailError] = useState("");
   const [watchObserveItems, setWatchObserveItems] = useState<WatchObserveRow[]>(
     [],
@@ -752,7 +692,7 @@ export default function DetailsPage({
   const chartCardRef = useRef<HTMLElement | null>(null);
   const overviewCardRef = useRef<HTMLElement | null>(null);
   const pendingPageScrollRef = useRef<ScrollSnapshot | null>(null);
-  const autoFillTopRef = useRef(true);
+  const autoFillTopRef = useRef(false);
   const detailRealtimeLongPressTimerRef = useRef<number | null>(null);
   const detailRealtimeLongPressHandledRef = useRef(false);
   const detailRealtimeLoadingRef = useRef(false);
@@ -807,10 +747,6 @@ export default function DetailsPage({
     () => findExactStockLookupMatch(stockLookupRows, lookupInput),
     [stockLookupRows, lookupInput],
   );
-  const selectedTopDigits = exactStockLookupMatch
-    ? getLookupDigits(exactStockLookupMatch.ts_code)
-    : inputCodeDigits;
-  const selectedTopValue = findMatchingTopValue(topRows, selectedTopDigits);
   const readTargetCode =
     normalizedCode ||
     (exactStockLookupMatch
@@ -1108,7 +1044,7 @@ export default function DetailsPage({
       setDateOptionsLoading(true);
       try {
         const values = normalizeTradeDates(
-          await listRankTradeDates(sourcePathTrimmed),
+          await getTriggerTradeDateOptions(sourcePathTrimmed),
         );
         if (cancelled) {
           return;
@@ -1116,7 +1052,6 @@ export default function DetailsPage({
 
         setDateOptions(values);
         setTradeDateInput((current) => pickDateValue(current, values));
-        setTopError("");
       } catch (error) {
         if (cancelled) {
           return;
@@ -1124,7 +1059,7 @@ export default function DetailsPage({
 
         setDateOptions([]);
         setTradeDateInput(DEFAULT_DATE_OPTION);
-        setTopError(`读取日期列表失败: ${String(error)}`);
+        setDetailError(`读取日期列表失败: ${String(error)}`);
       } finally {
         if (!cancelled) {
           setDateOptionsLoading(false);
@@ -1163,101 +1098,6 @@ export default function DetailsPage({
       cancelled = true;
     };
   }, [sourcePathTrimmed]);
-
-  useEffect(() => {
-    if (!sourcePathTrimmed || tradeDateInput.trim() === "") {
-      setTopLoading(false);
-      setTopRows([]);
-      setTopResolvedDate("");
-      setTopError("");
-      return;
-    }
-
-    const topLimit = toPositiveInt(topLimitInput);
-    if (topLimit === null) {
-      setTopLoading(false);
-      setTopRows([]);
-      setTopResolvedDate("");
-      setTopError("前列数量必须是正整数");
-      return;
-    }
-
-    let cancelled = false;
-    const loadTopRows = async () => {
-      setTopLoading(true);
-      setTopError("");
-      try {
-        const rows = await rankOverview({
-          sourcePath: sourcePathTrimmed,
-          tradeDate: tradeDateInput.trim() || undefined,
-          limit: topLimit,
-        });
-        if (cancelled) {
-          return;
-        }
-
-        setTopRows(rows);
-        setTopResolvedDate(
-          rows.find(
-            (row) =>
-              typeof row.trade_date === "string" &&
-              row.trade_date.trim() !== "",
-          )?.trade_date ?? "",
-        );
-      } catch (error) {
-        if (cancelled) {
-          return;
-        }
-        setTopRows([]);
-        setTopResolvedDate("");
-        setTopError(`读取排名前列失败: ${String(error)}`);
-      } finally {
-        if (!cancelled) {
-          setTopLoading(false);
-        }
-      }
-    };
-
-    void loadTopRows();
-    return () => {
-      cancelled = true;
-    };
-  }, [sourcePathTrimmed, tradeDateInput, topLimitInput]);
-
-  useEffect(() => {
-    if (
-      !autoFillTopRef.current ||
-      lookupInput.trim() !== "" ||
-      topRows.length === 0 ||
-      sourcePathTrimmed === ""
-    ) {
-      return;
-    }
-
-    const firstRow = topRows[0];
-    if (!firstRow) {
-      return;
-    }
-
-    const nextCode = sanitizeCodeInput(splitTsCode(firstRow.ts_code));
-    const nextTradeDate =
-      typeof firstRow.trade_date === "string" &&
-      firstRow.trade_date.trim() !== ""
-        ? firstRow.trade_date.trim()
-        : tradeDateInput.trim();
-
-    if (nextCode === "") {
-      return;
-    }
-
-    autoFillTopRef.current = false;
-    setLookupInput(firstRow.name?.trim() || nextCode);
-    setDetailError("");
-    setActiveIntervalContext(null);
-    setPendingIntervalRestore(null);
-    detailChartRef.current?.resetInterval(false);
-    void readDetail(sourcePathTrimmed, nextTradeDate, stdTsCode(nextCode));
-  }, [lookupInput, readDetail, sourcePathTrimmed, topRows, tradeDateInput]);
 
   function onReadDetail() {
     if (readTargetCode === "") {
@@ -1318,29 +1158,6 @@ export default function DetailsPage({
     onAutoReadDetail(tradeDateInput, stdTsCode(nextCode), row.name || nextCode);
   }
 
-  function onSelectTopRow(value: string) {
-    const matchedRow = topRows.find((row) => row.ts_code === value) ?? null;
-    const nextCode = sanitizeCodeInput(
-      splitTsCode(matchedRow?.ts_code ?? value),
-    );
-    if (nextCode === "") {
-      return;
-    }
-
-    const nextTradeDate =
-      typeof matchedRow?.trade_date === "string" &&
-      matchedRow.trade_date.trim() !== ""
-        ? matchedRow.trade_date.trim()
-        : tradeDateInput;
-
-    setInlineNavigationItems(null);
-    onAutoReadDetail(
-      nextTradeDate,
-      stdTsCode(nextCode),
-      matchedRow?.name?.trim() || nextCode,
-    );
-  }
-
   function onSelectPrevRankTradeDate(nextTradeDate: string) {
     const tradeDate = nextTradeDate.trim();
     if (!tradeDate || resolvedTsCode === "--") {
@@ -1377,7 +1194,7 @@ export default function DetailsPage({
 
   const resolvedTradeDate =
     detailData?.resolved_trade_date ??
-    (tradeDateInput.trim() || topResolvedDate || "--");
+    (tradeDateInput.trim() || "--");
   const resolvedTsCode =
     detailData?.resolved_ts_code ?? (readTargetCode || "--");
   const currentWatchObserveItem =
@@ -1464,18 +1281,6 @@ export default function DetailsPage({
       ["--details-side-stack-height" as const]: `${overviewCardHeight}px`,
     } as CSSProperties;
   }, [overviewCardHeight]);
-  const matchedTopDate = topResolvedDate || "--";
-  const defaultNavigationItems = useMemo(
-    () =>
-      topRows.map((row) =>
-        buildNavigationItemFromOverviewRow(
-          row,
-          tradeDateInput,
-          sourcePathTrimmed,
-        ),
-      ),
-    [sourcePathTrimmed, topRows, tradeDateInput],
-  );
   const hasEvidenceNavigation = normalizedEvidenceNavigationItems.length > 0;
   const currentEvidenceGroup =
     selectedEvidenceItem?.groupId ?? evidenceSelection?.groupId;
@@ -1497,7 +1302,7 @@ export default function DetailsPage({
       ? linkedNavigationItems
       : inlineNavigationItems && inlineNavigationItems.length > 0
         ? inlineNavigationItems
-        : defaultNavigationItems;
+        : [];
   const currentNavigationIndex = evidenceSelf
     ? activeNavigationItems.indexOf(evidenceSelf)
     : findNavigationIndex(
@@ -1657,7 +1462,6 @@ export default function DetailsPage({
     setPendingIntervalRestore(routeIntervalRestore);
     detailChartRef.current?.resetInterval(Boolean(routeIntervalRestore));
     setLookupInput(routeTsCode);
-    setTopError("");
     setDetailError("");
     void readDetail(
       nextSourcePath,
@@ -2112,79 +1916,52 @@ export default function DetailsPage({
               </select>
             </label>
 
-            <label className="details-field">
-              <span>前列数量</span>
-              <input
-                type="number"
-                min={1}
-                step={1}
-                value={topLimitInput}
-                onChange={(event) => setTopLimitInput(event.target.value)}
-                placeholder={DEFAULT_TOP_LIMIT}
-              />
-            </label>
-
             <label className="details-field details-field-span-2">
               <span>代码/名称输入，预览代码：{readTargetCode || "--"}</span>
-              <div className="details-autocomplete">
-                <input
-                  type="text"
-                  value={lookupInput}
-                  onChange={(event) => onLookupInputChange(event.target.value)}
-                  onFocus={() => setLookupFocused(true)}
-                  onBlur={() => setLookupFocused(false)}
-                  onKeyDown={(event) => {
-                    if (
-                      event.key === "Enter" &&
-                      stockNameCandidates.length > 0
-                    ) {
-                      event.preventDefault();
-                      onSelectStockCandidate(stockNameCandidates[0]);
-                    }
-                  }}
-                  placeholder="输入股票名称、代码或拼音首字母，支持候选补全"
-                />
-                {showStockNameCandidates ? (
-                  <div
-                    className="details-autocomplete-menu"
-                    onWheel={onCandidateWheel}
-                  >
-                    {stockNameCandidates.map((row) => {
-                      const code = getLookupDigits(row.ts_code);
-                      return (
-                        <button
-                          className="details-autocomplete-option"
-                          key={row.ts_code}
-                          type="button"
-                          onMouseDown={(event) => {
-                            event.preventDefault();
-                            onSelectStockCandidate(row);
-                          }}
-                        >
-                          <strong>{row.name}</strong>
-                          <span>{code || row.ts_code}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </div>
-            </label>
-
-            <label className="details-field details-field-span-2">
-              <span>从排名前列选择</span>
               <div className="details-inline-row">
-                <select
-                  value={selectedTopValue}
-                  onChange={(event) => onSelectTopRow(event.target.value)}
-                >
-                  <option value="">请选择</option>
-                  {topRows.map((row) => (
-                    <option key={row.ts_code} value={row.ts_code}>
-                      {buildTopOptionLabel(row)}
-                    </option>
-                  ))}
-                </select>
+                <div className="details-autocomplete">
+                  <input
+                    type="text"
+                    value={lookupInput}
+                    onChange={(event) => onLookupInputChange(event.target.value)}
+                    onFocus={() => setLookupFocused(true)}
+                    onBlur={() => setLookupFocused(false)}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === "Enter" &&
+                        stockNameCandidates.length > 0
+                      ) {
+                        event.preventDefault();
+                        onSelectStockCandidate(stockNameCandidates[0]);
+                      }
+                    }}
+                    placeholder="输入股票名称、代码或拼音首字母，支持候选补全"
+                  />
+                  {showStockNameCandidates ? (
+                    <div
+                      className="details-autocomplete-menu"
+                      onWheel={onCandidateWheel}
+                    >
+                      {stockNameCandidates.map((row) => {
+                        const code = getLookupDigits(row.ts_code);
+                        return (
+                          <button
+                            className="details-autocomplete-option"
+                            key={row.ts_code}
+                            type="button"
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                              onSelectStockCandidate(row);
+                            }}
+                          >
+                            <strong>{row.name}</strong>
+                            <span>{code || row.ts_code}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
                 <button
                   className="details-primary-btn details-primary-btn-alt"
                   type="button"
@@ -2198,22 +1975,14 @@ export default function DetailsPage({
                   {detailLoading ? "读取详情中..." : "读取详情"}
                 </button>
               </div>
-              <small>
-                候选来源日期: {matchedTopDate}
-                {topLoading ? "（更新中...）" : ""}
-              </small>
             </label>
           </div>
-          {topError ? <div className="details-error">{topError}</div> : null}
           {detailError ? (
             <div className="details-error">{detailError}</div>
           ) : null}
         </section>
       )}
 
-      {isLinkedOverlay && topError ? (
-        <div className="details-error">{topError}</div>
-      ) : null}
       {isLinkedOverlay && detailError ? (
         <div className="details-error">{detailError}</div>
       ) : null}

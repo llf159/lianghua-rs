@@ -304,8 +304,9 @@ fn sync_gaini_bx_incremental(
         None,
         "正在增量同步概念/行业表现。".to_string(),
     );
-    let bx_row_count = sync_concept_performance_incremental(source_dir)
-        .map_err(|error| format!("行情已提交，但概念/行业表现增量同步失败；再次运行增量更新可自动补齐。{error}"))?;
+    let bx_row_count = sync_concept_performance_incremental(source_dir).map_err(|error| {
+        format!("行情已提交，但概念/行业表现增量同步失败；再次运行增量更新可自动补齐。{error}")
+    })?;
     emit_progress(
         progress_cb,
         "rebuild_concept_performance",
@@ -2323,10 +2324,8 @@ fn recover_pending_stock_repairs(
                     );
                 } else {
                     if one_summary.failed_items.is_empty() {
-                        round_failed_items.push((
-                            task.ts_code.clone(),
-                            "未返回可提交的行情数据".to_string(),
-                        ));
+                        round_failed_items
+                            .push((task.ts_code.clone(), "未返回可提交的行情数据".to_string()));
                     } else {
                         round_failed_items.extend(one_summary.failed_items);
                     }
@@ -2392,7 +2391,8 @@ fn download_pending_all_market_after_basic_data(
             .iter()
             .map(|item| item.ts_code.clone())
             .collect::<Vec<_>>();
-        let repair_conn = Connection::open(db_path_str).map_err(|e| format!("数据库连接错误:{e}"))?;
+        let repair_conn =
+            Connection::open(db_path_str).map_err(|e| format!("数据库连接错误:{e}"))?;
         let recovered = recover_pending_stock_repairs(
             &client,
             source_dir,
@@ -2654,80 +2654,80 @@ fn download_pending_all_market_after_basic_data(
                         |dr, chunk| -> Result<Vec<PreparedStockDownload>, String> {
                             let dr = dr.as_ref().map_err(Clone::clone)?;
                             let reports = dr.load_tor_r_reports(
-                            &chunk
+                                &chunk
+                                    .iter()
+                                    .map(|(code, _)| code.clone())
+                                    .collect::<Vec<_>>(),
+                            );
+                            let chunk_end_dates = chunk
                                 .iter()
-                                .map(|(code, _)| code.clone())
-                                .collect::<Vec<_>>(),
-                        );
-                        let chunk_end_dates = chunk
-                            .iter()
-                            .filter_map(|(ts_code, _)| {
-                                history_end_dates
-                                    .get(ts_code)
-                                    .map(|end_date| (ts_code.clone(), end_date.clone()))
-                            })
-                            .collect::<HashMap<_, _>>();
-                        let mut history_rows_by_stock = load_many_tail_rows_with_warmup_need(
-                            &dr,
-                            (|adj_type: AdjType| -> &'static str {
-                                match adj_type {
-                                    AdjType::Qfq => "qfq",
-                                    AdjType::Hfq => "hfq",
-                                    AdjType::Raw => "raw",
-                                    AdjType::Ind => "ind",
-                                }
-                            })(adj_type),
-                            &chunk_end_dates,
-                            warmup_need,
-                        )?;
-                        let mut chunk_out = Vec::with_capacity(chunk.len());
-
-                        for (ts_code, rows) in chunk {
-                            lianghua_model::task::checkpoint()?;
-                            let indicators = calc_increment_inds_from_history(
+                                .filter_map(|(ts_code, _)| {
+                                    history_end_dates
+                                        .get(ts_code)
+                                        .map(|end_date| (ts_code.clone(), end_date.clone()))
+                                })
+                                .collect::<HashMap<_, _>>();
+                            let mut history_rows_by_stock = load_many_tail_rows_with_warmup_need(
                                 &dr,
-                                ts_code,
-                                &reports,
-                                inds_cache,
-                                history_rows_by_stock.remove(ts_code),
-                                rows.as_slice(),
+                                (|adj_type: AdjType| -> &'static str {
+                                    match adj_type {
+                                        AdjType::Qfq => "qfq",
+                                        AdjType::Hfq => "hfq",
+                                        AdjType::Raw => "raw",
+                                        AdjType::Ind => "ind",
+                                    }
+                                })(adj_type),
+                                &chunk_end_dates,
+                                warmup_need,
                             )?;
-                            let start_date =
-                                rows.first().map(|row| row.trade_date.clone()).ok_or_else(
-                                    || format!("缺少通过校验的增量行: ts_code={ts_code}"),
+                            let mut chunk_out = Vec::with_capacity(chunk.len());
+
+                            for (ts_code, rows) in chunk {
+                                lianghua_model::task::checkpoint()?;
+                                let indicators = calc_increment_inds_from_history(
+                                    &dr,
+                                    ts_code,
+                                    &reports,
+                                    inds_cache,
+                                    history_rows_by_stock.remove(ts_code),
+                                    rows.as_slice(),
                                 )?;
-                            let end_date = rows
-                                .last()
-                                .map(|row| row.trade_date.clone())
-                                .ok_or_else(|| {
-                                    format!("缺少通过校验的增量行: ts_code={ts_code}")
-                                })?;
+                                let start_date =
+                                    rows.first().map(|row| row.trade_date.clone()).ok_or_else(
+                                        || format!("缺少通过校验的增量行: ts_code={ts_code}"),
+                                    )?;
+                                let end_date =
+                                    rows.last().map(|row| row.trade_date.clone()).ok_or_else(
+                                        || format!("缺少通过校验的增量行: ts_code={ts_code}"),
+                                    )?;
 
-                            chunk_out.push(PreparedStockDownload {
-                                ts_code: ts_code.clone(),
-                                start_date,
-                                end_date,
-                                adj_type,
-                                rows: rows.clone(),
-                                indicators,
-                            });
-                        }
+                                chunk_out.push(PreparedStockDownload {
+                                    ts_code: ts_code.clone(),
+                                    start_date,
+                                    end_date,
+                                    adj_type,
+                                    rows: rows.clone(),
+                                    indicators,
+                                });
+                            }
 
-                        let finished =
-                            finished_stocks.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
-                        emit_progress(
-                            progress_cb,
-                            "calc_incremental_indicators",
-                            finished,
-                            stock_rows.len(),
-                            chunk.last().map(|(ts_code, _)| ts_code.clone()),
-                            format!(
-                                "增量指标已计算 {finished} / {} 只股票，行情尚待提交。",
-                                stock_rows.len()
-                            ),
-                        );
-                        Ok(chunk_out)
-                    })
+                            let finished = finished_stocks
+                                .fetch_add(chunk.len(), Ordering::Relaxed)
+                                + chunk.len();
+                            emit_progress(
+                                progress_cb,
+                                "calc_incremental_indicators",
+                                finished,
+                                stock_rows.len(),
+                                chunk.last().map(|(ts_code, _)| ts_code.clone()),
+                                format!(
+                                    "增量指标已计算 {finished} / {} 只股票，行情尚待提交。",
+                                    stock_rows.len()
+                                ),
+                            );
+                            Ok(chunk_out)
+                        },
+                    )
                     .collect::<Vec<_>>()
             });
 
@@ -3649,7 +3649,9 @@ prec=6
         assert_eq!(committed_daily_rows, 1);
         assert_eq!(broken_stock_rows, 2);
 
-        assert!(crate::data::download_state::ensure_stock_data_ready_for_derived(source_path).is_err());
+        assert!(
+            crate::data::download_state::ensure_stock_data_ready_for_derived(source_path).is_err()
+        );
         drop(conn);
         let conn = Connection::open(&db_path).unwrap();
         assert_eq!(load_pending_stock_repairs(&conn).unwrap().len(), 1);
@@ -3658,7 +3660,9 @@ prec=6
         partial_repair.rows[0].trade_date = "20260105".to_string();
         write_prepared_stock_batch(&conn, &[partial_repair], false).unwrap();
         assert_eq!(load_pending_stock_repairs(&conn).unwrap().len(), 1);
-        assert!(crate::data::download_state::ensure_stock_data_ready_for_derived(source_path).is_err());
+        assert!(
+            crate::data::download_state::ensure_stock_data_ready_for_derived(source_path).is_err()
+        );
 
         write_prepared_stock_batch(&conn, &[valid_repair], true)
             .expect("commit stock repair and pending marker");

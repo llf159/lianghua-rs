@@ -145,7 +145,8 @@ pub fn evaluate_cached_rule_triggers(
     }
 
     let when_label = format!("{}.when", rule.name);
-    let when_val = eval_program_isolated(rt, &rule.when_ast, &rule.when_assigned_names, &when_label)?;
+    let when_val =
+        eval_program_isolated(rt, &rule.when_ast, &rule.when_assigned_names, &when_label)?;
     let hits = Value::as_bool_series(&when_val, len)
         .map_err(|e| format!("策略 {when_label}：{}", e.msg))?;
 
@@ -228,14 +229,21 @@ mod tests {
         let mut rt = Runtime::default();
         rt.vars.insert(
             "C".into(),
-            Value::NumSeries(vec![Some(9.0), Some(10.0), Some(12.0), Some(8.0), Some(11.0)]),
+            Value::NumSeries(vec![
+                Some(9.0),
+                Some(10.0),
+                Some(12.0),
+                Some(8.0),
+                Some(11.0),
+            ]),
         );
         let dates: Vec<String> = ["20260101", "20260102", "20260103", "20260104", "20260105"]
             .into_iter()
             .map(String::from)
             .collect();
 
-        let rows = evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 0, &mut rt).unwrap();
+        let rows =
+            evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 0, &mut rt).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].trade_date, "20260102");
         assert_eq!(rows[0].streak, 1);

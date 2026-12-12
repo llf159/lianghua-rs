@@ -1,8 +1,4 @@
-use std::{
-    collections::HashSet,
-    fs,
-    path::Path,
-};
+use std::{collections::HashSet, fs, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -157,8 +153,12 @@ fn parse_and_compile_chart_indicator_settings(
         columns.extend(panel_fields.iter().cloned());
     }
     compile_chart_indicator_config(&config, db_columns.as_ref())?;
-    let summary =
-        summarize_chart_indicator_config_with_columns(source_path, &config, db_columns, panel_fields)?;
+    let summary = summarize_chart_indicator_config_with_columns(
+        source_path,
+        &config,
+        db_columns,
+        panel_fields,
+    )?;
     Ok((config, summary))
 }
 

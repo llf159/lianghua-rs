@@ -425,8 +425,8 @@ fn config_file_path(source_path: &str) -> PathBuf {
 fn load_panel_config(source_path: &str) -> Result<(MarketPanelConfig, String, bool), String> {
     let path = config_file_path(source_path);
     if path.exists() {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+        let raw =
+            fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
         let parsed = parse_and_validate_config(&raw)?;
         Ok((parsed, raw, true))
     } else {
@@ -437,7 +437,10 @@ fn load_panel_config(source_path: &str) -> Result<(MarketPanelConfig, String, bo
 
 fn validate_config(config: &MarketPanelConfig) -> Result<(), String> {
     if config.version != 1 {
-        return Err(format!("不支持的配置版本: {}（当前支持 version = 1）", config.version));
+        return Err(format!(
+            "不支持的配置版本: {}（当前支持 version = 1）",
+            config.version
+        ));
     }
     if config.column.is_empty() {
         return Err("配置至少需要包含一个 [[column]] 列定义".to_string());
@@ -461,7 +464,10 @@ fn validate_config(config: &MarketPanelConfig) -> Result<(), String> {
         }
         for metric in &group.metric {
             if metric.key.trim().is_empty() || metric.label.trim().is_empty() {
-                return Err(format!("分组 {} 存在缺少 key 或 label 的指标项", group.title));
+                return Err(format!(
+                    "分组 {} 存在缺少 key 或 label 的指标项",
+                    group.title
+                ));
             }
             if !matches!(metric.tone.as_str(), "signed" | "neutral") {
                 return Err(format!(
@@ -514,10 +520,7 @@ fn parse_and_validate_config(raw: &str) -> Result<MarketPanelConfig, String> {
 }
 
 fn normalize_trade_date(value: Option<String>) -> Option<String> {
-    let cleaned = value?
-        .trim()
-        .replace('-', "")
-        .replace('/', "");
+    let cleaned = value?.trim().replace('-', "").replace('/', "");
     if cleaned.len() == 8 && cleaned.chars().all(|c| c.is_ascii_digit()) {
         Some(cleaned)
     } else {
@@ -624,25 +627,37 @@ pub fn save_market_panel_config_structured(
     if config.version == 0 {
         config.version = 1;
     }
-    if config.delta_label.as_deref().is_some_and(|s| s.trim().is_empty()) {
+    if config
+        .delta_label
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
         config.delta_label = None;
     }
     for col in &mut config.column {
-        if col.short_label.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        if col
+            .short_label
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
             col.short_label = None;
         }
     }
     for group in &mut config.group {
         for metric in &mut group.metric {
             metric.values.retain(|_, v| !v.trim().is_empty());
-            if metric.delta_col.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            if metric
+                .delta_col
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
                 metric.delta_col = None;
             }
         }
     }
     validate_config(&config)?;
-    let raw_toml =
-        toml::to_string_pretty(&config).map_err(|e| format!("序列化 market_panel.toml 失败: {e}"))?;
+    let raw_toml = toml::to_string_pretty(&config)
+        .map_err(|e| format!("序列化 market_panel.toml 失败: {e}"))?;
     let path = config_file_path(trimmed);
     fs::write(&path, &raw_toml).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
     get_market_panel_config(trimmed.to_string())
@@ -711,10 +726,8 @@ pub fn get_market_state_panel(
 
     let conn = open_source_conn(trimmed)?;
     let available = query_available_market_indicators(&conn);
-    let available_set: BTreeSet<String> = available
-        .iter()
-        .map(|s| s.to_ascii_uppercase())
-        .collect();
+    let available_set: BTreeSet<String> =
+        available.iter().map(|s| s.to_ascii_uppercase()).collect();
     let sessions = query_market_sessions(&conn)?;
 
     if sessions.is_empty() {
@@ -943,8 +956,15 @@ enum Token {
 enum Expr {
     Number(f64),
     Var(String),
-    Unary { op: UnaryOp, inner: Box<Expr> },
-    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
+    Unary {
+        op: UnaryOp,
+        inner: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     Abs(Box<Expr>),
 }
 
@@ -1051,7 +1071,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             i += 1;
             continue;
         }
-        if ch.is_ascii_digit() || (ch == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        if ch.is_ascii_digit()
+            || (ch == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
         {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {

@@ -17,10 +17,8 @@ pub const ALL_SLOTS: &[&str] = &[
     "similarity",
 ];
 
-pub const WATCHLIST_SETTING_KEYS: &[&str] = &[
-    "lh_intraday_monitor_watchlist_v1",
-    "am_board_filter",
-];
+pub const WATCHLIST_SETTING_KEYS: &[&str] =
+    &["lh_intraday_monitor_watchlist_v1", "am_board_filter"];
 
 pub fn setting_keys() -> &'static [&'static str] {
     &[
@@ -52,7 +50,6 @@ pub fn setting_keys() -> &'static [&'static str] {
         "am_speed_min_ticks",
         "am_volume_ratio_threshold",
         "am_rank_highlight_threshold",
-        "am_scene_stage_threshold",
         "am_top_limit",
         "am_board_filter",
         "am_other_sort_expression",
@@ -178,7 +175,10 @@ pub(super) fn collect_slot_files(
             for name in ["score_rule.toml", "chip_change_rule.toml"] {
                 let path = source.join(name);
                 if path.exists() {
-                    files.insert(format!("source/{name}"), fs::read(path).map_err(|e| e.to_string())?);
+                    files.insert(
+                        format!("source/{name}"),
+                        fs::read(path).map_err(|e| e.to_string())?,
+                    );
                 }
             }
             collect_dir_files(source, "strategy_backups", &mut files)?;
@@ -188,7 +188,10 @@ pub(super) fn collect_slot_files(
             for name in ["ind.toml", "chart_indicators.toml", "market_panel.toml"] {
                 let path = source.join(name);
                 if path.exists() {
-                    files.insert(format!("source/{name}"), fs::read(path).map_err(|e| e.to_string())?);
+                    files.insert(
+                        format!("source/{name}"),
+                        fs::read(path).map_err(|e| e.to_string())?,
+                    );
                 }
             }
         }
@@ -297,7 +300,9 @@ fn backup_before_overwrite(source: &Path, member: &str, existing: &[u8]) -> Resu
     let stamp = Utc::now().format("%Y%m%d_%H%M%S_%3f");
     match member {
         "source/score_rule.toml" => {
-            let dir = source.join("strategy_backups").join(format!("cloud-{stamp}"));
+            let dir = source
+                .join("strategy_backups")
+                .join(format!("cloud-{stamp}"));
             atomic_write(&dir.join("score_rule.toml"), existing)?;
             atomic_write(
                 &dir.join("meta.json"),

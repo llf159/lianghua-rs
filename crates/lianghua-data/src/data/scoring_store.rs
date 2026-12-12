@@ -1,14 +1,7 @@
-use std::{
-    fs::create_dir_all,
-    path::Path,
-    sync::mpsc::Receiver,
-    time,
-};
+use std::{fs::create_dir_all, path::Path, sync::mpsc::Receiver, time};
 
 use duckdb::{Appender, Connection, params};
-use lianghua_model::scoring::{
-    StrategyTriggerRow, TriggerWriteMessage, TriggerWriteProfile,
-};
+use lianghua_model::scoring::{StrategyTriggerRow, TriggerWriteMessage, TriggerWriteProfile};
 use lianghua_model::{DownloadProgress, DownloadProgressCallback};
 
 pub const STRATEGY_TRIGGERS_TABLE: &str = "strategy_triggers";
@@ -137,9 +130,7 @@ pub fn read_score_compute_checkpoint(
         _ => None,
     };
     Ok(Some(ScoreComputeCheckpoint {
-        resume_key: row
-            .get(0)
-            .map_err(|e| format!("读取断点指纹失败:{e}"))?,
+        resume_key: row.get(0).map_err(|e| format!("读取断点指纹失败:{e}"))?,
         parameters,
     }))
 }
@@ -352,8 +343,7 @@ pub fn write_trigger_batches_from_channel(
             .map_err(|e| format!("清理计算断点失败:{e}"))?;
     }
 
-    tx.commit()
-        .map_err(|e| format!("提交触发事务失败:{e}"))?;
+    tx.commit().map_err(|e| format!("提交触发事务失败:{e}"))?;
     profile.commit_ms = commit_started.elapsed().as_millis() as u64;
 
     let checkpoint_started = time::Instant::now();

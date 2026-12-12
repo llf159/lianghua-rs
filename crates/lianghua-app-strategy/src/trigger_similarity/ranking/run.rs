@@ -1417,7 +1417,9 @@ mod tests {
                 }
             }
             let mut insert_rule = result
-                .prepare("INSERT INTO strategy_triggers VALUES (?, ?, '启动规则', '启动规则', 1, '{}')")
+                .prepare(
+                    "INSERT INTO strategy_triggers VALUES (?, ?, '启动规则', '启动规则', 1, '{}')",
+                )
                 .expect("prepare rule rows");
             for (index, stock) in stocks.iter().skip(1).enumerate() {
                 insert_rule

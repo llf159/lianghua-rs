@@ -288,10 +288,6 @@ export async function runThsConceptDownload(request: ThsConceptDownloadRequest) 
   return invoke<DataDownloadRunResult>('run_ths_concept_download', { request })
 }
 
-export async function runConceptPerformanceRepair(request: ConceptPerformanceRepairRequest) {
-  return invoke<DataDownloadRunResult>('run_concept_performance_repair', { request })
-}
-
 export async function runConceptMostRelatedRepair(request: ConceptMostRelatedRepairRequest) {
   return invoke<DataDownloadRunResult>('run_concept_most_related_repair', { request })
 }

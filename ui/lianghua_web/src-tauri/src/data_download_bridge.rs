@@ -1,23 +1,10 @@
 use std::time::Instant;
 
 use lianghua_app_data::download::{
-    CompanyDownloadRunInput as CoreCompanyDownloadRunInput,
-    ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
-    ConceptPerformanceRepairRunInput as CoreConceptPerformanceRepairRunInput,
-    DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
-    DragonTigerDownloadRunInput as CoreDragonTigerDownloadRunInput,
-    IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
-    MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
-    PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
-    PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
-    StockDataIndicatorColumnsDeleteRunInput as CoreStockDataIndicatorColumnsDeleteRunInput,
-    StockDataIndicatorColumnsRebuildRunInput as CoreStockDataIndicatorColumnsRebuildRunInput,
-    ThsConceptDownloadRunInput as CoreThsConceptDownloadRunInput,
     get_data_download_status as core_get_data_download_status,
     get_indicator_manage_page as core_get_indicator_manage_page,
     prepare_company_fundamentals_download_run as core_prepare_company_fundamentals_download_run,
     prepare_concept_most_related_repair_run as core_prepare_concept_most_related_repair_run,
-    prepare_concept_performance_repair_run as core_prepare_concept_performance_repair_run,
     prepare_data_download_run as core_prepare_data_download_run,
     prepare_dragon_tiger_download_run as core_prepare_dragon_tiger_download_run,
     prepare_missing_stock_repair_run as core_prepare_missing_stock_repair_run,
@@ -28,7 +15,6 @@ use lianghua_app_data::download::{
     prepare_ths_concept_download_run as core_prepare_ths_concept_download_run,
     run_prepared_company_download as core_run_prepared_company_download,
     run_prepared_concept_most_related_repair as core_run_prepared_concept_most_related_repair,
-    run_prepared_concept_performance_repair as core_run_prepared_concept_performance_repair,
     run_prepared_data_download as core_run_prepared_data_download,
     run_prepared_dragon_tiger_download as core_run_prepared_dragon_tiger_download,
     run_prepared_missing_stock_repair as core_run_prepared_missing_stock_repair,
@@ -37,6 +23,17 @@ use lianghua_app_data::download::{
     run_prepared_stock_data_indicator_columns_rebuild as core_run_prepared_stock_data_indicator_columns_rebuild,
     run_prepared_ths_concept_download as core_run_prepared_ths_concept_download,
     save_indicator_manage_page as core_save_indicator_manage_page,
+    CompanyDownloadRunInput as CoreCompanyDownloadRunInput,
+    ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
+    DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
+    DragonTigerDownloadRunInput as CoreDragonTigerDownloadRunInput,
+    IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
+    MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
+    PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
+    PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
+    StockDataIndicatorColumnsDeleteRunInput as CoreStockDataIndicatorColumnsDeleteRunInput,
+    StockDataIndicatorColumnsRebuildRunInput as CoreStockDataIndicatorColumnsRebuildRunInput,
+    ThsConceptDownloadRunInput as CoreThsConceptDownloadRunInput,
 };
 use lianghua_download::download::runner::DownloadProgress as CoreDownloadProgress;
 use serde::{Deserialize, Serialize};
@@ -675,36 +672,6 @@ pub async fn run_ths_concept_download(
                     "{label} 已完成，成功 {} 只，失败 {} 只。",
                     r.summary.success_count, r.summary.failed_count
                 ),
-            )
-        },
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn run_concept_performance_repair(
-    app: tauri::AppHandle,
-    request: SourceTaskRequest,
-) -> Result<DataDownloadRunResult, String> {
-    let source_path = request.source_path.clone();
-    run_managed_download_task(
-        app,
-        request.download_id,
-        request.source_path,
-        request.task_group,
-        "main",
-        "已启动，正在准备补全概念表现库。",
-        move || {
-            let p = core_prepare_concept_performance_repair_run(
-                CoreConceptPerformanceRepairRunInput { source_path },
-            )?;
-            Ok((p.action.clone(), p.action_label.clone(), p))
-        },
-        |p, cb| core_run_prepared_concept_performance_repair(p, Some(cb)),
-        |label, r| {
-            (
-                total_processed(r),
-                format!("{label} 已完成，写入 {} 行。", r.summary.saved_rows),
             )
         },
     )

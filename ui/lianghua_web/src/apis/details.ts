@@ -383,23 +383,6 @@ export async function getStockDetailOverview(query: {
   return invoke<StockDetailOverviewData>('get_stock_detail_overview', query)
 }
 
-export async function getStockDetailStrategySnapshot(query: {
-  sourcePath: string
-  tradeDate?: string
-  tsCode: string
-}) {
-  return invoke<StockDetailStrategySnapshotData>('get_stock_detail_strategy_snapshot', query)
-}
-
-export async function getStockDetailPrevRanks(query: {
-  sourcePath: string
-  tradeDate?: string
-  tsCode: string
-  prevRankDays?: number
-}) {
-  return invoke<StockDetailPrevRanksData>('get_stock_detail_prev_ranks', query)
-}
-
 export async function getStockDetailPrevOpportunities(query: {
   sourcePath: string
   tradeDate?: string
@@ -410,15 +393,6 @@ export async function getStockDetailPrevOpportunities(query: {
     'get_stock_detail_prev_opportunities',
     query,
   )
-}
-
-export async function getStockSimilarityPage(query: {
-  sourcePath: string
-  tradeDate?: string
-  tsCode: string
-  limit?: number
-}) {
-  return invoke<StockSimilarityPageData>('get_stock_similarity_page', query)
 }
 
 export async function getStockDetailRealtime(query: {
@@ -432,17 +406,6 @@ export async function getStockDetailRealtime(query: {
 
 export async function getStockDetailIntraday(query: { sourcePath: string; tsCode: string }) {
   return invoke<TencentIntradayData>('get_stock_detail_intraday', query)
-}
-
-export async function getStockDetailIntradaySnapshot(query: {
-  sourcePath: string
-  tsCode: string
-  chartWindowDays?: number
-}) {
-  return invoke<StockDetailIntradaySnapshotData>(
-    'get_stock_detail_intraday_snapshot',
-    query,
-  )
 }
 
 export async function getStockDetailCyq(query: {

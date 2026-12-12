@@ -3,8 +3,8 @@ use super::maintenance_stage::{
 };
 use crate::data::cyq_chen_data::compute::{
     compute_prepared_cyq_chen_incremental_stock_group_batch,
-    compute_prepared_cyq_chen_stock_group_batch, finalize_cyq_chen_rebuild_db, finish_cyq_chen_write,
-    query_source_trade_date_range, resolve_cyq_chen_load_start_date,
+    compute_prepared_cyq_chen_stock_group_batch, finalize_cyq_chen_rebuild_db,
+    finish_cyq_chen_write, query_source_trade_date_range, resolve_cyq_chen_load_start_date,
     resolve_cyq_chen_rebuild_trade_date_range, source_stock_data_exists,
     write_cyq_chen_wave_batches_from_channel,
 };
@@ -313,7 +313,13 @@ pub fn maintain_cyq_chen_incremental_if_db_exists(
         // 单流 Arrow 顺序扫描检查点一次，并按连续排序股票组归桶送入计算池：
         // 既避免多线程并发全表扫检查点 OOM，又保持每组 ts_code 连续以命中行情库 zone-map 裁剪。
         let (group_tx, group_rx) = sync_channel::<
-            Result<(Vec<String>, std::collections::HashMap<String, (String, String, Option<String>)>), String>,
+            Result<
+                (
+                    Vec<String>,
+                    std::collections::HashMap<String, (String, String, Option<String>)>,
+                ),
+                String,
+            >,
         >(compute_threads);
         let ts_codes_ref = &ts_codes;
         let buffer_budget =
