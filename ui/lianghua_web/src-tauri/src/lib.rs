@@ -3,6 +3,7 @@ mod data_download_bridge;
 mod data_source_session;
 mod eastmoney_session;
 mod managed_source_bridge;
+mod research_bridge;
 mod task_control;
 mod warehouse;
 
@@ -2627,7 +2628,17 @@ pub fn run() {
             update_watch_observe_tag,
             update_watch_observe_marked_date,
             resolve_watch_observe_watch_date,
-            remove_watch_observe_rows
+            remove_watch_observe_rows,
+            research_bridge::get_research_init_meta,
+            research_bridge::run_opportunity_research,
+            research_bridge::run_chip_research,
+            research_bridge::run_chip_stock_trace,
+            research_bridge::run_market_research,
+            research_bridge::run_market_expr_study,
+            research_bridge::run_cross_day_matrix,
+            research_bridge::get_research_sample_kline,
+            research_bridge::save_research_preset,
+            research_bridge::delete_research_preset
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

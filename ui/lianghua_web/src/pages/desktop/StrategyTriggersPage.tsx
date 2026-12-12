@@ -896,7 +896,16 @@ export default function StrategyTriggersPage() {
                       </span>
                     )}
                   </td>
-                  <td title={row.sameDayRules.join(" / ")}>
+                  <td
+                    title={[
+                      `同日命中: ${row.sameDayRules.join(" / ")}`,
+                      row.recentRules && row.recentRules.length > 0
+                        ? `近10日前置: ${row.recentRules.join(", ")}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n")}
+                  >
                     {row.sameDayHitCount > 1 ? (
                       <span className="triggers-badge-resonance">
                         {row.sameDayHitCount}条
@@ -904,6 +913,14 @@ export default function StrategyTriggersPage() {
                     ) : (
                       <span className="triggers-muted">1条</span>
                     )}
+                    {row.recentRules && row.recentRules.length > 0 ? (
+                      <span
+                        className="triggers-badge-streak"
+                        style={{ marginLeft: 4 }}
+                      >
+                        +{row.recentRules.length}前
+                      </span>
+                    ) : null}
                   </td>
                   {extraFieldKeys.map((k) => (
                     <td key={k}>{renderExtraFieldCell(k, row.fields[k])}</td>

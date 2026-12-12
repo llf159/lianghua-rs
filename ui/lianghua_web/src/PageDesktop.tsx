@@ -21,7 +21,10 @@ const strategySubRoutes = [
   { path: "/strategy/rules", label: "机会策略" },
   { path: "/strategy/chip-change", label: "筹码策略" },
   { path: "/strategy/market-indicators", label: "市场指标" },
-  { path: "/strategy/cyq-chen", label: "筹码测试" },
+];
+
+const researchSubRoutes = [
+  { path: "/research/chip", label: "筹码研究" },
 ];
 
 const stockPickSubRoutes = [
@@ -40,6 +43,7 @@ export default function PageDesktop() {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isOverviewOpen, setIsOverviewOpen] = useState(true);
   const [isStockPickOpen, setIsStockPickOpen] = useState(true);
+  const [isResearchOpen, setIsResearchOpen] = useState(true);
   const [isRawDataOpen, setIsRawDataOpen] = useState(true);
   const [isStrategyOpen, setIsStrategyOpen] = useState(true);
   const contentRef = useRef<HTMLElement | null>(null);
@@ -47,11 +51,10 @@ export default function PageDesktop() {
     new Map<string, { top: number; left: number }>(),
   );
   const isOverviewActive = location.pathname.startsWith("/overview");
+  const isResearchActive = location.pathname.startsWith("/research");
   const isStockPickActive = location.pathname.startsWith("/stock-pick");
   const isRawDataActive = location.pathname.startsWith("/raw-data");
-  const isStrategyActive =
-    location.pathname.startsWith("/strategy") ||
-    location.pathname === "/cyq-chen";
+  const isStrategyActive = location.pathname.startsWith("/strategy");
 
   useLayoutEffect(() => {
     contentRef.current?.scrollTo({
@@ -137,6 +140,37 @@ export default function PageDesktop() {
           >
             {marketAnalysisMenuItem.label}
           </NavLink>
+
+          <div className="menu-group">
+            <button
+              className={
+                isResearchActive
+                  ? "menu-item menu-group-toggle active"
+                  : "menu-item menu-group-toggle"
+              }
+              type="button"
+              onClick={() => setIsResearchOpen((value) => !value)}
+            >
+              <span>量化研究</span>
+              <span>{isResearchOpen ? "▾" : "▸"}</span>
+            </button>
+
+            {isResearchOpen ? (
+              <div className="submenu-wrap">
+                {researchSubRoutes.map((menuItem) => (
+                  <NavLink
+                    key={menuItem.path}
+                    to={menuItem.path}
+                    className={({ isActive }) =>
+                      isActive ? "submenu-item active" : "submenu-item"
+                    }
+                  >
+                    {menuItem.label}
+                  </NavLink>
+                ))}
+              </div>
+            ) : null}
+          </div>
 
           <div className="menu-group">
             <button

@@ -20,6 +20,7 @@ export type StrategyTriggerViewRow = {
   fields: Record<string, TriggerFieldValue>;
   sameDayHitCount: number;
   sameDayRules: string[];
+  recentRules?: string[];
   name: string;
   board: string;
   totalMvYi?: number | null;

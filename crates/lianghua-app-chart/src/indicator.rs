@@ -14,10 +14,7 @@ use crate::{
     expr::{
         eval::{Runtime, Value},
         parser::Stmts,
-        validation::{
-            expression_input_identifiers, first_unsupported_expression_function,
-            parse_expression_program,
-        },
+        validation::expression_input_identifiers,
     },
 };
 
@@ -1010,11 +1007,14 @@ fn bool_series_to_json_values(series: &[bool]) -> Vec<serde_json::Value> {
 }
 
 fn compile_expression(expr: &str, path: &str) -> Result<Stmts, String> {
-    let stmts = parse_expression_program(expr)
-        .map_err(|error| format!("{path} parse failed at {}: {}", error.idx, error.msg))?;
-    if let Some(name) = first_unsupported_expression_function(&stmts) {
-        return Err(format!("{path} references unknown function `{name}`"));
-    }
+    let validator = crate::data::expr_validation::RegionValidationContext::new(
+        crate::data::expr_validation::ExpressionRegion::ChartIndicator,
+        None,
+        None,
+    );
+    let (stmts, _) = validator
+        .validate_expression(expr)
+        .map_err(|error| format!("{path} {error}"))?;
     Ok(stmts)
 }
 

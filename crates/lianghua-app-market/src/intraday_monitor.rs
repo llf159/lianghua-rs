@@ -25,10 +25,9 @@ use crate::{
         },
     },
     data::tools::{
-        collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names,
-        inject_empty_optional_cyq_chen_fields, inject_latest_num_fields,
-        inject_optional_cyq_chen_fields, inject_stock_extra_fields, load_st_list,
-        load_total_share_map, rt_max_len,
+        collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names, inject_latest_num_fields,
+        inject_optional_cyq_chen_fields, inject_stock_extra_fields, load_total_share_map,
+        rt_max_len,
     },
     utils::utils::board_category,
 };
@@ -582,140 +581,23 @@ pub fn validate_intraday_monitor_template_expression(
         return Err("表达式不能为空".to_string());
     }
 
-    let ast = parse_expression_program(&normalized)
-        .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
-    validate_expression_functions(&ast)?;
-    let warmup_need = estimate_expression_warmup(&ast)?;
-    let required_runtime_keys = collect_intraday_template_runtime_keys(&[&ast]);
-    let cyq_chen_runtime_keys = collect_intraday_template_cyq_chen_keys(&[&ast]);
-    let row_data = (|source_path: Option<&str>,
-                     warmup_need: usize,
-                     required_runtime_keys: &HashSet<String>,
-                     cyq_chen_runtime_keys: &HashSet<String>|
-     -> Result<RowData, String> {
-        if let Some(source_path) = source_path.map(str::trim).filter(|value| !value.is_empty()) {
-            return (|source_path: &str,
-                     warmup_need: usize,
-                     required_runtime_keys: &HashSet<String>,
-                     cyq_chen_runtime_keys: &HashSet<String>|
-             -> Result<RowData, String> {
-                let indicator_cache = cache_ind_build(source_path)?;
-                let mut reader_runtime_keys = required_runtime_keys.clone();
-                if !indicator_cache.is_empty() {
-                    add_indicator_input_runtime_keys(&mut reader_runtime_keys);
-                }
-                let reader = DataReader::new_with_runtime_keys(source_path, &reader_runtime_keys)?;
-                let latest_trade_date = reader
-                    .conn
-                    .query_row(
-                        "SELECT MAX(trade_date) FROM stock_data WHERE adj_type = ?",
-                        [DEFAULT_ADJ_TYPE],
-                        |row| row.get::<_, Option<String>>(0),
-                    )
-                    .map_err(|e| format!("读取实时模板校验交易日失败: {e}"))?
-                    .ok_or_else(|| "stock_data 缺少可用于实时模板校验的交易日".to_string())?;
-                let sample_ts_code = reader
-        .conn
-        .query_row(
-            "SELECT ts_code FROM stock_data WHERE adj_type = ? AND trade_date = ? ORDER BY ts_code LIMIT 1",
-            [DEFAULT_ADJ_TYPE, &latest_trade_date],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(|e| format!("读取实时模板校验样本股票失败: {e}"))?;
-
-                let indicator_warmup_need = if indicator_cache.is_empty() {
-                    0
-                } else {
-                    warmup_ind_estimate(source_path)?
-                };
-                let need_rows = warmup_need.max(indicator_warmup_need).max(2);
-                let mut row_data = reader.load_one_tail_rows(
-                    &sample_ts_code,
-                    DEFAULT_ADJ_TYPE,
-                    &latest_trade_date,
-                    need_rows,
-                )?;
-                row_data = normalize_runtime_row_data(row_data)?;
-
-                let st_list = load_st_list(source_path).unwrap_or_default();
-                let total_share = load_total_share_map(source_path)
-                    .ok()
-                    .and_then(|items| items.get(&sample_ts_code).copied());
-                inject_stock_extra_fields(
-                    &mut row_data,
-                    &sample_ts_code,
-                    st_list.contains(&sample_ts_code),
-                    total_share,
-                )?;
-                inject_template_validation_extra_series(&mut row_data)?;
-                inject_optional_cyq_chen_fields(
-                    &mut row_data,
-                    source_path,
-                    &sample_ts_code,
-                    cyq_chen_runtime_keys,
-                );
-
-                if !indicator_cache.is_empty() {
-                    for (name, series) in calc_inds_with_cache_lossy(&indicator_cache, &row_data) {
-                        row_data.cols.insert(name, series);
-                    }
-                }
-
-                row_data.validate()?;
-                Ok(row_data)
-            })(
-                source_path,
-                warmup_need,
-                required_runtime_keys,
-                cyq_chen_runtime_keys,
-            );
-        }
-
-        let len = warmup_need.max(2);
-        let trade_dates = (0..len)
-            .map(|index| format!("202401{:02}", index + 1))
-            .collect::<Vec<_>>();
-        let mut cols = HashMap::with_capacity(RUNTIME_INPUT_KEYS.len() + 8);
-
-        for key in RUNTIME_INPUT_KEYS {
-            let series = (0..len)
-                .map(|index| Some(index as f64 + 1.0))
-                .collect::<Vec<_>>();
-            cols.insert(key.to_string(), series);
-        }
-
-        for key in INTRADAY_REALTIME_FIELDS.iter().map(|field| field.name) {
-            let mut series = vec![None; len];
-            if let Some(last) = series.last_mut() {
-                *last = Some(1.0);
-            }
-            cols.insert(key.to_string(), series);
-        }
-
-        cols.insert("ZHANG".to_string(), vec![Some(0.095); len]);
-        cols.insert("TOTAL_MV_YI".to_string(), vec![Some(100.0); len]);
-
-        let mut out = RowData { trade_dates, cols };
-        inject_template_validation_extra_series(&mut out)?;
-        inject_empty_optional_cyq_chen_fields(&mut out, cyq_chen_runtime_keys)?;
-        out.validate()?;
-        Ok(out)
-    })(
+    let mut validator = crate::data::expr_validation::RegionValidationContext::new(
+        crate::data::expr_validation::ExpressionRegion::IntradayMonitor,
         source_path,
-        warmup_need,
-        &required_runtime_keys,
-        &cyq_chen_runtime_keys,
-    )?;
-    let mut rt = row_into_rt(row_data)?;
-    let value = rt
-        .eval_program(&ast)
-        .map_err(|e| format!("表达式运行错误:{}", e.msg))?;
-    let len = rt_max_len(&rt);
-    Value::as_bool_series(&value, len).map_err(|e| format!("表达式返回值非布尔:{}", e.msg))?;
+        None,
+    );
+    if let Some(dir) = source_path.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Ok(inds) = crate::data::IndsData::load_inds(dir) {
+            for ind in inds {
+                validator.add_allowed_field(ind.name);
+            }
+        }
+    }
+    let (_, summary) = validator.validate_expression(&normalized)?;
 
     Ok(IntradayMonitorTemplateValidationData {
         normalized_expression: normalized,
-        warmup_need,
+        warmup_need: summary.warmup,
         message: "表达式可用于实时模板".to_string(),
     })
 }
@@ -766,34 +648,6 @@ pub(crate) fn normalize_runtime_row_data(row_data: RowData) -> Result<RowData, S
     };
     out.validate()?;
     Ok(out)
-}
-
-fn inject_template_validation_extra_series(row_data: &mut RowData) -> Result<(), String> {
-    let len = row_data.trade_dates.len();
-
-    for key in INTRADAY_REALTIME_FIELDS.iter().map(|field| field.name) {
-        let mut series = vec![None; len];
-        if let Some(last) = series.last_mut() {
-            *last = Some(1.0);
-        }
-        row_data.cols.insert(key.to_string(), series);
-    }
-
-    let mut rank_series = (0..len)
-        .map(|index| Some((index + 1) as f64))
-        .collect::<Vec<_>>();
-    let mut score_series = (0..len)
-        .map(|index| Some(100.0 - index as f64))
-        .collect::<Vec<_>>();
-    if let Some(last) = rank_series.last_mut() {
-        *last = None;
-    }
-    if let Some(last) = score_series.last_mut() {
-        *last = None;
-    }
-    row_data.cols.insert("RANK".to_string(), rank_series);
-    row_data.cols.insert("SCORE".to_string(), score_series);
-    row_data.validate()
 }
 
 pub(crate) fn build_quote_only_runtime_row_data(
@@ -2208,7 +2062,7 @@ mod tests {
 
         let error = validate_intraday_monitor_template_expression(None, "rank <= 100".to_string())
             .expect_err("lowercase rank should not be injected");
-        assert!(error.contains("变量不存在:rank"));
+        assert!(error.contains("rank"));
     }
 
     #[test]
@@ -2223,7 +2077,7 @@ mod tests {
             let error =
                 validate_intraday_monitor_template_expression(None, format!("{field} <= 1"))
                     .expect_err("removed long alias should not validate");
-            assert!(error.contains(&format!("变量不存在:{field}")));
+            assert!(error.contains(field));
         }
     }
 

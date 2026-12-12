@@ -15,8 +15,9 @@ import './globalStockSearch.css'
 
 const MAX_GLOBAL_STOCK_CANDIDATES = 10
 
-export default function GlobalStockSearch({ inline = false, selectedStock, onSelect, onClear }: {
+export default function GlobalStockSearch({ inline = false, inlineLabel, selectedStock, onSelect, onClear }: {
   inline?: boolean
+  inlineLabel?: string
   selectedStock?: StockLookupRow | null
   onSelect?: (row: StockLookupRow) => void
   onClear?: () => void
@@ -164,7 +165,7 @@ export default function GlobalStockSearch({ inline = false, selectedStock, onSel
         title="全局股票搜索"
         onClick={openPanel}
       >
-        {inline ? '搜索' : <span aria-hidden="true" />}
+        {inline ? (inlineLabel ?? '搜索') : <span aria-hidden="true" />}
       </button>
 
       {isOpen ? (

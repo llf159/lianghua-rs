@@ -528,6 +528,7 @@ mod tests {
             1.0,
             true,
             None,
+            None,
         )
         .expect("sell should apply");
 

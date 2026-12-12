@@ -520,6 +520,7 @@ bias={}
                 amount,
                 false,
                 Some((&mut state, 4)),
+                None,
             )
             .unwrap();
             state.update(&buckets, 4, false).unwrap();

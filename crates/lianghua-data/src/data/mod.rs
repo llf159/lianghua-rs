@@ -9,6 +9,7 @@ pub mod cyq_data;
 pub mod download_data;
 pub mod download_state;
 pub mod dragon_tiger_data;
+pub mod expr_validation;
 pub mod extras;
 pub mod panel;
 mod panel_scale;
@@ -442,7 +443,7 @@ pub struct RuntimeIndexCol {
     pub db_column: String,
 }
 
-const RUNTIME_INDEX_COLS: [(&str, &str); 7] = [
+pub(crate) const RUNTIME_INDEX_COLS: [(&str, &str); 7] = [
     ("000001.SH", "I"),
     ("399001.SZ", "ISZ"),
     ("399300.SZ", "I300"),
@@ -1501,11 +1502,23 @@ impl ScoreConfig {
     }
 
     pub fn validate(cfg: &ScoreConfig) -> Result<(), String> {
+        Self::validate_with_source(cfg, None)
+    }
+
+    pub fn validate_with_source(
+        cfg: &ScoreConfig,
+        source_dir: Option<&str>,
+    ) -> Result<(), String> {
         if cfg.version != 3 {
             return Err(
                 "策略配置仅支持 version=3（纯 [[rule]] 的 when + fields 协议）".into(),
             );
         }
+        let validator = expr_validation::RegionValidationContext::new(
+            expr_validation::ExpressionRegion::StrategyRule,
+            source_dir,
+            None,
+        );
         let mut rule_ids = HashSet::new();
         let mut rule_names = HashSet::new();
         for (i, r) in cfg.rule.iter().enumerate() {
@@ -1529,6 +1542,9 @@ impl ScoreConfig {
             if r.when.trim().is_empty() {
                 return Err(format!("第{n}条规则({name}) when 不能为空"));
             }
+            validator
+                .validate_expression(&r.when)
+                .map_err(|error| format!("第{n}条规则({name}) when：{error}"))?;
             lianghua_core::tracking::TrackExpression::compile(&r.when, &HashSet::new())
                 .map_err(|error| format!("第{n}条规则({name}) when：{error}"))?;
             for (field_name, field_expr) in &r.fields {
@@ -1540,6 +1556,11 @@ impl ScoreConfig {
                         "第{n}条规则({name}) fields.{field_name} 不能为空"
                     ));
                 }
+                validator
+                    .validate_expression(field_expr)
+                    .map_err(|error| {
+                        format!("第{n}条规则({name}) fields.{field_name}：{error}")
+                    })?;
                 lianghua_core::tracking::TrackExpression::compile(field_expr, &HashSet::new())
                     .map_err(|error| {
                         format!("第{n}条规则({name}) fields.{field_name}：{error}")

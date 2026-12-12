@@ -67,7 +67,7 @@ fn load_config(source_path: &str) -> Result<(ScoreConfig, String), String> {
 }
 
 fn save_config(source_path: &str, cfg: &ScoreConfig) -> Result<StrategyManagePageData, String> {
-    ScoreConfig::validate(cfg)?;
+    ScoreConfig::validate_with_source(cfg, Some(source_path))?;
     let path = score_rule_path(source_path);
     let text = toml::to_string_pretty(cfg).map_err(|e| format!("序列化策略配置失败: {e}"))?;
     fs::write(&path, &text)
@@ -140,7 +140,7 @@ pub fn save_strategy_manage_raw_toml(
 ) -> Result<StrategyManagePageData, String> {
     let cfg: ScoreConfig =
         toml::from_str(raw_toml).map_err(|e| format!("策略 TOML 语法错误: {e}"))?;
-    ScoreConfig::validate(&cfg)?;
+    ScoreConfig::validate_with_source(&cfg, Some(source_path))?;
     let path = score_rule_path(source_path);
     fs::write(&path, raw_toml)
         .map_err(|e| format!("写入策略规则文件失败: path={}, err={e}", path.display()))?;
@@ -173,7 +173,7 @@ pub fn check_strategy_manage_rule_draft(
         cfg.rule.retain(|r| r.name != ignore);
     }
     cfg.rule.push(candidate);
-    ScoreConfig::validate(&cfg)
+    ScoreConfig::validate_with_source(&cfg, Some(source_path))
 }
 
 pub fn create_strategy_manage_rule(

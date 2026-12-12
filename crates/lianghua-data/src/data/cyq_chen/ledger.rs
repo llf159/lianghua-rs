@@ -146,6 +146,7 @@ impl ChipInventoryLedger {
             bar.model_turnover_rate,
             point_rates,
             Some((&mut *ages, day)),
+            attribution.as_deref_mut().map(|c| &mut c.day_triggers),
         )?;
         sanitize_buckets(buckets)?;
         ages.update(buckets, day, false)?;

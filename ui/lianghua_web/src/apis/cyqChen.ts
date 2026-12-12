@@ -96,6 +96,9 @@ export type CyqChenSnapshot = {
   mainProfitRatio: number
   mainTrappedRatio: number
   mainAvgCost: number
+  mainKnownTotal?: number | null
+  mainCostGap?: number | null
+  upperCostBurden?: number | null
   chipPeakPrice: number
   percent70: CyqChenPercentRange
   percent90: CyqChenPercentRange
@@ -139,10 +142,26 @@ export type CyqChenAttributionSource = {
   addedRemaining?: number | null
 }
 
+export type CyqChenRuleTrigger = {
+  ruleIndex: number
+  name: string
+  holder: CyqChenHolder
+  direction: CyqChenDirection
+  bias: number
+  effectiveBias: number
+  triggeredBuckets: number
+  totalBuckets: number
+  volume: number
+}
+
 export type CyqChenAttribution = {
   anchorDate: string
   unavailableReason?: string | null
-  days: { tradeDate: string; sources: CyqChenAttributionSource[] }[]
+  days: {
+    tradeDate: string
+    sources: CyqChenAttributionSource[]
+    triggers?: CyqChenRuleTrigger[]
+  }[]
 }
 
 export type CyqChenSingleStockData = {

@@ -15,7 +15,6 @@ import "./App.css";
 const pages = {
   AllMarketMonitor: lazy(() => import("./pages/desktop/AllMarketMonitorPage")),
   ConceptStockPick: lazy(() => import("./pages/desktop/ConceptStockPickPage")),
-  CyqChen: lazy(() => import("./pages/desktop/CyqChenPage")),
   DataImport: lazy(() => import("./pages/desktop/DataImportPage")),
   DataViewer: lazy(() => import("./pages/desktop/DataViewerPage")),
   DetailsLinked: lazy(() => import("./pages/desktop/DetailsLinkedPage")),
@@ -32,6 +31,7 @@ const pages = {
     () => import("./pages/desktop/OverviewSimilarityRankingPage"),
   ),
   RankingOverview: lazy(() => import("./pages/desktop/RankingOverviewPage")),
+  ResearchChip: lazy(() => import("./pages/desktop/ResearchChipPage")),
   Settings: lazy(() => import("./pages/desktop/SettingsPage")),
   StockPick: lazy(() => import("./pages/desktop/StockPickPage")),
   StrategyManage: lazy(() => import("./pages/desktop/StrategyManagePage")),
@@ -142,7 +142,7 @@ function AppRoutes() {
             </Route>
             <Route
               path="cyq-chen"
-              element={<Navigate to="/strategy/cyq-chen" replace />}
+              element={<Navigate to="/research/chip" replace />}
             />
             <Route path="strategy">
               <Route
@@ -165,7 +165,10 @@ function AppRoutes() {
                 path="market-indicators"
                 element={<pages.MarketIndicators />}
               />
-              <Route path="cyq-chen" element={<pages.CyqChen />} />
+              <Route
+                path="cyq-chen"
+                element={<Navigate to="/research/chip" replace />}
+              />
             </Route>
             <Route
               path="strategy-trigger-similarity"
@@ -201,6 +204,10 @@ function AppRoutes() {
               element={<pages.AllMarketMonitor />}
             />
             <Route path="market-analysis" element={<pages.MarketAnalysis />} />
+            <Route path="research">
+              <Route index element={<Navigate to="/research/chip" replace />} />
+              <Route path="chip" element={<pages.ResearchChip />} />
+            </Route>
           </Route>
         </Routes>
       </Suspense>

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 pub(super) struct SellBiasHistory {
     biases: Vec<(f64, f64)>,
+    rule_triggers: Vec<Vec<usize>>,
     // Keep static trigger masks after the first dynamic rule to preserve bias addition order.
     tail_triggers: Vec<(usize, Option<Vec<bool>>)>,
     expression_caches: Vec<(String, Value)>,
@@ -45,10 +46,25 @@ pub(super) fn apply_sell_for_day(
     turnover_rate: f64,
     point_rates: bool,
     mut holder_ages: Option<(&mut super::ages::HolderAgeState, usize)>,
+    sell_triggers: Option<&mut Vec<super::attribution::ChenChipRuleTrigger>>,
 ) -> Result<(f64, f64), String> {
     if turnover_rate <= EPS {
         return Ok((0.0, 0.0));
     }
+
+    let track_triggers = sell_triggers.is_some();
+    let mut triggered_buckets = if track_triggers {
+        vec![0usize; chip_config.strategies.len()]
+    } else {
+        Vec::new()
+    };
+    let mut rule_volumes = if track_triggers {
+        vec![0.0f64; chip_config.strategies.len()]
+    } else {
+        Vec::new()
+    };
+    let mut active_buckets = [0usize; 2];
+    let mut bucket_fired: Vec<(usize, [Vec<usize>; 2])> = Vec::new();
 
     if chip_config.sell_uses_age
         && holder_ages
@@ -93,10 +109,11 @@ pub(super) fn apply_sell_for_day(
 
     let mut point_strategies = Vec::new();
     if point_rates {
-        for strategy in chip_config
+        for (strategy_index, strategy) in chip_config
             .strategies
             .iter()
-            .filter(|strategy| strategy.direction == ChipDirection::Sell)
+            .enumerate()
+            .filter(|(_, strategy)| strategy.direction == ChipDirection::Sell)
         {
             if strategy.sell_uses_bucket_state
                 || condition_triggered_at(
@@ -108,7 +125,7 @@ pub(super) fn apply_sell_for_day(
                     day_index,
                 )?
             {
-                point_strategies.push(strategy);
+                point_strategies.push((strategy_index, strategy));
             }
         }
     }
@@ -119,6 +136,14 @@ pub(super) fn apply_sell_for_day(
         }
         if buckets[bucket_index].main_chip <= EPS && buckets[bucket_index].retail_chip <= EPS {
             continue;
+        }
+        if track_triggers {
+            if buckets[bucket_index].main_chip > EPS {
+                active_buckets[0] += 1;
+            }
+            if buckets[bucket_index].retail_chip > EPS {
+                active_buckets[1] += 1;
+            }
         }
 
         let cache_key = (
@@ -203,10 +228,11 @@ pub(super) fn apply_sell_for_day(
             }
         }
         scoped_biases.clear();
+        let mut base_fired = Vec::new();
         let (main_bias, retail_bias) = if point_rates {
             let mut main = 0.0;
             let mut retail = 0.0;
-            for strategy in &point_strategies {
+            for &(strategy_index, strategy) in &point_strategies {
                 if !strategy.sell_uses_bucket_state
                     || condition_triggered_at(
                         bucket_runtime,
@@ -217,6 +243,9 @@ pub(super) fn apply_sell_for_day(
                         day_index,
                     )?
                 {
+                    if track_triggers {
+                        base_fired.push(strategy_index);
+                    }
                     match strategy.holder {
                         ChipHolder::Main => main += strategy.value,
                         ChipHolder::Retail => retail += strategy.value,
@@ -247,6 +276,11 @@ pub(super) fn apply_sell_for_day(
                     }
                 }
                 let mut biases = vec![(0.0, 0.0); bars.len()];
+                let mut rule_triggers = if track_triggers {
+                    vec![Vec::new(); bars.len()]
+                } else {
+                    Vec::new()
+                };
                 let mut tail_triggers = Vec::new();
                 let mut dynamic_tail = false;
                 for (strategy_index, strategy) in chip_config
@@ -285,6 +319,9 @@ pub(super) fn apply_sell_for_day(
                     }
                     for (index, triggered) in triggers.iter().enumerate() {
                         if triggered.is_true() {
+                            if track_triggers {
+                                rule_triggers[index].push(strategy_index);
+                            }
                             match strategy.holder {
                                 ChipHolder::Main => biases[index].0 += strategy.value,
                                 ChipHolder::Retail => biases[index].1 += strategy.value,
@@ -296,6 +333,7 @@ pub(super) fn apply_sell_for_day(
                     cache_key,
                     SellBiasHistory {
                         biases,
+                        rule_triggers,
                         expression_caches: if tail_triggers.is_empty() {
                             Vec::new()
                         } else {
@@ -306,6 +344,9 @@ pub(super) fn apply_sell_for_day(
                 );
             }
             let history = &sell_bias_cache[&cache_key];
+            if track_triggers && !history.rule_triggers.is_empty() {
+                base_fired.extend_from_slice(&history.rule_triggers[day_index]);
+            }
             if !history.tail_triggers.is_empty() {
                 for (key, value) in &history.expression_caches {
                     set_runtime_value(bucket_runtime, key, value.clone());
@@ -330,7 +371,7 @@ pub(super) fn apply_sell_for_day(
                             continue;
                         }
                     }
-                    scoped_biases.push(strategy);
+                    scoped_biases.push((*strategy_index, strategy));
                     continue;
                 }
                 let triggered = if let Some(triggers) = triggers {
@@ -347,12 +388,15 @@ pub(super) fn apply_sell_for_day(
                 };
                 if triggered {
                     if !age_scoped {
+                        if track_triggers {
+                            base_fired.push(*strategy_index);
+                        }
                         match strategy.holder {
                             ChipHolder::Main => main += strategy.value,
                             ChipHolder::Retail => retail += strategy.value,
                         }
                     } else {
-                        scoped_biases.push(strategy);
+                        scoped_biases.push((*strategy_index, strategy));
                     }
                 }
             }
@@ -361,13 +405,24 @@ pub(super) fn apply_sell_for_day(
         if age_scoped {
             if main_bias <= 0.0
                 && retail_bias <= 0.0
-                && scoped_biases.iter().all(|rule| rule.value <= 0.0)
+                && scoped_biases.iter().all(|(_, rule)| rule.value <= 0.0)
             {
+                if track_triggers {
+                    for &rule_index in &base_fired {
+                        let holder = chip_config.strategies[rule_index].holder;
+                        if (holder == ChipHolder::Main && buckets[bucket_index].main_chip > EPS)
+                            || (holder == ChipHolder::Retail
+                                && buckets[bucket_index].retail_chip > EPS)
+                        {
+                            triggered_buckets[rule_index] += 1;
+                        }
+                    }
+                }
                 // No rule can give this bucket a positive selling weight.
                 continue;
             }
             let (ages, day) = holder_ages.as_ref().unwrap();
-            if scoped_biases.iter().any(|rule| rule.sell_uses_age) {
+            if scoped_biases.iter().any(|(_, rule)| rule.sell_uses_age) {
                 ages.sell_groups(bucket_index, *day, &mut age_groups);
             } else {
                 // This bucket's AGE rules failed their cost/inventory gates.
@@ -381,6 +436,11 @@ pub(super) fn apply_sell_for_day(
                     ],
                 ));
             }
+            let mut bucket_seen = if track_triggers {
+                vec![false; chip_config.strategies.len()]
+            } else {
+                Vec::new()
+            };
             for &(age, quantity) in &age_groups {
                 let group_index = grouped_buckets.len();
                 group_quantities.push(quantity);
@@ -399,12 +459,30 @@ pub(super) fn apply_sell_for_day(
                     continue;
                 }
                 let mut biases = [main_bias, retail_bias];
+                let mut group_fired = if track_triggers {
+                    let mut m = Vec::new();
+                    let mut r = Vec::new();
+                    for &rule_index in &base_fired {
+                        if chip_config.strategies[rule_index].holder == ChipHolder::Main {
+                            if quantity[0] > EPS {
+                                m.push(rule_index);
+                                bucket_seen[rule_index] = true;
+                            }
+                        } else if quantity[1] > EPS {
+                            r.push(rule_index);
+                            bucket_seen[rule_index] = true;
+                        }
+                    }
+                    [m, r]
+                } else {
+                    [Vec::new(), Vec::new()]
+                };
                 let age_value = age.map_or(Value::Bool(crate::expr::eval::Truth::Unknown), |age| {
                     Value::Num(age as f64)
                 });
                 set_runtime_value(bucket_runtime, "AGE", age_value.clone());
                 set_runtime_value(bucket_runtime, "age", age_value);
-                for rule in &scoped_biases {
+                for &(rule_index, rule) in &scoped_biases {
                     let (program, names) = rule.age_condition.as_ref().map_or(
                         (&rule.optimized_when_ast, rule.assigned_names.as_slice()),
                         |condition| (&condition.when, condition.assigned_names.as_slice()),
@@ -419,12 +497,16 @@ pub(super) fn apply_sell_for_day(
                             day_index,
                         )?
                     {
-                        biases[if rule.holder == ChipHolder::Main {
-                            0
-                        } else {
-                            1
-                        }] += rule.value;
+                        let h = usize::from(rule.holder == ChipHolder::Retail);
+                        biases[h] += rule.value;
+                        if track_triggers && quantity[h] > EPS {
+                            group_fired[h].push(rule_index);
+                            bucket_seen[rule_index] = true;
+                        }
                     }
+                }
+                if track_triggers && (!group_fired[0].is_empty() || !group_fired[1].is_empty()) {
+                    bucket_fired.push((group_index, group_fired));
                 }
                 for (holder, identity) in [ChipHolder::Main, ChipHolder::Retail]
                     .into_iter()
@@ -445,8 +527,33 @@ pub(super) fn apply_sell_for_day(
                     }
                 }
             }
+            if track_triggers {
+                for (rule_index, seen) in bucket_seen.into_iter().enumerate() {
+                    if seen {
+                        triggered_buckets[rule_index] += 1;
+                    }
+                }
+            }
             group_offsets[bucket_index + 1] = grouped_buckets.len();
             continue;
+        }
+        if track_triggers && !base_fired.is_empty() {
+            let mut m = Vec::new();
+            let mut r = Vec::new();
+            for rule_index in base_fired {
+                if chip_config.strategies[rule_index].holder == ChipHolder::Main {
+                    if buckets[bucket_index].main_chip > EPS {
+                        triggered_buckets[rule_index] += 1;
+                        m.push(rule_index);
+                    }
+                } else if buckets[bucket_index].retail_chip > EPS {
+                    triggered_buckets[rule_index] += 1;
+                    r.push(rule_index);
+                }
+            }
+            if !m.is_empty() || !r.is_empty() {
+                bucket_fired.push((bucket_index, [m, r]));
+            }
         }
         let main_effective = main_bias.max(0.0);
         let retail_effective = retail_bias.max(0.0);
@@ -480,6 +587,14 @@ pub(super) fn apply_sell_for_day(
     }
 
     let no_rule_entries = entries.is_empty();
+    let before_chips = if track_triggers && !no_rule_entries && !age_scoped {
+        buckets
+            .iter()
+            .map(|b| [b.main_chip, b.retail_chip])
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut remaining = if no_rule_entries
         && chip_config.sell_fallback != Some(super::ChipSellFallback::RetailFirst)
     {
@@ -488,9 +603,58 @@ pub(super) fn apply_sell_for_day(
         let retail_entries = holder_chip_entries(buckets, ChipHolder::Retail);
         apply_weighted_sell(buckets, retail_entries, turnover_rate)?
     } else if !age_scoped {
-        apply_weighted_sell(buckets, entries, turnover_rate)?
+        let rem = apply_weighted_sell(buckets, entries, turnover_rate)?;
+        if track_triggers {
+            for (idx, fired) in &bucket_fired {
+                let sold = [
+                    (before_chips[*idx][0] - buckets[*idx].main_chip).max(0.0),
+                    (before_chips[*idx][1] - buckets[*idx].retail_chip).max(0.0),
+                ];
+                for h in 0..2 {
+                    if sold[h] > EPS {
+                        let pos_sum: f64 = fired[h]
+                            .iter()
+                            .map(|&r| chip_config.strategies[r].value.max(0.0))
+                            .sum();
+                        if pos_sum > EPS {
+                            for &r in &fired[h] {
+                                let v = chip_config.strategies[r].value;
+                                if v > 0.0 {
+                                    rule_volumes[r] += sold[h] * (v / pos_sum);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rem
     } else {
         let remaining = apply_weighted_sell(&mut grouped_buckets, entries, turnover_rate)?;
+        if track_triggers {
+            for (idx, fired) in &bucket_fired {
+                let sold = [
+                    (group_quantities[*idx][0] - grouped_buckets[*idx].main_chip).max(0.0),
+                    (group_quantities[*idx][1] - grouped_buckets[*idx].retail_chip).max(0.0),
+                ];
+                for h in 0..2 {
+                    if sold[h] > EPS {
+                        let pos_sum: f64 = fired[h]
+                            .iter()
+                            .map(|&r| chip_config.strategies[r].value.max(0.0))
+                            .sum();
+                        if pos_sum > EPS {
+                            for &r in &fired[h] {
+                                let v = chip_config.strategies[r].value;
+                                if v > 0.0 {
+                                    rule_volumes[r] += sold[h] * (v / pos_sum);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (ages, day) = holder_ages.as_mut().unwrap();
         ages.settle_sell_groups(
             buckets,
@@ -501,6 +665,25 @@ pub(super) fn apply_sell_for_day(
         )?;
         remaining
     };
+
+    if let Some(out) = sell_triggers {
+        for (rule_index, strategy) in chip_config.strategies.iter().enumerate() {
+            if strategy.direction == ChipDirection::Sell && triggered_buckets[rule_index] > 0 {
+                let h = usize::from(strategy.holder == ChipHolder::Retail);
+                out.push(super::attribution::ChenChipRuleTrigger {
+                    rule_index,
+                    name: strategy.name.clone(),
+                    holder: strategy.holder,
+                    direction: ChipDirection::Sell,
+                    bias: strategy.value,
+                    effective_bias: strategy.value,
+                    triggered_buckets: triggered_buckets[rule_index],
+                    total_buckets: active_buckets[h],
+                    volume: rule_volumes[rule_index],
+                });
+            }
+        }
+    }
 
     let rule_sold = if no_rule_entries {
         0.0
@@ -967,6 +1150,7 @@ bias = 1.0
             10.0,
             false,
             None,
+            None,
         )
         .unwrap();
         assert_close(buckets[0].main_chip, 40.0);
@@ -1218,6 +1402,7 @@ bias = {weight}
                 0,
                 10.0,
                 false,
+                None,
                 None,
             )
             .unwrap();

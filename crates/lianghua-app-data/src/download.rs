@@ -37,7 +37,6 @@ use crate::{
         load_trade_date_list, source_db_path, stock_list_path, ths_concepts_path,
         trade_calendar_path,
     },
-    expr::validation::{parse_expression_program, validate_expression_functions},
 };
 
 use lianghua_app_shared::normalize_trade_date;
@@ -2647,13 +2646,16 @@ D1 := SMA(K1, 3, 1);
                 prec: 6,
             },
         ]
-    })())?;
+    })(), None)?;
     fs::write(&path, text)
         .map_err(|e| format!("写入默认指标配置失败: path={}, err={e}", path.display()))?;
     Ok(())
 }
 
-fn build_indicator_manage_toml(items: &[IndicatorManageDraft]) -> Result<String, String> {
+fn build_indicator_manage_toml(
+    items: &[IndicatorManageDraft],
+    source_path: Option<&str>,
+) -> Result<String, String> {
     let normalized_items = items
         .iter()
         .map(|item| {
@@ -2682,13 +2684,7 @@ fn build_indicator_manage_toml(items: &[IndicatorManageDraft]) -> Result<String,
     .map_err(|e| format!("序列化指标配置失败: {e}"))?;
 
     let parsed_items = IndsData::parse_from_text(&text)?;
-    crate::data::panel::validate_definitions(&parsed_items)?;
-    for item in parsed_items {
-        let program = parse_expression_program(&item.expr)
-            .map_err(|e| format!("指标 {} 表达式解析错误在{}:{}", item.name, e.idx, e.msg))?;
-        validate_expression_functions(&program)
-            .map_err(|error| format!("指标 {} {error}", item.name))?;
-    }
+    crate::data::panel::validate_definitions_with_source(&parsed_items, source_path)?;
 
     Ok(text)
 }
@@ -2703,7 +2699,7 @@ pub fn save_indicator_manage_page(
     }
 
     let path = ind_toml_path(trimmed);
-    let text = build_indicator_manage_toml(&items)?;
+    let text = build_indicator_manage_toml(&items, Some(trimmed))?;
     fs::write(&path, text)
         .map_err(|e| format!("写入指标配置失败: path={}, err={e}", path.display()))?;
     get_indicator_manage_page(trimmed)

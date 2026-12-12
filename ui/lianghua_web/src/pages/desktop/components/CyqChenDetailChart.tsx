@@ -23,10 +23,7 @@ export default function CyqChenDetailChart({
     useState<Parameters<typeof DetailChart>[0]["pendingIntervalRestore"]>(null);
   const [, setActiveInterval] =
     useState<Parameters<typeof DetailChart>[0]["pendingIntervalRestore"]>(null);
-  const [sourceHolder, setSourceHolder] = useState<"main" | "retail">("main");
-  const sourceDay = data.attribution?.days.find(
-    (day) => day.tradeDate === selectedTradeDate,
-  );
+
   const kline = useMemo<DetailKlinePayload>(
     () => ({
       ...data.klinePayload,
@@ -111,125 +108,27 @@ export default function CyqChenDetailChart({
     [data, snapshotWindowStart, snapshotWindowEnd],
   );
   return (
-    <>
-      <DetailChart
-        ref={ref}
-        kline={kline}
-        sourcePathTrimmed=""
-        resolvedTsCode={data.resolvedTsCode}
-        resolvedTradeDate={data.endDate}
-        quoteTradeDate={null}
-        overviewName={kline.watermark_name}
-        watermarkConcept=""
-        detailLoading={false}
-        detailIndicatorsLoading={false}
-        detailIndicatorsNotice=""
-        pendingIntervalRestore={pendingInterval}
-        setPendingIntervalRestore={setPendingInterval}
-        setActiveIntervalContext={setActiveInterval}
-        chartCardRef={cardRef}
-        pendingPageScrollRef={scrollRef}
-        watchActions={null}
-        watchNotes={null}
-        chipData={cyq}
-        onSelectedDateChange={onSelectTradeDate}
-      />
-      {data.attribution ? (
-        <section className="cyq-chen-source-data" aria-label="筹码来源数据">
-          <header>
-            <div>
-              <h4>{sourceHolder === "main" ? "主力" : "散户"}筹码来源</h4>
-              <p>
-                {selectedTradeDate} · 留存基准 {data.attribution.anchorDate} ·
-                单位：每100份模型库存
-              </p>
-            </div>
-            <select
-              aria-label="筹码来源持有方"
-              value={sourceHolder}
-              onChange={(event) =>
-                setSourceHolder(event.target.value as "main" | "retail")
-              }
-            >
-              <option value="main">主力</option>
-              <option value="retail">散户</option>
-            </select>
-          </header>
-          {data.attribution.unavailableReason ? (
-            <p className="cyq-chen-error">
-              {data.attribution.unavailableReason}
-            </p>
-          ) : null}
-          {sourceDay ? (
-            <div className="cyq-chen-source-table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>建仓来源</th>
-                    <th>当前库存</th>
-                    <th>原批次剩余</th>
-                    <th>后续补入</th>
-                    <th>当日买入</th>
-                    <th>当日卖出</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sourceDay.sources
-                    .filter((source) => source.holder === sourceHolder)
-                    .map((source, index) => (
-                      <tr key={`${source.ruleIndex ?? source.kind}-${index}`}>
-                        <th scope="row">
-                          {source.name}
-                          {source.kind === "initial" ? (
-                            <small>起点前来源未知</small>
-                          ) : null}
-                        </th>
-                        <td>
-                          <strong>{source.remaining.toFixed(2)}</strong>
-                        </td>
-                        <td>
-                          {source.oldRemaining == null
-                            ? "—"
-                            : source.oldRemaining.toFixed(2)}
-                          <small>
-                            {source.anchorMass != null &&
-                            source.anchorMass > 0 &&
-                            source.oldRemaining != null
-                              ? `留存 ${((source.oldRemaining / source.anchorMass) * 100).toFixed(1)}% · 基准 ${source.anchorMass.toFixed(2)}`
-                              : "无基准库存"}
-                          </small>
-                        </td>
-                        <td>
-                          {source.addedRemaining == null
-                            ? "—"
-                            : source.addedRemaining.toFixed(2)}
-                        </td>
-                        <td>
-                          {source.bought.toFixed(2)}
-                          <small>
-                            累计{" "}
-                            {source.kind === "initial"
-                              ? "—"
-                              : source.totalBought.toFixed(2)}
-                          </small>
-                        </td>
-                        <td>
-                          {source.sold.toFixed(2)}
-                          <small>累计 {source.totalSold.toFixed(2)}</small>
-                        </td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p>当前日期没有来源数据。</p>
-          )}
-          <p className="cyq-chen-source-note">
-            随主图选中日期更新。原批次与基准日后的补入分别维护；初始未知库存单列，累计买卖包含预热过程。
-          </p>
-        </section>
-      ) : null}
-    </>
+    <DetailChart
+      ref={ref}
+      kline={kline}
+      sourcePathTrimmed=""
+      resolvedTsCode={data.resolvedTsCode}
+      resolvedTradeDate={data.endDate}
+      quoteTradeDate={null}
+      overviewName={kline.watermark_name}
+      watermarkConcept=""
+      detailLoading={false}
+      detailIndicatorsLoading={false}
+      detailIndicatorsNotice=""
+      pendingIntervalRestore={pendingInterval}
+      setPendingIntervalRestore={setPendingInterval}
+      setActiveIntervalContext={setActiveInterval}
+      chartCardRef={cardRef}
+      pendingPageScrollRef={scrollRef}
+      watchActions={null}
+      watchNotes={null}
+      chipData={cyq}
+      onSelectedDateChange={onSelectTradeDate}
+    />
   );
 }

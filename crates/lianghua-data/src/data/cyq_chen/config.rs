@@ -17,7 +17,7 @@ use crate::expr::validation::parse_expression_program;
 use crate::expr::validation::validate_expression_functions;
 use std::collections::HashMap;
 use std::collections::HashSet;
-pub(super) const INVENTORY_RUNTIME_KEYS: &[&str] = &[
+pub(crate) const INVENTORY_RUNTIME_KEYS: &[&str] = &[
     "MAIN_CHIP_RATIO",
     "MAIN_CHIP_TOTAL",
     "RETAIL_CHIP_TOTAL",
@@ -535,12 +535,26 @@ impl ChipChangeConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.validate_with_source(None)
+    }
+
+    pub fn validate_with_source(&self, source_dir: Option<&str>) -> Result<(), String> {
         if self.version != 5 {
             return Err(format!(
                 "筹码生成仅支持新协议V5，旧策略不可使用；当前版本为 {}",
                 self.version
             ));
         }
+        let buy_validator = crate::data::expr_validation::RegionValidationContext::new(
+            crate::data::expr_validation::ExpressionRegion::ChipChangeBuy,
+            source_dir,
+            None,
+        );
+        let sell_validator = crate::data::expr_validation::RegionValidationContext::new(
+            crate::data::expr_validation::ExpressionRegion::ChipChangeSell,
+            source_dir,
+            None,
+        );
         for (index, strategy) in self.strategy.iter().enumerate() {
             if !strategy.bias.is_finite() {
                 return Err("偏好系数必须为有限数值".into());
@@ -551,7 +565,18 @@ impl ChipChangeConfig {
             if strategy.name.trim().starts_with("RESEARCH_") {
                 return Err("研究标记规则不能导入生产".into());
             }
-            parse_strategy_expression(&strategy.when, index + 1, &strategy.name)?;
+            let program = parse_strategy_expression(&strategy.when, index + 1, &strategy.name)?;
+            let validator = match strategy.direction {
+                ChipDirection::Buy => &buy_validator,
+                ChipDirection::Sell => &sell_validator,
+            };
+            validator.validate_program(&program).map_err(|error| {
+                format!(
+                    "第{}个strategy({})：{error}",
+                    index + 1,
+                    strategy.name
+                )
+            })?;
             if let Some(response) = strategy.market_response {
                 if strategy.direction != ChipDirection::Buy {
                     return Err("市场响应仅支持买方规则".into());

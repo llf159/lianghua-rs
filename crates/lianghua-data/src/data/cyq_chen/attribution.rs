@@ -15,6 +15,22 @@ pub struct ChenChipAttribution {
 pub struct ChenChipAttributionDay {
     pub trade_date: String,
     pub sources: Vec<ChenChipAttributionSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<ChenChipRuleTrigger>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChenChipRuleTrigger {
+    pub rule_index: usize,
+    pub name: String,
+    pub holder: ChipHolder,
+    pub direction: ChipDirection,
+    pub bias: f64,
+    pub effective_bias: f64,
+    pub triggered_buckets: usize,
+    pub total_buckets: usize,
+    pub volume: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +66,7 @@ struct SourceBucket {
 
 pub(in crate::data) struct ChenChipAttributionCapture {
     pub result: ChenChipAttribution,
+    pub(super) day_triggers: Vec<ChenChipRuleTrigger>,
     sources: Vec<ChenChipAttributionSource>,
     buckets: HashMap<(u64, u64), SourceBucket>,
     anchored: bool,
@@ -78,6 +95,7 @@ impl ChenChipAttributionCapture {
                 ),
                 days: Vec::new(),
             },
+            day_triggers: Vec::new(),
             sources: sources
                 .into_iter()
                 .map(
@@ -112,6 +130,7 @@ impl ChenChipAttributionCapture {
     }
 
     pub(super) fn begin_day(&mut self, buckets: &[ChipBucket], ages: &HolderAgeState, day: usize) {
+        self.day_triggers.clear();
         for source in &mut self.sources {
             source.bought = 0.0;
             source.sold = 0.0;
@@ -227,13 +246,13 @@ impl ChenChipAttributionCapture {
         day: usize,
     ) -> Result<(), String> {
         let mut positive = vec![0.0; self.sources.len()];
+        let mut raw_biases: Vec<Option<f64>> = vec![None; self.sources.len()];
         let mut totals = [0.0; 2];
         for (source_index, source) in self.sources.iter().enumerate() {
             if let Some(rule) = source.rule_index {
-                positive[source_index] =
-                    strategy_bias_at(runtime, &config.strategies[rule], len, index)?
-                        .unwrap_or(0.0)
-                        .max(0.0);
+                let eff = strategy_bias_at(runtime, &config.strategies[rule], len, index)?;
+                raw_biases[source_index] = eff;
+                positive[source_index] = eff.unwrap_or(0.0).max(0.0);
                 totals[usize::from(source.holder == ChipHolder::Retail)] += positive[source_index];
             }
         }
@@ -268,6 +287,24 @@ impl ChenChipAttributionCapture {
                         source.total_bought += quantity;
                     }
                 }
+            }
+        }
+        for (source_index, source) in self.sources.iter().enumerate() {
+            if let (Some(rule_index), Some(effective_bias)) =
+                (source.rule_index, raw_biases[source_index])
+            {
+                let rule = &config.strategies[rule_index];
+                self.day_triggers.push(ChenChipRuleTrigger {
+                    rule_index,
+                    name: rule.name.clone(),
+                    holder: rule.holder,
+                    direction: ChipDirection::Buy,
+                    bias: rule.value,
+                    effective_bias,
+                    triggered_buckets: 1,
+                    total_buckets: 1,
+                    volume: source.bought,
+                });
             }
         }
         Ok(())
@@ -369,6 +406,7 @@ impl ChenChipAttributionCapture {
             self.result.days.push(ChenChipAttributionDay {
                 trade_date: date.into(),
                 sources: self.sources.clone(),
+                triggers: std::mem::take(&mut self.day_triggers),
             });
         }
         Ok(())
@@ -550,5 +588,86 @@ bias=1
                 .bought,
             3.0,
         );
+    }
+
+    #[test]
+    fn attribution_records_four_dim_triggers_and_volumes() {
+        let mut row = sample_row_data();
+        for field in ["O", "H", "L", "C"] {
+            row.cols
+                .insert(field.into(), vec![Some(10.0); row.trade_dates.len()]);
+        }
+        row.cols
+            .insert("TOR".into(), vec![Some(20.0); row.trade_dates.len()]);
+        let config = ChipChangeConfig::from_toml_str(
+            r#"
+version=5
+sell_fallback="proportional"
+[[strategy]]
+name="main_buy_a"
+holder="main"
+direction="buy"
+when="C>0"
+bias=2
+[[strategy]]
+name="retail_buy_a"
+holder="retail"
+direction="buy"
+when="C>0"
+bias=1
+[[strategy]]
+name="main_sell_a"
+holder="main"
+direction="sell"
+when="C>0"
+bias=3
+[[strategy]]
+name="retail_sell_a"
+holder="retail"
+direction="sell"
+when="C>0"
+bias=1
+"#,
+        )
+        .unwrap()
+        .compile()
+        .unwrap();
+        let (snapshots, _, attribution) = compute_chen_chip_test(
+            &row,
+            &row.trade_dates[0],
+            &config,
+            ChenChipConfig {
+                warmup_days: 0,
+                bucket_pct: 1.0,
+            },
+            None,
+            Some(&row.trade_dates[0]),
+        )
+        .unwrap();
+        let day0 = &attribution.unwrap().days[0];
+        let flow0 = snapshots[0].flow.as_ref().unwrap();
+        assert_eq!(day0.triggers.len(), 4);
+        let buy_sum: f64 = day0
+            .triggers
+            .iter()
+            .filter(|t| t.direction == ChipDirection::Buy)
+            .map(|t| t.volume)
+            .sum();
+        let sell_sum: f64 = day0
+            .triggers
+            .iter()
+            .filter(|t| t.direction == ChipDirection::Sell)
+            .map(|t| t.volume)
+            .sum();
+        assert_close(buy_sum, flow0.main_bought + flow0.retail_bought);
+        assert_close(sell_sum, flow0.rule_sold);
+        for t in day0
+            .triggers
+            .iter()
+            .filter(|t| t.direction == ChipDirection::Sell)
+        {
+            assert!(t.triggered_buckets > 0);
+            assert_eq!(t.triggered_buckets, t.total_buckets);
+        }
     }
 }

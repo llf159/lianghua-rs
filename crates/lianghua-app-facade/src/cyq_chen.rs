@@ -151,7 +151,10 @@ fn chip_change_backup_dir(source_path: &str) -> PathBuf {
     Path::new(source_path).join(CHIP_CHANGE_BACKUP_DIR_NAME)
 }
 
-fn validate_chip_change_draft(draft: CyqChenStrategyFileDraft) -> Result<ChipChangeConfig, String> {
+fn validate_chip_change_draft(
+    draft: CyqChenStrategyFileDraft,
+    source_path: Option<&str>,
+) -> Result<ChipChangeConfig, String> {
     let config = ChipChangeConfig {
         version: draft.version.unwrap_or(5),
 
@@ -159,6 +162,7 @@ fn validate_chip_change_draft(draft: CyqChenStrategyFileDraft) -> Result<ChipCha
 
         strategy: draft.strategies,
     };
+    config.validate_with_source(source_path)?;
     config.compile()?;
     Ok(config)
 }
@@ -422,7 +426,7 @@ pub fn save_cyq_chen_strategy_file(
         return Err("数据目录为空，请先确认当前数据源".to_string());
     }
     let path = chip_change_rule_path(source_path);
-    let config = validate_chip_change_draft(draft)?;
+    let config = validate_chip_change_draft(draft, Some(source_path))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建筹码策略目录失败: {e}"))?;
     }
@@ -436,7 +440,7 @@ pub fn save_cyq_chen_strategy_file(
 pub fn check_cyq_chen_strategy_file_draft(
     draft: CyqChenStrategyFileDraft,
 ) -> Result<String, String> {
-    validate_chip_change_draft(draft)?;
+    validate_chip_change_draft(draft, None)?;
     Ok("筹码策略草稿检查通过".to_string())
 }
 

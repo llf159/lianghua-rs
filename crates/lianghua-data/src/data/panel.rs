@@ -40,10 +40,32 @@ pub fn definitions(source: &str) -> Result<Vec<IndData>, String> {
 }
 
 pub fn validate_definitions(defs: &[IndData]) -> Result<(), String> {
+    validate_definitions_with_source(defs, None)
+}
+
+pub fn validate_definitions_with_source(
+    defs: &[IndData],
+    source_dir: Option<&str>,
+) -> Result<(), String> {
     let names = defs
         .iter()
         .map(|d| (d.name.clone(), d.scope))
         .collect::<HashMap<_, _>>();
+    let mut stock_validator = super::expr_validation::RegionValidationContext::new(
+        super::expr_validation::ExpressionRegion::IndicatorStock,
+        None,
+        None,
+    );
+    let mut market_validator = super::expr_validation::RegionValidationContext::new(
+        super::expr_validation::ExpressionRegion::IndicatorMarket,
+        source_dir,
+        None,
+    );
+    let mut cross_section_validator = super::expr_validation::RegionValidationContext::new(
+        super::expr_validation::ExpressionRegion::IndicatorCrossSection,
+        source_dir,
+        None,
+    );
     let mut available = HashSet::new();
     let mut scales = HashMap::new();
     for def in defs {
@@ -105,6 +127,14 @@ pub fn validate_definitions(defs: &[IndData]) -> Result<(), String> {
                 }
             }
         }
+        let validator = match def.scope {
+            IndicatorScope::Stock => &stock_validator,
+            IndicatorScope::Market => &market_validator,
+            IndicatorScope::CrossSection => &cross_section_validator,
+        };
+        validator
+            .validate_program(&program)
+            .map_err(|error| format!("指标{}：{error}", def.name))?;
         let scale = super::panel_scale::program_scale(&program, &scales);
         if def.scope != IndicatorScope::Stock && scale != Some([0.; 8]) {
             return Err(format!(
@@ -114,6 +144,11 @@ pub fn validate_definitions(defs: &[IndData]) -> Result<(), String> {
         }
         scales.insert(def.name.clone(), scale);
         available.insert(def.name.clone());
+        if def.scope == IndicatorScope::Stock {
+            stock_validator.add_allowed_field(def.name.clone());
+        }
+        market_validator.add_allowed_field(def.name.clone());
+        cross_section_validator.add_allowed_field(def.name.clone());
     }
     Ok(())
 }

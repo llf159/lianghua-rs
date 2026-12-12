@@ -1602,7 +1602,7 @@ macro_rules! define_expression_functions {
                 }
             }
 
-            const fn name(self) -> &'static str {
+            pub(crate) const fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name),+
                 }

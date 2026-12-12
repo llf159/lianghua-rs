@@ -1,11 +1,13 @@
 mod attribution;
-pub use attribution::{ChenChipAttribution, ChenChipAttributionDay, ChenChipAttributionSource};
+pub use attribution::{
+    ChenChipAttribution, ChenChipAttributionDay, ChenChipAttributionSource, ChenChipRuleTrigger,
+};
 mod ages;
 mod basis;
 pub use basis::{ChenChipBasis, compute_chen_chip_basis};
 mod bars;
 mod buckets;
-mod config;
+pub(crate) mod config;
 mod features;
 mod ledger;
 mod retention;

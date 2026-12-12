@@ -36,6 +36,7 @@ pub struct StrategyTriggerViewRow {
     pub fields: BTreeMap<String, TriggerFieldValue>,
     pub same_day_hit_count: usize,
     pub same_day_rules: Vec<String>,
+    pub recent_rules: Vec<String>,
     pub name: String,
     pub board: String,
     pub total_mv_yi: Option<f64>,
@@ -218,6 +219,47 @@ pub fn get_strategy_trigger_overview_page(
     let total_mv_map = build_total_mv_map(source_path)?;
     let cyq_map = load_cyq_snapshot_map(source_path, &resolved_date);
 
+    // Load recent 1..10 trading day predecessor triggers for stocks hit today
+    let mut recent_rules_map: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(cur_pos) = trade_date_options.iter().position(|d| d == &resolved_date) {
+        let recent_dates: Vec<&String> = trade_date_options
+            .iter()
+            .skip(cur_pos + 1)
+            .take(10)
+            .collect();
+        if !recent_dates.is_empty() && !stock_rules_map.is_empty() {
+            let min_recent = recent_dates.last().unwrap().as_str();
+            let date_gap: HashMap<&str, usize> = recent_dates
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (d.as_str(), i + 1))
+                .collect();
+            if let Ok(mut rstmt) = conn.prepare(
+                "SELECT ts_code, trade_date, rule_name
+                 FROM strategy_triggers
+                 WHERE trade_date >= ? AND trade_date < ?
+                 ORDER BY trade_date DESC",
+            ) && let Ok(mut rrows) = rstmt.query(params![min_recent, &resolved_date])
+            {
+                while let Ok(Some(r)) = rrows.next() {
+                    if let (Ok(ts), Ok(td), Ok(rname)) = (
+                        r.get::<_, String>(0),
+                        r.get::<_, String>(1),
+                        r.get::<_, String>(2),
+                    ) && stock_rules_map.contains_key(&ts)
+                        && let Some(&gap) = date_gap.get(td.as_str())
+                    {
+                        let list = recent_rules_map.entry(ts).or_default();
+                        let label = format!("{rname}(-{gap}d)");
+                        if !list.contains(&label) && list.len() < 6 {
+                            list.push(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let board_filter = board
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != "全部");
@@ -262,6 +304,10 @@ pub fn get_strategy_trigger_overview_page(
             .cloned()
             .unwrap_or_default();
         let same_day_hit_count = same_day_rules.len();
+        let recent_rules = recent_rules_map
+            .get(&item.ts_code)
+            .cloned()
+            .unwrap_or_default();
         let (cyq_q, cyq_g, cyq_u) = cyq_map
             .get(&item.ts_code)
             .copied()
@@ -278,6 +324,7 @@ pub fn get_strategy_trigger_overview_page(
             fields: item.fields,
             same_day_hit_count,
             same_day_rules,
+            recent_rules,
             name,
             board: row_board,
             total_mv_yi,
