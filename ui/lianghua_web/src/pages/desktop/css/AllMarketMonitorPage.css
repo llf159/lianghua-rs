@@ -1769,6 +1769,51 @@
   color: #c2410c;
 }
 
+.all-market-trigger-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.all-market-trigger-pill.is-progress-high,
+.all-market-hit-tag.is-progress-high,
+.all-market-compact-item.is-progress-high {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-weight: 700;
+}
+
+.all-market-trigger-pill.is-progress-mid,
+.all-market-hit-tag.is-progress-mid,
+.all-market-compact-item.is-progress-mid {
+  border-color: #fdba74;
+  background: #fff7ed;
+  color: #c2410c;
+  font-weight: 600;
+}
+
+.all-market-trigger-pill.is-progress-low,
+.all-market-hit-tag.is-progress-low,
+.all-market-compact-item.is-progress-low {
+  border-color: #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
 .all-market-hit-tag.is-muted {
   color: #64748b;
   font-weight: 600;

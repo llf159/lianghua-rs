@@ -159,9 +159,12 @@ pub fn get_strategy_trigger_overview_page(
     };
 
     let mut rule_tags_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut rule_order_map: HashMap<String, usize> = HashMap::new();
     if let Ok(cfg) = ScoreConfig::load(source_path) {
-        for r in cfg.rule {
-            rule_tags_map.insert(r.effective_id().to_string(), r.tags);
+        for (idx, r) in cfg.rule.into_iter().enumerate() {
+            let rid = r.effective_id().to_string();
+            rule_order_map.insert(rid.clone(), idx);
+            rule_tags_map.insert(rid, r.tags);
         }
     }
 
@@ -335,7 +338,28 @@ pub fn get_strategy_trigger_overview_page(
         });
     }
 
-    let rules_meta = rule_meta_map
+    let row_progress = |row: &StrategyTriggerViewRow| -> Option<f64> {
+        match row.fields.get("progress") {
+            Some(TriggerFieldValue::Num(v)) if v.is_finite() => Some(*v),
+            _ => None,
+        }
+    };
+    out_rows.sort_by(|a, b| {
+        let oa = rule_order_map.get(&a.rule_id).copied().unwrap_or(usize::MAX);
+        let ob = rule_order_map.get(&b.rule_id).copied().unwrap_or(usize::MAX);
+        oa.cmp(&ob)
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| match (row_progress(a), row_progress(b)) {
+                (Some(pa), Some(pb)) => pb.total_cmp(&pa),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| b.same_day_hit_count.cmp(&a.same_day_hit_count))
+            .then_with(|| a.ts_code.cmp(&b.ts_code))
+    });
+
+    let mut rules_meta: Vec<TriggerRuleMeta> = rule_meta_map
         .into_iter()
         .map(
             |(rule_id, (rule_name, tags, field_set, hit_count))| TriggerRuleMeta {
@@ -347,6 +371,11 @@ pub fn get_strategy_trigger_overview_page(
             },
         )
         .collect();
+    rules_meta.sort_by(|a, b| {
+        let oa = rule_order_map.get(&a.rule_id).copied().unwrap_or(usize::MAX);
+        let ob = rule_order_map.get(&b.rule_id).copied().unwrap_or(usize::MAX);
+        oa.cmp(&ob).then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
 
     Ok(StrategyTriggerOverviewPageData {
         rows: out_rows,

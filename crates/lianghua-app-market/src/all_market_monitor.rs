@@ -68,12 +68,18 @@ pub(super) struct SourceMetaCacheEntry {
     warning: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+pub struct AllMarketStrategyTrigger {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub progress: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct RankContext {
-    rank: Option<i64>,
-    best_rank_5d: Option<i64>,
+    strategy_triggers: Vec<AllMarketStrategyTrigger>,
+    max_trigger_progress: Option<f64>,
     similarity_rank: Option<i64>,
-    total_score: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,10 +101,9 @@ pub struct AllMarketMonitorRow {
     pub board: String,
     pub industry: String,
     pub concept: String,
-    pub rank: Option<i64>,
-    pub best_rank_5d: Option<i64>,
+    pub strategy_triggers: Vec<AllMarketStrategyTrigger>,
+    pub max_trigger_progress: Option<f64>,
     pub similarity_rank: Option<i64>,
-    pub total_score: Option<f64>,
     pub realtime_trade_date: Option<String>,
     pub realtime_price: Option<f64>,
     pub realtime_open: Option<f64>,
@@ -225,12 +230,6 @@ static OTHER_SORT_DAILY_VALUE_CACHE: OnceLock<
     Mutex<HashMap<String, Arc<HashMap<String, Option<f64>>>>>,
 > = OnceLock::new();
 
-#[derive(Debug, Clone, Copy, Default)]
-struct TemplateRankScoreInfo {
-    rank: Option<f64>,
-    score: Option<f64>,
-}
-
 struct AllMarketTemplateRuntimeCacheEntry {
     cache_key: String,
     cache_prefix: String,
@@ -286,14 +285,85 @@ fn rank_context_cache() -> &'static Mutex<HashMap<String, RankCacheEntry>> {
 }
 
 fn load_rank_context(conn: &Connection) -> Result<RankCacheEntry, String> {
-    let similarity_board = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary')",
-        [], |row| row.get::<_, bool>(0),
-    ).unwrap_or(false);
+    let mut rank_date = String::new();
+    let mut ranks: HashMap<String, RankContext> = HashMap::new();
+
+    let has_triggers = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='main' AND table_name='strategy_triggers')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if has_triggers {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT trade_date, ts_code, rule_id, rule_name, fields_json
+                FROM strategy_triggers
+                WHERE trade_date = (SELECT MAX(trade_date) FROM strategy_triggers)
+                "#,
+            )
+            .map_err(|e| format!("预编译监控策略触发失败: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("查询监控策略触发失败: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("读取监控策略触发失败: {e}"))?
+        {
+            let ts_code: String = row.get(1).map_err(|e| format!("读取触发代码失败: {e}"))?;
+            if ts_code.trim().is_empty() {
+                continue;
+            }
+            if rank_date.is_empty() {
+                rank_date = row
+                    .get::<_, Option<String>>(0)
+                    .map_err(|e| format!("读取最新触发日期失败: {e}"))?
+                    .unwrap_or_default();
+            }
+            let rule_id: String = row.get(2).map_err(|e| format!("读取策略ID失败: {e}"))?;
+            let rule_name: String = row.get(3).map_err(|e| format!("读取策略名称失败: {e}"))?;
+            let fields_json: String = row.get(4).unwrap_or_default();
+            let progress = serde_json::from_str::<serde_json::Value>(&fields_json)
+                .ok()
+                .and_then(|val| val.get("progress").and_then(|v| v.as_f64()))
+                .filter(|v| v.is_finite());
+
+            let entry = ranks.entry(ts_code).or_default();
+            entry.strategy_triggers.push(AllMarketStrategyTrigger {
+                rule_id,
+                rule_name,
+                progress,
+            });
+        }
+        for ctx in ranks.values_mut() {
+            ctx.strategy_triggers.sort_by(|a, b| {
+                match (a.progress, b.progress) {
+                    (Some(pa), Some(pb)) => pb.total_cmp(&pa),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then_with(|| a.rule_name.cmp(&b.rule_name))
+            });
+            ctx.max_trigger_progress = ctx
+                .strategy_triggers
+                .iter()
+                .filter_map(|t| t.progress)
+                .reduce(f64::max);
+        }
+    }
+
+    let similarity_board = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
     let similarity_board = similarity_board
         && crate::data::similarity_algorithm_is_current(conn, "similarity_db").unwrap_or(false);
-    let mut rank_date = String::new();
-    let mut ranks = HashMap::new();
     if similarity_board {
         let mut stmt = conn
             .prepare(
@@ -322,15 +392,8 @@ fn load_rank_context(conn: &Connection) -> Result<RankCacheEntry, String> {
                     .map_err(|e| format!("读取最新相似榜日期失败: {e}"))?
                     .unwrap_or_default();
             }
-            ranks.insert(
-                ts_code,
-                RankContext {
-                    rank: None,
-                    best_rank_5d: None,
-                    total_score: None,
-                    similarity_rank: row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?,
-                },
-            );
+            let entry = ranks.entry(ts_code).or_default();
+            entry.similarity_rank = row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
         }
     }
     Ok(RankCacheEntry {
@@ -383,42 +446,6 @@ fn program_uses_ident(program: &Stmts, targets: &HashSet<&str>) -> bool {
         Stmt::Expr(expr) => expr_uses_ident(expr, targets),
         Stmt::Assign { value, .. } => expr_uses_ident(value, targets),
     })
-}
-
-fn inject_template_rank_score_series(
-    row_data: &mut RowData,
-    rank_score_map: Option<&HashMap<String, TemplateRankScoreInfo>>,
-) -> Result<(), String> {
-    let len = row_data.trade_dates.len();
-    let mut rank_series = vec![None; len];
-    let mut score_series = vec![None; len];
-
-    if let Some(rank_score_map) = rank_score_map {
-        for (index, trade_date) in row_data.trade_dates.iter().enumerate() {
-            if let Some(values) = rank_score_map.get(trade_date) {
-                rank_series[index] = values.rank;
-                score_series[index] = values.score;
-            }
-        }
-    }
-
-    row_data.cols.insert("RANK".to_string(), rank_series);
-    row_data.cols.insert("SCORE".to_string(), score_series);
-    row_data.validate()
-}
-
-fn clear_latest_template_rank_score(row_data: &mut RowData) {
-    if row_data.trade_dates.is_empty() {
-        return;
-    }
-    let latest_index = row_data.trade_dates.len() - 1;
-    for key in ["RANK", "SCORE"] {
-        if let Some(series) = row_data.cols.get_mut(key) {
-            if let Some(value) = series.get_mut(latest_index) {
-                *value = None;
-            }
-        }
-    }
 }
 
 fn build_template_warning_message(messages: Vec<String>) -> Option<String> {
@@ -511,10 +538,6 @@ fn cached_template_runtime(
         .collect::<Vec<_>>();
     let mut required_runtime_keys = collect_intraday_template_runtime_keys(&ready_programs);
     let cyq_chen_runtime_keys = collect_intraday_template_cyq_chen_keys(&ready_programs);
-    let rank_score_keys = HashSet::from(["RANK", "SCORE"]);
-    let uses_rank_score = ready_programs
-        .iter()
-        .any(|program| program_uses_ident(program, &rank_score_keys));
     let similarity_rank_keys = HashSet::from(["S_RANK"]);
     let uses_similarity_rank = ready_programs
         .iter()
@@ -550,7 +573,6 @@ fn cached_template_runtime(
     let needs_history = data_mode == TemplateRuntimeDataMode::History
         || template_warmup_need > 0
         || indicator_warmup_need > 0
-        || uses_rank_score
         || uses_similarity_rank
         || !cyq_chen_runtime_keys.is_empty();
     let need_rows = template_warmup_need.max(indicator_warmup_need).max(1);
@@ -639,7 +661,6 @@ fn cached_template_runtime(
                 .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())?;
             Ok((start_date, end_date))
         })(&reader.conn, need_rows)?;
-    let _ = uses_rank_score;
     let raw_rows = reader.load_batch(&ts_codes, DEFAULT_ADJ_TYPE, &start_date, &end_date)?;
     let stock_board_map = stocks
         .iter()
@@ -662,7 +683,6 @@ fn cached_template_runtime(
             is_st,
             total_share_map.get(&ts_code).copied(),
         )?;
-        inject_template_rank_score_series(&mut row_data, None)?;
         if uses_similarity_rank {
             similarity_rank_injector.inject(&mut row_data, &ts_code)?;
         }
@@ -710,11 +730,9 @@ fn build_template_runtime_row_data(
     let mut row_data = if let Some(base_row) = entry.base_rows.get(&row.ts_code) {
         let mut row_data = base_row.clone();
         merge_realtime_quote_into_row_data(&mut row_data, quote, &trade_date)?;
-        clear_latest_template_rank_score(&mut row_data);
         row_data
     } else {
         let mut row_data = build_quote_only_runtime_row_data(quote, &trade_date)?;
-        inject_template_rank_score_series(&mut row_data, None)?;
         inject_empty_optional_cyq_chen_fields(&mut row_data, &entry.cyq_chen_runtime_keys)?;
         row_data
     };
@@ -852,10 +870,11 @@ fn build_rows(
                 board: stock.board.clone(),
                 industry: stock.industry.clone(),
                 concept: stock.concept.clone(),
-                rank: rank.and_then(|item| item.rank),
-                best_rank_5d: rank.and_then(|item| item.best_rank_5d),
+                strategy_triggers: rank
+                    .map(|item| item.strategy_triggers.clone())
+                    .unwrap_or_default(),
+                max_trigger_progress: rank.and_then(|item| item.max_trigger_progress),
                 similarity_rank: rank.and_then(|item| item.similarity_rank),
-                total_score: rank.and_then(|item| item.total_score),
                 realtime_trade_date: quote.and_then(|item| normalize_quote_trade_date(&item.date)),
                 realtime_price: quote.map(|item| item.price),
                 realtime_open: quote.map(|item| item.open),
@@ -1597,8 +1616,22 @@ mod tests {
         )
         .unwrap();
 
+        conn.execute_batch(
+            "CREATE TABLE strategy_triggers(
+                ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR
+            );
+            INSERT INTO strategy_triggers VALUES
+                ('a','20261012','r0','旧日策略',1,'{\"progress\":90}'),
+                ('a','20261013','r1','新高无量',1,'{\"progress\":78.5}'),
+                ('a','20261013','r2','单针洗盘',2,'{\"progress\":52.0}');",
+        )
+        .unwrap();
+
         let context = load_rank_context(&conn).unwrap();
         assert_eq!(context.rank_date, "20261013");
+        assert_eq!(context.ranks["a"].strategy_triggers.len(), 2);
+        assert_eq!(context.ranks["a"].strategy_triggers[0].rule_name, "新高无量");
+        assert_eq!(context.ranks["a"].max_trigger_progress, Some(78.5));
         assert_eq!(context.ranks["a"].similarity_rank, Some(7));
         assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
 
@@ -1608,7 +1641,9 @@ mod tests {
         )
         .unwrap();
         let stale = load_rank_context(&conn).unwrap();
-        assert!(stale.ranks.is_empty());
+        assert_eq!(stale.ranks["a"].similarity_rank, None);
+        assert_eq!(stale.ranks["a"].strategy_triggers.len(), 2);
+        assert!(!stale.ranks.contains_key("similarity_only"));
     }
 
     #[test]
@@ -1764,20 +1799,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_latest_template_rank_score_keeps_realtime_tail_empty() {
-        let mut row_data = RowData {
-            trade_dates: vec!["20240603".to_string(), "20240604".to_string()],
-            cols: HashMap::from([
-                ("RANK".to_string(), vec![Some(12.0), Some(8.0)]),
-                ("SCORE".to_string(), vec![Some(88.0), Some(91.0)]),
-            ]),
-        };
-        clear_latest_template_rank_score(&mut row_data);
-        assert_eq!(row_data.cols["RANK"], vec![Some(12.0), None]);
-        assert_eq!(row_data.cols["SCORE"], vec![Some(88.0), None]);
-    }
-
-    #[test]
     fn realtime_data_only_refreshes_when_version_changes() {
         assert!(!has_new_realtime_data(
             Some("20240603 09:31:00"),
@@ -1801,10 +1822,13 @@ mod tests {
         ranks.insert(
             "000001.SZ".to_string(),
             RankContext {
-                rank: Some(12),
-                best_rank_5d: Some(5),
+                strategy_triggers: vec![AllMarketStrategyTrigger {
+                    rule_id: "r1".to_string(),
+                    rule_name: "新高无量".to_string(),
+                    progress: Some(82.0),
+                }],
+                max_trigger_progress: Some(82.0),
                 similarity_rank: Some(3),
-                total_score: Some(88.5),
             },
         );
         let mut quotes = HashMap::new();
@@ -1869,17 +1893,18 @@ mod tests {
         );
 
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].rank, Some(12));
-        assert_eq!(rows[0].best_rank_5d, Some(5));
+        assert_eq!(rows[0].strategy_triggers.len(), 1);
+        assert_eq!(rows[0].strategy_triggers[0].rule_name, "新高无量");
+        assert_eq!(rows[0].max_trigger_progress, Some(82.0));
         assert_eq!(rows[0].similarity_rank, Some(3));
-        assert_eq!(rows[0].total_score, Some(88.5));
         assert_eq!(rows[0].concept, "银行;互联金融");
         assert_eq!(rows[0].realtime_trade_date.as_deref(), Some("20240603"));
         let change_open_pct = rows[0]
             .realtime_change_open_pct
             .expect("open change should exist");
         assert!((change_open_pct - 1.0204081632653061).abs() < 1e-9);
-        assert_eq!(rows[1].rank, None);
+        assert!(rows[1].strategy_triggers.is_empty());
+        assert_eq!(rows[1].max_trigger_progress, None);
         assert_eq!(rows[1].realtime_price, None);
 
         let entry = AllMarketTemplateRuntimeCacheEntry {

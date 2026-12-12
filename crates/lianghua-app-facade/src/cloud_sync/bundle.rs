@@ -42,6 +42,7 @@ pub fn setting_keys() -> &'static [&'static str] {
         "am_volume_body_absolute",
         "am_volume_above_average",
         "am_volume_rank_max",
+        "am_volume_strategy_triggered_only",
         "am_volume_ratio_notifications",
         "am_volume_board_filter",
         "am_mixed_quotes",

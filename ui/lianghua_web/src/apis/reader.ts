@@ -12,16 +12,21 @@ export type AllMarketTemplateHit = {
   template_name: string;
 };
 
+export type AllMarketStrategyTrigger = {
+  rule_id: string;
+  rule_name: string;
+  progress?: number | null;
+};
+
 export type AllMarketMonitorRow = {
   ts_code: string;
   name: string;
   board: string;
   industry?: string;
   concept?: string;
-  rank?: number | null;
-  best_rank_5d?: number | null;
+  strategy_triggers?: AllMarketStrategyTrigger[];
+  max_trigger_progress?: number | null;
   similarity_rank?: number | null;
-  total_score?: number | null;
   realtime_trade_date?: string | null;
   realtime_price?: number | null;
   realtime_open?: number | null;

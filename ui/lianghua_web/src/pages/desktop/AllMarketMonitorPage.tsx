@@ -154,7 +154,7 @@ type HitPanelMode =
 type SpeedPeriod = (typeof SPEED_PERIOD_OPTIONS)[number];
 type BoardFilter = (typeof STOCK_PICK_BOARD_OPTIONS)[number] | "自选";
 type SortKey =
-  | "best_rank_5d"
+  | "strategy_trigger"
   | "similarity_rank"
   | "other_sort_value"
   | "realtime_change_pct"
@@ -391,6 +391,45 @@ function formatTemplateHitText(row: AllMarketMonitorRow) {
   if (hits.length === 0) return "--";
   if (hits.length === 1) return hits[0]?.template_name || "未命名模板";
   return `${hits.length}个模板`;
+}
+
+function getStrategyTriggers(row: AllMarketMonitorRow) {
+  return Array.isArray(row.strategy_triggers) ? row.strategy_triggers : [];
+}
+
+function hasStrategyTrigger(row: AllMarketMonitorRow) {
+  return getStrategyTriggers(row).length > 0;
+}
+
+function getProgressToneClass(progress: number | null | undefined) {
+  if (isFiniteNumber(progress)) {
+    if (progress >= 70) return "is-progress-high";
+    if (progress >= 45) return "is-progress-mid";
+  }
+  return "is-progress-low";
+}
+
+function formatStrategyTriggerLabel(row: AllMarketMonitorRow) {
+  const triggers = getStrategyTriggers(row);
+  if (triggers.length === 0) return "";
+  const top = triggers[0];
+  const progText = isFiniteNumber(top.progress)
+    ? ` ${Math.round(top.progress)}`
+    : "";
+  const extraText = triggers.length > 1 ? ` +${triggers.length - 1}` : "";
+  return `${top.rule_name}${progText}${extraText}`;
+}
+
+function formatStrategyTriggerTitle(row: AllMarketMonitorRow) {
+  const triggers = getStrategyTriggers(row);
+  if (triggers.length === 0) return "";
+  return triggers
+    .map((t) =>
+      isFiniteNumber(t.progress)
+        ? `${t.rule_name} (推进 ${t.progress.toFixed(1)})`
+        : t.rule_name,
+    )
+    .join(" · ");
 }
 
 function isRankHighlight(
@@ -711,6 +750,10 @@ export default function AllMarketMonitorPage() {
   const [volumeAboveAverage, setVolumeAboveAverage] = useState(() =>
     readLocalStorageBoolean("am_volume_above_average", false),
   );
+  const [volumeStrategyTriggeredOnly, setVolumeStrategyTriggeredOnly] =
+    useState(() =>
+      readLocalStorageBoolean("am_volume_strategy_triggered_only", false),
+    );
   const [volumeRankMax, setVolumeRankMax] = useState(() =>
     Math.max(0, readLocalStorageNumber("am_volume_rank_max", 0)),
   );
@@ -738,6 +781,7 @@ export default function AllMarketMonitorPage() {
     volumeBodyMin,
     volumeBodyAbsolute,
     volumeAboveAverage,
+    volumeStrategyTriggeredOnly,
     volumeRankMax,
     volumeBoardFilter,
     watchlistCodes: new Set<string>(),
@@ -749,6 +793,7 @@ export default function AllMarketMonitorPage() {
         am_volume_body_min: volumeBodyMin,
         am_volume_body_absolute: volumeBodyAbsolute,
         am_volume_above_average: volumeAboveAverage,
+        am_volume_strategy_triggered_only: volumeStrategyTriggeredOnly,
         am_volume_rank_max: volumeRankMax,
         am_volume_board_filter: volumeBoardFilter,
       }))
@@ -761,6 +806,7 @@ export default function AllMarketMonitorPage() {
     volumeBodyMin,
     volumeBodyAbsolute,
     volumeAboveAverage,
+    volumeStrategyTriggeredOnly,
     volumeRankMax,
     volumeBoardFilter,
   ]);
@@ -797,6 +843,7 @@ export default function AllMarketMonitorPage() {
     volumeBodyMin,
     volumeBodyAbsolute,
     volumeAboveAverage,
+    volumeStrategyTriggeredOnly,
     volumeRankMax,
     volumeBoardFilter,
     watchlistCodes: watchlistCodeSet,
@@ -1226,9 +1273,15 @@ export default function AllMarketMonitorPage() {
                 ? Math.abs(row.realtime_change_open_pct)
                 : row.realtime_change_open_pct) >= conditions.volumeBodyMin)) &&
           (!conditions.volumeAboveAverage || isAboveAvgPrice(row)) &&
-          (conditions.volumeRankMax === 0 ||
-            isRankHighlight(row.best_rank_5d, conditions.volumeRankMax) ||
-            isRankHighlight(row.similarity_rank, conditions.volumeRankMax)) &&
+          ((!conditions.volumeStrategyTriggeredOnly &&
+            conditions.volumeRankMax === 0) ||
+            (conditions.volumeStrategyTriggeredOnly &&
+              hasStrategyTrigger(row)) ||
+            (conditions.volumeRankMax > 0 &&
+              isRankHighlight(
+                row.similarity_rank,
+                conditions.volumeRankMax,
+              ))) &&
           openingReady &&
           isFiniteNumber(current) &&
           current > openingHigh &&
@@ -1373,10 +1426,15 @@ export default function AllMarketMonitorPage() {
                   body:
                     hits
                       .slice(0, 5)
-                      .map(
-                        (row) =>
-                          `${row.name} ${row.ts_code} 量比 ${formatNumber(row.realtime_vol_ratio)} 五日优 ${formatNumber([row.best_rank_5d, row.similarity_rank].filter(isFiniteNumber).sort((a, b) => a - b)[0] ?? null, 0)}`,
-                      )
+                      .map((row) => {
+                        const triggerLabel = formatStrategyTriggerLabel(row);
+                        const extraTag = triggerLabel
+                          ? `策略 ${triggerLabel}`
+                          : isFiniteNumber(row.similarity_rank)
+                            ? `相似榜 ${formatNumber(row.similarity_rank, 0)}`
+                            : "";
+                        return `${row.name} ${row.ts_code} 量比 ${formatNumber(row.realtime_vol_ratio)}${extraTag ? ` ${extraTag}` : ""}`;
+                      })
                       .join("；") +
                     (hits.length > 5
                       ? `；另有 ${hits.length - 5} 只，详见异动记录`
@@ -1644,7 +1702,10 @@ export default function AllMarketMonitorPage() {
       }));
 
     const sortDefinitions = {
-      best_rank_5d: { value: (row: DisplayRow) => row.best_rank_5d },
+      strategy_trigger: {
+        value: (row: DisplayRow) =>
+          hasStrategyTrigger(row) ? (row.max_trigger_progress ?? 0) : null,
+      },
       similarity_rank: { value: (row: DisplayRow) => row.similarity_rank },
       other_sort_value: { value: (row: DisplayRow) => row.other_sort_value },
       realtime_change_pct: {
@@ -1909,17 +1970,12 @@ export default function AllMarketMonitorPage() {
   }
 
   function renderHitMeta(row: DisplayRow) {
-    const rankParts = [
-      isFiniteNumber(row.best_rank_5d)
-        ? `5:${formatNumber(row.best_rank_5d, 0)}`
-        : null,
-      isFiniteNumber(row.similarity_rank)
-        ? `相似:${formatNumber(row.similarity_rank, 0)}`
-        : null,
-    ].filter((item): item is string => item !== null);
-    const rankHighlighted =
-      isRankHighlight(row.best_rank_5d, rankHighlightThreshold) ||
-      isRankHighlight(row.similarity_rank, rankHighlightThreshold);
+    const triggerLabel = formatStrategyTriggerLabel(row);
+    const triggerTitle = formatStrategyTriggerTitle(row);
+    const simHighlighted = isRankHighlight(
+      row.similarity_rank,
+      rankHighlightThreshold,
+    );
     const hasAvgPrice =
       isFiniteNumber(row.realtime_price) &&
       isFiniteNumber(row.realtime_avg_price) &&
@@ -1927,7 +1983,8 @@ export default function AllMarketMonitorPage() {
     const aboveAvgPrice = isAboveAvgPrice(row);
 
     if (
-      rankParts.length === 0 &&
+      !triggerLabel &&
+      !isFiniteNumber(row.similarity_rank) &&
       !hasAvgPrice &&
       !isFiniteNumber(row.return_5d_pct) &&
       !isFiniteNumber(row.realtime_change_open_pct) &&
@@ -1938,16 +1995,24 @@ export default function AllMarketMonitorPage() {
 
     return (
       <div className="all-market-hit-meta">
-        {rankParts.length > 0 ? (
+        {triggerLabel ? (
+          <span
+            className={`all-market-hit-tag ${getProgressToneClass(row.max_trigger_progress)}`}
+            title={triggerTitle}
+          >
+            {triggerLabel}
+          </span>
+        ) : null}
+        {isFiniteNumber(row.similarity_rank) ? (
           <span
             className={
-              rankHighlighted
+              simHighlighted
                 ? "all-market-hit-tag is-rank-highlight"
                 : "all-market-hit-tag"
             }
-            title="5日优 / 策略触发相似榜排名"
+            title="策略触发相似榜排名"
           >
-            排 {rankParts.map((item) => item.split(":")[1] ?? item).join("/")}
+            相似 {formatNumber(row.similarity_rank, 0)}
           </span>
         ) : null}
         {hasAvgPrice ? (
@@ -2008,10 +2073,8 @@ export default function AllMarketMonitorPage() {
             row.concept ?? "",
             excludedConcepts,
           );
-          const rank5dHighlighted = isRankHighlight(
-            row.best_rank_5d,
-            rankHighlightThreshold,
-          );
+          const triggerLabel = formatStrategyTriggerLabel(row);
+          const triggerTitle = formatStrategyTriggerTitle(row);
           const rankSimHighlighted = isRankHighlight(
             row.similarity_rank,
             rankHighlightThreshold,
@@ -2045,15 +2108,14 @@ export default function AllMarketMonitorPage() {
                 </div>
                 {compactMode ? (
                   <div className="all-market-compact-primary-list">
-                    <span
-                      className={
-                        rank5dHighlighted
-                          ? "all-market-compact-item is-highlight"
-                          : "all-market-compact-item"
-                      }
-                    >
-                      5日 {formatNumber(row.best_rank_5d, 0)}
-                    </span>
+                    {triggerLabel ? (
+                      <span
+                        className={`all-market-compact-item ${getProgressToneClass(row.max_trigger_progress)}`}
+                        title={triggerTitle}
+                      >
+                        {triggerLabel}
+                      </span>
+                    ) : null}
                     <span
                       className={
                         rankSimHighlighted
@@ -2129,14 +2191,17 @@ export default function AllMarketMonitorPage() {
               </td>
               {!compactMode ? (
                 <>
-                  <td
-                    className={
-                      rank5dHighlighted
-                        ? "all-market-rank-cell all-market-basic-col is-highlight"
-                        : "all-market-rank-cell all-market-basic-col"
-                    }
-                  >
-                    {formatNumber(row.best_rank_5d, 0)}
+                  <td className="all-market-rank-cell all-market-basic-col">
+                    {triggerLabel ? (
+                      <span
+                        className={`all-market-trigger-pill ${getProgressToneClass(row.max_trigger_progress)}`}
+                        title={triggerTitle}
+                      >
+                        {triggerLabel}
+                      </span>
+                    ) : (
+                      "--"
+                    )}
                   </td>
                   <td
                     className={
@@ -2410,7 +2475,7 @@ export default function AllMarketMonitorPage() {
                   </div>
                 </details>
               ) : null}
-              {rankDate ? <span>排名 {rankDate}</span> : null}
+              {rankDate ? <span>触发 {rankDate}</span> : null}
               {templateEnabled ? (
                 <span>
                   模板 {enabledTemplates.length}/{templates.length}
@@ -2743,11 +2808,11 @@ export default function AllMarketMonitorPage() {
                     <th
                       className="all-market-basic-col"
                       aria-sort={getAriaSort(
-                        sortKey === "best_rank_5d",
+                        sortKey === "strategy_trigger",
                         sortDirection,
                       )}
                     >
-                      {renderSortHeader("5日优", "best_rank_5d")}
+                      {renderSortHeader("策略触发", "strategy_trigger")}
                     </th>
                     <th
                       className="all-market-basic-col"
@@ -3125,8 +3190,19 @@ export default function AllMarketMonitorPage() {
                 </div>
                 <dl className="all-market-hit-detail-grid">
                   <div>
-                    <dt>5日优</dt>
-                    <dd>{formatNumber(openHitRecord.best_rank_5d, 0)}</dd>
+                    <dt>策略触发</dt>
+                    <dd>
+                      {hasStrategyTrigger(openHitRecord) ? (
+                        <span
+                          className={`all-market-trigger-pill ${getProgressToneClass(openHitRecord.max_trigger_progress)}`}
+                          title={formatStrategyTriggerTitle(openHitRecord)}
+                        >
+                          {formatStrategyTriggerTitle(openHitRecord)}
+                        </span>
+                      ) : (
+                        "--"
+                      )}
+                    </dd>
                   </div>
                   <div>
                     <dt>相似榜</dt>
@@ -3381,7 +3457,7 @@ export default function AllMarketMonitorPage() {
                   <small>相对开盘价；0 不限</small>
                 </label>
                 <label className="settings-field">
-                  <span>排名上限</span>
+                  <span>相似榜上限</span>
                   <input
                     type="number"
                     min="0"
@@ -3396,8 +3472,8 @@ export default function AllMarketMonitorPage() {
                     }}
                     onBlur={() => setVolumeRankMaxText(String(volumeRankMax))}
                   />
-                  <small title="缺失排名不通过">
-                    5日优 / 相似榜任一满足；0 不限
+                  <small title="缺失相似榜不通过">
+                    仅相似榜；0 不限（与仅策略触发任一满足）
                   </small>
                 </label>
                 <label className="settings-field">
@@ -3423,6 +3499,17 @@ export default function AllMarketMonitorPage() {
                     }
                   />
                   <span>实体取绝对值</span>
+                </label>
+                <label className="all-market-setting-switch">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={volumeStrategyTriggeredOnly}
+                    onChange={(event) =>
+                      setVolumeStrategyTriggeredOnly(event.target.checked)
+                    }
+                  />
+                  <span>仅策略触发</span>
                 </label>
                 <label className="all-market-setting-switch">
                   <input
@@ -3493,7 +3580,7 @@ export default function AllMarketMonitorPage() {
               >
                 <h4 className="all-market-config-heading">展示与排序</h4>
                 <label className="settings-field">
-                  <span>排名高亮阈值</span>
+                  <span>相似榜高亮阈值</span>
                   <input
                     type="number"
                     min="1"

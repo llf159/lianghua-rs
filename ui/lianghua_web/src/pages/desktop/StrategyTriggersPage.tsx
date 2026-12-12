@@ -42,6 +42,7 @@ type FieldOp = "gte" | "eq" | "lte" | "true" | "false";
 
 type PersistedTriggersFilterState = {
   viewMode: ViewMode;
+  viewModeDefaultV2?: boolean;
   keyword: string;
   selectedTag: string;
   selectedRuleId: string;
@@ -204,7 +205,11 @@ function readInitialFilterState(): PersistedTriggersFilterState {
       : currentDefaultBoard;
 
   return {
-    viewMode: saved?.viewMode === "grouped" ? "grouped" : "flat",
+    viewMode:
+      saved?.viewModeDefaultV2 && saved?.viewMode === "flat"
+        ? "flat"
+        : "grouped",
+    viewModeDefaultV2: true,
     keyword: typeof saved?.keyword === "string" ? saved.keyword : "",
     selectedTag: typeof saved?.selectedTag === "string" ? saved.selectedTag : "全部",
     selectedRuleId:
@@ -405,7 +410,15 @@ export default function StrategyTriggersPage() {
       activeAdvancedCount > 0,
   );
 
-  // 基础筛选 + 默认排序（推进分降序 -> 同日共振降序 -> 股票代码升序）
+  const ruleOrderMap = useMemo(() => {
+    const map = new Map<string, number>();
+    (data?.rulesMeta ?? []).forEach((m, idx) => {
+      map.set(m.ruleId, idx);
+    });
+    return map;
+  }, [data]);
+
+  // 基础筛选 + 默认排序（按策略配置顺序优先 -> 策略内推进分降序 -> 同日共振降序 -> 股票代码升序）
   const baseFilteredRows = useMemo(() => {
     const rows = data?.rows ?? [];
     const minProg = parseOptionalNumber(minProgressDraft);
@@ -450,6 +463,10 @@ export default function StrategyTriggersPage() {
     });
 
     return [...filtered].sort((a, b) => {
+      const oa = ruleOrderMap.get(a.ruleId) ?? Number.MAX_SAFE_INTEGER;
+      const ob = ruleOrderMap.get(b.ruleId) ?? Number.MAX_SAFE_INTEGER;
+      if (oa !== ob) return oa - ob;
+      if (a.ruleId !== b.ruleId) return a.ruleId.localeCompare(b.ruleId);
       const pa = toNumericVal(a.fields[PROGRESS_FIELD_KEY]);
       const pb = toNumericVal(b.fields[PROGRESS_FIELD_KEY]);
       if (pa !== null || pb !== null) {
@@ -464,6 +481,7 @@ export default function StrategyTriggersPage() {
     });
   }, [
     data,
+    ruleOrderMap,
     excludeStBoard,
     boardFilter,
     mvMinDraft,
@@ -522,6 +540,7 @@ export default function StrategyTriggersPage() {
   useEffect(() => {
     writeJsonStorage(window.localStorage, TRIGGERS_FILTER_STATE_KEY, {
       viewMode,
+      viewModeDefaultV2: true,
       keyword,
       selectedTag,
       selectedRuleId,
@@ -656,12 +675,12 @@ export default function StrategyTriggersPage() {
       }
     }
     return Array.from(map.entries()).sort((a, b) => {
-      const pa = a[1].maxProgress ?? -1;
-      const pb = b[1].maxProgress ?? -1;
-      if (pa !== pb) return pb - pa;
-      return b[1].rows.length - a[1].rows.length;
+      const oa = ruleOrderMap.get(a[0]) ?? Number.MAX_SAFE_INTEGER;
+      const ob = ruleOrderMap.get(b[0]) ?? Number.MAX_SAFE_INTEGER;
+      if (oa !== ob) return oa - ob;
+      return a[0].localeCompare(b[0]);
     });
-  }, [sortedRows]);
+  }, [sortedRows, ruleOrderMap]);
 
   const buildColumns = useCallback(
     (showRuleCol: boolean): ColumnSpec[] => {
@@ -970,20 +989,20 @@ export default function StrategyTriggersPage() {
               <button
                 type="button"
                 role="tab"
-                aria-selected={viewMode === "flat"}
-                className={`triggers-view-tab${viewMode === "flat" ? " is-active" : ""}`}
-                onClick={() => setViewMode("flat")}
-              >
-                全部汇总
-              </button>
-              <button
-                type="button"
-                role="tab"
                 aria-selected={viewMode === "grouped"}
                 className={`triggers-view-tab${viewMode === "grouped" ? " is-active" : ""}`}
                 onClick={() => setViewMode("grouped")}
               >
                 按策略分组
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "flat"}
+                className={`triggers-view-tab${viewMode === "flat" ? " is-active" : ""}`}
+                onClick={() => setViewMode("flat")}
+              >
+                全部汇总
               </button>
             </div>
             {viewMode === "grouped" && groupedByRule.length > 0 ? (

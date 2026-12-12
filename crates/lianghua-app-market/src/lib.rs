@@ -21,7 +21,7 @@ pub(crate) fn calc_return_pct(price: Option<f64>, base: Option<f64>) -> Option<f
     }
 }
 
-// 监控只读相似榜结果；未计算结果库时不创建磁盘文件。
+// 监控只读策略触发与相似榜结果；未计算结果库时不创建磁盘文件。
 fn open_monitor_result_conn(source_path: &str) -> Result<duckdb::Connection, String> {
     let result_db = data::result_db_path(source_path);
     let conn = if result_db.exists() {
