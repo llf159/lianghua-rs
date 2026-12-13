@@ -96,10 +96,10 @@ type PendingConfirmState =
     }
   | null
 
-const DEFAULT_SIMILARITY_WINDOW_TRADE_DAYS = 30
-const DEFAULT_SIMILARITY_POOL_SEGMENTS = 3
-const DEFAULT_SIMILARITY_OUTCOME_TRADE_DAYS = 5
-const DEFAULT_SIMILARITY_SAMPLE_GAP_TRADE_DAYS = 90
+const DEFAULT_SIMILARITY_WINDOW_TRADE_DAYS = 20
+const DEFAULT_SIMILARITY_POOL_SEGMENTS = 5
+const DEFAULT_SIMILARITY_OUTCOME_TRADE_DAYS = 10
+const DEFAULT_SIMILARITY_SAMPLE_GAP_TRADE_DAYS = 20
 const DEFAULT_SIMILARITY_BENCHMARK_INDEX_CODE = '000001.SH'
 const SIMILARITY_PHASES = [
   { key: 'prepare', label: '准备数据' },
@@ -346,7 +346,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const [cyqStartDateInput, setCyqStartDateInput] = useState('')
   const cyqInputsSourceRef = useRef('')
   const [cyqEndDateInput, setCyqEndDateInput] = useState('')
-  const [cyqChenWarmupDaysInput, setCyqChenWarmupDaysInput] = useState('120')
+  const [cyqChenWarmupDaysInput, setCyqChenWarmupDaysInput] = useState('180')
   const [cyqChenBucketPctInput, setCyqChenBucketPctInput] = useState('1')
   const [cyqChenStartDateInput, setCyqChenStartDateInput] = useState('')
   const [cyqChenEndDateInput, setCyqChenEndDateInput] = useState('')
@@ -905,7 +905,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       )
       if (syncSuggestedInputs || cyqChenInputsSourceRef.current !== nextStatus.sourcePath) {
         const rebuild = nextStatus.cyqChenRebuild
-        setCyqChenWarmupDaysInput(String(rebuild?.warmupDays ?? nextStatus.cyqChenWarmupDays ?? 120))
+        setCyqChenWarmupDaysInput(String(rebuild?.warmupDays ?? 180))
         setCyqChenBucketPctInput(String(rebuild?.bucketPct ?? nextStatus.cyqChenBucketPct ?? 1))
         setCyqChenStartDateInput(rebuild?.startDate
           ? compactDateToInput(rebuild.startDate)
@@ -1525,7 +1525,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       return
     }
 
-    const warmupDays = normalizeIndicatorPrecInput(cyqChenWarmupDaysInput, 120)
+    const warmupDays = normalizeIndicatorPrecInput(cyqChenWarmupDaysInput, 180)
     const bucketPct = Number(cyqChenBucketPctInput.trim() || '1')
     const startDate = recompute ? status?.cyqChenDb.minTradeDate ?? '' : cyqChenStartDateInput.trim()
     const endDate = recompute ? status?.sourceDb.maxTradeDate ?? '' : cyqChenEndDateInput.trim()

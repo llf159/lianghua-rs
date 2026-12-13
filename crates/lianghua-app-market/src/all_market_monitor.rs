@@ -72,6 +72,9 @@ pub(super) struct SourceMetaCacheEntry {
 pub struct AllMarketStrategyTrigger {
     pub rule_id: String,
     pub rule_name: String,
+    pub tags: Vec<String>,
+    pub trade_date: String,
+    pub days_ago: usize,
     pub progress: Option<f64>,
 }
 
@@ -284,7 +287,12 @@ fn rank_context_cache() -> &'static Mutex<HashMap<String, RankCacheEntry>> {
     RANK_CONTEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_rank_context(conn: &Connection) -> Result<RankCacheEntry, String> {
+fn load_rank_context(
+    conn: &Connection,
+    lookback_days: usize,
+    rule_tags_map: &HashMap<String, Vec<String>>,
+) -> Result<RankCacheEntry, String> {
+    let lookback_days = lookback_days.clamp(1, 20);
     let mut rank_date = String::new();
     let mut ranks: HashMap<String, RankContext> = HashMap::new();
 
@@ -296,62 +304,112 @@ fn load_rank_context(conn: &Connection) -> Result<RankCacheEntry, String> {
         )
         .unwrap_or(false);
     if has_triggers {
-        let mut stmt = conn
+        let mut date_stmt = conn
             .prepare(
-                r#"
-                SELECT trade_date, ts_code, rule_id, rule_name, fields_json
-                FROM strategy_triggers
-                WHERE trade_date = (SELECT MAX(trade_date) FROM strategy_triggers)
-                "#,
+                "SELECT DISTINCT trade_date FROM strategy_triggers WHERE trade_date IS NOT NULL ORDER BY trade_date DESC LIMIT ?",
             )
-            .map_err(|e| format!("预编译监控策略触发失败: {e}"))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("查询监控策略触发失败: {e}"))?;
-        while let Some(row) = rows
+            .map_err(|e| format!("预编译监控触发日期失败: {e}"))?;
+        let mut date_rows = date_stmt
+            .query([lookback_days as i64])
+            .map_err(|e| format!("查询监控触发日期失败: {e}"))?;
+        let mut recent_dates: Vec<String> = Vec::with_capacity(lookback_days);
+        while let Some(row) = date_rows
             .next()
-            .map_err(|e| format!("读取监控策略触发失败: {e}"))?
+            .map_err(|e| format!("读取监控触发日期失败: {e}"))?
         {
-            let ts_code: String = row.get(1).map_err(|e| format!("读取触发代码失败: {e}"))?;
-            if ts_code.trim().is_empty() {
-                continue;
+            let td: String = row.get(0).map_err(|e| format!("读取触发日期失败: {e}"))?;
+            if !td.trim().is_empty() {
+                recent_dates.push(td);
             }
-            if rank_date.is_empty() {
-                rank_date = row
-                    .get::<_, Option<String>>(0)
-                    .map_err(|e| format!("读取最新触发日期失败: {e}"))?
-                    .unwrap_or_default();
-            }
-            let rule_id: String = row.get(2).map_err(|e| format!("读取策略ID失败: {e}"))?;
-            let rule_name: String = row.get(3).map_err(|e| format!("读取策略名称失败: {e}"))?;
-            let fields_json: String = row.get(4).unwrap_or_default();
-            let progress = serde_json::from_str::<serde_json::Value>(&fields_json)
-                .ok()
-                .and_then(|val| val.get("progress").and_then(|v| v.as_f64()))
-                .filter(|v| v.is_finite());
-
-            let entry = ranks.entry(ts_code).or_default();
-            entry.strategy_triggers.push(AllMarketStrategyTrigger {
-                rule_id,
-                rule_name,
-                progress,
-            });
         }
-        for ctx in ranks.values_mut() {
-            ctx.strategy_triggers.sort_by(|a, b| {
-                match (a.progress, b.progress) {
-                    (Some(pa), Some(pb)) => pb.total_cmp(&pa),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                }
-                .then_with(|| a.rule_name.cmp(&b.rule_name))
-            });
-            ctx.max_trigger_progress = ctx
-                .strategy_triggers
+
+        if let Some(latest) = recent_dates.first() {
+            rank_date = latest.clone();
+            let date_to_days_ago: HashMap<String, usize> = recent_dates
                 .iter()
-                .filter_map(|t| t.progress)
-                .reduce(f64::max);
+                .enumerate()
+                .map(|(idx, td)| (td.clone(), idx))
+                .collect();
+            let placeholders = vec!["?"; recent_dates.len()].join(", ");
+            let sql = format!(
+                "SELECT trade_date, ts_code, rule_id, rule_name, fields_json FROM strategy_triggers WHERE trade_date IN ({placeholders})"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("预编译监控策略触发失败: {e}"))?;
+            let param_refs: Vec<&dyn duckdb::ToSql> = recent_dates
+                .iter()
+                .map(|d| d as &dyn duckdb::ToSql)
+                .collect();
+            let mut rows = stmt
+                .query(param_refs.as_slice())
+                .map_err(|e| format!("查询监控策略触发失败: {e}"))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| format!("读取监控策略触发失败: {e}"))?
+            {
+                let trade_date: String = row
+                    .get::<_, Option<String>>(0)
+                    .map_err(|e| format!("读取触发日期失败: {e}"))?
+                    .unwrap_or_default();
+                let Some(&days_ago) = date_to_days_ago.get(&trade_date) else {
+                    continue;
+                };
+                let ts_code: String = row.get(1).map_err(|e| format!("读取触发代码失败: {e}"))?;
+                if ts_code.trim().is_empty() {
+                    continue;
+                }
+                let rule_id: String = row.get(2).map_err(|e| format!("读取策略ID失败: {e}"))?;
+                let rule_name: String = row.get(3).map_err(|e| format!("读取策略名称失败: {e}"))?;
+                let fields_json: String = row.get(4).unwrap_or_default();
+                let progress = serde_json::from_str::<serde_json::Value>(&fields_json)
+                    .ok()
+                    .and_then(|val| val.get("progress").and_then(|v| v.as_f64()))
+                    .filter(|v| v.is_finite());
+
+                let tags = rule_tags_map.get(&rule_id).cloned().unwrap_or_default();
+                let entry = ranks.entry(ts_code).or_default();
+                if let Some(existing) = entry
+                    .strategy_triggers
+                    .iter_mut()
+                    .find(|item| item.rule_id == rule_id)
+                {
+                    if days_ago < existing.days_ago {
+                        existing.rule_name = rule_name;
+                        existing.tags = tags;
+                        existing.trade_date = trade_date;
+                        existing.days_ago = days_ago;
+                        existing.progress = progress;
+                    }
+                } else {
+                    entry.strategy_triggers.push(AllMarketStrategyTrigger {
+                        rule_id,
+                        rule_name,
+                        tags,
+                        trade_date,
+                        days_ago,
+                        progress,
+                    });
+                }
+            }
+            for ctx in ranks.values_mut() {
+                ctx.strategy_triggers.sort_by(|a, b| {
+                    a.days_ago
+                        .cmp(&b.days_ago)
+                        .then_with(|| match (a.progress, b.progress) {
+                            (Some(pa), Some(pb)) => pb.total_cmp(&pa),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        })
+                        .then_with(|| a.rule_name.cmp(&b.rule_name))
+                });
+                ctx.max_trigger_progress = ctx
+                    .strategy_triggers
+                    .iter()
+                    .filter_map(|t| t.progress)
+                    .reduce(f64::max);
+            }
         }
     }
 
@@ -930,6 +988,7 @@ pub fn get_all_market_monitor_snapshot(
     other_sort_use_realtime: Option<bool>,
     last_data_version: Option<String>,
     volume_ratio_fetch_enabled: Option<bool>,
+    trigger_lookback_days: Option<usize>,
 ) -> Result<AllMarketMonitorSnapshotData, String> {
     let started = Instant::now();
     let mut stage_started = started;
@@ -1198,16 +1257,28 @@ pub fn get_all_market_monitor_snapshot(
         });
     }
 
+    let lookback_days = trigger_lookback_days.unwrap_or(1).clamp(1, 20);
+    let rank_cache_key = format!("{source_path}::{lookback_days}");
     let rank_context = (|| -> Result<RankCacheEntry, String> {
         let mut cache = rank_context_cache()
             .lock()
             .map_err(|_| "排名缓存锁已损坏".to_string())?;
-        if let Some(entry) = cache.get(source_path) {
+        if let Some(entry) = cache.get(&rank_cache_key) {
             return Ok(entry.clone());
         }
-        let entry = load_rank_context(&open_result_conn(source_path)?)?;
+        let mut rule_tags_map = HashMap::new();
+        if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
+            for r in cfg.rule {
+                rule_tags_map.insert(r.effective_id().to_string(), r.tags);
+            }
+        }
+        let entry = load_rank_context(
+            &open_result_conn(source_path)?,
+            lookback_days,
+            &rule_tags_map,
+        )?;
         if !entry.rank_date.is_empty() {
-            cache.insert(source_path.to_string(), entry.clone());
+            cache.insert(rank_cache_key.clone(), entry.clone());
         }
         Ok(entry)
     })()?;
@@ -1596,7 +1667,8 @@ mod tests {
     #[test]
     fn similarity_ranks_load_and_respect_algorithm_version() {
         let conn = Connection::open_in_memory().unwrap();
-        let empty = load_rank_context(&conn).unwrap();
+        let empty_tags = HashMap::new();
+        let empty = load_rank_context(&conn, 1, &empty_tags).unwrap();
         assert!(empty.rank_date.is_empty());
         assert!(empty.ranks.is_empty());
 
@@ -1627,20 +1699,35 @@ mod tests {
         )
         .unwrap();
 
-        let context = load_rank_context(&conn).unwrap();
+        let rule_tags = HashMap::from([
+            ("r1".to_string(), vec!["主升".to_string()]),
+            ("r2".to_string(), vec!["洗盘".to_string()]),
+        ]);
+        let context = load_rank_context(&conn, 1, &rule_tags).unwrap();
         assert_eq!(context.rank_date, "20261013");
         assert_eq!(context.ranks["a"].strategy_triggers.len(), 2);
         assert_eq!(context.ranks["a"].strategy_triggers[0].rule_name, "新高无量");
+        assert_eq!(context.ranks["a"].strategy_triggers[0].tags, vec!["主升"]);
+        assert_eq!(context.ranks["a"].strategy_triggers[0].days_ago, 0);
         assert_eq!(context.ranks["a"].max_trigger_progress, Some(78.5));
         assert_eq!(context.ranks["a"].similarity_rank, Some(7));
         assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
+
+        let lookback = load_rank_context(&conn, 3, &rule_tags).unwrap();
+        assert_eq!(lookback.rank_date, "20261013");
+        assert_eq!(lookback.ranks["a"].strategy_triggers.len(), 3);
+        assert_eq!(lookback.ranks["a"].strategy_triggers[0].rule_name, "新高无量");
+        assert_eq!(lookback.ranks["a"].strategy_triggers[0].days_ago, 0);
+        assert_eq!(lookback.ranks["a"].strategy_triggers[2].rule_name, "旧日策略");
+        assert_eq!(lookback.ranks["a"].strategy_triggers[2].days_ago, 1);
+        assert_eq!(lookback.ranks["a"].strategy_triggers[2].trade_date, "20261012");
 
         conn.execute(
             "UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version='old'",
             [],
         )
         .unwrap();
-        let stale = load_rank_context(&conn).unwrap();
+        let stale = load_rank_context(&conn, 1, &rule_tags).unwrap();
         assert_eq!(stale.ranks["a"].similarity_rank, None);
         assert_eq!(stale.ranks["a"].strategy_triggers.len(), 2);
         assert!(!stale.ranks.contains_key("similarity_only"));
@@ -1825,6 +1912,9 @@ mod tests {
                 strategy_triggers: vec![AllMarketStrategyTrigger {
                     rule_id: "r1".to_string(),
                     rule_name: "新高无量".to_string(),
+                    tags: vec!["主升".to_string()],
+                    trade_date: "20240603".to_string(),
+                    days_ago: 0,
                     progress: Some(82.0),
                 }],
                 max_trigger_progress: Some(82.0),

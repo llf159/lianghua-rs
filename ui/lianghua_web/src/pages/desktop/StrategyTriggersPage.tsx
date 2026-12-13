@@ -772,7 +772,10 @@ export default function StrategyTriggersPage() {
   );
 
   const toggleGroupCollapsed = (ruleId: string) => {
-    setCollapsedRules((prev) => ({ ...prev, [ruleId]: !prev[ruleId] }));
+    setCollapsedRules((prev) => ({
+      ...prev,
+      [ruleId]: prev[ruleId] === false,
+    }));
   };
 
   const setAllGroupsCollapsed = (collapsed: boolean) => {
@@ -1369,7 +1372,7 @@ export default function StrategyTriggersPage() {
       {sortedRows.length > 0 && viewMode === "grouped" ? (
         <div className="triggers-groups">
           {groupedByRule.map(([ruleId, bucket]) => {
-            const isCollapsed = Boolean(collapsedRules[ruleId]);
+            const isCollapsed = collapsedRules[ruleId] !== false;
             return (
               <section key={ruleId} className="overview-card">
                 <button

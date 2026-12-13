@@ -624,6 +624,7 @@ async fn get_all_market_monitor_snapshot(
     other_sort_use_realtime: Option<bool>,
     last_data_version: Option<String>,
     volume_ratio_fetch_enabled: Option<bool>,
+    trigger_lookback_days: Option<usize>,
 ) -> Result<AllMarketMonitorSnapshotData, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
@@ -639,6 +640,7 @@ async fn get_all_market_monitor_snapshot(
             other_sort_use_realtime,
             last_data_version,
             volume_ratio_fetch_enabled,
+            trigger_lookback_days,
         )
     })
     .await

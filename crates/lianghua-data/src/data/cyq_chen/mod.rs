@@ -206,7 +206,7 @@ pub struct ChenChipConfig {
 impl Default for ChenChipConfig {
     fn default() -> Self {
         Self {
-            warmup_days: (120),
+            warmup_days: (180),
             bucket_pct: (1.0),
         }
     }

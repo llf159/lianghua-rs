@@ -956,7 +956,7 @@
 
 .all-market-table {
   width: 100%;
-  min-width: 1260px;
+  min-width: 1380px;
   border-collapse: collapse;
   table-layout: fixed;
   font-size: 13px;
@@ -988,9 +988,14 @@
 
 .all-market-table th:nth-child(2),
 .all-market-table td:nth-child(2),
+.all-market-table th.all-market-strategy-col,
+.all-market-table td.all-market-strategy-col {
+  width: 176px;
+}
+
 .all-market-table th:nth-child(3),
 .all-market-table td:nth-child(3) {
-  width: 56px;
+  width: 60px;
 }
 
 .all-market-table th:nth-child(4),
@@ -1812,6 +1817,13 @@
   background: #eff6ff;
   color: #1d4ed8;
   font-weight: 600;
+}
+
+.all-market-trigger-pill.is-prior-day,
+.all-market-hit-tag.is-prior-day,
+.all-market-compact-item.is-prior-day {
+  border-style: dashed;
+  opacity: 0.86;
 }
 
 .all-market-hit-tag.is-muted {

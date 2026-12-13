@@ -174,6 +174,7 @@ type MonitorRefreshConfig = {
   templateEnabled: boolean;
   templates: IntradayMonitorTemplate[];
   otherSortExpression: string;
+  triggerLookbackDays: number;
 };
 
 type DisplayRow = AllMarketMonitorRow & {
@@ -215,6 +216,7 @@ function fingerprintMonitorRefreshConfig(
     templateEnabled: config.templateEnabled,
     templates: config.templateEnabled ? enabledTemplates : [],
     otherSortExpression: config.otherSortExpression.trim(),
+    triggerLookbackDays: config.triggerLookbackDays,
   });
 }
 
@@ -409,26 +411,59 @@ function getProgressToneClass(progress: number | null | undefined) {
   return "is-progress-low";
 }
 
+function isPriorDayTrigger(row: AllMarketMonitorRow) {
+  const top = getStrategyTriggers(row)[0];
+  return isFiniteNumber(top?.days_ago) && top.days_ago > 0;
+}
+
+function getTriggerToneClass(row: AllMarketMonitorRow) {
+  const tone = getProgressToneClass(row.max_trigger_progress);
+  return isPriorDayTrigger(row) ? `${tone} is-prior-day` : tone;
+}
+
 function formatStrategyTriggerLabel(row: AllMarketMonitorRow) {
   const triggers = getStrategyTriggers(row);
   if (triggers.length === 0) return "";
   const top = triggers[0];
+  const topScene =
+    Array.isArray(top.tags) && top.tags.length > 0
+      ? top.tags.join("/")
+      : top.rule_name;
   const progText = isFiniteNumber(top.progress)
     ? ` ${Math.round(top.progress)}`
     : "";
+  const ageText =
+    isFiniteNumber(top.days_ago) && top.days_ago > 0
+      ? ` · 前${top.days_ago}日`
+      : "";
   const extraText = triggers.length > 1 ? ` +${triggers.length - 1}` : "";
-  return `${top.rule_name}${progText}${extraText}`;
+  return `${topScene}${progText}${ageText}${extraText}`;
 }
 
 function formatStrategyTriggerTitle(row: AllMarketMonitorRow) {
   const triggers = getStrategyTriggers(row);
   if (triggers.length === 0) return "";
   return triggers
-    .map((t) =>
-      isFiniteNumber(t.progress)
-        ? `${t.rule_name} (推进 ${t.progress.toFixed(1)})`
-        : t.rule_name,
-    )
+    .map((t) => {
+      const scenePrefix =
+        Array.isArray(t.tags) && t.tags.length > 0
+          ? `[${t.tags.join("/")}] `
+          : "";
+      const parts: string[] = [];
+      if (isFiniteNumber(t.progress)) {
+        parts.push(`推进 ${t.progress.toFixed(1)}`);
+      }
+      if (isFiniteNumber(t.days_ago) && t.days_ago > 0) {
+        parts.push(
+          t.trade_date ? `前${t.days_ago}日 ${t.trade_date}` : `前${t.days_ago}日`,
+        );
+      } else if (t.trade_date) {
+        parts.push(t.trade_date);
+      }
+      return parts.length > 0
+        ? `${scenePrefix}${t.rule_name} (${parts.join(", ")})`
+        : `${scenePrefix}${t.rule_name}`;
+    })
     .join(" · ");
 }
 
@@ -750,6 +785,13 @@ export default function AllMarketMonitorPage() {
   const [volumeAboveAverage, setVolumeAboveAverage] = useState(() =>
     readLocalStorageBoolean("am_volume_above_average", false),
   );
+  const [triggerLookbackDays, setTriggerLookbackDays] = useState<number>(() => {
+    const saved = readLocalStorageNumber("am_trigger_lookback_days", 1);
+    return Math.min(20, Math.max(1, Math.trunc(saved)));
+  });
+  const [triggerLookbackDaysText, setTriggerLookbackDaysText] = useState(() =>
+    String(triggerLookbackDays),
+  );
   const [volumeStrategyTriggeredOnly, setVolumeStrategyTriggeredOnly] =
     useState(() =>
       readLocalStorageBoolean("am_volume_strategy_triggered_only", false),
@@ -794,6 +836,7 @@ export default function AllMarketMonitorPage() {
         am_volume_body_absolute: volumeBodyAbsolute,
         am_volume_above_average: volumeAboveAverage,
         am_volume_strategy_triggered_only: volumeStrategyTriggeredOnly,
+        am_trigger_lookback_days: triggerLookbackDays,
         am_volume_rank_max: volumeRankMax,
         am_volume_board_filter: volumeBoardFilter,
       }))
@@ -807,6 +850,7 @@ export default function AllMarketMonitorPage() {
     volumeBodyAbsolute,
     volumeAboveAverage,
     volumeStrategyTriggeredOnly,
+    triggerLookbackDays,
     volumeRankMax,
     volumeBoardFilter,
   ]);
@@ -864,6 +908,7 @@ export default function AllMarketMonitorPage() {
     templateEnabled,
     templates,
     otherSortExpression,
+    triggerLookbackDays,
   });
   const historyRef = useRef<PriceSnapshot[]>([]);
   const volumeRatioRecordHighsRef = useRef<
@@ -877,6 +922,7 @@ export default function AllMarketMonitorPage() {
     templateEnabled,
     templates,
     otherSortExpression,
+    triggerLookbackDays,
   };
 
   const sourcePathTrimmed = sourcePath.trim();
@@ -954,10 +1000,17 @@ export default function AllMarketMonitorPage() {
   const closeParams = useCallback(() => {
     normalizeParamTexts();
     setRefreshSecondsText(String(refreshSeconds));
+    setTriggerLookbackDaysText(String(triggerLookbackDays));
     setVolumeBodyMinText(String(volumeBodyMin));
     setVolumeRankMaxText(String(volumeRankMax));
     setShowParams(false);
-  }, [normalizeParamTexts, refreshSeconds, volumeBodyMin, volumeRankMax]);
+  }, [
+    normalizeParamTexts,
+    refreshSeconds,
+    triggerLookbackDays,
+    volumeBodyMin,
+    volumeRankMax,
+  ]);
 
   useEffect(() => {
     try {
@@ -1180,6 +1233,7 @@ export default function AllMarketMonitorPage() {
         true,
         lastDataVersion,
         volumeRatioFetchEnabled,
+        config.triggerLookbackDays,
       );
       if (!enabledRef.current && !volumeRatioEnabledRef.current) return;
       const receivedAt = performance.now();
@@ -1491,6 +1545,7 @@ export default function AllMarketMonitorPage() {
     refreshSnapshot,
     sourcePathTrimmed,
     refreshSeconds,
+    triggerLookbackDays,
   ]);
 
   useEffect(() => {
@@ -1703,8 +1758,13 @@ export default function AllMarketMonitorPage() {
 
     const sortDefinitions = {
       strategy_trigger: {
-        value: (row: DisplayRow) =>
-          hasStrategyTrigger(row) ? (row.max_trigger_progress ?? 0) : null,
+        value: (row: DisplayRow) => {
+          const triggers = getStrategyTriggers(row);
+          if (triggers.length === 0) return null;
+          const top = triggers[0];
+          const recency = Math.max(0, 30 - (top.days_ago ?? 0)) * 1000;
+          return recency + (top.progress ?? 0);
+        },
       },
       similarity_rank: { value: (row: DisplayRow) => row.similarity_rank },
       other_sort_value: { value: (row: DisplayRow) => row.other_sort_value },
@@ -1997,7 +2057,7 @@ export default function AllMarketMonitorPage() {
       <div className="all-market-hit-meta">
         {triggerLabel ? (
           <span
-            className={`all-market-hit-tag ${getProgressToneClass(row.max_trigger_progress)}`}
+            className={`all-market-hit-tag ${getTriggerToneClass(row)}`}
             title={triggerTitle}
           >
             {triggerLabel}
@@ -2110,7 +2170,7 @@ export default function AllMarketMonitorPage() {
                   <div className="all-market-compact-primary-list">
                     {triggerLabel ? (
                       <span
-                        className={`all-market-compact-item ${getProgressToneClass(row.max_trigger_progress)}`}
+                        className={`all-market-compact-item ${getTriggerToneClass(row)}`}
                         title={triggerTitle}
                       >
                         {triggerLabel}
@@ -2191,10 +2251,10 @@ export default function AllMarketMonitorPage() {
               </td>
               {!compactMode ? (
                 <>
-                  <td className="all-market-rank-cell all-market-basic-col">
+                  <td className="all-market-strategy-col all-market-basic-col">
                     {triggerLabel ? (
                       <span
-                        className={`all-market-trigger-pill ${getProgressToneClass(row.max_trigger_progress)}`}
+                        className={`all-market-trigger-pill ${getTriggerToneClass(row)}`}
                         title={triggerTitle}
                       >
                         {triggerLabel}
@@ -2475,7 +2535,12 @@ export default function AllMarketMonitorPage() {
                   </div>
                 </details>
               ) : null}
-              {rankDate ? <span>触发 {rankDate}</span> : null}
+              {rankDate ? (
+                <span>
+                  触发 {rankDate}
+                  {triggerLookbackDays > 1 ? ` (近${triggerLookbackDays}日)` : ""}
+                </span>
+              ) : null}
               {templateEnabled ? (
                 <span>
                   模板 {enabledTemplates.length}/{templates.length}
@@ -2806,13 +2871,13 @@ export default function AllMarketMonitorPage() {
                       名称
                     </th>
                     <th
-                      className="all-market-basic-col"
+                      className="all-market-strategy-col all-market-basic-col"
                       aria-sort={getAriaSort(
                         sortKey === "strategy_trigger",
                         sortDirection,
                       )}
                     >
-                      {renderSortHeader("策略触发", "strategy_trigger")}
+                      {renderSortHeader("触发场景", "strategy_trigger")}
                     </th>
                     <th
                       className="all-market-basic-col"
@@ -3190,11 +3255,11 @@ export default function AllMarketMonitorPage() {
                 </div>
                 <dl className="all-market-hit-detail-grid">
                   <div>
-                    <dt>策略触发</dt>
+                    <dt>触发场景</dt>
                     <dd>
                       {hasStrategyTrigger(openHitRecord) ? (
                         <span
-                          className={`all-market-trigger-pill ${getProgressToneClass(openHitRecord.max_trigger_progress)}`}
+                          className={`all-market-trigger-pill ${getTriggerToneClass(openHitRecord)}`}
                           title={formatStrategyTriggerTitle(openHitRecord)}
                         >
                           {formatStrategyTriggerTitle(openHitRecord)}
@@ -3364,6 +3429,30 @@ export default function AllMarketMonitorPage() {
                     }}
                     onBlur={() => setRefreshSecondsText(String(refreshSeconds))}
                   />
+                </label>
+                <label className="settings-field">
+                  <span>策略触发回看（1–20 交易日）</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    step="1"
+                    inputMode="numeric"
+                    value={triggerLookbackDaysText}
+                    onChange={(event) => {
+                      const text = event.target.value;
+                      setTriggerLookbackDaysText(text);
+                      if (text !== "" && Number.isFinite(Number(text))) {
+                        setTriggerLookbackDays(
+                          Math.min(20, Math.max(1, Math.trunc(Number(text)))),
+                        );
+                      }
+                    }}
+                    onBlur={() =>
+                      setTriggerLookbackDaysText(String(triggerLookbackDays))
+                    }
+                  />
+                  <small>1 为仅看最新触发日；同策略多次触发保留最近一次</small>
                 </label>
               </section>
               <section

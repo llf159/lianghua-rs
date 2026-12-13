@@ -15,6 +15,9 @@ export type AllMarketTemplateHit = {
 export type AllMarketStrategyTrigger = {
   rule_id: string;
   rule_name: string;
+  tags?: string[];
+  trade_date?: string;
+  days_ago?: number;
   progress?: number | null;
 };
 
@@ -159,6 +162,7 @@ export async function getAllMarketMonitorSnapshot(
   otherSortUseRealtime?: boolean,
   lastDataVersion?: string,
   volumeRatioFetchEnabled?: boolean,
+  triggerLookbackDays?: number,
 ) {
   return invoke<AllMarketMonitorSnapshotData>(
     "get_all_market_monitor_snapshot",
@@ -172,6 +176,7 @@ export async function getAllMarketMonitorSnapshot(
       otherSortUseRealtime,
       lastDataVersion,
       volumeRatioFetchEnabled,
+      triggerLookbackDays,
     },
   );
 }
