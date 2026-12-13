@@ -253,11 +253,17 @@ pub(super) fn write_cyq_chen_maintenance_batches_from_channel(
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
+        let existing_bin_rows: i64 = tx
+            .query_row("SELECT count(*) FROM cyq_chen_bin", [], |row| row.get(0))
+            .unwrap_or(0);
         for table in [
             "cyq_chen_checkpoint",
             CYQ_CHEN_BIN_TABLE,
             CYQ_CHEN_SNAPSHOT_TABLE,
         ] {
+            if table == CYQ_CHEN_BIN_TABLE && bin_rows == 0 && existing_bin_rows == 0 {
+                continue;
+            }
             if let Some(codes) = repair_ts_codes {
                 for code in codes {
                     tx.execute(
@@ -270,6 +276,9 @@ pub(super) fn write_cyq_chen_maintenance_batches_from_channel(
                 tx.execute("DELETE FROM cyq_chen_checkpoint WHERE adj_type = ? AND ts_code IN (SELECT ts_code FROM cyq_maintenance_stage.cyq_chen_checkpoint)", [DEFAULT_ADJ_TYPE]).map_err(|e| e.to_string())?;
             } else {
                 tx.execute(&format!("DELETE FROM {table} WHERE adj_type = ? AND (trade_date BETWEEN ? AND ? OR ts_code IN (SELECT ts_code FROM cyq_maintenance_stage.cyq_chen_maintenance_done WHERE replace_history))"), params![DEFAULT_ADJ_TYPE, start_date, end_date]).map_err(|e| e.to_string())?;
+            }
+            if table == CYQ_CHEN_BIN_TABLE && bin_rows == 0 {
+                continue;
             }
             tx.execute_batch(&format!(
                 "INSERT INTO {table} BY NAME SELECT * FROM cyq_maintenance_stage.{table}"

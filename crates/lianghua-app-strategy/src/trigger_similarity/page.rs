@@ -300,32 +300,8 @@ pub fn get_strategy_trigger_similarity_page(
         let samples =
             build_samples_for_chunk(&conn, chunk, &candidate_context, &mut rule_catalog, None)?;
         evaluated_anchor_count += samples.len();
-        for sample in samples {
-            if sample.anchor.ts_code == resolved_ts_code {
-                continue;
-            }
-            let candidate_rule_weight =
-                trigger_rule_weight_sum(&sample.fingerprint.trigger, &rule_weights);
-            let trigger_similarity = trigger_fingerprint_similarity_with_masses(
-                &target_sample.fingerprint.trigger,
-                &sample.fingerprint.trigger,
-                &rule_weights,
-                target_rule_weight,
-                candidate_rule_weight,
-            );
-            let chip_similarity = cached_channel_similarity(
-                &target_sample.fingerprint.chip,
-                &sample.fingerprint.chip,
-            );
-            let price_volume_similarity = cached_channel_similarity(
-                &target_sample.fingerprint.price_volume,
-                &sample.fingerprint.price_volume,
-            );
-            let indicator_similarity = cached_channel_similarity(
-                &target_sample.fingerprint.indicators,
-                &sample.fingerprint.indicators,
-            );
-            let market_similarity = *market_similarity_by_date
+        for sample in &samples {
+            market_similarity_by_date
                 .entry(sample.anchor.end_trade_date.clone())
                 .or_insert_with(|| {
                     cached_channel_similarity(
@@ -333,49 +309,82 @@ pub fn get_strategy_trigger_similarity_page(
                         &sample.fingerprint.market,
                     )
                 });
-            let similarity_score = final_similarity(
-                trigger_similarity,
-                chip_similarity,
-                price_volume_similarity,
-                indicator_similarity,
-                market_similarity,
-            );
-            let Some(outcome) = sample.outcome else {
-                continue;
-            };
-            let mut matched_rule_names = sample
-                .fingerprint
-                .trigger
-                .by_rule
-                .into_keys()
-                .filter(|id| target_sample.fingerprint.trigger.by_rule.contains_key(id))
-                .map(|id| rule_catalog.names[id].clone())
-                .collect::<Vec<_>>();
-            matched_rule_names.sort();
-            items.push(StrategyTriggerSimilarityRow {
-                name: name_map.get(&sample.anchor.ts_code).cloned(),
-                industry: industry_map.get(&sample.anchor.ts_code).cloned(),
-                concept: concept_map.get(&sample.anchor.ts_code).cloned(),
-                ts_code: sample.anchor.ts_code,
-                candidate_start_trade_date: sample.anchor.start_trade_date,
-                candidate_end_trade_date: sample.anchor.end_trade_date,
-                outcome_start_trade_date: outcome.start_trade_date,
-                outcome_end_trade_date: outcome.end_trade_date,
-                similarity_score,
-                trigger_similarity,
-                chip_similarity,
-                price_volume_similarity,
-                indicator_similarity,
-                market_similarity,
-                matched_rule_count: matched_rule_names.len(),
-                matched_rule_names,
-                candidate_trigger_count: sample.trigger_count,
-                forward_return_pct: outcome.return_pct,
-                forward_excess_return_pct: outcome.excess_return_pct,
-                mfe_pct: outcome.mfe_pct,
-                mae_pct: outcome.mae_pct,
-            });
         }
+        use rayon::prelude::*;
+        let chunk_items: Vec<StrategyTriggerSimilarityRow> = samples
+            .into_par_iter()
+            .filter_map(|sample| {
+                if sample.anchor.ts_code == resolved_ts_code {
+                    return None;
+                }
+                let candidate_rule_weight =
+                    trigger_rule_weight_sum(&sample.fingerprint.trigger, &rule_weights);
+                let trigger_similarity = trigger_fingerprint_similarity_with_masses(
+                    &target_sample.fingerprint.trigger,
+                    &sample.fingerprint.trigger,
+                    &rule_weights,
+                    target_rule_weight,
+                    candidate_rule_weight,
+                );
+                let chip_similarity = cached_channel_similarity(
+                    &target_sample.fingerprint.chip,
+                    &sample.fingerprint.chip,
+                );
+                let price_volume_similarity = cached_channel_similarity(
+                    &target_sample.fingerprint.price_volume,
+                    &sample.fingerprint.price_volume,
+                );
+                let indicator_similarity = cached_channel_similarity(
+                    &target_sample.fingerprint.indicators,
+                    &sample.fingerprint.indicators,
+                );
+                let market_similarity = market_similarity_by_date
+                    .get(&sample.anchor.end_trade_date)
+                    .copied()
+                    .flatten();
+                let similarity_score = final_similarity(
+                    trigger_similarity,
+                    chip_similarity,
+                    price_volume_similarity,
+                    indicator_similarity,
+                    market_similarity,
+                );
+                let outcome = sample.outcome?;
+                let mut matched_rule_names = sample
+                    .fingerprint
+                    .trigger
+                    .by_rule
+                    .into_keys()
+                    .filter(|id| target_sample.fingerprint.trigger.by_rule.contains_key(id))
+                    .map(|id| rule_catalog.names[id].clone())
+                    .collect::<Vec<_>>();
+                matched_rule_names.sort();
+                Some(StrategyTriggerSimilarityRow {
+                    name: name_map.get(&sample.anchor.ts_code).cloned(),
+                    industry: industry_map.get(&sample.anchor.ts_code).cloned(),
+                    concept: concept_map.get(&sample.anchor.ts_code).cloned(),
+                    ts_code: sample.anchor.ts_code,
+                    candidate_start_trade_date: sample.anchor.start_trade_date,
+                    candidate_end_trade_date: sample.anchor.end_trade_date,
+                    outcome_start_trade_date: outcome.start_trade_date,
+                    outcome_end_trade_date: outcome.end_trade_date,
+                    similarity_score,
+                    trigger_similarity,
+                    chip_similarity,
+                    price_volume_similarity,
+                    indicator_similarity,
+                    market_similarity,
+                    matched_rule_count: matched_rule_names.len(),
+                    matched_rule_names,
+                    candidate_trigger_count: sample.trigger_count,
+                    forward_return_pct: outcome.return_pct,
+                    forward_excess_return_pct: outcome.excess_return_pct,
+                    mfe_pct: outcome.mfe_pct,
+                    mae_pct: outcome.mae_pct,
+                })
+            })
+            .collect();
+        items.extend(chunk_items);
     }
     items.sort_by(|a, b| {
         b.similarity_score

@@ -28,6 +28,7 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
     all_trade_dates: &[String],
     environment_fingerprints: &HashMap<String, Arc<ChannelFingerprint>>,
     benchmark_rows: &HashMap<String, BenchmarkObservation>,
+    board_mv_benchmarks: Option<&HashMap<String, BoardMvDayBenchmark>>,
     pool_segments: usize,
     outcome_trade_days: usize,
     target_trade_date: &str,
@@ -84,6 +85,7 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
             let window_dates = window_dates_for_anchor(&anchor, all_trade_dates);
             let outcome = if include_outcome {
                 build_outcome(
+                    &anchor.ts_code,
                     market_rows,
                     future_by_anchor
                         .get(&anchor.id)
@@ -91,6 +93,7 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
                         .unwrap_or(&[]),
                     outcome_trade_days,
                     benchmark_rows,
+                    board_mv_benchmarks,
                 )
             } else {
                 None
@@ -161,7 +164,9 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
         .collect())
 }
 
-// 入池只依赖当时已知的评分资格和窗口内触发，不查看未来收益。
+// 入池只依赖当时已知的行情交易日和窗口内触发，不查看未来收益。
+// 采用“近期优先 + 老历史保底”分层抽样（上限 80,000）：近 500 个交易日与更早历史各占 40,000 配额，
+// 若单侧不足 40,000 则由另一侧自动补足，保持确定性哈希排序以复用历史指纹缓存。
 pub(in crate::trigger_similarity) fn load_history_anchors(
     conn: &Connection,
     earliest_date: &str,
@@ -169,30 +174,42 @@ pub(in crate::trigger_similarity) fn load_history_anchors(
     all_trade_dates: &[String],
     window_trade_days: usize,
 ) -> Result<(Vec<Anchor>, usize), String> {
+    let cutoff_pos = all_trade_dates
+        .binary_search(&cutoff_date.to_string())
+        .unwrap_or_else(|idx| idx.saturating_sub(1));
+    let recent_split_date = all_trade_dates[cutoff_pos.saturating_sub(500)].as_str();
     // 窗口内是否有触发只需检查最近一次触发，避免区间 EXISTS 展开同股历史配对。
     let mut stmt = conn
         .prepare(
             r#"
         WITH calendar AS (
             SELECT trade_date, row_number() OVER (ORDER BY trade_date) AS day_index
-            FROM (SELECT DISTINCT trade_date FROM strategy_triggers)
+            FROM (SELECT DISTINCT trade_date FROM trigger_market_db.stock_data WHERE adj_type = 'qfq')
         ), triggers AS (
             SELECT DISTINCT r.ts_code, c.day_index
             FROM strategy_triggers r JOIN calendar c USING(trade_date)
             WHERE r.trade_date <= ?
         ), scored AS (
             SELECT DISTINCT s.ts_code, s.trade_date, c.day_index
-            FROM strategy_triggers s JOIN calendar c USING(trade_date)
-            WHERE s.trade_date BETWEEN ? AND ?
+            FROM trigger_market_db.stock_data s JOIN calendar c USING(trade_date)
+            WHERE s.adj_type = 'qfq' AND s.trade_date BETWEEN ? AND ?
         ), eligible AS (
-            SELECT s.ts_code, s.trade_date
+            SELECT s.ts_code, s.trade_date,
+                   CASE WHEN s.trade_date >= ? THEN 0 ELSE 1 END AS stratum
             FROM scored s ASOF JOIN triggers r
                 ON s.ts_code = r.ts_code AND s.day_index >= r.day_index
             WHERE r.day_index >= s.day_index - ? + 1
+        ), ranked AS (
+            SELECT ts_code, trade_date, stratum,
+                   row_number() OVER (PARTITION BY stratum ORDER BY hash(ts_code, trade_date), ts_code, trade_date) AS rn,
+                   count(*) OVER () AS universe_count
+            FROM eligible
         )
-        SELECT ts_code, trade_date, count(*) OVER () AS universe_count
-        FROM eligible
-        ORDER BY hash(ts_code, trade_date), ts_code, trade_date LIMIT 50000
+        SELECT ts_code, trade_date, universe_count
+        FROM ranked
+        ORDER BY CASE WHEN rn <= 40000 THEN 0 ELSE 1 END,
+                 rn, stratum, ts_code, trade_date
+        LIMIT 80000
     "#,
         )
         .map_err(|e| format!("预编译历史样本抽样失败: {e}"))?;
@@ -201,6 +218,7 @@ pub(in crate::trigger_similarity) fn load_history_anchors(
             cutoff_date,
             earliest_date,
             cutoff_date,
+            recent_split_date,
             window_trade_days as i64
         ])
         .map_err(|e| format!("读取历史样本失败: {e}"))?;
@@ -280,19 +298,24 @@ pub(super) fn summarize_ranking_matches(
         .zip(background_similarity_p90)
         .map(|(near, background)| near - background);
     let supported = summary.effective_sample_count + EPS >= SHRINKAGE_STRENGTH;
+    let bayesian_shrinkage =
+        summary.effective_sample_count / (summary.effective_sample_count + 12.0);
+    // 风险调整残差排雷分：优先使用同板块同市值横截面残差（缺省回退指数超额/绝对收益），
+    // 叠加 0.5 × MAE 回撤惩罚，并乘以经验贝叶斯收缩系数压制小样本噪声。
     let prediction_signal = (supported && weight_sum > EPS).then(|| {
-        100.0
-            * rating_candidates
-                .iter()
-                .filter(|row| {
-                    candidates[row.candidate_index]
-                        .outcome
-                        .as_ref()
-                        .is_some_and(|outcome| outcome.peak_close_return_pct >= 15.0 - EPS)
-                })
-                .map(|row| (row.score / 100.0).powi(2))
-                .sum::<f64>()
-            / weight_sum
+        let weighted_residual_and_dd = rating_candidates
+            .iter()
+            .filter_map(|row| {
+                let outcome = candidates[row.candidate_index].outcome.as_ref()?;
+                let residual = outcome
+                    .board_mv_excess_return_pct
+                    .or(outcome.excess_return_pct)
+                    .unwrap_or(outcome.return_pct);
+                let weight = (row.score / 100.0).powi(2);
+                Some((residual + 0.5 * outcome.mae_pct) * weight)
+            })
+            .sum::<f64>();
+        (weighted_residual_and_dd / weight_sum) * bayesian_shrinkage
     });
     let mut periods = rating_candidates
         .iter()
@@ -452,6 +475,7 @@ mod tests {
             &dates,
             &environment,
             &benchmark,
+            None,
             2,
             1,
             &dates[3],
@@ -517,10 +541,18 @@ mod tests {
     #[test]
     fn historical_sampling_does_not_require_or_select_by_future_prices() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
+        conn.execute_batch("ATTACH ':memory:' AS trigger_market_db;
+            CREATE TABLE trigger_market_db.stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR);
+            INSERT INTO trigger_market_db.stock_data VALUES
+                ('A','20240101','qfq'),('A','20240102','qfq'),('A','20240103','qfq'),
+                ('B','20240101','qfq'),('B','20240102','qfq'),('B','20240103','qfq'),
+                ('C','20240101','qfq'),('C','20240102','qfq'),('C','20240103','qfq'),
+                ('D','20240102','qfq'),('D','20240103','qfq'),('E','20240103','qfq');
+            CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
             INSERT INTO strategy_triggers VALUES
-                ('A','20240101','r','r',1,'{}'),('A','20240102','r','r',2,'{}'),
-                ('B','20240102','r','r',1,'{}'),('B','20240103','r','r',2,'{}'),
+                ('A','20240101','r','r',1,'{}'),
+                ('B','20240102','r','r',1,'{}'),
+                ('D','20240104','r','r',1,'{}'),
                 ('E','20240103','r','r',1,'{}');").unwrap();
         let dates: Vec<String> = vec!["20240101".into(), "20240102".into(), "20240103".into()];
         let (anchors, count) =
@@ -570,9 +602,10 @@ mod tests {
                     end_trade_date: dates[index + 1].clone(),
                     return_pct: 2.0,
                     excess_return_pct: Some(2.0),
+                    board_mv_excess_return_pct: Some(4.0),
                     mfe_pct: 100.0 * (index + 1) as f64,
                     peak_close_return_pct: 20.0 * index as f64,
-                    mae_pct: -100.0,
+                    mae_pct: -6.0,
                 }),
                 total_score: None,
                 original_rank: None,
@@ -587,8 +620,9 @@ mod tests {
             .collect::<Vec<_>>();
         let (summary, confidence, signal, _, diagnostics) =
             summarize_ranking_matches(&matches, &candidates, Some(60.0));
+        // (4.0 + 0.5 * -6.0) * (8.0 / (8.0 + 12.0)) = 1.0 * 0.4 = 0.4
         assert!((summary.effective_sample_count - 8.0).abs() < 1e-12);
-        assert!((signal.unwrap() - 87.5).abs() < 1e-12);
+        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
         assert_eq!(diagnostics.status, "available");
         assert_eq!(diagnostics.outcome_period_count, 8);
         assert_eq!(diagnostics.excess_return_std_pct, Some(0.0));
@@ -598,35 +632,27 @@ mod tests {
         let (_, flat_confidence, signal, _, diagnostics) =
             summarize_ranking_matches(&matches, &candidates, Some(50.0));
         assert!((confidence - flat_confidence).abs() < 1e-12);
-        assert_eq!(signal, Some(87.5));
+        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
         assert_eq!(diagnostics.status, "available");
         assert_eq!(diagnostics.similarity_lift, Some(0.0));
         let (_, _, signal, _, diagnostics) =
             summarize_ranking_matches(&matches, &candidates, Some(60.0));
-        assert_eq!(signal, Some(87.5));
+        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
         assert_eq!(diagnostics.similarity_lift, Some(-10.0));
         let (_, _, signal, _, diagnostics) = summarize_ranking_matches(&matches, &candidates, None);
-        assert_eq!(signal, Some(87.5));
+        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
         assert_eq!(diagnostics.similarity_lift, None);
-        // The opportunity signal remains available without a benchmark outcome.
+        // 回退链路：无 board_mv 残差与指数超额时回退绝对收益，且更大回撤会压低得分。
         for candidate in &mut candidates {
-            candidate.outcome.as_mut().unwrap().excess_return_pct = None;
+            let oc = candidate.outcome.as_mut().unwrap();
+            oc.excess_return_pct = None;
+            oc.board_mv_excess_return_pct = None;
+            oc.mae_pct = -10.0;
         }
-        candidates[0]
-            .outcome
-            .as_mut()
-            .unwrap()
-            .peak_close_return_pct = 15.0;
         let (summary, _, signal, _, _) = summarize_ranking_matches(&matches, &candidates, None);
         assert_eq!(summary.shrunk_excess_return_pct, None);
-        assert_eq!(signal, Some(100.0));
-        candidates[0]
-            .outcome
-            .as_mut()
-            .unwrap()
-            .peak_close_return_pct = 14.99;
-        let (_, _, signal, _, _) = summarize_ranking_matches(&matches, &candidates, None);
-        assert_eq!(signal, Some(87.5));
+        // (2.0 + 0.5 * -10.0) * 0.4 = -1.2
+        assert!((signal.unwrap() - (-1.2)).abs() < 1e-12);
         candidates[0].outcome.as_mut().unwrap().end_trade_date = dates[8].clone();
         let (_, _, _, _, diagnostics) =
             summarize_ranking_matches(&matches, &candidates, Some(50.0));

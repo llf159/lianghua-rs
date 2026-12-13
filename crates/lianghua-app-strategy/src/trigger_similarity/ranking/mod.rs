@@ -136,7 +136,7 @@ pub struct StrategyTriggerRankingRow {
     pub original_rank: Option<i64>,
     pub best_rank_3d: Option<i64>,
     pub ranking_score: Option<f64>,
-    /// Similarity-squared weighted share of rating neighbors reaching a closing return >= 15%, in percent.
+    /// Risk-adjusted shrunk residual score: (weighted board-mv residual + 0.5 * weighted MAE) * n_eff / (n_eff + 12).
     pub prediction_signal: Option<f64>,
     pub confidence: f64,
     pub sample_count: usize,
@@ -245,6 +245,7 @@ pub(super) struct RankingPruneStats {
     market_pruned: usize,
     price_evaluated: usize,
     price_pruned: usize,
+    chip_pruned: usize,
     indicator_evaluated: usize,
     indicator_pruned: usize,
     timing_evaluated: usize,
@@ -258,6 +259,7 @@ pub(super) struct RankingPruneCounters {
     market_pruned: AtomicUsize,
     price_evaluated: AtomicUsize,
     price_pruned: AtomicUsize,
+    chip_pruned: AtomicUsize,
     indicator_evaluated: AtomicUsize,
     indicator_pruned: AtomicUsize,
     timing_evaluated: AtomicUsize,

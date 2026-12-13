@@ -340,6 +340,11 @@ pub(super) fn trigger_time_decay_scores() -> &'static [f64] {
     })
 }
 
+fn trigger_streak_ln_scores() -> &'static [f64] {
+    static SCORES: OnceLock<Vec<f64>> = OnceLock::new();
+    SCORES.get_or_init(|| (0..=128).map(|s| (1.0 + s.max(1) as f64).ln()).collect())
+}
+
 thread_local! {
     static TRIGGER_MATCH_DP: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
@@ -402,6 +407,7 @@ pub(super) fn weighted_rule_timing_similarity_with_masses(
     }
     TRIGGER_MATCH_DP.with(|scratch| {
         let time_decay_scores = trigger_time_decay_scores();
+        let streak_ln_scores = trigger_streak_ln_scores();
         let mut dp = scratch.borrow_mut();
         let match_score = |left_hit: &RuleTriggerHit, right_hit: &RuleTriggerHit| {
             let day_gap = left_hit.day_index.abs_diff(right_hit.day_index);
@@ -409,8 +415,16 @@ pub(super) fn weighted_rule_timing_similarity_with_masses(
                 .get(day_gap)
                 .copied()
                 .unwrap_or_else(|| (-(day_gap as f64) / TRIGGER_TIME_DECAY_DAYS).exp());
-            let left_streak = (1.0 + left_hit.streak.max(1) as f64).ln();
-            let right_streak = (1.0 + right_hit.streak.max(1) as f64).ln();
+            let left_s = left_hit.streak.max(1) as usize;
+            let right_s = right_hit.streak.max(1) as usize;
+            let left_streak = streak_ln_scores
+                .get(left_s)
+                .copied()
+                .unwrap_or_else(|| (1.0 + left_s as f64).ln());
+            let right_streak = streak_ln_scores
+                .get(right_s)
+                .copied()
+                .unwrap_or_else(|| (1.0 + right_s as f64).ln());
             let denominator = left_streak + right_streak;
             let streak_score = if denominator <= EPS {
                 1.0
@@ -420,10 +434,26 @@ pub(super) fn weighted_rule_timing_similarity_with_masses(
             time_score * streak_score
         };
         let mut weighted_sum = 0.0;
-        for (name, target_hits) in &target.by_rule {
-            let Some(candidate_hits) = candidate.by_rule.get(name) else {
-                continue;
-            };
+        let mut target_iter = target.by_rule.iter().peekable();
+        let mut candidate_iter = candidate.by_rule.iter().peekable();
+        while let (Some(&(&t_id, target_hits)), Some(&(&c_id, candidate_hits))) =
+            (target_iter.peek(), candidate_iter.peek())
+        {
+            match t_id.cmp(&c_id) {
+                std::cmp::Ordering::Less => {
+                    target_iter.next();
+                    continue;
+                }
+                std::cmp::Ordering::Greater => {
+                    candidate_iter.next();
+                    continue;
+                }
+                std::cmp::Ordering::Equal => {
+                    target_iter.next();
+                    candidate_iter.next();
+                }
+            }
+            let name = &t_id;
             let weight = rule_weight(rule_weights, *name);
             let count_upper = if minimum_similarity.is_finite() {
                 target_hits.len().min(candidate_hits.len()) as f64

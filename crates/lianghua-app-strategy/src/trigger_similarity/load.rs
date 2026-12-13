@@ -112,7 +112,7 @@ pub(super) fn resolve_existing_trade_date(
 
 pub(super) fn load_all_trade_dates(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
-        .prepare("SELECT DISTINCT trade_date FROM strategy_triggers ORDER BY trade_date")
+        .prepare("SELECT DISTINCT trade_date FROM trigger_market_db.stock_data WHERE adj_type = 'qfq' ORDER BY trade_date")
         .map_err(|e| format!("预编译交易日查询失败: {e}"))?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
@@ -121,7 +121,7 @@ pub(super) fn load_all_trade_dates(conn: &Connection) -> Result<Vec<String>, Str
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("读取交易日失败: {e}"))?;
     if dates.is_empty() {
-        Err("strategy_triggers 没有可用交易日".to_string())
+        Err("stock_data 没有可用交易日".to_string())
     } else {
         Ok(dates)
     }

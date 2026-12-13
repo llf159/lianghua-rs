@@ -196,6 +196,8 @@ pub(super) struct Outcome {
     end_trade_date: String,
     return_pct: f64,
     excess_return_pct: Option<f64>,
+    #[serde(default)]
+    board_mv_excess_return_pct: Option<f64>,
     mfe_pct: f64,
     peak_close_return_pct: f64,
     mae_pct: f64,
@@ -205,6 +207,14 @@ pub(super) struct Outcome {
 pub(super) struct BenchmarkObservation {
     open: f64,
     close: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BoardMvDayBenchmark {
+    pub(super) q33: Option<f64>,
+    pub(super) q66: Option<f64>,
+    pub(super) market_mean: Option<f64>,
+    pub(super) cell_means: [[Option<f64>; 3]; 2],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

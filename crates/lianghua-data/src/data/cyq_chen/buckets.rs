@@ -25,17 +25,14 @@ pub(super) fn holder_chip_entries(buckets: &[ChipBucket], holder: ChipHolder) ->
 
 pub(super) fn apply_weighted_sell(
     buckets: &mut [ChipBucket],
-    entries: Vec<SellEntry>,
+    mut active: Vec<SellEntry>,
     amount: f64,
 ) -> Result<f64, String> {
-    if amount <= EPS || entries.is_empty() {
+    if amount <= EPS || active.is_empty() {
         return Ok(amount.max(0.0));
     }
 
-    let mut active = entries
-        .into_iter()
-        .filter(|entry| entry.weight.is_finite() && entry.weight > EPS)
-        .collect::<Vec<_>>();
+    active.retain(|entry| entry.weight.is_finite() && entry.weight > EPS);
     let mut remaining = amount;
 
     while remaining > EPS && !active.is_empty() {
@@ -47,10 +44,11 @@ pub(super) fn apply_weighted_sell(
             break;
         }
 
-        let mut next_active = Vec::with_capacity(active.len());
+        let mut write_idx = 0usize;
         let mut removed = 0.0;
 
-        for entry in active {
+        for read_idx in 0..active.len() {
+            let entry = active[read_idx].clone();
             let available = buckets[entry.bucket_index].chip(entry.holder);
             if available <= EPS {
                 continue;
@@ -66,15 +64,16 @@ pub(super) fn apply_weighted_sell(
             }
 
             if available - sell_amount > EPS {
-                next_active.push(entry);
+                active[write_idx] = entry;
+                write_idx += 1;
             }
         }
+        active.truncate(write_idx);
 
         if removed <= 0.0 {
             break;
         }
         remaining = (remaining - removed).max(0.0);
-        active = next_active;
     }
 
     Ok(remaining)
@@ -156,80 +155,143 @@ pub(super) fn normalize_buckets(buckets: &mut [ChipBucket]) -> Result<(), String
     Ok(())
 }
 
-pub(super) fn cost_by_chip(buckets: &[ChipBucket], chip_target: f64) -> f64 {
-    let mut sum = 0.0;
-    for bucket in buckets {
-        let chip = bucket.total_chip();
-        if sum + chip > chip_target {
-            return bucket.price();
-        }
-        sum += chip;
-    }
-
-    buckets.last().map(ChipBucket::price).unwrap_or(0.0)
-}
-
-pub(super) fn build_percent_range(
-    percent: f64,
+pub(super) fn build_percent_range_pair(
     buckets: &[ChipBucket],
     total_chips: f64,
-) -> ChenChipPercentRange {
-    let low = if total_chips <= EPS {
-        0.0
-    } else {
-        cost_by_chip(buckets, total_chips * (1.0 - percent) / 2.0)
+) -> (ChenChipPercentRange, ChenChipPercentRange) {
+    let make_range = |percent: f64, low: f64, high: f64| {
+        let concentration = if (low + high).abs() < EPS {
+            0.0
+        } else {
+            (high - low) / (low + high)
+        };
+        ChenChipPercentRange {
+            percent,
+            price_low: low,
+            price_high: high,
+            concentration: round_ratio(concentration),
+        }
     };
-    let high = if total_chips <= EPS {
-        0.0
-    } else {
-        cost_by_chip(buckets, total_chips * (1.0 + percent) / 2.0)
-    };
-    let concentration = if (low + high).abs() < EPS {
-        0.0
-    } else {
-        (high - low) / (low + high)
-    };
-
-    ChenChipPercentRange {
-        percent,
-        price_low: low,
-        price_high: high,
-        concentration: round_ratio(concentration),
+    if total_chips <= EPS || buckets.is_empty() {
+        return (make_range(0.7, 0.0, 0.0), make_range(0.9, 0.0, 0.0));
     }
+    let last_price = buckets.last().map(ChipBucket::price).unwrap_or(0.0);
+    let t90_low = total_chips * 0.05;
+    let t70_low = total_chips * 0.15;
+    let t70_high = total_chips * 0.85;
+    let t90_high = total_chips * 0.95;
+    let mut p90_low = None;
+    let mut p70_low = None;
+    let mut p70_high = None;
+    let mut p90_high = None;
+    let mut sum = 0.0;
+    for bucket in buckets {
+        let next = sum + bucket.total_chip();
+        let price = bucket.price();
+        if p90_low.is_none() && next > t90_low {
+            p90_low = Some(price);
+        }
+        if p70_low.is_none() && next > t70_low {
+            p70_low = Some(price);
+        }
+        if p70_high.is_none() && next > t70_high {
+            p70_high = Some(price);
+        }
+        if p90_high.is_none() && next > t90_high {
+            p90_high = Some(price);
+            break;
+        }
+        sum = next;
+    }
+    (
+        make_range(0.7, p70_low.unwrap_or(last_price), p70_high.unwrap_or(last_price)),
+        make_range(0.9, p90_low.unwrap_or(last_price), p90_high.unwrap_or(last_price)),
+    )
 }
 
 pub(super) fn build_snapshot(
     bar: &ChenChipBar,
     buckets: &[ChipBucket],
 ) -> Result<ChenChipSnapshot, String> {
-    let mut bins = Vec::with_capacity(buckets.len());
+    build_snapshot_with_bins(bar, buckets, true)
+}
+
+pub(super) fn build_snapshot_with_bins(
+    bar: &ChenChipBar,
+    buckets: &[ChipBucket],
+    include_bins: bool,
+) -> Result<ChenChipSnapshot, String> {
+    let min_price = buckets
+        .first()
+        .map(|bucket| bucket.price_low)
+        .ok_or_else(|| "价格分桶为空，无法输出快照".to_string())?;
+    let max_price = buckets
+        .last()
+        .map(|bucket| bucket.price_high)
+        .ok_or_else(|| "价格分桶为空，无法输出快照".to_string())?;
+
+    let mut bins = if include_bins {
+        Vec::with_capacity(buckets.len())
+    } else {
+        Vec::new()
+    };
+    let close_valid = bar.close > EPS && bar.close.is_finite();
+    let profit_limit = bar.close + EPS;
+
+    let mut main_total = 0.0;
+    let mut retail_total = 0.0;
+    let mut profit_chips = 0.0;
+    let mut main_profit_chips = 0.0;
+    let mut main_weighted_cost = 0.0;
+    let mut upper_burden = 0.0;
+    let mut best_peak_chip = f64::NEG_INFINITY;
+    let mut chip_peak_price = 0.0;
+    let mut has_peak = false;
+    let mut origin_acc = Some(super::ChenChipOrigin::default());
+
     for (index, bucket) in buckets.iter().enumerate() {
+        let price = bucket.price();
         let total_chip = bucket.total_chip();
-        bins.push(ChenChipBin {
-            origin: bucket.origin,
-            index,
-            price: finite_value(bucket.price())?,
-            price_low: finite_value(bucket.price_low)?,
-            price_high: finite_value(bucket.price_high)?,
-            main_chip: finite_value(bucket.main_chip)?,
-            retail_chip: finite_value(bucket.retail_chip)?,
-            total_chip: finite_value(total_chip)?,
-        });
+        if include_bins {
+            bins.push(ChenChipBin {
+                origin: bucket.origin,
+                index,
+                price: finite_value(price)?,
+                price_low: finite_value(bucket.price_low)?,
+                price_high: finite_value(bucket.price_high)?,
+                main_chip: finite_value(bucket.main_chip)?,
+                retail_chip: finite_value(bucket.retail_chip)?,
+                total_chip: finite_value(total_chip)?,
+            });
+        }
+        main_total += bucket.main_chip;
+        retail_total += bucket.retail_chip;
+        main_weighted_cost += price * bucket.main_chip;
+        if price <= profit_limit {
+            profit_chips += total_chip;
+            main_profit_chips += bucket.main_chip;
+        } else if close_valid {
+            upper_burden += total_chip * price / bar.close;
+        }
+        if !has_peak
+            || total_chip > best_peak_chip + EPS
+            || ((total_chip - best_peak_chip).abs() <= EPS && price < chip_peak_price)
+        {
+            has_peak = true;
+            best_peak_chip = total_chip;
+            chip_peak_price = price;
+        }
+        if let Some(acc) = origin_acc.as_mut() {
+            if let Some(orig) = bucket.origin {
+                acc.initial_main += orig.initial_main;
+                acc.initial_retail += orig.initial_retail;
+            } else {
+                origin_acc = None;
+            }
+        }
     }
 
-    let main_total = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-    let retail_total = buckets.iter().map(|bucket| bucket.retail_chip).sum::<f64>();
     let total_chips = main_total + retail_total;
-    let profit_chips = buckets
-        .iter()
-        .filter(|bucket| bucket.price() <= bar.close + EPS)
-        .map(ChipBucket::total_chip)
-        .sum::<f64>();
-    let main_profit_chips = buckets
-        .iter()
-        .filter(|bucket| bucket.price() <= bar.close + EPS)
-        .map(|bucket| bucket.main_chip)
-        .sum::<f64>();
     let total_profit_ratio = if total_chips <= EPS {
         0.0
     } else {
@@ -253,48 +315,9 @@ pub(super) fn build_snapshot(
     let main_avg_cost = if main_total <= EPS {
         0.0
     } else {
-        buckets
-            .iter()
-            .map(|bucket| bucket.price() * bucket.main_chip)
-            .sum::<f64>()
-            / main_total
+        main_weighted_cost / main_total
     };
-    let chip_peak_price = buckets
-        .iter()
-        .fold(None::<&ChipBucket>, |best, bucket| match best {
-            Some(best) => {
-                let bucket_chip = bucket.total_chip();
-                let best_chip = best.total_chip();
-                if bucket_chip > best_chip + EPS
-                    || ((bucket_chip - best_chip).abs() <= EPS && bucket.price() < best.price())
-                {
-                    Some(bucket)
-                } else {
-                    Some(best)
-                }
-            }
-            None => Some(bucket),
-        })
-        .map(ChipBucket::price)
-        .unwrap_or(0.0);
-    let min_price = buckets
-        .first()
-        .map(|bucket| bucket.price_low)
-        .ok_or_else(|| "价格分桶为空，无法输出快照".to_string())?;
-    let max_price = buckets
-        .last()
-        .map(|bucket| bucket.price_high)
-        .ok_or_else(|| "价格分桶为空，无法输出快照".to_string())?;
-
-    let origin = buckets
-        .iter()
-        .try_fold(super::ChenChipOrigin::default(), |mut total, bucket| {
-            let origin = bucket.origin?;
-            total.initial_main += origin.initial_main;
-            total.initial_retail += origin.initial_retail;
-            Some(total)
-        });
-    let main_known_total = origin
+    let main_known_total = origin_acc
         .map(|origin| finite_value((main_total - origin.initial_main).max(0.0)))
         .transpose()?;
     let main_cost_gap = if main_avg_cost > EPS && bar.close.is_finite() {
@@ -302,19 +325,15 @@ pub(super) fn build_snapshot(
     } else {
         None
     };
-    let upper_cost_burden = if bar.close > EPS && bar.close.is_finite() {
-        let burden = buckets
-            .iter()
-            .filter(|bucket| bucket.price() > bar.close + EPS)
-            .map(|bucket| bucket.total_chip() * bucket.price() / bar.close)
-            .sum::<f64>();
-        Some(finite_value(burden)?)
+    let upper_cost_burden = if close_valid {
+        Some(finite_value(upper_burden)?)
     } else {
         None
     };
+    let (percent_70, percent_90) = build_percent_range_pair(buckets, total_chips);
 
     Ok(ChenChipSnapshot {
-        origin,
+        origin: origin_acc,
         flow: None,
         trap_coef: None,
         real_loss20: None,
@@ -339,8 +358,8 @@ pub(super) fn build_snapshot(
         main_cost_gap,
         upper_cost_burden,
         chip_peak_price: finite_value(chip_peak_price)?,
-        percent_70: build_percent_range(0.7, buckets, total_chips),
-        percent_90: build_percent_range(0.9, buckets, total_chips),
+        percent_70,
+        percent_90,
         bins,
     })
 }

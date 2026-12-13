@@ -12,6 +12,7 @@ use super::*;
 use crate::data::ind_toml_path;
 use crate::data::score_rule_path;
 use crate::data::similarity_db_path;
+use crate::trigger_similarity::channel::PackedChannelMatrix;
 use crate::trigger_similarity::channel::build_environment_fingerprint_map;
 use crate::trigger_similarity::channel::cached_channel_similarity;
 use crate::trigger_similarity::channel::final_similarity;
@@ -28,7 +29,7 @@ use crate::trigger_similarity::load::load_market_environment;
 use crate::trigger_similarity::load::load_market_schema;
 use crate::trigger_similarity::load::resolve_benchmark_index_code;
 use crate::trigger_similarity::load::resolve_existing_trade_date;
-use crate::trigger_similarity::sample::load_benchmark_rows;
+use crate::trigger_similarity::sample::{load_benchmark_rows, load_board_mv_benchmarks};
 use duckdb::Connection;
 use duckdb::params;
 use lianghua_app_shared::build_concepts_map;
@@ -233,6 +234,13 @@ fn compute_strategy_trigger_similarity_ranking(
         &resolved_trade_date,
         &benchmark_index_code,
     )?;
+    let board_mv_benchmarks = load_board_mv_benchmarks(
+        &conn,
+        first_date,
+        &resolved_trade_date,
+        outcome_trade_days,
+        &schema,
+    )?;
     let name_map = build_name_map(&source_path).unwrap_or_default();
     timings.push(StrategyTriggerRankingTiming {
         label: "市场环境与基准".to_string(),
@@ -326,6 +334,7 @@ fn compute_strategy_trigger_similarity_ranking(
             &all_trade_dates,
             &environment_fingerprints,
             &benchmark_rows,
+            Some(&board_mv_benchmarks),
             pool_segments,
             outcome_trade_days,
             &resolved_trade_date,
@@ -368,7 +377,7 @@ fn compute_strategy_trigger_similarity_ranking(
      -> Result<Vec<Anchor>, String> {
         let mut stmt = conn
         .prepare(
-            "SELECT DISTINCT ts_code FROM strategy_triggers WHERE trade_date = ? ORDER BY ts_code",
+            "SELECT DISTINCT ts_code FROM trigger_market_db.stock_data WHERE trade_date = ? AND adj_type = 'qfq' ORDER BY ts_code",
         )
         .map_err(|e| format!("预编译当日股票池失败: {e}"))?;
         let rows = stmt
@@ -416,6 +425,7 @@ fn compute_strategy_trigger_similarity_ranking(
             &all_trade_dates,
             &environment_fingerprints,
             &benchmark_rows,
+            None,
             pool_segments,
             outcome_trade_days,
             &resolved_trade_date,
@@ -508,452 +518,57 @@ fn compute_strategy_trigger_similarity_ranking(
                 })
                 .collect()
         })(&targets, &candidates);
+    let packed_matrices = PackedCandidateMatrices {
+        chip: PackedChannelMatrix::build(candidates.len(), |i| &candidates[i].fingerprint.chip),
+        price_volume: PackedChannelMatrix::build(candidates.len(), |i| {
+            &candidates[i].fingerprint.price_volume
+        }),
+        indicators: PackedChannelMatrix::build(candidates.len(), |i| {
+            &candidates[i].fingerprint.indicators
+        }),
+    };
+    // 释放已被紧凑 f32 矩阵接管的 f64 候选向量，避免精排期双份常驻内存。
+    for (i, candidate) in candidates.iter_mut().enumerate() {
+        if !packed_matrices.chip.uses_fallback(i) {
+            candidate.fingerprint.chip.normalized_values = Vec::new();
+        }
+        if !packed_matrices.price_volume.uses_fallback(i) {
+            candidate.fingerprint.price_volume.normalized_values = Vec::new();
+        }
+        if !packed_matrices.indicators.uses_fallback(i) {
+            candidate.fingerprint.indicators.normalized_values = Vec::new();
+        }
+    }
     let mut ranking_rows = targets
         .par_iter()
         .map(|target| {
             lianghua_model::task::checkpoint()?;
             let target_started = Instant::now();
-            let row = (|target: &RankingSample,
-                        candidates: &[RankingSample],
-                        candidate_market_similarities: &[Option<f64>],
-                        candidate_rule_weight_sums: &[f64],
-                        candidate_by_rule: &[Vec<CandidateRulePosting>],
-                        all_trade_dates: &[String],
-                        window_trade_days: usize,
-                        outcome_trade_days: usize,
-                        name_map: &HashMap<String, String>,
-                        industry_map: &HashMap<String, String>,
-                        concept_map: &HashMap<String, String>,
-                        rule_weights: &[f64]|
-             -> (StrategyTriggerRankingRow, RankingPruneStats) {
-                RANKING_TARGET_SCRATCH.with(|scratch| {
-                    (|target: &RankingSample,
-                      candidates: &[RankingSample],
-                      candidate_market_similarities: &[Option<f64>],
-                      candidate_rule_weight_sums: &[f64],
-                      candidate_by_rule: &[Vec<CandidateRulePosting>],
-                      all_trade_dates: &[String],
-                      window_trade_days: usize,
-                      outcome_trade_days: usize,
-                      name_map: &HashMap<String, String>,
-                      industry_map: &HashMap<String, String>,
-                      concept_map: &HashMap<String, String>,
-                      rule_weights: &[f64],
-                      scratch: &mut RankingTargetScratch|
-                     -> (StrategyTriggerRankingRow, RankingPruneStats) {
-                        let target_rule_weight_sum =
-                            trigger_rule_weight_sum(&target.fingerprint.trigger, rule_weights);
-                        let candidate_limit = 256;
-                        scratch.prepare(candidates.len(), candidate_limit);
-                        for (rule_name, target_hits) in &target.fingerprint.trigger.by_rule {
-                            let Some(indices) = candidate_by_rule.get(*rule_name) else {
-                                continue;
-                            };
-                            let weight = rule_weight(rule_weights, *rule_name);
-                            for posting in indices {
-                                let smaller = target_hits.len().min(posting.hit_count) as f64;
-                                let larger = target_hits.len().max(posting.hit_count) as f64;
-                                scratch.add_candidate_rule_weight(
-                                    posting.candidate_index,
-                                    weight,
-                                    smaller / larger,
-                                );
-                            }
-                        }
-
-                        for position in 0..scratch.candidate_indices.len() {
-                            if position % 256 == 0 && lianghua_model::task::checkpoint().is_err() { break; }
-                            let candidate_index = scratch.candidate_indices[position];
-                            let candidate = &candidates[candidate_index];
-                            if candidate.anchor.ts_code == target.anchor.ts_code {
-                                continue;
-                            }
-                            let intersection_weight =
-                                scratch.candidate_intersection_weights[candidate_index];
-                            let timing_upper = if intersection_weight <= EPS {
-                                0.0
-                            } else {
-                                (scratch.candidate_timing_upper_weights[candidate_index]
-                                    / intersection_weight)
-                                    .clamp(0.0, 1.0)
-                            };
-                            let rule_set = weighted_rule_set_similarity_from_masses(
-                                target_rule_weight_sum,
-                                candidate_rule_weight_sums[candidate_index],
-                                intersection_weight,
-                            );
-                            scratch.candidate_rule_set_similarities[candidate_index] = rule_set;
-                            let aggregate = trigger_aggregate_similarity(
-                                &target.fingerprint.trigger,
-                                &candidate.fingerprint.trigger,
-                            );
-                            scratch.candidate_aggregate_similarities[candidate_index] = aggregate;
-                            let trigger_upper =
-                                combine_trigger_similarity(rule_set, timing_upper, aggregate);
-                            scratch.candidate_trigger_upper_bounds[candidate_index] = trigger_upper;
-                            let chip_available = target.fingerprint.chip.has_vectors
-                                && candidate.fingerprint.chip.has_vectors;
-                            let price_available = target.fingerprint.price_volume.has_vectors
-                                && candidate.fingerprint.price_volume.has_vectors;
-                            let indicator_available = target.fingerprint.indicators.has_vectors
-                                && candidate.fingerprint.indicators.has_vectors;
-                            let market_available = target.fingerprint.market.has_vectors
-                                && candidate.fingerprint.market.has_vectors;
-                            let total_weight = TRIGGER_SIMILARITY_WEIGHT
-                                + if chip_available {
-                                    CHIP_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                }
-                                + if price_available {
-                                    PRICE_VOLUME_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                }
-                                + if indicator_available {
-                                    INDICATOR_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                }
-                                + if market_available {
-                                    MARKET_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                };
-                            let remaining_weight = total_weight - TRIGGER_SIMILARITY_WEIGHT;
-                            let market_similarity = market_available
-                                .then(|| candidate_market_similarities[candidate_index])
-                                .flatten();
-                            let market_upper_score =
-                                market_similarity.map_or(remaining_weight * 100.0, |score| {
-                                    score * MARKET_SIMILARITY_WEIGHT
-                                        + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
-                                });
-                            let final_upper = (trigger_upper * TRIGGER_SIMILARITY_WEIGHT
-                                + market_upper_score)
-                                / total_weight;
-                            let buckets = &mut scratch.candidate_upper_buckets;
-                            buckets[final_upper.clamp(0.0, 100.0).floor() as usize]
-                                .push(candidate_index);
-                        }
-                        scratch.candidate_indices.clear();
-                        for bucket_index in (0..=100).rev() {
-                            scratch.candidate_indices.append(
-                                &mut scratch.candidate_upper_buckets[bucket_index],
-                            );
-
-                        }
-                        scratch.prune_stats.overlap_candidates = scratch.candidate_indices.len();
-                        let mut background_indices = scratch.candidate_indices.clone();
-                        if background_indices.len() > 128 {
-                            background_indices.select_nth_unstable_by_key(128, |index| (*index as u64).wrapping_mul(0x9e3779b97f4a7c15));
-                        }
-                        background_indices.truncate(128);
-                        let mut background = background_indices.iter().map(|&index| {
-                            let candidate = &candidates[index];
-                            final_similarity(
-                                crate::trigger_similarity::fingerprint::trigger_fingerprint_similarity(
-                                    &target.fingerprint.trigger, &candidate.fingerprint.trigger, rule_weights),
-                                cached_channel_similarity(&target.fingerprint.chip, &candidate.fingerprint.chip),
-                                cached_channel_similarity(&target.fingerprint.price_volume, &candidate.fingerprint.price_volume),
-                                cached_channel_similarity(&target.fingerprint.indicators, &candidate.fingerprint.indicators),
-                                candidate_market_similarities[index],
-                            )
-                        }).collect::<Vec<_>>();
-                        background.sort_unstable_by(f64::total_cmp);
-                        let background_p90 = (!background.is_empty()).then(|| background[(background.len() - 1) * 9 / 10]);
-
-
-                        for candidate_position in 0..scratch.candidate_indices.len() {
-                            if candidate_position % 256 == 0 && lianghua_model::task::checkpoint().is_err() { break; }
-                            let candidate_index = scratch.candidate_indices[candidate_position];
-                            let candidate = &candidates[candidate_index];
-                            let chip_available = target.fingerprint.chip.has_vectors
-                                && candidate.fingerprint.chip.has_vectors;
-                            let price_available = target.fingerprint.price_volume.has_vectors
-                                && candidate.fingerprint.price_volume.has_vectors;
-                            let indicator_available = target.fingerprint.indicators.has_vectors
-                                && candidate.fingerprint.indicators.has_vectors;
-                            let market_available = target.fingerprint.market.has_vectors
-                                && candidate.fingerprint.market.has_vectors;
-                            let total_weight = TRIGGER_SIMILARITY_WEIGHT
-                                + if chip_available {
-                                    CHIP_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                }
-                                + if price_available {
-                                    PRICE_VOLUME_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                }
-                                + if indicator_available {
-                                    INDICATOR_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                }
-                                + if market_available {
-                                    MARKET_SIMILARITY_WEIGHT
-                                } else {
-                                    0.0
-                                };
-                            let cutoff = (scratch.heap.len() >= candidate_limit)
-                                .then(|| scratch.heap.peek().map_or(f64::NEG_INFINITY, |row| row.0.score));
-                            let rule_set =
-                                scratch.candidate_rule_set_similarities[candidate_index];
-                            let aggregate =
-                                scratch.candidate_aggregate_similarities[candidate_index];
-                            let trigger_upper_bound =
-                                scratch.candidate_trigger_upper_bounds[candidate_index];
-                            let market_similarity = market_available
-                                .then(|| candidate_market_similarities[candidate_index])
-                                .flatten();
-                            let remaining_weight = total_weight - TRIGGER_SIMILARITY_WEIGHT;
-                            let market_upper_score =
-                                market_similarity.map_or(remaining_weight * 100.0, |score| {
-                                    score * MARKET_SIMILARITY_WEIGHT
-                                        + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
-                                });
-                            if can_prune_exact_candidate(
-                                (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
-                                    + market_upper_score)
-                                    / total_weight,
-                                cutoff,
-                            ) {
-                                scratch.prune_stats.market_pruned += 1;
-                                continue;
-                            }
-                            let mut channel_weighted_score = 0.0;
-                            let mut remaining_weight = total_weight - TRIGGER_SIMILARITY_WEIGHT;
-
-                            let price_volume_similarity = price_available
-                                .then(|| {
-                                    scratch.prune_stats.price_evaluated += 1;
-                                    cached_channel_similarity(
-                                        &target.fingerprint.price_volume,
-                                        &candidate.fingerprint.price_volume,
-                                    )
-                                })
-                                .flatten();
-                            if let Some(score) = price_volume_similarity {
-                                channel_weighted_score += score * PRICE_VOLUME_SIMILARITY_WEIGHT;
-                                remaining_weight -= PRICE_VOLUME_SIMILARITY_WEIGHT;
-                            }
-                            if let Some(score) = market_similarity {
-                                channel_weighted_score += score * MARKET_SIMILARITY_WEIGHT;
-                                remaining_weight -= MARKET_SIMILARITY_WEIGHT;
-                            }
-                            if can_prune_exact_candidate(
-                                (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
-                                    + channel_weighted_score
-                                    + remaining_weight * 100.0)
-                                    / total_weight,
-                                cutoff,
-                            ) {
-                                scratch.prune_stats.price_pruned += 1;
-                                continue;
-                            }
-
-                            let chip_similarity = chip_available
-                                .then(|| {
-                                    cached_channel_similarity(
-                                        &target.fingerprint.chip,
-                                        &candidate.fingerprint.chip,
-                                    )
-                                })
-                                .flatten();
-                            if let Some(score) = chip_similarity {
-                                channel_weighted_score += score * CHIP_SIMILARITY_WEIGHT;
-                                remaining_weight -= CHIP_SIMILARITY_WEIGHT;
-                            }
-                            if can_prune_exact_candidate(
-                                (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
-                                    + channel_weighted_score
-                                    + remaining_weight * 100.0)
-                                    / total_weight,
-                                cutoff,
-                            ) {
-                                scratch.prune_stats.price_pruned += 1;
-                                continue;
-                            }
-
-                            let indicator_similarity = indicator_available
-                                .then(|| {
-                                    scratch.prune_stats.indicator_evaluated += 1;
-                                    cached_channel_similarity(
-                                        &target.fingerprint.indicators,
-                                        &candidate.fingerprint.indicators,
-                                    )
-                                })
-                                .flatten();
-                            if let Some(score) = indicator_similarity {
-                                channel_weighted_score += score * INDICATOR_SIMILARITY_WEIGHT;
-                                remaining_weight -= INDICATOR_SIMILARITY_WEIGHT;
-                            }
-                            if can_prune_exact_candidate(
-                                (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
-                                    + channel_weighted_score
-                                    + remaining_weight * 100.0)
-                                    / total_weight,
-                                cutoff,
-                            ) {
-                                scratch.prune_stats.indicator_pruned += 1;
-                                continue;
-                            }
-
-                            let minimum_timing =
-                                cutoff.map_or(f64::NEG_INFINITY, |minimum_score| {
-                                    let minimum_trigger = (minimum_score * total_weight
-                                        - channel_weighted_score)
-                                        / TRIGGER_SIMILARITY_WEIGHT;
-                                    (minimum_trigger / 100.0
-                                        - rule_set * TRIGGER_RULE_SET_WEIGHT
-                                        - aggregate * TRIGGER_AGGREGATE_RHYTHM_WEIGHT)
-                                        / TRIGGER_RULE_TIMING_WEIGHT
-                                });
-                            scratch.prune_stats.timing_evaluated += 1;
-                            let Some(timing) = weighted_rule_timing_similarity_with_masses(
-                                &target.fingerprint.trigger,
-                                &candidate.fingerprint.trigger,
-                                rule_weights,
-                                minimum_timing,
-                                scratch.candidate_intersection_weights[candidate_index],
-                                scratch.candidate_timing_upper_weights[candidate_index],
-                            ) else {
-                                scratch.prune_stats.timing_pruned += 1;
-                                continue;
-                            };
-                            let trigger_similarity =
-                                combine_trigger_similarity(rule_set, timing, aggregate);
-                            let scored = ScoredCandidate {
-                                score: final_similarity(
-                                    trigger_similarity,
-                                    chip_similarity,
-                                    price_volume_similarity,
-                                    indicator_similarity,
-                                    market_similarity,
-                                ),
-                                candidate_index,
-                            };
-                            scratch.prune_stats.scored += 1;
-                            push_top_candidate(&mut scratch.heap, scored, candidate_limit);
-                        }
-
-                        let mut scored_candidates = scratch
-                            .heap
-                            .drain()
-                            .map(|item| item.0)
-                            .collect::<Vec<_>>();
-                        scored_candidates.sort_by(|left, right| right.cmp(left));
-                        let rating_candidates = crate::trigger_similarity::sample::select_rating_indices(
-                            scored_candidates.iter().enumerate().filter_map(|(index, scored)| {
-                                let candidate = &candidates[scored.candidate_index];
-                                let outcome = candidate.outcome.as_ref()?;
-                                outcome.excess_return_pct?;
-                                Some(crate::trigger_similarity::sample::RatingWindow {
-                                    index,
-                                    ts_code: &candidate.anchor.ts_code,
-                                    anchor_end: &candidate.anchor.end_trade_date,
-                                    outcome_start: &outcome.start_trade_date,
-                                    outcome_end: &outcome.end_trade_date,
-                                })
-                            }),
-                            all_trade_dates,
-                            window_trade_days,
-                            outcome_trade_days,
-                        ).into_iter().map(|index| scored_candidates[index]).collect::<Vec<_>>();
-                        let (summary, confidence, prediction_signal, average_similarity, diagnostics) =
-                            super::samples::summarize_ranking_matches(&rating_candidates, candidates, background_p90);
-                        let top_matches = rating_candidates
-                            .iter()
-                            .filter_map(|scored| {
-                                let candidate = &candidates[scored.candidate_index];
-                                let outcome = candidate.outcome.as_ref()?;
-                                Some(StrategyTriggerRankingMatch {
-                                    ts_code: candidate.anchor.ts_code.clone(),
-                                    name: name_map.get(&candidate.anchor.ts_code).cloned(),
-                                    candidate_start_trade_date: candidate
-                                        .anchor
-                                        .start_trade_date
-                                        .clone(),
-                                    candidate_end_trade_date: candidate.anchor.end_trade_date.clone(),
-                                    outcome_start_trade_date: outcome.start_trade_date.clone(),
-                                    outcome_end_trade_date: outcome.end_trade_date.clone(),
-                                    template_class: candidate.template_class,
-                                    similarity_score: scored.score,
-                                    forward_excess_return_pct: outcome.excess_return_pct,
-                                    mfe_pct: outcome.mfe_pct,
-                                    peak_close_return_pct: Some(outcome.peak_close_return_pct),
-                                    mae_pct: outcome.mae_pct,
-                                })
-                            })
-                            .collect();
-                        let row = StrategyTriggerRankingRow {
-                            rank: None,
-                            ts_code: target.anchor.ts_code.clone(),
-                            name: name_map.get(&target.anchor.ts_code).cloned(),
-                            industry: industry_map.get(&target.anchor.ts_code).cloned(),
-                            concept: concept_map.get(&target.anchor.ts_code).cloned(),
-                            board: None,
-                            total_mv_yi: None,
-                            original_score: target.total_score,
-                            original_rank: target.original_rank,
-                            best_rank_3d: None,
-                            ranking_score: None,
-                            prediction_signal,
-                            confidence,
-                            sample_count: summary.sample_count,
-                            effective_sample_count: summary.effective_sample_count,
-                            expected_return_pct: summary.weighted_return_pct,
-                            expected_excess_return_pct: summary.weighted_excess_return_pct,
-                            shrunk_excess_return_pct: summary.shrunk_excess_return_pct,
-                            excess_positive_rate: summary.weighted_excess_positive_rate,
-                            expected_mfe_pct: summary.weighted_mfe_pct,
-                            expected_mae_pct: summary.weighted_mae_pct,
-                            average_similarity,
-                            best_similarity: rating_candidates.first().map(|row| row.score),
-                            trigger_count: target.trigger_count,
-                            top_matches,
-                            diagnostics,
-                        };
-                        (row, scratch.prune_stats)
-                    })(
-                        target,
-                        candidates,
-                        candidate_market_similarities,
-                        candidate_rule_weight_sums,
-                        candidate_by_rule,
-                        all_trade_dates,
-                        window_trade_days,
-                        outcome_trade_days,
-                        name_map,
-                        industry_map,
-                        concept_map,
-                        rule_weights,
-                        &mut scratch.borrow_mut(),
-                    )
-                })
-            })(
-                target,
-                &candidates,
-                &candidate_market_similarities,
-                &candidate_rule_weight_sums,
-                &candidate_by_rule,
-                &all_trade_dates,
-                window_trade_days,
-                outcome_trade_days,
-                &name_map,
-                &industry_map,
-                &concept_map,
-                &rule_weights,
-            );
+            let (row, prune_stats) = RANKING_TARGET_SCRATCH.with(|scratch| {
+                score_ranking_target(
+                    target,
+                    &candidates,
+                    &packed_matrices,
+                    &candidate_market_similarities,
+                    &candidate_rule_weight_sums,
+                    &candidate_by_rule,
+                    &all_trade_dates,
+                    window_trade_days,
+                    outcome_trade_days,
+                    &name_map,
+                    &industry_map,
+                    &concept_map,
+                    &rule_weights,
+                    &mut scratch.borrow_mut(),
+                )
+            });
             lianghua_model::task::checkpoint()?;
-            let (row, prune_stats) = row;
             for (counter, value) in [
                 (&prune_counters.overlap_candidates, prune_stats.overlap_candidates),
                 (&prune_counters.market_pruned, prune_stats.market_pruned),
                 (&prune_counters.price_evaluated, prune_stats.price_evaluated),
                 (&prune_counters.price_pruned, prune_stats.price_pruned),
+                (&prune_counters.chip_pruned, prune_stats.chip_pruned),
                 (
                     &prune_counters.indicator_evaluated,
                     prune_stats.indicator_evaluated,
@@ -977,23 +592,26 @@ fn compute_strategy_trigger_similarity_ranking(
                     targets.len(),
                 );
             }
-            set_ranking_progress(
-                "ranking",
-                &format!("已完成 {} 的近邻精排", target.anchor.ts_code),
-                completed,
-                targets.len(),
-            );
+            if completed % 64 == 0 || completed == targets.len() {
+                set_ranking_progress(
+                    "ranking",
+                    &format!("已完成 {} 的近邻精排", target.anchor.ts_code),
+                    completed,
+                    targets.len(),
+                );
+            }
             Ok::<_, String>(row)
         })
         .collect::<Result<Vec<_>, _>>()?;
     log::info!(
-        "相似榜精排剪枝统计: overlap={}, market_pruned={}, price_evaluated={}, price_pruned={}, indicator_evaluated={}, indicator_pruned={}, timing_evaluated={}, timing_pruned={}, scored={}",
+        "相似榜精排剪枝统计: overlap={}, market_pruned={}, price_evaluated={}, price_pruned={}, chip_pruned={}, indicator_evaluated={}, indicator_pruned={}, timing_evaluated={}, timing_pruned={}, scored={}",
         prune_counters
             .overlap_candidates
             .load(AtomicOrdering::Relaxed),
         prune_counters.market_pruned.load(AtomicOrdering::Relaxed),
         prune_counters.price_evaluated.load(AtomicOrdering::Relaxed),
         prune_counters.price_pruned.load(AtomicOrdering::Relaxed),
+        prune_counters.chip_pruned.load(AtomicOrdering::Relaxed),
         prune_counters
             .indicator_evaluated
             .load(AtomicOrdering::Relaxed),
@@ -1262,6 +880,431 @@ fn compute_strategy_trigger_similarity_ranking(
     )?;
     set_ranking_progress("completed", "走势相似排行榜计算完成", 1, 1);
     Ok((Some(page), Vec::new()))
+}
+
+struct PackedCandidateMatrices {
+    chip: PackedChannelMatrix,
+    price_volume: PackedChannelMatrix,
+    indicators: PackedChannelMatrix,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_ranking_target(
+    target: &RankingSample,
+    candidates: &[RankingSample],
+    packed: &PackedCandidateMatrices,
+    candidate_market_similarities: &[Option<f64>],
+    candidate_rule_weight_sums: &[f64],
+    candidate_by_rule: &[Vec<CandidateRulePosting>],
+    all_trade_dates: &[String],
+    window_trade_days: usize,
+    outcome_trade_days: usize,
+    name_map: &HashMap<String, String>,
+    industry_map: &HashMap<String, String>,
+    concept_map: &HashMap<String, String>,
+    rule_weights: &[f64],
+    scratch: &mut RankingTargetScratch,
+) -> (StrategyTriggerRankingRow, RankingPruneStats) {
+    let target_rule_weight_sum =
+        trigger_rule_weight_sum(&target.fingerprint.trigger, rule_weights);
+    let candidate_limit = 256;
+    scratch.prepare(candidates.len(), candidate_limit);
+    for (rule_name, target_hits) in &target.fingerprint.trigger.by_rule {
+        let Some(indices) = candidate_by_rule.get(*rule_name) else {
+            continue;
+        };
+        let weight = rule_weight(rule_weights, *rule_name);
+        for posting in indices {
+            let smaller = target_hits.len().min(posting.hit_count) as f64;
+            let larger = target_hits.len().max(posting.hit_count) as f64;
+            scratch.add_candidate_rule_weight(posting.candidate_index, weight, smaller / larger);
+        }
+    }
+
+    for position in 0..scratch.candidate_indices.len() {
+        if position % 256 == 0 && lianghua_model::task::checkpoint().is_err() {
+            break;
+        }
+        let candidate_index = scratch.candidate_indices[position];
+        let candidate = &candidates[candidate_index];
+        if candidate.anchor.ts_code == target.anchor.ts_code {
+            continue;
+        }
+        let intersection_weight = scratch.candidate_intersection_weights[candidate_index];
+        let timing_upper = if intersection_weight <= EPS {
+            0.0
+        } else {
+            (scratch.candidate_timing_upper_weights[candidate_index] / intersection_weight)
+                .clamp(0.0, 1.0)
+        };
+        let rule_set = weighted_rule_set_similarity_from_masses(
+            target_rule_weight_sum,
+            candidate_rule_weight_sums[candidate_index],
+            intersection_weight,
+        );
+        scratch.candidate_rule_set_similarities[candidate_index] = rule_set;
+        let aggregate = trigger_aggregate_similarity(
+            &target.fingerprint.trigger,
+            &candidate.fingerprint.trigger,
+        );
+        scratch.candidate_aggregate_similarities[candidate_index] = aggregate;
+        let trigger_upper = combine_trigger_similarity(rule_set, timing_upper, aggregate);
+        scratch.candidate_trigger_upper_bounds[candidate_index] = trigger_upper;
+        let chip_available =
+            target.fingerprint.chip.has_vectors && candidate.fingerprint.chip.has_vectors;
+        let price_available = target.fingerprint.price_volume.has_vectors
+            && candidate.fingerprint.price_volume.has_vectors;
+        let indicator_available = target.fingerprint.indicators.has_vectors
+            && candidate.fingerprint.indicators.has_vectors;
+        let market_available =
+            target.fingerprint.market.has_vectors && candidate.fingerprint.market.has_vectors;
+        let total_weight = TRIGGER_SIMILARITY_WEIGHT
+            + if chip_available {
+                CHIP_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            }
+            + if price_available {
+                PRICE_VOLUME_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            }
+            + if indicator_available {
+                INDICATOR_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            }
+            + if market_available {
+                MARKET_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            };
+        let remaining_weight = total_weight - TRIGGER_SIMILARITY_WEIGHT;
+        let market_similarity = market_available
+            .then(|| candidate_market_similarities[candidate_index])
+            .flatten();
+        let market_upper_score = market_similarity.map_or(remaining_weight * 100.0, |score| {
+            score * MARKET_SIMILARITY_WEIGHT
+                + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
+        });
+        let final_upper =
+            (trigger_upper * TRIGGER_SIMILARITY_WEIGHT + market_upper_score) / total_weight;
+        let buckets = &mut scratch.candidate_upper_buckets;
+        buckets[final_upper.clamp(0.0, 100.0).floor() as usize].push(candidate_index);
+    }
+    scratch.candidate_indices.clear();
+    for bucket_index in (0..=100).rev() {
+        scratch
+            .candidate_indices
+            .append(&mut scratch.candidate_upper_buckets[bucket_index]);
+    }
+    scratch.prune_stats.overlap_candidates = scratch.candidate_indices.len();
+
+    let packed_chip_target = packed.chip.prepare_target(&target.fingerprint.chip);
+    let packed_price_target = packed
+        .price_volume
+        .prepare_target(&target.fingerprint.price_volume);
+    let packed_indicator_target = packed
+        .indicators
+        .prepare_target(&target.fingerprint.indicators);
+
+    // 原位选出哈希值最小的至多 128 个背景样本，避免克隆整个 candidate_indices。
+    let mut bg_heap = std::collections::BinaryHeap::<(u64, usize)>::with_capacity(129);
+    for &index in &scratch.candidate_indices {
+        let key = (index as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        if bg_heap.len() < 128 {
+            bg_heap.push((key, index));
+        } else if let Some(&(max_key, _)) = bg_heap.peek()
+            && key < max_key
+        {
+            bg_heap.pop();
+            bg_heap.push((key, index));
+        }
+    }
+    let mut background = bg_heap
+        .into_iter()
+        .map(|(_, index)| {
+            let candidate = &candidates[index];
+            final_similarity(
+                crate::trigger_similarity::fingerprint::trigger_fingerprint_similarity(
+                    &target.fingerprint.trigger,
+                    &candidate.fingerprint.trigger,
+                    rule_weights,
+                ),
+                packed.chip.similarity(
+                    &packed_chip_target,
+                    &target.fingerprint.chip,
+                    index,
+                    &candidate.fingerprint.chip,
+                ),
+                packed.price_volume.similarity(
+                    &packed_price_target,
+                    &target.fingerprint.price_volume,
+                    index,
+                    &candidate.fingerprint.price_volume,
+                ),
+                packed.indicators.similarity(
+                    &packed_indicator_target,
+                    &target.fingerprint.indicators,
+                    index,
+                    &candidate.fingerprint.indicators,
+                ),
+                candidate_market_similarities[index],
+            )
+        })
+        .collect::<Vec<_>>();
+    background.sort_unstable_by(f64::total_cmp);
+    let background_p90 =
+        (!background.is_empty()).then(|| background[(background.len() - 1) * 9 / 10]);
+
+    for candidate_position in 0..scratch.candidate_indices.len() {
+        if candidate_position % 256 == 0 && lianghua_model::task::checkpoint().is_err() {
+            break;
+        }
+        let candidate_index = scratch.candidate_indices[candidate_position];
+        let candidate = &candidates[candidate_index];
+        let chip_available =
+            target.fingerprint.chip.has_vectors && candidate.fingerprint.chip.has_vectors;
+        let price_available = target.fingerprint.price_volume.has_vectors
+            && candidate.fingerprint.price_volume.has_vectors;
+        let indicator_available = target.fingerprint.indicators.has_vectors
+            && candidate.fingerprint.indicators.has_vectors;
+        let market_available =
+            target.fingerprint.market.has_vectors && candidate.fingerprint.market.has_vectors;
+        let total_weight = TRIGGER_SIMILARITY_WEIGHT
+            + if chip_available {
+                CHIP_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            }
+            + if price_available {
+                PRICE_VOLUME_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            }
+            + if indicator_available {
+                INDICATOR_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            }
+            + if market_available {
+                MARKET_SIMILARITY_WEIGHT
+            } else {
+                0.0
+            };
+        let cutoff = (scratch.heap.len() >= candidate_limit)
+            .then(|| scratch.heap.peek().map_or(f64::NEG_INFINITY, |row| row.0.score));
+        let rule_set = scratch.candidate_rule_set_similarities[candidate_index];
+        let aggregate = scratch.candidate_aggregate_similarities[candidate_index];
+        let trigger_upper_bound = scratch.candidate_trigger_upper_bounds[candidate_index];
+        let market_similarity = market_available
+            .then(|| candidate_market_similarities[candidate_index])
+            .flatten();
+        let remaining_weight = total_weight - TRIGGER_SIMILARITY_WEIGHT;
+        let market_upper_score = market_similarity.map_or(remaining_weight * 100.0, |score| {
+            score * MARKET_SIMILARITY_WEIGHT
+                + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
+        });
+        if can_prune_exact_candidate(
+            (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT + market_upper_score) / total_weight,
+            cutoff,
+        ) {
+            scratch.prune_stats.market_pruned += 1;
+            continue;
+        }
+        let mut channel_weighted_score = 0.0;
+        let mut remaining_weight = total_weight - TRIGGER_SIMILARITY_WEIGHT;
+
+        let price_volume_similarity = price_available
+            .then(|| {
+                scratch.prune_stats.price_evaluated += 1;
+                packed.price_volume.similarity(
+                    &packed_price_target,
+                    &target.fingerprint.price_volume,
+                    candidate_index,
+                    &candidate.fingerprint.price_volume,
+                )
+            })
+            .flatten();
+        if let Some(score) = price_volume_similarity {
+            channel_weighted_score += score * PRICE_VOLUME_SIMILARITY_WEIGHT;
+            remaining_weight -= PRICE_VOLUME_SIMILARITY_WEIGHT;
+        }
+        if let Some(score) = market_similarity {
+            channel_weighted_score += score * MARKET_SIMILARITY_WEIGHT;
+            remaining_weight -= MARKET_SIMILARITY_WEIGHT;
+        }
+        if can_prune_exact_candidate(
+            (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
+                + channel_weighted_score
+                + remaining_weight * 100.0)
+                / total_weight,
+            cutoff,
+        ) {
+            scratch.prune_stats.price_pruned += 1;
+            continue;
+        }
+
+        let chip_similarity = chip_available
+            .then(|| {
+                packed.chip.similarity(
+                    &packed_chip_target,
+                    &target.fingerprint.chip,
+                    candidate_index,
+                    &candidate.fingerprint.chip,
+                )
+            })
+            .flatten();
+        if let Some(score) = chip_similarity {
+            channel_weighted_score += score * CHIP_SIMILARITY_WEIGHT;
+            remaining_weight -= CHIP_SIMILARITY_WEIGHT;
+        }
+        if can_prune_exact_candidate(
+            (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
+                + channel_weighted_score
+                + remaining_weight * 100.0)
+                / total_weight,
+            cutoff,
+        ) {
+            scratch.prune_stats.chip_pruned += 1;
+            continue;
+        }
+
+        let indicator_similarity = indicator_available
+            .then(|| {
+                scratch.prune_stats.indicator_evaluated += 1;
+                packed.indicators.similarity(
+                    &packed_indicator_target,
+                    &target.fingerprint.indicators,
+                    candidate_index,
+                    &candidate.fingerprint.indicators,
+                )
+            })
+            .flatten();
+        if let Some(score) = indicator_similarity {
+            channel_weighted_score += score * INDICATOR_SIMILARITY_WEIGHT;
+            remaining_weight -= INDICATOR_SIMILARITY_WEIGHT;
+        }
+        if can_prune_exact_candidate(
+            (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT
+                + channel_weighted_score
+                + remaining_weight * 100.0)
+                / total_weight,
+            cutoff,
+        ) {
+            scratch.prune_stats.indicator_pruned += 1;
+            continue;
+        }
+
+        let minimum_timing = cutoff.map_or(f64::NEG_INFINITY, |minimum_score| {
+            let minimum_trigger =
+                (minimum_score * total_weight - channel_weighted_score) / TRIGGER_SIMILARITY_WEIGHT;
+            (minimum_trigger / 100.0
+                - rule_set * TRIGGER_RULE_SET_WEIGHT
+                - aggregate * TRIGGER_AGGREGATE_RHYTHM_WEIGHT)
+                / TRIGGER_RULE_TIMING_WEIGHT
+        });
+        scratch.prune_stats.timing_evaluated += 1;
+        let Some(timing) = weighted_rule_timing_similarity_with_masses(
+            &target.fingerprint.trigger,
+            &candidate.fingerprint.trigger,
+            rule_weights,
+            minimum_timing,
+            scratch.candidate_intersection_weights[candidate_index],
+            scratch.candidate_timing_upper_weights[candidate_index],
+        ) else {
+            scratch.prune_stats.timing_pruned += 1;
+            continue;
+        };
+        let trigger_similarity = combine_trigger_similarity(rule_set, timing, aggregate);
+        let scored = ScoredCandidate {
+            score: final_similarity(
+                trigger_similarity,
+                chip_similarity,
+                price_volume_similarity,
+                indicator_similarity,
+                market_similarity,
+            ),
+            candidate_index,
+        };
+        scratch.prune_stats.scored += 1;
+        push_top_candidate(&mut scratch.heap, scored, candidate_limit);
+    }
+
+    let mut scored_candidates = scratch.heap.drain().map(|item| item.0).collect::<Vec<_>>();
+    scored_candidates.sort_by(|left, right| right.cmp(left));
+    let rating_candidates = crate::trigger_similarity::sample::select_rating_indices(
+        scored_candidates.iter().enumerate().filter_map(|(index, scored)| {
+            let candidate = &candidates[scored.candidate_index];
+            let outcome = candidate.outcome.as_ref()?;
+            outcome.excess_return_pct?;
+            Some(crate::trigger_similarity::sample::RatingWindow {
+                index,
+                ts_code: &candidate.anchor.ts_code,
+                anchor_end: &candidate.anchor.end_trade_date,
+                outcome_start: &outcome.start_trade_date,
+                outcome_end: &outcome.end_trade_date,
+            })
+        }),
+        all_trade_dates,
+        window_trade_days,
+        outcome_trade_days,
+    )
+    .into_iter()
+    .map(|index| scored_candidates[index])
+    .collect::<Vec<_>>();
+    let (summary, confidence, prediction_signal, average_similarity, diagnostics) =
+        super::samples::summarize_ranking_matches(&rating_candidates, candidates, background_p90);
+    let top_matches = rating_candidates
+        .iter()
+        .filter_map(|scored| {
+            let candidate = &candidates[scored.candidate_index];
+            let outcome = candidate.outcome.as_ref()?;
+            Some(StrategyTriggerRankingMatch {
+                ts_code: candidate.anchor.ts_code.clone(),
+                name: name_map.get(&candidate.anchor.ts_code).cloned(),
+                candidate_start_trade_date: candidate.anchor.start_trade_date.clone(),
+                candidate_end_trade_date: candidate.anchor.end_trade_date.clone(),
+                outcome_start_trade_date: outcome.start_trade_date.clone(),
+                outcome_end_trade_date: outcome.end_trade_date.clone(),
+                template_class: candidate.template_class,
+                similarity_score: scored.score,
+                forward_excess_return_pct: outcome.excess_return_pct,
+                mfe_pct: outcome.mfe_pct,
+                peak_close_return_pct: Some(outcome.peak_close_return_pct),
+                mae_pct: outcome.mae_pct,
+            })
+        })
+        .collect();
+    let row = StrategyTriggerRankingRow {
+        rank: None,
+        ts_code: target.anchor.ts_code.clone(),
+        name: name_map.get(&target.anchor.ts_code).cloned(),
+        industry: industry_map.get(&target.anchor.ts_code).cloned(),
+        concept: concept_map.get(&target.anchor.ts_code).cloned(),
+        board: None,
+        total_mv_yi: None,
+        original_score: target.total_score,
+        original_rank: target.original_rank,
+        best_rank_3d: None,
+        ranking_score: None,
+        prediction_signal,
+        confidence,
+        sample_count: summary.sample_count,
+        effective_sample_count: summary.effective_sample_count,
+        expected_return_pct: summary.weighted_return_pct,
+        expected_excess_return_pct: summary.weighted_excess_return_pct,
+        shrunk_excess_return_pct: summary.shrunk_excess_return_pct,
+        excess_positive_rate: summary.weighted_excess_positive_rate,
+        expected_mfe_pct: summary.weighted_mfe_pct,
+        expected_mae_pct: summary.weighted_mae_pct,
+        average_similarity,
+        best_similarity: rating_candidates.first().map(|row| row.score),
+        trigger_count: target.trigger_count,
+        top_matches,
+        diagnostics,
+    };
+    (row, scratch.prune_stats)
 }
 
 #[cfg(test)]

@@ -313,13 +313,79 @@ unsafe fn avx2_dot_product(left: &[f64], right: &[f64]) -> f64 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
 #[inline]
 pub(super) fn dot_product(left: &[f64], right: &[f64]) -> f64 {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if has_avx2() {
         return unsafe { avx2_dot_product(left, right) };
     }
     scalar_dot_product(left, right)
+}
+
+#[inline]
+fn scalar_dot_product_f32(left: &[f32], right: &[f32]) -> f32 {
+    left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_dot_product_f32(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehl_ps, _mm_shuffle_ps, _mm256_add_ps,
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps, _mm256_mul_ps,
+        _mm256_setzero_ps,
+    };
+
+    let len = left.len().min(right.len());
+    let vectorized_len = len / 8 * 8;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut index = 0;
+    let unrolled_len = len / 16 * 16;
+    while index < unrolled_len {
+        let l0 = unsafe { _mm256_loadu_ps(left.as_ptr().add(index)) };
+        let r0 = unsafe { _mm256_loadu_ps(right.as_ptr().add(index)) };
+        let l1 = unsafe { _mm256_loadu_ps(left.as_ptr().add(index + 8)) };
+        let r1 = unsafe { _mm256_loadu_ps(right.as_ptr().add(index + 8)) };
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(l0, r0));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(l1, r1));
+        index += 16;
+    }
+    if index < vectorized_len {
+        let l0 = unsafe { _mm256_loadu_ps(left.as_ptr().add(index)) };
+        let r0 = unsafe { _mm256_loadu_ps(right.as_ptr().add(index)) };
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(l0, r0));
+        index += 8;
+    }
+    let acc = _mm256_add_ps(acc0, acc1);
+    let low = _mm256_castps256_ps128(acc);
+    let high = _mm256_extractf128_ps(acc, 1);
+    let sum128 = _mm_add_ps(low, high);
+    let shuf = _mm_movehl_ps(sum128, sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_shuffle_ps(sums, sums, 0x1);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    while index < len {
+        sum += left[index] * right[index];
+        index += 1;
+    }
+    sum
+}
+
+#[inline]
+pub(super) fn dot_product_f32(left: &[f32], right: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        return unsafe { avx2_dot_product_f32(left, right) };
+    }
+    scalar_dot_product_f32(left, right)
 }
 
 pub(super) fn vector_norm(values: &[f64]) -> f64 {
@@ -406,15 +472,24 @@ pub(super) fn cached_channel_similarity(
     if target.all_channels_nonzero
         && candidate.all_channels_nonzero
         && target.channel_offsets == candidate.channel_offsets
-        && target.state_values.is_empty()
-        && candidate.state_values.is_empty()
         && target.channel_groups.iter().all(|group| *group == 0)
         && candidate.channel_groups.iter().all(|group| *group == 0)
     {
-        let channel_count = target.channel_states.len();
-        let cosine_sum = dot_product(&target.normalized_values, &candidate.normalized_values);
-        return (channel_count > 0)
-            .then(|| (50.0 * (1.0 + cosine_sum / channel_count as f64)).clamp(0.0, 100.0));
+        let mut count = target.channel_states.len();
+        let mut sum = if count > 0 {
+            let cosine_sum = dot_product(&target.normalized_values, &candidate.normalized_values);
+            50.0 * (count as f64 + cosine_sum)
+        } else {
+            0.0
+        };
+        for (left, right) in target.state_values.iter().zip(&candidate.state_values) {
+            if let (Some(left), Some(right)) = (left, right) {
+                let distance = (left[0] - right[0]).hypot(left[1] - right[1]);
+                sum += 100.0 / (1.0 + distance);
+                count += 1;
+            }
+        }
+        return (count > 0).then(|| (sum / count as f64).clamp(0.0, 100.0));
     }
 
     let mut group_sums = [0.0; 7];
@@ -486,6 +561,340 @@ pub(super) fn final_similarity(
         }
     }
     total / weight
+}
+
+pub(super) struct PackedChannelMatrix {
+    num_channels: usize,
+    num_states: usize,
+    vec_stride: usize,
+    channel_offsets: Vec<usize>,
+    channel_groups: Vec<u8>,
+    all_group_zero: bool,
+    group_counts: [usize; 7],
+    active_groups: usize,
+    values: Vec<f32>,
+    states: Vec<u8>,
+    state_vals: Vec<[f32; 2]>,
+    state_valid: Vec<u8>,
+    all_nonzero: Vec<u8>,
+    fallback: Vec<u8>,
+}
+
+pub(super) struct PackedTargetChannel {
+    compatible: bool,
+    all_nonzero: bool,
+    raw_values: Vec<f32>,
+    weighted_values: Vec<f32>,
+    states: Vec<u8>,
+    state_vals: Vec<[f32; 2]>,
+    state_valid: Vec<u8>,
+}
+
+impl PackedChannelMatrix {
+    pub(super) fn build<'a>(
+        count: usize,
+        mut get_fp: impl FnMut(usize) -> &'a ChannelFingerprint,
+    ) -> Self {
+        let mut num_channels = 0usize;
+        let mut num_states = 0usize;
+        let mut channel_groups = Vec::<u8>::new();
+        let mut channel_lens = Vec::<usize>::new();
+
+        for i in 0..count {
+            let fp = get_fp(i);
+            if !fp.has_vectors {
+                continue;
+            }
+            if num_channels == 0 && !fp.channel_states.is_empty() {
+                num_channels = fp.channel_states.len();
+                channel_groups = fp.channel_groups.clone();
+                channel_lens = vec![0usize; num_channels];
+            }
+            if num_states == 0 && !fp.state_values.is_empty() {
+                num_states = fp.state_values.len();
+            }
+            if fp.channel_states.len() == num_channels {
+                for c in 0..num_channels {
+                    let len = fp.channel_offsets[c + 1] - fp.channel_offsets[c];
+                    if len > 0 && channel_lens[c] == 0 {
+                        channel_lens[c] = len;
+                    }
+                }
+            }
+            if num_channels > 0 && channel_lens.iter().all(|&l| l > 0) && num_states > 0 {
+                break;
+            }
+        }
+
+        let mut channel_offsets = Vec::with_capacity(num_channels + 1);
+        channel_offsets.push(0);
+        for &len in &channel_lens {
+            channel_offsets.push(channel_offsets.last().copied().unwrap_or(0) + len);
+        }
+        let vec_stride = *channel_offsets.last().unwrap_or(&0);
+        let mut group_counts = [0usize; 7];
+        for &g in &channel_groups {
+            group_counts[usize::from(g)] += 1;
+        }
+        let active_groups = group_counts.iter().filter(|&&c| c > 0).count();
+        let all_group_zero = channel_groups.iter().all(|&g| g == 0);
+
+        let mut values = vec![0.0f32; count * vec_stride];
+        let mut states = vec![0u8; count * num_channels];
+        let mut state_vals = vec![[0.0f32; 2]; count * num_states];
+        let mut state_valid = vec![0u8; count * num_states];
+        let mut all_nonzero = vec![0u8; count];
+        let mut fallback = vec![0u8; count];
+
+        for i in 0..count {
+            let fp = get_fp(i);
+            if !fp.has_vectors {
+                continue;
+            }
+            if fp.channel_states.len() != num_channels
+                || fp.channel_groups != channel_groups
+                || fp.state_values.len() != num_states
+            {
+                fallback[i] = 1;
+                continue;
+            }
+            let mut ok = true;
+            let val_base = i * vec_stride;
+            let st_base = i * num_channels;
+            let mut all_nz = num_channels > 0;
+            for c in 0..num_channels {
+                let st = fp.channel_states[c];
+                states[st_base + c] = st;
+                if st != 2 {
+                    all_nz = false;
+                }
+                let src_start = fp.channel_offsets[c];
+                let src_end = fp.channel_offsets[c + 1];
+                let src_len = src_end - src_start;
+                if st == 0 {
+                    continue;
+                }
+                if src_len != channel_lens[c] {
+                    ok = false;
+                    break;
+                }
+                if st == 2 {
+                    let dst_start = val_base + channel_offsets[c];
+                    for (k, &v) in fp.normalized_values[src_start..src_end].iter().enumerate() {
+                        values[dst_start + k] = v as f32;
+                    }
+                }
+            }
+            if !ok {
+                fallback[i] = 1;
+                continue;
+            }
+            all_nonzero[i] = u8::from(all_nz);
+            let sv_base = i * num_states;
+            for (s, sv) in fp.state_values.iter().enumerate() {
+                if let Some(pair) = sv {
+                    state_vals[sv_base + s] = [pair[0] as f32, pair[1] as f32];
+                    state_valid[sv_base + s] = 1;
+                }
+            }
+        }
+
+        Self {
+            num_channels,
+            num_states,
+            vec_stride,
+            channel_offsets,
+            channel_groups,
+            all_group_zero,
+            group_counts,
+            active_groups,
+            values,
+            states,
+            state_vals,
+            state_valid,
+            all_nonzero,
+            fallback,
+        }
+    }
+
+    pub(super) fn prepare_target(&self, fp: &ChannelFingerprint) -> PackedTargetChannel {
+        if !fp.has_vectors
+            || fp.channel_states.len() != self.num_channels
+            || fp.channel_groups != self.channel_groups
+            || fp.state_values.len() != self.num_states
+        {
+            return PackedTargetChannel {
+                compatible: false,
+                all_nonzero: false,
+                raw_values: Vec::new(),
+                weighted_values: Vec::new(),
+                states: Vec::new(),
+                state_vals: Vec::new(),
+                state_valid: Vec::new(),
+            };
+        }
+        let mut raw_values = vec![0.0f32; self.vec_stride];
+        let mut states = vec![0u8; self.num_channels];
+        let mut all_nz = self.num_channels > 0;
+        for c in 0..self.num_channels {
+            let st = fp.channel_states[c];
+            states[c] = st;
+            if st != 2 {
+                all_nz = false;
+            }
+            let src_start = fp.channel_offsets[c];
+            let src_end = fp.channel_offsets[c + 1];
+            let expected_len = self.channel_offsets[c + 1] - self.channel_offsets[c];
+            if st == 0 {
+                continue;
+            }
+            if src_end - src_start != expected_len {
+                return PackedTargetChannel {
+                    compatible: false,
+                    all_nonzero: false,
+                    raw_values: Vec::new(),
+                    weighted_values: Vec::new(),
+                    states: Vec::new(),
+                    state_vals: Vec::new(),
+                    state_valid: Vec::new(),
+                };
+            }
+            if st == 2 {
+                let dst_start = self.channel_offsets[c];
+                for (k, &v) in fp.normalized_values[src_start..src_end].iter().enumerate() {
+                    raw_values[dst_start + k] = v as f32;
+                }
+            }
+        }
+        let weighted_values = if all_nz && !self.all_group_zero && self.num_states == 0 && self.active_groups > 0 {
+            let mut wv = raw_values.clone();
+            for c in 0..self.num_channels {
+                let g = usize::from(self.channel_groups[c]);
+                let scale = 50.0f32 / (self.active_groups as f32 * self.group_counts[g] as f32);
+                let start = self.channel_offsets[c];
+                let end = self.channel_offsets[c + 1];
+                for val in &mut wv[start..end] {
+                    *val *= scale;
+                }
+            }
+            wv
+        } else {
+            Vec::new()
+        };
+        let mut state_vals = vec![[0.0f32; 2]; self.num_states];
+        let mut state_valid = vec![0u8; self.num_states];
+        for (s, sv) in fp.state_values.iter().enumerate() {
+            if let Some(pair) = sv {
+                state_vals[s] = [pair[0] as f32, pair[1] as f32];
+                state_valid[s] = 1;
+            }
+        }
+        PackedTargetChannel {
+            compatible: true,
+            all_nonzero: all_nz,
+            raw_values,
+            weighted_values,
+            states,
+            state_vals,
+            state_valid,
+        }
+    }
+
+    #[inline]
+    pub(super) fn uses_fallback(&self, candidate_index: usize) -> bool {
+        self.fallback[candidate_index] != 0
+    }
+
+    #[inline]
+    pub(super) fn similarity(
+        &self,
+        target: &PackedTargetChannel,
+        target_fp: &ChannelFingerprint,
+        candidate_index: usize,
+        candidate_fp: &ChannelFingerprint,
+    ) -> Option<f64> {
+        if !target.compatible || self.fallback[candidate_index] != 0 {
+            return cached_channel_similarity(target_fp, candidate_fp);
+        }
+        let val_base = candidate_index * self.vec_stride;
+        let cand_vals = &self.values[val_base..val_base + self.vec_stride];
+        if target.all_nonzero && self.all_nonzero[candidate_index] != 0 {
+            if self.all_group_zero {
+                let mut count = self.num_channels;
+                let mut sum = if count > 0 {
+                    let cosine_sum = dot_product_f32(&target.raw_values, cand_vals) as f64;
+                    50.0 * (count as f64 + cosine_sum)
+                } else {
+                    0.0
+                };
+                if self.num_states > 0 {
+                    let sv_base = candidate_index * self.num_states;
+                    for s in 0..self.num_states {
+                        if target.state_valid[s] != 0 && self.state_valid[sv_base + s] != 0 {
+                            let l = target.state_vals[s];
+                            let r = self.state_vals[sv_base + s];
+                            let dist = ((l[0] - r[0]) as f64).hypot((l[1] - r[1]) as f64);
+                            sum += 100.0 / (1.0 + dist);
+                            count += 1;
+                        }
+                    }
+                }
+                return (count > 0).then(|| (sum / count as f64).clamp(0.0, 100.0));
+            } else if !target.weighted_values.is_empty() {
+                let weighted_dot = dot_product_f32(&target.weighted_values, cand_vals) as f64;
+                return Some((50.0 + weighted_dot).clamp(0.0, 100.0));
+            }
+        }
+
+        let st_base = candidate_index * self.num_channels;
+        let cand_states = &self.states[st_base..st_base + self.num_channels];
+        let mut group_sums = [0.0f64; 7];
+        let mut group_counts = [0usize; 7];
+        for c in 0..self.num_channels {
+            let ls = target.states[c];
+            let rs = cand_states[c];
+            if ls == 0 || rs == 0 {
+                continue;
+            }
+            let start = self.channel_offsets[c];
+            let end = self.channel_offsets[c + 1];
+            let score = if start == end {
+                0.0
+            } else if ls == 1 && rs == 1 {
+                100.0
+            } else if ls == 1 || rs == 1 {
+                0.0
+            } else {
+                let dot = dot_product_f32(&target.raw_values[start..end], &cand_vals[start..end]) as f64;
+                (50.0 * (1.0 + dot)).clamp(0.0, 100.0)
+            };
+            let g = usize::from(self.channel_groups[c]);
+            group_sums[g] += score;
+            group_counts[g] += 1;
+        }
+        if self.num_states > 0 {
+            let sv_base = candidate_index * self.num_states;
+            for s in 0..self.num_states {
+                if target.state_valid[s] != 0 && self.state_valid[sv_base + s] != 0 {
+                    let l = target.state_vals[s];
+                    let r = self.state_vals[sv_base + s];
+                    let dist = ((l[0] - r[0]) as f64).hypot((l[1] - r[1]) as f64);
+                    group_sums[0] += 100.0 / (1.0 + dist);
+                    group_counts[0] += 1;
+                }
+            }
+        }
+        let groups = group_counts.iter().filter(|&&c| c > 0).count();
+        (groups > 0).then(|| {
+            group_sums
+                .iter()
+                .zip(group_counts)
+                .filter(|(_, count)| *count > 0)
+                .map(|(sum, count)| sum / count as f64)
+                .sum::<f64>()
+                / groups as f64
+        })
+    }
 }
 
 #[cfg(test)]
@@ -900,6 +1309,7 @@ mod tests {
                 &all_trade_dates,
                 &environment_fingerprints,
                 &benchmark_rows,
+                None,
                 5,
                 horizon,
                 &target_date,

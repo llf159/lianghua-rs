@@ -1437,6 +1437,81 @@ pub fn get_stock_detail_prev_opportunities(
     })
 }
 
+fn fill_detail_cyq_chen_bins_on_demand(
+    source_path: &str,
+    ts_code: &str,
+    snapshots: &mut [DetailCyqSnapshot],
+    snapshot_index_by_trade_date: &HashMap<String, usize>,
+) -> Result<(), String> {
+    let (Some(first), Some(last)) = (snapshots.first(), snapshots.last()) else {
+        return Ok(());
+    };
+    let start_date = first.trade_date.as_str();
+    let end_date = last.trade_date.as_str();
+    let compiled = lianghua_data::data::cyq_chen::load_compiled_chip_change_config(source_path)?;
+    let required_keys = lianghua_data::data::cyq_chen::collect_chen_chip_runtime_keys(&compiled);
+    let reader = lianghua_data::data::DataReader::new_with_runtime_keys(source_path, &required_keys)?;
+    let mut row_data = reader.load_one(ts_code, DEFAULT_ADJ_TYPE, "00000000", end_date)?;
+    if row_data.trade_dates.is_empty() {
+        return Ok(());
+    }
+    let st_list = lianghua_data::data::extras::load_st_list(source_path).unwrap_or_default();
+    let total_share_map =
+        lianghua_data::data::extras::load_total_share_map(source_path).unwrap_or_default();
+    lianghua_data::data::extras::inject_stock_extra_fields(
+        &mut row_data,
+        ts_code,
+        st_list.contains(ts_code),
+        total_share_map.get(ts_code).copied(),
+    )?;
+    let mut feature_state = lianghua_data::data::cyq_chen::ChenChipFeatureState::default();
+    let computed =
+        lianghua_data::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &row_data,
+            start_date,
+            &compiled,
+            lianghua_data::data::cyq_chen::ChenChipConfig::default(),
+            &mut feature_state,
+        )?;
+    let pct = |value: f64, total: f64| {
+        if total.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            value / total
+        }
+    };
+    for mut snap in computed {
+        lianghua_data::data::cyq_chen::round_chen_chip_snapshot(&mut snap);
+        let Some(date) = snap.trade_date.as_deref() else {
+            continue;
+        };
+        let Some(&idx) = snapshot_index_by_trade_date.get(date) else {
+            continue;
+        };
+        let main_total = snapshots[idx].main_total.unwrap_or(snap.main_total);
+        let retail_total = snapshots[idx].retail_total.unwrap_or(snap.retail_total);
+        let total_chips = snapshots[idx].total_chips.unwrap_or(snap.total_chips);
+        snapshots[idx].bins = snap
+            .bins
+            .into_iter()
+            .map(|bin| DetailCyqBin {
+                price: bin.price,
+                price_low: bin.price_low,
+                price_high: bin.price_high,
+                chip: bin.total_chip,
+                chip_pct: pct(bin.total_chip, total_chips),
+                main_chip: Some(bin.main_chip),
+                main_chip_pct: Some(pct(bin.main_chip, main_total)),
+                retail_chip: Some(bin.retail_chip),
+                retail_chip_pct: Some(pct(bin.retail_chip, retail_total)),
+                total_chip: Some(bin.total_chip),
+                total_chip_pct: Some(pct(bin.total_chip, total_chips)),
+            })
+            .collect();
+    }
+    Ok(())
+}
+
 pub fn get_stock_detail_cyq(
     source_path: String,
     ts_code: String,
@@ -1485,9 +1560,7 @@ pub fn get_stock_detail_cyq(
                     has_later_snapshots: false,
                 });
             };
-            if !cyq_table_exists(&conn, "cyq_chen_snapshot")?
-                || !cyq_table_exists(&conn, "cyq_chen_bin")?
-            {
+            if !cyq_table_exists(&conn, "cyq_chen_snapshot")? {
                 return Ok(StockDetailCyqData {
                     resolved_ts_code: normalized_ts_code,
                     model: "chen".to_string(),
@@ -1619,9 +1692,11 @@ pub fn get_stock_detail_cyq(
                 snapshot_index_by_trade_date.insert(snapshot.trade_date.clone(), index);
             }
 
-            let mut bin_stmt = conn
-                .prepare(
-                    r#"
+            let mut loaded_any_bin = false;
+            if cyq_table_exists(&conn, "cyq_chen_bin")? {
+                let mut bin_stmt = conn
+                    .prepare(
+                        r#"
             SELECT trade_date, price, price_low, price_high,
                    main_chip, retail_chip, total_chip
             FROM cyq_chen_bin
@@ -1629,65 +1704,77 @@ pub fn get_stock_detail_cyq(
               AND trade_date BETWEEN ? AND ?
             ORDER BY trade_date ASC, bin_index ASC
             "#,
-                )
-                .map_err(|e| format!("预编译新筹码分布查询失败: {e}"))?;
-            let mut bin_rows = bin_stmt
-                .query(params![
+                    )
+                    .map_err(|e| format!("预编译新筹码分布查询失败: {e}"))?;
+                let mut bin_rows = bin_stmt
+                    .query(params![
+                        &normalized_ts_code,
+                        DEFAULT_ADJ_TYPE,
+                        &snapshots[0].trade_date,
+                        &snapshots[snapshots.len() - 1].trade_date
+                    ])
+                    .map_err(|e| format!("查询新筹码分布失败: {e}"))?;
+
+                while let Some(row) = bin_rows
+                    .next()
+                    .map_err(|e| format!("读取新筹码分布失败: {e}"))?
+                {
+                    let trade_date: String = row
+                        .get(0)
+                        .map_err(|e| format!("读取新筹码分布日期失败: {e}"))?;
+                    let Some(snapshot_index) = snapshot_index_by_trade_date.get(&trade_date).copied()
+                    else {
+                        continue;
+                    };
+                    let main_chip: f64 = row
+                        .get(4)
+                        .map_err(|e| format!("读取新筹码主力值失败: {e}"))?;
+                    let retail_chip: f64 = row
+                        .get(5)
+                        .map_err(|e| format!("读取新筹码散户值失败: {e}"))?;
+                    let total_chip: f64 = row
+                        .get(6)
+                        .map_err(|e| format!("读取新筹码混合值失败: {e}"))?;
+                    let main_total = snapshots[snapshot_index].main_total.unwrap_or(0.0);
+                    let retail_total = snapshots[snapshot_index].retail_total.unwrap_or(0.0);
+                    let total_chips = snapshots[snapshot_index].total_chips.unwrap_or(0.0);
+                    let pct = |value: f64, total: f64| {
+                        if total.abs() <= f64::EPSILON {
+                            0.0
+                        } else {
+                            value / total
+                        }
+                    };
+
+                    loaded_any_bin = true;
+                    snapshots[snapshot_index].bins.push(DetailCyqBin {
+                        price: row.get(1).map_err(|e| format!("读取新筹码价格失败: {e}"))?,
+                        price_low: row
+                            .get(2)
+                            .map_err(|e| format!("读取新筹码价格下沿失败: {e}"))?,
+                        price_high: row
+                            .get(3)
+                            .map_err(|e| format!("读取新筹码价格上沿失败: {e}"))?,
+                        chip: total_chip,
+                        chip_pct: pct(total_chip, total_chips),
+                        main_chip: Some(main_chip),
+                        main_chip_pct: Some(pct(main_chip, main_total)),
+                        retail_chip: Some(retail_chip),
+                        retail_chip_pct: Some(pct(retail_chip, retail_total)),
+                        total_chip: Some(total_chip),
+                        total_chip_pct: Some(pct(total_chip, total_chips)),
+                    });
+                }
+            }
+
+            if !loaded_any_bin {
+                // 新版筹码库不再全历史落盘 cyq_chen_bin，单股详情页按需实时重算当前窗口分桶。
+                let _ = fill_detail_cyq_chen_bins_on_demand(
+                    source_path,
                     &normalized_ts_code,
-                    DEFAULT_ADJ_TYPE,
-                    &snapshots[0].trade_date,
-                    &snapshots[snapshots.len() - 1].trade_date
-                ])
-                .map_err(|e| format!("查询新筹码分布失败: {e}"))?;
-
-            while let Some(row) = bin_rows
-                .next()
-                .map_err(|e| format!("读取新筹码分布失败: {e}"))?
-            {
-                let trade_date: String = row
-                    .get(0)
-                    .map_err(|e| format!("读取新筹码分布日期失败: {e}"))?;
-                let Some(snapshot_index) = snapshot_index_by_trade_date.get(&trade_date).copied()
-                else {
-                    continue;
-                };
-                let main_chip: f64 = row
-                    .get(4)
-                    .map_err(|e| format!("读取新筹码主力值失败: {e}"))?;
-                let retail_chip: f64 = row
-                    .get(5)
-                    .map_err(|e| format!("读取新筹码散户值失败: {e}"))?;
-                let total_chip: f64 = row
-                    .get(6)
-                    .map_err(|e| format!("读取新筹码混合值失败: {e}"))?;
-                let main_total = snapshots[snapshot_index].main_total.unwrap_or(0.0);
-                let retail_total = snapshots[snapshot_index].retail_total.unwrap_or(0.0);
-                let total_chips = snapshots[snapshot_index].total_chips.unwrap_or(0.0);
-                let pct = |value: f64, total: f64| {
-                    if total.abs() <= f64::EPSILON {
-                        0.0
-                    } else {
-                        value / total
-                    }
-                };
-
-                snapshots[snapshot_index].bins.push(DetailCyqBin {
-                    price: row.get(1).map_err(|e| format!("读取新筹码价格失败: {e}"))?,
-                    price_low: row
-                        .get(2)
-                        .map_err(|e| format!("读取新筹码价格下沿失败: {e}"))?,
-                    price_high: row
-                        .get(3)
-                        .map_err(|e| format!("读取新筹码价格上沿失败: {e}"))?,
-                    chip: total_chip,
-                    chip_pct: pct(total_chip, total_chips),
-                    main_chip: Some(main_chip),
-                    main_chip_pct: Some(pct(main_chip, main_total)),
-                    retail_chip: Some(retail_chip),
-                    retail_chip_pct: Some(pct(retail_chip, retail_total)),
-                    total_chip: Some(total_chip),
-                    total_chip_pct: Some(pct(total_chip, total_chips)),
-                });
+                    &mut snapshots,
+                    &snapshot_index_by_trade_date,
+                );
             }
 
             Ok(StockDetailCyqData {

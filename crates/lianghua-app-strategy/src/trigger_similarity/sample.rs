@@ -7,9 +7,9 @@ use crate::trigger_similarity::load::{
     load_chip_rows, load_future_rows, load_market_rows, load_rule_rows,
 };
 use crate::trigger_similarity::{
-    Anchor, BenchmarkObservation, ChannelFingerprint, EPS, EventFingerprint, EventSample,
-    FutureObservation, MarketObservation, MarketSchema, Outcome, RATING_MAX_PER_OUTCOME_WINDOW,
-    RATING_SAMPLE_LIMIT, RuleCatalog, RuleEvent, SHRINKAGE_STRENGTH,
+    Anchor, BenchmarkObservation, BoardMvDayBenchmark, ChannelFingerprint, EPS, EventFingerprint,
+    EventSample, FutureObservation, MarketObservation, MarketSchema, Outcome,
+    RATING_MAX_PER_OUTCOME_WINDOW, RATING_SAMPLE_LIMIT, RuleCatalog, RuleEvent, SHRINKAGE_STRENGTH,
     StrategyTriggerSimilarityOutcomeSummary, StrategyTriggerSimilarityRow,
 };
 
@@ -28,11 +28,21 @@ pub(super) fn window_dates_for_anchor<'a>(anchor: &Anchor, dates: &'a [String]) 
     &dates[start.min(end)..end]
 }
 
+pub(super) fn is_wide_board_code(ts_code: &str) -> bool {
+    ts_code.starts_with("30")
+        || ts_code.starts_with("68")
+        || ts_code.starts_with('8')
+        || ts_code.starts_with("92")
+        || ts_code.starts_with('4')
+}
+
 pub(super) fn build_outcome(
-    _market_rows: &[MarketObservation],
+    ts_code: &str,
+    market_rows: &[MarketObservation],
     future_rows: &[FutureObservation],
     horizon: usize,
     benchmark_rows: &HashMap<String, BenchmarkObservation>,
+    board_mv_benchmarks: Option<&HashMap<String, BoardMvDayBenchmark>>,
 ) -> Option<Outcome> {
     if future_rows.len() != horizon {
         return None;
@@ -62,15 +72,159 @@ pub(super) fn build_outcome(
         }
         _ => None,
     };
+    let board_mv_excess_return_pct = board_mv_benchmarks
+        .and_then(|map| {
+            let anchor_obs = market_rows.last()?;
+            let bench = map.get(&anchor_obs.trade_date)?;
+            let board_idx = usize::from(is_wide_board_code(ts_code));
+            let float_mv = match (anchor_obs.amount, anchor_obs.turnover) {
+                (Some(amt), Some(tor)) if amt.is_finite() && tor.is_finite() && amt > 0.0 && tor > 0.0 => {
+                    Some(amt / tor)
+                }
+                _ => None,
+            };
+            let cell_mean = float_mv
+                .zip(bench.q33)
+                .zip(bench.q66)
+                .and_then(|((mv, q33), q66)| {
+                    let mv_bin = if mv <= q33 {
+                        0
+                    } else if mv <= q66 {
+                        1
+                    } else {
+                        2
+                    };
+                    bench.cell_means[board_idx][mv_bin]
+                })
+                .or(bench.market_mean);
+            cell_mean.map(|mean| return_pct - mean)
+        });
     Some(Outcome {
         start_trade_date: first.trade_date.clone(),
         end_trade_date: last.trade_date.clone(),
         return_pct,
         excess_return_pct,
+        board_mv_excess_return_pct,
         mfe_pct,
         peak_close_return_pct,
         mae_pct,
     })
+}
+
+pub(super) fn load_board_mv_benchmarks(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    horizon: usize,
+    schema: &MarketSchema,
+) -> Result<HashMap<String, BoardMvDayBenchmark>, String> {
+    if horizon == 0 {
+        return Ok(HashMap::new());
+    }
+    let amt_col = schema.columns.get("amount");
+    let tor_col = schema
+        .columns
+        .get("tor")
+        .or_else(|| schema.columns.get("turnover"))
+        .or_else(|| schema.columns.get("turnover_rate"));
+    let has_mv = amt_col.is_some() && tor_col.is_some();
+    let mv_expr = if let (Some(amt_col), Some(tor_col)) = (amt_col, tor_col) {
+        let amt = crate::trigger_similarity::load::quote_ident(amt_col);
+        let tor = crate::trigger_similarity::load::quote_ident(tor_col);
+        format!(
+            "CASE WHEN TRY_CAST(s.{amt} AS DOUBLE) > 0 AND TRY_CAST(s.{tor} AS DOUBLE) > 0 \
+             THEN TRY_CAST(s.{amt} AS DOUBLE) / TRY_CAST(s.{tor} AS DOUBLE) ELSE NULL END"
+        )
+    } else {
+        "CAST(NULL AS DOUBLE)".to_string()
+    };
+    let sql = format!(
+        r#"
+        WITH cal AS (
+            SELECT trade_date, row_number() OVER (ORDER BY trade_date) AS di
+            FROM (SELECT DISTINCT trade_date FROM trigger_market_db.stock_data WHERE adj_type='qfq')
+        ),
+        bars AS (
+            SELECT s.ts_code, s.trade_date, c.di,
+                   CASE WHEN s.ts_code LIKE '30%' OR s.ts_code LIKE '68%' OR s.ts_code LIKE '8%'
+                          OR s.ts_code LIKE '92%' OR s.ts_code LIKE '4%'
+                        THEN 1 ELSE 0 END AS is_wide,
+                   {mv_expr} AS float_mv,
+                   lead(TRY_CAST(s.open AS DOUBLE), 1) OVER (PARTITION BY s.ts_code ORDER BY c.di) AS next_open,
+                   lead(TRY_CAST(s.close AS DOUBLE), {horizon}) OVER (PARTITION BY s.ts_code ORDER BY c.di) AS fwd_close
+            FROM trigger_market_db.stock_data s
+            JOIN cal c USING (trade_date)
+            WHERE s.adj_type='qfq' AND s.trade_date >= ? AND s.trade_date <= ?
+        ),
+        valid_bars AS (
+            SELECT trade_date, is_wide, float_mv,
+                   (fwd_close / next_open - 1.0) * 100.0 AS ret_h
+            FROM bars
+            WHERE next_open > 0 AND fwd_close > 0 AND isfinite(next_open) AND isfinite(fwd_close)
+        ),
+        day_stats AS (
+            SELECT trade_date,
+                   AVG(ret_h) AS mkt_mean,
+                   quantile_cont(float_mv, 0.3333333) AS q33,
+                   quantile_cont(float_mv, 0.6666667) AS q66
+            FROM valid_bars
+            GROUP BY trade_date
+        ),
+        binned AS (
+            SELECT v.trade_date, v.is_wide,
+                   CASE
+                       WHEN v.float_mv IS NULL OR d.q33 IS NULL OR d.q66 IS NULL THEN -1
+                       WHEN v.float_mv <= d.q33 THEN 0
+                       WHEN v.float_mv <= d.q66 THEN 1
+                       ELSE 2
+                   END AS mv_bin,
+                   v.ret_h
+            FROM valid_bars v
+            JOIN day_stats d USING (trade_date)
+        ),
+        cell_stats AS (
+            SELECT trade_date, is_wide, mv_bin, AVG(ret_h) AS cell_mean
+            FROM binned
+            WHERE mv_bin >= 0
+            GROUP BY trade_date, is_wide, mv_bin
+        )
+        SELECT d.trade_date, d.q33, d.q66, d.mkt_mean, c.is_wide, c.mv_bin, c.cell_mean
+        FROM day_stats d
+        LEFT JOIN cell_stats c USING (trade_date)
+        "#
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("预编译板块市值横截面基准查询失败: {e}"))?;
+    let mut rows = stmt
+        .query(params![start, end])
+        .map_err(|e| format!("查询板块市值横截面基准失败: {e}"))?;
+    let mut out = HashMap::<String, BoardMvDayBenchmark>::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("读取板块市值横截面基准失败: {e}"))?
+    {
+        let date: String = row.get(0).map_err(|e| e.to_string())?;
+        let q33: Option<f64> = row.get(1).map_err(|e| e.to_string())?;
+        let q66: Option<f64> = row.get(2).map_err(|e| e.to_string())?;
+        let mkt_mean: Option<f64> = row.get(3).map_err(|e| e.to_string())?;
+        let is_wide: Option<i64> = row.get(4).map_err(|e| e.to_string())?;
+        let mv_bin: Option<i64> = row.get(5).map_err(|e| e.to_string())?;
+        let cell_mean: Option<f64> = row.get(6).map_err(|e| e.to_string())?;
+        let entry = out.entry(date).or_default();
+        if has_mv {
+            entry.q33 = q33.filter(|v| v.is_finite());
+            entry.q66 = q66.filter(|v| v.is_finite());
+        }
+        entry.market_mean = mkt_mean.filter(|v| v.is_finite());
+        if let (Some(w), Some(b), Some(mean)) = (is_wide, mv_bin, cell_mean.filter(|v| v.is_finite()))
+            && (0..=1).contains(&w)
+            && (0..=2).contains(&b)
+        {
+            entry.cell_means[w as usize][b as usize] = Some(mean);
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn load_benchmark_rows(
@@ -188,6 +342,7 @@ pub(super) fn build_samples_for_chunk(
             };
             let outcome = if context.include_outcome {
                 build_outcome(
+                    &anchor.ts_code,
                     market_rows,
                     future_by_anchor
                         .get(&anchor.id)
@@ -195,6 +350,7 @@ pub(super) fn build_samples_for_chunk(
                         .unwrap_or(&[]),
                     context.outcome_trade_days,
                     context.benchmark_rows,
+                    None,
                 )
             } else {
                 None
@@ -454,7 +610,7 @@ mod tests {
                 },
             ),
         ]);
-        let outcome = build_outcome(&[], &future, 2, &benchmark).expect("outcome");
+        let outcome = build_outcome("000001.SZ", &[], &future, 2, &benchmark, None).expect("outcome");
         assert_eq!(outcome.start_trade_date, "20240102");
         assert!((outcome.return_pct - 21.0).abs() < 1e-9);
         assert!((outcome.excess_return_pct.expect("excess") - 11.0).abs() < 1e-9);
@@ -463,7 +619,8 @@ mod tests {
         assert!((outcome.mae_pct + 5.0).abs() < 1e-9);
         let mut wick_only = future.clone();
         wick_only[1].close = 110.0;
-        let outcome = build_outcome(&[], &wick_only, 2, &benchmark).expect("wick outcome");
+        let outcome =
+            build_outcome("000001.SZ", &[], &wick_only, 2, &benchmark, None).expect("wick outcome");
         assert!((outcome.mfe_pct - 25.0).abs() < 1e-9);
         assert!((outcome.peak_close_return_pct - 10.0).abs() < 1e-9);
     }

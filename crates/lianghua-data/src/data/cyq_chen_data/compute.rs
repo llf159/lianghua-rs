@@ -408,9 +408,11 @@ fn compute_cyq_chen_loaded_stock_batch(
                             .map(|(index, trade_date)| (trade_date.as_str(), index))
                             .collect::<HashMap<_, _>>();
 
+                        let mut loaded_history_rows = 0usize;
                         while let Some(row) = history_rows.next().map_err(|e| {
                             format!("读取新筹码历史比例失败, ts_code={ts_code}: {e}")
                         })? {
+                            loaded_history_rows += 1;
                             let trade_date: String = row.get(0).map_err(|e| {
                                 format!("读取新筹码历史日期失败, ts_code={ts_code}: {e}")
                             })?;
@@ -444,6 +446,11 @@ fn compute_cyq_chen_loaded_stock_batch(
                                 } else {
                                     Some(0.0)
                                 };
+                        }
+                        if loaded_history_rows == 0 {
+                            return Err(format!(
+                                "策略引用历史MAIN_CHIP_RATIO但缺少历史分桶，回退整股重放, ts_code={ts_code}"
+                            ));
                         }
                     }
 
@@ -825,6 +832,7 @@ pub(super) fn compute_prepared_cyq_chen_stock_group_batch(
             &mut state,
             None,
             None,
+            false,
             |snapshot| {
                 if snapshot
                     .trade_date
@@ -951,14 +959,12 @@ pub(super) fn append_prepared_cyq_chen_batch_rows(
             .append_record_batch(snapshot_batch)
             .map_err(|e| format!("批量写入cyq_chen_snapshot失败:{e}"))?;
     }
-    if let Some(bin_batch) = batch.bin_batch {
-        if let Some(bin_app) = bin_app {
-            bin_app
-                .append_record_batch(bin_batch)
-                .map_err(|e| format!("批量写入cyq_chen_bin失败:{e}"))?;
-        } else {
-            super::bin_write::append_bin_batches(conn, vec![bin_batch])?;
-        }
+    if let Some(bin_batch) = batch.bin_batch
+        && let Some(bin_app) = bin_app
+    {
+        bin_app
+            .append_record_batch(bin_batch)
+            .map_err(|e| format!("批量写入cyq_chen_bin失败:{e}"))?;
     }
     Ok((batch.snapshot_rows, batch.bin_rows))
 }
@@ -1141,8 +1147,6 @@ pub(super) fn write_cyq_chen_wave_batches_from_channel(
     let bulk = crate::data::bulk_write::BulkWriteSettings::apply(&conn)?;
     let budget = super::CyqChenWriteBudget::detect();
     drop_cyq_chen_db_indexes(&conn)?;
-    conn.register_table_function::<super::bin_write::BinScan>("cyq_chen_bin_input")
-        .map_err(|e| format!("注册筹码分桶导入器失败:{e}"))?;
     let writer_connections = (0..2)
         .map(|_| {
             conn.try_clone()
@@ -1432,7 +1436,19 @@ fn write_cyq_chen_batch_groups(
                 group_bin_rows += batch.bin_rows;
             }
             let started = Instant::now();
-            super::bin_write::append_bin_batches(&tx, bin_batches)?;
+            if !bin_batches.is_empty() {
+                let mut bin_app = tx
+                    .appender(CYQ_CHEN_BIN_TABLE)
+                    .map_err(|e| format!("创建cyq_chen_bin写入器失败:{e}"))?;
+                for bin_batch in bin_batches {
+                    bin_app
+                        .append_record_batch(bin_batch)
+                        .map_err(|e| format!("批量写入cyq_chen_bin失败:{e}"))?;
+                }
+                bin_app
+                    .flush()
+                    .map_err(|e| format!("刷新cyq_chen_bin写入器失败:{e}"))?;
+            }
             drop(group_permits);
             if !completed_codes.is_empty() {
                 tx.execute(
@@ -1690,7 +1706,7 @@ mod tests {
             Some(std::sync::Arc::clone(&write_stage)),
         )
         .unwrap();
-        assert_eq!(result, (640, 640 * snapshot.bins.len()));
+        assert_eq!(result, (640, 0));
         assert_eq!(
             written_stocks.load(std::sync::atomic::Ordering::Relaxed),
             640

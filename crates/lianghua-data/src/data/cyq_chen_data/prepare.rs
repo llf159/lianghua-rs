@@ -55,22 +55,11 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_main_known_total: Float64Builder,
     snapshot_main_cost_gap: Float64Builder,
     snapshot_upper_cost_burden: Float64Builder,
-
-    bin_ts_code: StringBuilder,
-    bin_trade_date: StringBuilder,
-    bin_adj_type: StringBuilder,
-    bin_index: Vec<i32>,
-    bin_price: Vec<f64>,
-    bin_price_low: Vec<f64>,
-    bin_price_high: Vec<f64>,
-    bin_main_chip: Vec<f64>,
-    bin_retail_chip: Vec<f64>,
-    bin_total_chip: Vec<f64>,
 }
 impl CyqChenBatchBuilder {
     pub(super) fn new(
         snapshot_capacity: usize,
-        bin_capacity: usize,
+        _bin_capacity: usize,
         config: ChenChipConfig,
     ) -> Self {
         Self {
@@ -127,23 +116,6 @@ impl CyqChenBatchBuilder {
             snapshot_main_known_total: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_main_cost_gap: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_upper_cost_burden: Float64Builder::with_capacity(snapshot_capacity),
-
-            bin_ts_code: StringBuilder::with_capacity(bin_capacity, bin_capacity.saturating_mul(9)),
-            bin_trade_date: StringBuilder::with_capacity(
-                bin_capacity,
-                bin_capacity.saturating_mul(8),
-            ),
-            bin_adj_type: StringBuilder::with_capacity(
-                bin_capacity,
-                bin_capacity.saturating_mul(DEFAULT_ADJ_TYPE.len()),
-            ),
-            bin_index: Vec::with_capacity(bin_capacity),
-            bin_price: Vec::with_capacity(bin_capacity),
-            bin_price_low: Vec::with_capacity(bin_capacity),
-            bin_price_high: Vec::with_capacity(bin_capacity),
-            bin_main_chip: Vec::with_capacity(bin_capacity),
-            bin_retail_chip: Vec::with_capacity(bin_capacity),
-            bin_total_chip: Vec::with_capacity(bin_capacity),
         }
     }
     pub(super) fn append_snapshot(
@@ -222,18 +194,6 @@ impl CyqChenBatchBuilder {
             .append_option(snapshot.main_cost_gap);
         self.snapshot_upper_cost_burden
             .append_option(snapshot.upper_cost_burden);
-        for bin in snapshot.bins {
-            self.bin_ts_code.append_value(&ts_code);
-            self.bin_trade_date.append_value(&trade_date);
-            self.bin_adj_type.append_value(DEFAULT_ADJ_TYPE);
-            self.bin_index.push(bin.index as i32);
-            self.bin_price.push(bin.price);
-            self.bin_price_low.push(bin.price_low);
-            self.bin_price_high.push(bin.price_high);
-            self.bin_main_chip.push(bin.main_chip);
-            self.bin_retail_chip.push(bin.retail_chip);
-            self.bin_total_chip.push(bin.total_chip);
-        }
         Ok(())
     }
     pub(super) fn finish_stock(
@@ -265,7 +225,7 @@ impl CyqChenBatchBuilder {
     }
     pub(super) fn finish(mut self) -> Result<PreparedCyqChenWriteBatch, String> {
         let snapshot_rows = self.snapshot_close.len();
-        let bin_rows = self.bin_index.len();
+        let bin_rows = 0usize;
         let snapshot_batch = if snapshot_rows > 0 {
             let schema = Schema::new(vec![
                 Field::new("ts_code", DataType::Utf8, false),
@@ -358,40 +318,7 @@ impl CyqChenBatchBuilder {
         } else {
             None
         };
-        let bin_batch = if bin_rows > 0 {
-            let schema = Schema::new(vec![
-                Field::new("ts_code", DataType::Utf8, false),
-                Field::new("trade_date", DataType::Utf8, false),
-                Field::new("adj_type", DataType::Utf8, false),
-                Field::new("bin_index", DataType::Int32, false),
-                Field::new("price", DataType::Float64, false),
-                Field::new("price_low", DataType::Float64, false),
-                Field::new("price_high", DataType::Float64, false),
-                Field::new("main_chip", DataType::Float64, false),
-                Field::new("retail_chip", DataType::Float64, false),
-                Field::new("total_chip", DataType::Float64, false),
-            ]);
-            Some(
-                RecordBatch::try_new(
-                    Arc::new(schema),
-                    vec![
-                        Arc::new(self.bin_ts_code.finish()) as ArrayRef,
-                        Arc::new(self.bin_trade_date.finish()) as ArrayRef,
-                        Arc::new(self.bin_adj_type.finish()) as ArrayRef,
-                        Arc::new(Int32Array::from(self.bin_index)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.bin_price)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.bin_price_low)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.bin_price_high)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.bin_main_chip)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.bin_retail_chip)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.bin_total_chip)) as ArrayRef,
-                    ],
-                )
-                .map_err(|e| format!("创建cyq_chen_bin批次失败:{e}"))?,
-            )
-        } else {
-            None
-        };
+        let bin_batch = None;
         Ok(PreparedCyqChenWriteBatch {
             memory_permit: None,
             completed_ts_codes: self.checkpoints.iter().map(|row| row.0.clone()).collect(),

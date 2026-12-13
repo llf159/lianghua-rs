@@ -18,7 +18,9 @@ use crate::data::cyq_chen::bars::{
     bucket_step, build_initial_buckets, build_validated_bars, ensure_bucket_rate_series,
     expand_buckets_for_bar, validate_row_shape,
 };
-use crate::data::cyq_chen::buckets::{build_snapshot, normalize_buckets};
+use crate::data::cyq_chen::buckets::{
+    build_snapshot, build_snapshot_with_bins, normalize_buckets,
+};
 use crate::data::cyq_chen::config::validate_compute_config;
 use crate::data::cyq_chen::simulate::{
     build_new_participant_buy_runtime, inject_strategy_expression_caches,
@@ -450,6 +452,7 @@ pub fn compute_chen_chip_snapshots_with_compiled_config_with_features(
         feature_state,
         None,
         None,
+        true,
         |snapshot| {
             snapshots.push(snapshot);
             Ok(())
@@ -513,6 +516,7 @@ pub fn compute_chen_chip_test(
                 query_only: false,
             }),
         attribution.as_mut(),
+        true,
         |snapshot| {
             snapshots.push(snapshot);
             Ok(())
@@ -535,6 +539,7 @@ pub(super) fn replay_chen_chip_snapshots(
     feature_state: &mut ChenChipFeatureState,
     mut retention: Option<ChenChipRetentionCapture<'_>>,
     mut attribution: Option<&mut attribution::ChenChipAttributionCapture>,
+    include_intermediate_bins: bool,
     mut emit: impl FnMut(ChenChipSnapshot) -> Result<(), String>,
 ) -> Result<(), String> {
     validate_compute_config(config)?;
@@ -562,6 +567,7 @@ pub(super) fn replay_chen_chip_snapshots(
     };
 
     let bars = build_validated_bars(&row_data, output_start_index)?;
+    let last_valid_bar_index = bars.iter().rposition(|b| b.is_some());
     if output_start_index < config.warmup_days {
         return Ok(());
     }
@@ -742,7 +748,9 @@ pub(super) fn replay_chen_chip_snapshots(
         if day_index >= output_start_index
             && retention.as_ref().is_none_or(|capture| !capture.query_only)
         {
-            let mut snapshot = build_snapshot(bar, &buckets)?;
+            let include_bins =
+                include_intermediate_bins || Some(day_index) == last_valid_bar_index;
+            let mut snapshot = build_snapshot_with_bins(bar, &buckets, include_bins)?;
 
             snapshot.flow = Some(flow);
             feature_state.fill_snapshot(&mut snapshot);
@@ -956,6 +964,7 @@ mod tests {
             &mut super::ChenChipFeatureState::default(),
             None,
             None,
+            true,
             |_| {
                 emitted += 1;
                 control.request().unwrap();

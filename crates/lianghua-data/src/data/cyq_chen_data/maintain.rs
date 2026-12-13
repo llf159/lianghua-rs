@@ -1215,9 +1215,9 @@ pub fn rebuild_cyq_chen_all_with_progress(
     let profile_writes = std::env::var_os("LIANGHUA_CYQ_WRITE_PROFILE").is_some();
     let mut wave_reader = Some(reader);
 
-    // 按段读写并在每段结束 CHECKPOINT 后彻底关闭读写 DuckDB 实例，
-    // 防止两个原生 Buffer Pool 随全市场进度持续累积。
-    for wave_codes in ts_codes.chunks(512) {
+    // 按 1024 股分波次并在每波结束 CHECKPOINT 后释放读写 DuckDB Buffer Pool，
+    // 兼顾流式吞吐与长周期全市场重建时的平稳内存占用。
+    for wave_codes in ts_codes.chunks(1024) {
         if let Err(error) = lianghua_model::task::checkpoint() {
             return Err(format!(
                 "{error}；已提交的新筹码进度保留在 {}，磁盘恢复后以相同输入重试可自动续算",
@@ -1808,7 +1808,7 @@ mod tests {
         }));
         assert_eq!(progress.last().unwrap().phase, "done");
         assert_eq!(summary.snapshot_rows, 3);
-        assert!(summary.bin_rows >= summary.snapshot_rows);
+        assert_eq!(summary.bin_rows, 0);
         assert_eq!(summary.start_date.as_deref(), Some("20260401"));
         assert_eq!(summary.end_date.as_deref(), Some("20260408"));
 

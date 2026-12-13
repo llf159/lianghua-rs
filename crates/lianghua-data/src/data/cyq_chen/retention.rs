@@ -121,6 +121,7 @@ pub fn query_chen_chip_retention(
             query_only: true,
         }),
         None,
+        true,
         |_| Ok(()),
     )?;
     Ok(result)

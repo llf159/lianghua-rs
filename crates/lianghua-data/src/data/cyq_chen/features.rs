@@ -179,28 +179,72 @@ impl ChenChipFeatureState {
     }
 
     pub(super) fn align(&mut self, buckets: &[ChipBucket]) -> Result<(), String> {
-        if self.buckets.len() != buckets.len()
-            || self.buckets.iter().zip(buckets).any(|(state, bucket)| {
-                state.low.to_bits() != bucket.price_low.to_bits()
-                    || state.high.to_bits() != bucket.price_high.to_bits()
-            })
-        {
-            let mut previous = std::mem::take(&mut self.buckets)
-                .into_iter()
-                .map(|bucket| ((bucket.low.to_bits(), bucket.high.to_bits()), bucket))
-                .collect::<HashMap<_, _>>();
-            for bucket in buckets {
-                let key = (bucket.price_low.to_bits(), bucket.price_high.to_bits());
-                let state = previous.remove(&key).unwrap_or_else(|| FeatureBucket {
-                    low: bucket.price_low,
-                    high: bucket.price_high,
-                    initial: bucket.total_chip(),
-                    ..FeatureBucket::default()
-                });
-                self.buckets.push(state);
-            }
-            if !previous.is_empty() {
-                return Err("筹码扩容丢失了已有特征桶".into());
+        let same_layout = self.buckets.len() == buckets.len()
+            && self.buckets.iter().zip(buckets).all(|(state, bucket)| {
+                state.low.to_bits() == bucket.price_low.to_bits()
+                    && state.high.to_bits() == bucket.price_high.to_bits()
+            });
+        if !same_layout {
+            let old_len = self.buckets.len();
+            // 快速路径：价格扩容时旧桶通常是新桶的连续子区间，直接线性重组避免 HashMap 分配。
+            let contiguous_offset = if old_len == 0 {
+                Some(0)
+            } else if old_len <= buckets.len() {
+                let first_low = self.buckets[0].low.to_bits();
+                let first_high = self.buckets[0].high.to_bits();
+                buckets.iter().position(|b| {
+                    b.price_low.to_bits() == first_low && b.price_high.to_bits() == first_high
+                }).filter(|&offset| {
+                    offset + old_len <= buckets.len()
+                        && self.buckets.iter().zip(&buckets[offset..offset + old_len]).all(
+                            |(s, b)| {
+                                s.low.to_bits() == b.price_low.to_bits()
+                                    && s.high.to_bits() == b.price_high.to_bits()
+                            },
+                        )
+                })
+            } else {
+                None
+            };
+            if let Some(offset) = contiguous_offset {
+                let old = std::mem::take(&mut self.buckets);
+                let mut rebuilt = Vec::with_capacity(buckets.len());
+                for bucket in &buckets[..offset] {
+                    rebuilt.push(FeatureBucket {
+                        low: bucket.price_low,
+                        high: bucket.price_high,
+                        initial: bucket.total_chip(),
+                        ..FeatureBucket::default()
+                    });
+                }
+                rebuilt.extend(old);
+                for bucket in &buckets[offset + old_len..] {
+                    rebuilt.push(FeatureBucket {
+                        low: bucket.price_low,
+                        high: bucket.price_high,
+                        initial: bucket.total_chip(),
+                        ..FeatureBucket::default()
+                    });
+                }
+                self.buckets = rebuilt;
+            } else {
+                let mut previous = std::mem::take(&mut self.buckets)
+                    .into_iter()
+                    .map(|bucket| ((bucket.low.to_bits(), bucket.high.to_bits()), bucket))
+                    .collect::<HashMap<_, _>>();
+                for bucket in buckets {
+                    let key = (bucket.price_low.to_bits(), bucket.price_high.to_bits());
+                    let state = previous.remove(&key).unwrap_or_else(|| FeatureBucket {
+                        low: bucket.price_low,
+                        high: bucket.price_high,
+                        initial: bucket.total_chip(),
+                        ..FeatureBucket::default()
+                    });
+                    self.buckets.push(state);
+                }
+                if !previous.is_empty() {
+                    return Err("筹码扩容丢失了已有特征桶".into());
+                }
             }
         }
         for (state, bucket) in self.buckets.iter_mut().zip(buckets) {
