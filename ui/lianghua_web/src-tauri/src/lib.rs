@@ -1528,10 +1528,17 @@ async fn run_cyq_chen_compute(
                         finished: 1,
                         total: 1,
                         current_label: None,
-                        message: format!(
-                            "新筹码计算完成，写入 {} 条摘要和 {} 条分桶。",
-                            run_result.snapshot_rows, run_result.bin_rows
-                        ),
+                        message: if run_result.bin_rows > 0 {
+                            format!(
+                                "新筹码计算完成，写入 {} 条摘要和 {} 条分桶。",
+                                run_result.snapshot_rows, run_result.bin_rows
+                            )
+                        } else {
+                            format!(
+                                "新筹码计算完成，写入 {} 条摘要。",
+                                run_result.snapshot_rows
+                            )
+                        },
                     },
                 ),
                 (Err(error), Some(download_id)) => emit_ranking_compute_progress_event(

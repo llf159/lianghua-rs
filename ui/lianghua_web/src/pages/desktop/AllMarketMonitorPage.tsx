@@ -712,6 +712,9 @@ export default function AllMarketMonitorPage() {
     }
     return "全部";
   });
+  const [strategyTriggeredOnly, setStrategyTriggeredOnly] = useState(() =>
+    readLocalStorageBoolean("am_strategy_triggered_only", false),
+  );
   const [topLimitText, setTopLimitText] = useState(() =>
     String(readLocalStorageNumber(LS_KEY_TOP_LIMIT, DEFAULT_TOP_LIMIT)),
   );
@@ -1116,6 +1119,17 @@ export default function AllMarketMonitorPage() {
       // localStorage unavailable
     }
   }, [boardFilter]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "am_strategy_triggered_only",
+        String(strategyTriggeredOnly),
+      );
+    } catch {
+      // localStorage unavailable
+    }
+  }, [strategyTriggeredOnly]);
 
   useEffect(() => {
     if (!showParams) return;
@@ -1750,6 +1764,12 @@ export default function AllMarketMonitorPage() {
             ? watchlistCodeSet.has(row.ts_code)
             : boardFilter === "全部" || row.board === boardFilter),
       )
+      .filter(
+        (row) =>
+          searchStock ||
+          !strategyTriggeredOnly ||
+          getStrategyTriggers(row).length > 0,
+      )
       .filter((row) => !showTemplateHitsOnly || getTemplateHits(row).length > 0)
       .map((row) => ({
         ...row,
@@ -1837,6 +1857,7 @@ export default function AllMarketMonitorPage() {
     return [...templateHitRows, ...normalRows].slice(0, topLimit);
   }, [
     boardFilter,
+    strategyTriggeredOnly,
     watchlistCodeSet,
     groupCodes,
     searchStock,
@@ -1952,6 +1973,9 @@ export default function AllMarketMonitorPage() {
             (boardFilter === "自选"
               ? watchlistCodeSet.has(row.ts_code)
               : boardFilter === "全部" || row.board === boardFilter)) &&
+          (searchStock ||
+            !strategyTriggeredOnly ||
+            getStrategyTriggers(row).length > 0) &&
           (!showTemplateHitsOnly || getTemplateHits(row).length > 0)
         );
       })
@@ -1966,6 +1990,7 @@ export default function AllMarketMonitorPage() {
     speedPeriod,
     groupCodes,
     boardFilter,
+    strategyTriggeredOnly,
     watchlistCodeSet,
     showTemplateHitsOnly,
   ]);
@@ -2042,39 +2067,30 @@ export default function AllMarketMonitorPage() {
       row.realtime_avg_price > 0;
     const aboveAvgPrice = isAboveAvgPrice(row);
 
-    if (
-      !triggerLabel &&
-      !isFiniteNumber(row.similarity_rank) &&
-      !hasAvgPrice &&
-      !isFiniteNumber(row.return_5d_pct) &&
-      !isFiniteNumber(row.realtime_change_open_pct) &&
-      !isFiniteNumber(row.total_mv_yi)
-    ) {
-      return null;
-    }
+    const hasSimilarityRank = isFiniteNumber(row.similarity_rank);
 
     return (
       <div className="all-market-hit-meta">
         {triggerLabel ? (
           <span
-            className={`all-market-hit-tag ${getTriggerToneClass(row)}`}
+            className={`all-market-hit-tag is-trigger ${getTriggerToneClass(row)}`}
             title={triggerTitle}
           >
-            {triggerLabel}
+            触 {triggerLabel}
           </span>
         ) : null}
-        {isFiniteNumber(row.similarity_rank) ? (
-          <span
-            className={
-              simHighlighted
+        <span
+          className={
+            hasSimilarityRank
+              ? simHighlighted
                 ? "all-market-hit-tag is-rank-highlight"
                 : "all-market-hit-tag"
-            }
-            title="策略触发相似榜排名"
-          >
-            相似 {formatNumber(row.similarity_rank, 0)}
-          </span>
-        ) : null}
+              : "all-market-hit-tag is-muted"
+          }
+          title="策略触发相似榜排名"
+        >
+          相似 {formatNumber(row.similarity_rank, 0)}
+        </span>
         {hasAvgPrice ? (
           <span
             className={
@@ -2843,6 +2859,16 @@ export default function AllMarketMonitorPage() {
                         : board}
                 </button>
               ))}
+              <span className="all-market-board-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className={`all-market-trigger-filter-btn${strategyTriggeredOnly ? " is-active" : ""}`}
+                aria-pressed={strategyTriggeredOnly}
+                title={`仅显示近 ${triggerLookbackDays} 个交易日内有策略触发的股票，可与板块筛选叠加`}
+                onClick={() => setStrategyTriggeredOnly((value) => !value)}
+              >
+                只看触发
+              </button>
               <GlobalStockSearch
                 inline
                 selectedStock={searchStock}
@@ -2982,9 +3008,11 @@ export default function AllMarketMonitorPage() {
               <div className="all-market-empty-state">
                 {showTemplateHitsOnly && rows.length > 0
                   ? "当前没有模板命中的股票。"
-                  : enabled
-                    ? "等待行情返回。"
-                    : "开启爬虫后开始刷新。"}
+                  : strategyTriggeredOnly && rows.length > 0
+                    ? "当前筛选下没有策略触发的股票。"
+                    : enabled
+                      ? "等待行情返回。"
+                      : "开启爬虫后开始刷新。"}
               </div>
             )}
           </div>
@@ -3400,17 +3428,6 @@ export default function AllMarketMonitorPage() {
               <section className="all-market-config-section" aria-label="刷新">
                 <h4 className="all-market-config-heading">刷新</h4>
                 <label className="settings-field">
-                  <span>腾讯 + 新浪分批并发</span>
-                  <input
-                    type="checkbox"
-                    checked={mixedQuotes}
-                    onChange={(event) => setMixedQuotes(event.target.checked)}
-                  />
-                  <small>
-                    新浪量比按本地五日均量计算；关闭后使用全局行情源。
-                  </small>
-                </label>
-                <label className="settings-field">
                   <span>刷新间隔（1–30 秒）</span>
                   <input
                     type="number"
@@ -3454,6 +3471,22 @@ export default function AllMarketMonitorPage() {
                   />
                   <small>1 为仅看最新触发日；同策略多次触发保留最近一次</small>
                 </label>
+                <div className="all-market-switch-group">
+                  <label className="all-market-setting-switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      checked={mixedQuotes}
+                      onChange={(event) => setMixedQuotes(event.target.checked)}
+                    />
+                    <span className="all-market-setting-switch-text">
+                      <strong>腾讯 + 新浪分批并发</strong>
+                      <small>
+                        新浪量比按本地五日均量计算；关闭后使用全局行情源。
+                      </small>
+                    </span>
+                  </label>
+                </div>
               </section>
               <section
                 className="all-market-config-section"
@@ -3578,44 +3611,52 @@ export default function AllMarketMonitorPage() {
                   />
                 </label>
 
-                <label className="all-market-setting-switch">
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={volumeBodyAbsolute}
-                    onChange={(event) =>
-                      setVolumeBodyAbsolute(event.target.checked)
-                    }
-                  />
-                  <span>实体取绝对值</span>
-                </label>
-                <label className="all-market-setting-switch">
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={volumeStrategyTriggeredOnly}
-                    onChange={(event) =>
-                      setVolumeStrategyTriggeredOnly(event.target.checked)
-                    }
-                  />
-                  <span>仅策略触发</span>
-                </label>
-                <label className="all-market-setting-switch">
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={volumeAboveAverage}
-                    onChange={(event) =>
-                      setVolumeAboveAverage(event.target.checked)
-                    }
-                  />
-                  <span>仅均价线上方</span>
-                </label>
+                <div className="all-market-switch-group">
+                  <label className="all-market-setting-switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      checked={volumeBodyAbsolute}
+                      onChange={(event) =>
+                        setVolumeBodyAbsolute(event.target.checked)
+                      }
+                    />
+                    <span className="all-market-setting-switch-text">
+                      <strong>实体取绝对值</strong>
+                    </span>
+                  </label>
+                  <label className="all-market-setting-switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      checked={volumeStrategyTriggeredOnly}
+                      onChange={(event) =>
+                        setVolumeStrategyTriggeredOnly(event.target.checked)
+                      }
+                    />
+                    <span className="all-market-setting-switch-text">
+                      <strong>仅策略触发</strong>
+                    </span>
+                  </label>
+                  <label className="all-market-setting-switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      checked={volumeAboveAverage}
+                      onChange={(event) =>
+                        setVolumeAboveAverage(event.target.checked)
+                      }
+                    />
+                    <span className="all-market-setting-switch-text">
+                      <strong>仅均价线上方</strong>
+                    </span>
+                  </label>
+                </div>
                 <p className="settings-section-note all-market-param-expression">
                   满足筛选条件，突破开盘 5 分钟量比高点并创日内新高时触发。
                 </p>
                 <div
-                  className="all-market-param-expression"
+                  className="all-market-switch-group"
                   title="监控运行时通知，同轮异动合并发送"
                 >
                   <label className="all-market-setting-switch">
@@ -3652,14 +3693,18 @@ export default function AllMarketMonitorPage() {
                         }
                       }}
                     />
-                    <span>系统通知</span>
+                    <span className="all-market-setting-switch-text">
+                      <strong>系统通知</strong>
+                      <small>
+                        Android
+                        使用“量比异动”高重要性通知渠道；如未悬浮，请在系统通知设置中开启该渠道的悬浮通知，并检查勿扰模式。
+                      </small>
+                    </span>
                   </label>
-                  <p className="settings-section-note">
-                    Android
-                    使用“量比异动”高重要性通知渠道；如未悬浮，请在系统通知设置中开启该渠道的悬浮通知，并检查勿扰模式。
-                  </p>
                   {notificationError ? (
-                    <p role="alert">{notificationError}</p>
+                    <p className="all-market-config-error" role="alert">
+                      {notificationError}
+                    </p>
                   ) : null}
                 </div>
               </section>
@@ -3708,25 +3753,32 @@ export default function AllMarketMonitorPage() {
                   </select>
                 </label>
 
-                <label className="settings-checkbox-inline all-market-param-compact">
-                  <input
-                    type="checkbox"
-                    checked={compactMode}
-                    onChange={(event) => setCompactMode(event.target.checked)}
-                  />
-                  <span>开启紧凑模式</span>
-                </label>
-
-                <label className="settings-checkbox-inline all-market-param-side-list">
-                  <input
-                    type="checkbox"
-                    checked={sideListVisible}
-                    onChange={(event) =>
-                      setSideListVisible(event.target.checked)
-                    }
-                  />
-                  <span>显示侧边名单</span>
-                </label>
+                <div className="all-market-switch-group">
+                  <label className="all-market-setting-switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      checked={compactMode}
+                      onChange={(event) => setCompactMode(event.target.checked)}
+                    />
+                    <span className="all-market-setting-switch-text">
+                      <strong>开启紧凑模式</strong>
+                    </span>
+                  </label>
+                  <label className="all-market-setting-switch">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      checked={sideListVisible}
+                      onChange={(event) =>
+                        setSideListVisible(event.target.checked)
+                      }
+                    />
+                    <span className="all-market-setting-switch-text">
+                      <strong>显示侧边名单</strong>
+                    </span>
+                  </label>
+                </div>
 
                 <label className="settings-field all-market-param-expression">
                   <span>其他排序表达式</span>

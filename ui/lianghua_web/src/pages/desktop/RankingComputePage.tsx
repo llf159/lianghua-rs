@@ -1144,7 +1144,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       const nextStatus = await getRankingComputeStatus(managedStatus.sourcePath)
       setStatus(nextStatus)
       setCyqChenStrategyDiff(null)
-      setFeedbackNotice('cyqChen', '新筹码库、WAL 和未完成续算现场已删除。下次新筹码计算会重新生成 cyq_chen_snapshot / cyq_chen_bin。')
+      setFeedbackNotice('cyqChen', '新筹码库、WAL 和未完成续算现场已删除。下次新筹码计算会重新生成 cyq_chen_snapshot / cyq_chen_checkpoint。')
     } catch (actionError) {
       setFeedbackError('cyqChen', `删除新筹码库失败: ${String(actionError)}`)
     } finally {
@@ -1577,7 +1577,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         : ''
       setFeedbackNotice(
         'cyqChen',
-        `${recompute ? '新筹码库已重置并重算完成' : '新筹码计算完成'}，预热 ${result.warmupDays} 天，分桶 ${result.bucketPct}%${rangeText}，写入 ${result.snapshotRows} 条摘要和 ${result.binRows} 条分桶${errorText}，用时 ${formatElapsedMs(result.elapsedMs)}。`,
+        `${recompute ? '新筹码库已重置并重算完成' : '新筹码计算完成'}，预热 ${result.warmupDays} 天，分桶 ${result.bucketPct}%${rangeText}，写入 ${result.snapshotRows} 条摘要${result.binRows > 0 ? `和 ${result.binRows} 条分桶` : ''}${errorText}，用时 ${formatElapsedMs(result.elapsedMs)}。`,
       )
     } catch (actionError) {
       try {
@@ -1933,7 +1933,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             <strong>{describeDbRange(status?.cyqChenDb)}</strong>
             <small>
               {status?.cyqChenDb
-                ? `${status.cyqChenDb.distinctTradeDates} 个交易日，摘要 ${status.cyqChenDb.rowCount} 行 / 分桶 ${status.cyqChenBinRowCount} 行`
+                ? `摘要 ${status.cyqChenDb.rowCount} 行${status.cyqChenBinRowCount > 0 ? ` / 遗留分桶 ${status.cyqChenBinRowCount} 行` : '（分桶按需实时计算）'}，${status.cyqChenDb.distinctTradeDates} 个交易日`
                 : '读取中...'}
             </small>
           </div>
@@ -1973,8 +1973,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         <div className="ranking-compute-summary">
           <div className="ranking-compute-summary-item">
             <span>新筹码计算</span>
-            <strong>cyq_chen.db / cyq_chen_snapshot / cyq_chen_bin</strong>
-            <small>重建新筹码摘要、分桶明细和策略结果。</small>
+            <strong>cyq_chen.db / cyq_chen_snapshot / cyq_chen_checkpoint</strong>
+            <small>重建新筹码摘要、续算检查点和策略结果（分桶按需实时计算）。</small>
           </div>
         </div>
 

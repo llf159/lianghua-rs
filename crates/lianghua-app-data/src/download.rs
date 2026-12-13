@@ -1849,14 +1849,24 @@ pub fn run_prepared_data_download(
                             } else {
                                 "局部+增量"
                             };
-                            format!(
-                                "新筹码{}维护完成，区间 {} 至 {}，写入 {} 条摘要和 {} 条分桶。",
-                                mode,
-                                start_date.unwrap_or("--"),
-                                end_date.unwrap_or("--"),
-                                snapshot_rows,
-                                bin_rows
-                            )
+                            if bin_rows > 0 {
+                                format!(
+                                    "新筹码{}维护完成，区间 {} 至 {}，写入 {} 条摘要和 {} 条分桶。",
+                                    mode,
+                                    start_date.unwrap_or("--"),
+                                    end_date.unwrap_or("--"),
+                                    snapshot_rows,
+                                    bin_rows
+                                )
+                            } else {
+                                format!(
+                                    "新筹码{}维护完成，区间 {} 至 {}，写入 {} 条摘要。",
+                                    mode,
+                                    start_date.unwrap_or("--"),
+                                    end_date.unwrap_or("--"),
+                                    snapshot_rows
+                                )
+                            }
                         } else {
                             "新筹码库已存在，但当前没有需要补算的筹码数据。".to_string()
                         },

@@ -62,6 +62,19 @@ export default function CyqChenDetailChart({
       model: "chen",
       has_earlier_snapshots: snapshotWindowStart > 0,
       has_later_snapshots: snapshotWindowEnd < data.snapshots.length,
+      cost_series: data.snapshots.flatMap((snapshot) =>
+        snapshot.tradeDate &&
+        typeof snapshot.mainAvgCost === "number" &&
+        Number.isFinite(snapshot.mainAvgCost) &&
+        snapshot.mainAvgCost > 0
+          ? [
+              {
+                trade_date: snapshot.tradeDate,
+                main_avg_cost: snapshot.mainAvgCost,
+              },
+            ]
+          : [],
+      ),
       snapshots: data.snapshots
         .slice(snapshotWindowStart, snapshotWindowEnd)
         .flatMap((snapshot) =>
@@ -80,6 +93,9 @@ export default function CyqChenDetailChart({
                   main_profit_ratio: snapshot.mainProfitRatio,
                   main_trapped_ratio: snapshot.mainTrappedRatio,
                   main_avg_cost: snapshot.mainAvgCost,
+                  main_known_total: snapshot.mainKnownTotal,
+                  main_cost_gap: snapshot.mainCostGap,
+                  upper_cost_burden: snapshot.upperCostBurden,
                   chip_peak_price: snapshot.chipPeakPrice,
                   percent_70_price_low: snapshot.percent70.priceLow,
                   percent_70_price_high: snapshot.percent70.priceHigh,

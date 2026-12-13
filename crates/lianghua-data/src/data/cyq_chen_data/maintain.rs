@@ -1004,9 +1004,13 @@ pub fn repair_cyq_chen_stocks_if_db_exists(
             finished: total_stocks,
             total: total_stocks,
             current_label: None,
-            message: format!(
-                "新筹码局部修复完成，写入 {snapshot_rows} 条摘要和 {bin_rows} 条分桶。"
-            ),
+            message: if bin_rows > 0 {
+                format!(
+                    "新筹码局部修复完成，写入 {snapshot_rows} 条摘要和 {bin_rows} 条分桶。"
+                )
+            } else {
+                format!("新筹码局部修复完成，写入 {snapshot_rows} 条摘要。")
+            },
         });
     }
 
@@ -1427,7 +1431,11 @@ pub fn rebuild_cyq_chen_all_with_progress(
             finished: total_stocks,
             total: total_stocks,
             current_label: None,
-            message: format!("新筹码计算完成，写入 {snapshot_rows} 条摘要和 {bin_rows} 条分桶。"),
+            message: if bin_rows > 0 {
+                format!("新筹码计算完成，写入 {snapshot_rows} 条摘要和 {bin_rows} 条分桶。")
+            } else {
+                format!("新筹码计算完成，写入 {snapshot_rows} 条摘要。")
+            },
         });
     }
 

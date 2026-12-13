@@ -20,6 +20,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   getStockDetailCyq,
   type DetailCyqBin,
+  type DetailCyqCostPoint,
   type DetailCyqSnapshot,
   type DetailKlinePanel,
   type DetailKlineRow,
@@ -164,13 +165,6 @@ type ChartExtremaOverlayPoint = {
   topPercent: number;
   side: "left" | "right";
   valueText: string;
-};
-
-type CyqSummaryItem = {
-  key: string;
-  label: string;
-  value: string;
-  subValue?: string;
 };
 
 type ChartDragState = {
@@ -762,52 +756,6 @@ function findCyqPeakBin(bins: DetailCyqBin[], holderView: DetailCyqHolderView) {
   }, null);
 }
 
-function getDetailCyqMainTotal(snapshot: DetailCyqSnapshot | null) {
-  if (!snapshot) {
-    return null;
-  }
-  if (
-    typeof snapshot.main_total === "number" &&
-    Number.isFinite(snapshot.main_total)
-  ) {
-    return snapshot.main_total;
-  }
-  const values = snapshot.bins.map((bin) => bin.main_chip);
-  return values.some(
-    (value) => typeof value === "number" && Number.isFinite(value),
-  )
-    ? values.reduce<number>(
-        (sum, value) =>
-          sum +
-          (typeof value === "number" && Number.isFinite(value) ? value : 0),
-        0,
-      )
-    : null;
-}
-
-function getDetailCyqRetailTotal(snapshot: DetailCyqSnapshot | null) {
-  if (!snapshot) {
-    return null;
-  }
-  if (
-    typeof snapshot.retail_total === "number" &&
-    Number.isFinite(snapshot.retail_total)
-  ) {
-    return snapshot.retail_total;
-  }
-  const values = snapshot.bins.map((bin) => bin.retail_chip);
-  return values.some(
-    (value) => typeof value === "number" && Number.isFinite(value),
-  )
-    ? values.reduce<number>(
-        (sum, value) =>
-          sum +
-          (typeof value === "number" && Number.isFinite(value) ? value : 0),
-        0,
-      )
-    : null;
-}
-
 function getDetailCyqTotalChips(snapshot: DetailCyqSnapshot | null) {
   if (!snapshot) {
     return null;
@@ -823,88 +771,6 @@ function getDetailCyqTotalChips(snapshot: DetailCyqSnapshot | null) {
     0,
   );
   return total > 0 ? total : null;
-}
-
-function getDetailCyqProfitRatio(snapshot: DetailCyqSnapshot | null) {
-  if (!snapshot) {
-    return null;
-  }
-  if (
-    typeof snapshot.total_profit_ratio === "number" &&
-    Number.isFinite(snapshot.total_profit_ratio)
-  ) {
-    return snapshot.total_profit_ratio;
-  }
-
-  const totalChips = getDetailCyqTotalChips(snapshot);
-  if (!totalChips || totalChips <= Number.EPSILON) {
-    return null;
-  }
-  const profitChips = snapshot.bins
-    .filter((bin) => bin.price <= snapshot.close)
-    .reduce(
-      (sum, bin) => sum + Math.max(getCyqBinChipValue(bin, "mixed"), 0),
-      0,
-    );
-  return profitChips / totalChips;
-}
-
-function getDetailCyqTrappedRatio(snapshot: DetailCyqSnapshot | null) {
-  if (!snapshot) {
-    return null;
-  }
-  if (
-    typeof snapshot.total_trapped_ratio === "number" &&
-    Number.isFinite(snapshot.total_trapped_ratio)
-  ) {
-    return snapshot.total_trapped_ratio;
-  }
-
-  const profitRatio = getDetailCyqProfitRatio(snapshot);
-  return typeof profitRatio === "number" && Number.isFinite(profitRatio)
-    ? clampNumber(1 - profitRatio, 0, 1)
-    : null;
-}
-
-function getDetailCyqMainProfitRatio(snapshot: DetailCyqSnapshot | null) {
-  if (!snapshot) {
-    return null;
-  }
-  if (
-    typeof snapshot.main_profit_ratio === "number" &&
-    Number.isFinite(snapshot.main_profit_ratio)
-  ) {
-    return snapshot.main_profit_ratio;
-  }
-
-  const mainTotal = getDetailCyqMainTotal(snapshot);
-  if (!mainTotal || mainTotal <= Number.EPSILON) {
-    return null;
-  }
-  const profitChips = snapshot.bins
-    .filter((bin) => bin.price <= snapshot.close)
-    .reduce(
-      (sum, bin) => sum + Math.max(getCyqBinChipValue(bin, "main"), 0),
-      0,
-    );
-  return profitChips / mainTotal;
-}
-
-function getDetailCyqMainTrappedRatio(snapshot: DetailCyqSnapshot | null) {
-  if (!snapshot) {
-    return null;
-  }
-  if (
-    typeof snapshot.main_trapped_ratio === "number" &&
-    Number.isFinite(snapshot.main_trapped_ratio)
-  ) {
-    return snapshot.main_trapped_ratio;
-  }
-
-  const profitRatio = getDetailCyqMainProfitRatio(snapshot);
-  return typeof profitRatio === "number" && Number.isFinite(profitRatio)
-    ? clampNumber(1 - profitRatio, 0, 1)
-    : null;
 }
 
 function interpolateCyqCostByChip(bins: DetailCyqBin[], targetChip: number) {
@@ -987,17 +853,17 @@ function getDetailCyqPercentRange(
   return buildFallbackCyqPercentRange(snapshot, percent === 70 ? 0.7 : 0.9);
 }
 
-function buildDetailCyqSummaryItems(
-  snapshot: DetailCyqSnapshot | null,
-  holderView: DetailCyqHolderView,
-): CyqSummaryItem[] {
-  if (!snapshot) {
-    return [];
-  }
+const DetailCyqSummaryPanel = memo(function DetailCyqSummaryPanel({
+  snapshot,
+  holderView,
+}: {
+  snapshot: DetailCyqSnapshot | null;
+  holderView: DetailCyqHolderView;
+}) {
+  if (!snapshot) return null;
 
   const mixedPeakBin = findCyqPeakBin(snapshot.bins, "mixed");
   const mainPeakBin = findCyqPeakBin(snapshot.bins, "main");
-  const retailPeakBin = findCyqPeakBin(snapshot.bins, "retail");
   const selectedPeakBin = findCyqPeakBin(snapshot.bins, holderView);
   const mixedPeakPrice =
     typeof snapshot.chip_peak_price === "number" &&
@@ -1010,171 +876,55 @@ function buildDetailCyqSummaryItems(
   const percent70 = getDetailCyqPercentRange(snapshot, 70);
   const percent90 = getDetailCyqPercentRange(snapshot, 90);
 
-  return [
-    {
-      key: "main",
-      label: "主力筹码",
-      value: formatNumber(getDetailCyqMainTotal(snapshot)),
-    },
-    {
-      key: "retail",
-      label: "散户筹码",
-      value: formatNumber(getDetailCyqRetailTotal(snapshot)),
-    },
-    {
-      key: "total",
-      label: "总筹码",
-      value: formatNumber(getDetailCyqTotalChips(snapshot)),
-    },
-    {
-      key: "close",
-      label: "收盘价",
-      value: formatNumber(snapshot.close),
-    },
-    {
-      key: "profit",
-      label: "获利比例",
-      value: formatCyqRatio(getDetailCyqProfitRatio(snapshot) ?? Number.NaN),
-    },
-    {
-      key: "trapped",
-      label: "套牢比例",
-      value: formatCyqRatio(getDetailCyqTrappedRatio(snapshot) ?? Number.NaN),
-    },
-    {
-      key: "main-profit",
-      label: "主力获利",
-      value: formatCyqRatio(
-        getDetailCyqMainProfitRatio(snapshot) ?? Number.NaN,
-      ),
-    },
-    {
-      key: "main-trapped",
-      label: "主力套牢",
-      value: formatCyqRatio(
-        getDetailCyqMainTrappedRatio(snapshot) ?? Number.NaN,
-      ),
-    },
-    {
-      key: "main-avg-cost",
-      label: "主力成本",
-      value: formatNumber(snapshot.main_avg_cost),
-    },
-    {
-      key: "peak",
-      label: "总筹码峰",
-      value: formatNumber(mixedPeakPrice),
-      subValue: mixedPeakBin
-        ? formatNumber(getCyqBinChipValue(mixedPeakBin, "mixed"), 4)
-        : undefined,
-    },
-    {
-      key: "main-peak",
-      label: "主力筹码峰",
-      value: mainPeakBin ? formatNumber(mainPeakBin.price) : "--",
-      subValue: mainPeakBin
-        ? formatNumber(getCyqBinChipValue(mainPeakBin, "main"), 4)
-        : undefined,
-    },
-    {
-      key: "retail-peak",
-      label: "散户筹码峰",
-      value: retailPeakBin ? formatNumber(retailPeakBin.price) : "--",
-      subValue: retailPeakBin
-        ? formatNumber(getCyqBinChipValue(retailPeakBin, "retail"), 4)
-        : undefined,
-    },
-    {
-      key: "selected-peak",
-      label: `${holderLabel}显示峰`,
-      value: selectedPeakBin ? formatNumber(selectedPeakBin.price) : "--",
-      subValue: selectedPeakBin
-        ? formatNumber(getCyqBinChipValue(selectedPeakBin, holderView), 4)
-        : undefined,
-    },
-    {
-      key: "p70",
-      label: "70%区间",
-      value: percent70
-        ? `${formatNumber(percent70.low)} - ${formatNumber(percent70.high)}`
-        : "--",
-      subValue: `集中度 ${formatCyqRatio(percent70?.concentration ?? Number.NaN)}`,
-    },
-    {
-      key: "p90",
-      label: "90%区间",
-      value: percent90
-        ? `${formatNumber(percent90.low)} - ${formatNumber(percent90.high)}`
-        : "--",
-      subValue: `集中度 ${formatCyqRatio(percent90?.concentration ?? Number.NaN)}`,
-    },
-  ];
-}
-
-const DetailCyqSummaryPanel = memo(function DetailCyqSummaryPanel({
-  snapshot,
-  holderView,
-}: {
-  snapshot: DetailCyqSnapshot | null;
-  holderView: DetailCyqHolderView;
-}) {
-  const items = buildDetailCyqSummaryItems(snapshot, holderView);
-  if (!snapshot) return null;
-
   return (
-    <section className="details-chart-cyq-summary" aria-label="筹码数据">
+    <section className="details-chart-cyq-summary" aria-label="成本分布">
       <div className="details-chart-cyq-summary-heading">
-        <strong>筹码透视</strong>
-        <span>随主图选中日期更新 · {snapshot.trade_date}</span>
+        <strong>成本分布</strong>
+        <span>
+          {snapshot.trade_date} · {holderLabel}视角
+        </span>
       </div>
-      <div className="details-chart-cyq-summary-groups">
-        {[
-          {
-            title: "持仓结构",
-            keys: ["total", "retail", "close", "profit", "trapped"],
-          },
-          {
-            title: "主力持仓",
-            keys: [
-              "main",
-              "main-avg-cost",
-              "main-profit",
-              "main-trapped",
-              "main-peak",
-            ],
-          },
-          {
-            title: "成本分布",
-            keys: ["peak", "retail-peak", "selected-peak", "p70", "p90"],
-          },
-        ].map((group) => (
-          <div className="details-chart-cyq-summary-group" key={group.title}>
-            <h4>{group.title}</h4>
-            <dl>
-              {group.keys.map((key) => {
-                const item = items.find((entry) => entry.key === key)!;
-                return (
-                  <div
-                    className={`details-chart-cyq-summary-item is-${item.key}`}
-                    key={item.key}
-                  >
-                    <dt>{item.label}</dt>
-                    <dd>
-                      <strong>{item.value}</strong>
-                      {item.subValue ? (
-                        <small>
-                          {item.subValue}
-                          {item.key.includes("peak") ? " · 峰值筹码" : ""}
-                        </small>
-                      ) : null}
-                    </dd>
-                  </div>
-                );
-              })}
-            </dl>
-          </div>
-        ))}
-      </div>
+      <table className="details-chart-cyq-table">
+        <thead>
+          <tr>
+            <th>项目</th>
+            <th>价格 / 区间</th>
+            <th>补充</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>70% 成本区间</td>
+            <td>
+              {percent70
+                ? `${formatNumber(percent70.low)} - ${formatNumber(percent70.high)}`
+                : "--"}
+            </td>
+            <td>
+              集中度 {formatCyqRatio(percent70?.concentration ?? Number.NaN)}
+            </td>
+          </tr>
+          <tr>
+            <td>90% 成本区间</td>
+            <td>
+              {percent90
+                ? `${formatNumber(percent90.low)} - ${formatNumber(percent90.high)}`
+                : "--"}
+            </td>
+            <td>
+              集中度 {formatCyqRatio(percent90?.concentration ?? Number.NaN)}
+            </td>
+          </tr>
+          <tr>
+            <td>{holderLabel}筹码峰</td>
+            <td>{selectedPeakBin ? formatNumber(selectedPeakBin.price) : "--"}</td>
+            <td>
+              总峰 {formatNumber(mixedPeakPrice)} · 主力峰{" "}
+              {mainPeakBin ? formatNumber(mainPeakBin.price) : "--"}
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </section>
   );
 });
@@ -2339,17 +2089,51 @@ const DetailChartPanelHeader = memo(function DetailChartPanelHeader({
   headerSeries,
   seriesKeys,
   headerRuntimeRow,
+  showCyqHeader,
+  selectedCyqSnapshot,
 }: {
   panel: DetailKlinePanel;
   headerSeries: DetailChartSeries[];
   seriesKeys: string[];
   headerRuntimeRow: DetailKlineRow | null;
+  showCyqHeader?: boolean;
+  selectedCyqSnapshot?: DetailCyqSnapshot | null;
 }) {
+  const mainKnownTotal =
+    typeof selectedCyqSnapshot?.main_known_total === "number" &&
+    Number.isFinite(selectedCyqSnapshot.main_known_total)
+      ? selectedCyqSnapshot.main_known_total
+      : null;
+  const mainAvgCost =
+    typeof selectedCyqSnapshot?.main_avg_cost === "number" &&
+    Number.isFinite(selectedCyqSnapshot.main_avg_cost) &&
+    selectedCyqSnapshot.main_avg_cost > 0
+      ? selectedCyqSnapshot.main_avg_cost
+      : null;
   return (
     <header className="details-chart-panel-head">
       <div className="details-chart-panel-head-main">
         <strong>{panel.label}</strong>
-        {headerSeries.length > 0 ? (
+        {showCyqHeader ? (
+          <div className="details-chart-panel-head-series">
+            <span className="details-chart-panel-head-series-tag details-chart-cyq-head-tag is-main-known">
+              <span className="details-chart-panel-head-series-label">
+                主力占比(已知量)
+              </span>
+              <strong className="details-chart-panel-head-series-value">
+                {mainKnownTotal !== null ? `${mainKnownTotal.toFixed(1)}%` : "--"}
+              </strong>
+            </span>
+            <span className="details-chart-panel-head-series-tag details-chart-cyq-head-tag is-main-cost">
+              <span className="details-chart-panel-head-series-label">
+                主力成本
+              </span>
+              <strong className="details-chart-panel-head-series-value">
+                {mainAvgCost !== null ? formatNumber(mainAvgCost) : "--"}
+              </strong>
+            </span>
+          </div>
+        ) : headerSeries.length > 0 ? (
           <div className="details-chart-panel-head-series">
             {headerSeries.map((series, seriesIndex) => (
               <span
@@ -2370,7 +2154,7 @@ const DetailChartPanelHeader = memo(function DetailChartPanelHeader({
           <small>{seriesKeys.length > 0 ? seriesKeys.join(" / ") : "--"}</small>
         )}
       </div>
-      <span>{resolveChartPanelRenderKind(panel)}</span>
+      <span>{showCyqHeader ? "筹码" : resolveChartPanelRenderKind(panel)}</span>
     </header>
   );
 });
@@ -2403,6 +2187,7 @@ function DetailChartPanel({
   onChartDoubleClick,
   isCyqPanelVisible,
   selectedCyqSnapshot,
+  cyqCostSeries,
   cyqScaleMaxChip,
   reserveCyqPanelWidthForAllPanels,
   cyqHolderView,
@@ -2459,6 +2244,7 @@ function DetailChartPanel({
   ) => void;
   isCyqPanelVisible: boolean;
   selectedCyqSnapshot: DetailCyqSnapshot | null;
+  cyqCostSeries: readonly DetailCyqCostPoint[];
   cyqScaleMaxChip: number;
   reserveCyqPanelWidthForAllPanels: boolean;
   cyqHolderView: DetailCyqHolderView;
@@ -2494,14 +2280,15 @@ function DetailChartPanel({
     const isMainPanel = isMainChartPanel(panel);
     const panelSeries = getPanelSeries(panel);
     const seriesKeys = panelSeries.map((series) => series.key);
-    const candleOverlaySeries = kind === "candles" ? panelSeries : [];
-    const candleOverlayKeys = candleOverlaySeries.map((series) => series.key);
-    const headerSeries = kind === "candles" ? candleOverlaySeries : panelSeries;
     const reserveCyqPanelWidth = reserveCyqPanelWidthForAllPanels;
     const showCyqPanel =
       isInteractivePricePanel(panel) &&
       isCyqPanelVisible &&
       reserveCyqPanelWidthForAllPanels;
+    const candleOverlaySeries =
+      kind === "candles" && !showCyqPanel ? panelSeries : [];
+    const candleOverlayKeys = candleOverlaySeries.map((series) => series.key);
+    const headerSeries = kind === "candles" ? candleOverlaySeries : panelSeries;
     const klinePlotWidth = getChartKlinePlotWidth(reserveCyqPanelWidth);
     const plotRight = CHART_VIEWBOX_WIDTH - CHART_MARGIN.right;
     const klinePlotRight = getChartKlinePlotRight(reserveCyqPanelWidth);
@@ -2543,10 +2330,38 @@ function DetailChartPanel({
     let extremaOverlayPoints: ChartExtremaOverlayPoint[] = [];
 
     if (kind === "candles") {
+      const alignedMainCosts: Array<number | null> = [];
+      const extraCostExtrema: number[] = [];
+      if (showCyqPanel && cyqCostSeries.length > 0) {
+        let costCursor = 0;
+        for (const row of items) {
+          const tradeDate = row.trade_date;
+          while (
+            costCursor + 1 < cyqCostSeries.length &&
+            cyqCostSeries[costCursor + 1].trade_date <= tradeDate
+          ) {
+            costCursor += 1;
+          }
+          const candidate = cyqCostSeries[costCursor];
+          const cost =
+            candidate &&
+            candidate.trade_date <= tradeDate &&
+            Number.isFinite(candidate.main_avg_cost) &&
+            candidate.main_avg_cost > 0
+              ? candidate.main_avg_cost
+              : null;
+          alignedMainCosts.push(cost);
+          if (cost !== null) {
+            extraCostExtrema.push(cost);
+          }
+        }
+      }
       domain = buildSeriesDomain(
         items,
         ["open", "high", "low", "close", ...candleOverlayKeys],
-        priceContextExtrema,
+        extraCostExtrema.length > 0
+          ? [...priceContextExtrema, ...extraCostExtrema]
+          : priceContextExtrema,
       );
       if (domain) {
         const currentDomain = domain;
@@ -2605,9 +2420,35 @@ function DetailChartPanel({
           );
         });
 
-        const overlayNodes = candleOverlaySeries.map((series, index) =>
-          renderChartSeriesLine(items, series, index, xAt, yAt, "main"),
-        );
+        let overlayNodes: ReactNode[];
+        if (showCyqPanel) {
+          const costCommands: string[] = [];
+          let continuesCost = false;
+          alignedMainCosts.forEach((cost, itemIndex) => {
+            if (cost === null) {
+              continuesCost = false;
+              return;
+            }
+            costCommands.push(
+              `${continuesCost ? "L" : "M"} ${xAt(itemIndex).toFixed(2)} ${yAt(cost).toFixed(2)}`,
+            );
+            continuesCost = true;
+          });
+          overlayNodes =
+            costCommands.length > 0
+              ? [
+                  <path
+                    key="cyq-main-cost-line"
+                    className="details-chart-line-path details-chart-cyq-cost-line"
+                    d={costCommands.join(" ")}
+                  />,
+                ]
+              : [];
+        } else {
+          overlayNodes = candleOverlaySeries.map((series, index) =>
+            renderChartSeriesLine(items, series, index, xAt, yAt, "main"),
+          );
+        }
 
         annotationRenderData = buildAnnotationRenderData(yAt);
         extremaOverlayPoints = isInteractivePricePanel(panel)
@@ -2903,6 +2744,7 @@ function DetailChartPanel({
     annotationLayers,
     reserveCyqPanelWidthForAllPanels,
     isCyqPanelVisible,
+    cyqCostSeries,
   ]);
   const activeVisibleIndex = chartFocus
     ? (dailyToBar[chartFocus.absoluteIndex - effectiveVisibleStart] ?? null)
@@ -2983,8 +2825,10 @@ function DetailChartPanel({
       ? (items[activeVisibleIndex] ?? null)
       : (items[items.length - 1] ?? null);
 
-  const cyqSvgContent = useMemo(() => {
+  const { cyqBackgroundSvgContent, cyqSvgContent, cyqOverlayContent } = useMemo(() => {
+    let cyqBackgroundSvgContent: ReactNode = null;
     let cyqSvgContent: ReactNode = null;
+    let cyqOverlayContent: ReactNode = null;
     if (kind === "candles" && domain) {
       const currentDomain = domain;
       const yAt = (value: number) =>
@@ -2992,6 +2836,7 @@ function DetailChartPanel({
         ((currentDomain.max - value) /
           (currentDomain.max - currentDomain.min)) *
           plotHeight;
+      const plotBottom = CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom;
       if (showCyqPanel && selectedCyqSnapshot) {
         const selectedCloseCandidate =
           items[activeVisibleIndex ?? Math.max(items.length - 1, 0)]?.close ??
@@ -3001,6 +2846,175 @@ function DetailChartPanel({
           Number.isFinite(selectedCloseCandidate)
             ? selectedCloseCandidate
             : selectedCyqSnapshot.close;
+
+        // 1. Main chart 3D background bands (U above, G between close & main cost, Q below)
+        const mainAvgCost =
+          typeof selectedCyqSnapshot.main_avg_cost === "number" &&
+          Number.isFinite(selectedCyqSnapshot.main_avg_cost) &&
+          selectedCyqSnapshot.main_avg_cost > 0
+            ? selectedCyqSnapshot.main_avg_cost
+            : null;
+        const mainKnownTotal =
+          typeof selectedCyqSnapshot.main_known_total === "number" &&
+          Number.isFinite(selectedCyqSnapshot.main_known_total)
+            ? selectedCyqSnapshot.main_known_total
+            : null;
+        const mainCostGap =
+          typeof selectedCyqSnapshot.main_cost_gap === "number" &&
+          Number.isFinite(selectedCyqSnapshot.main_cost_gap)
+            ? selectedCyqSnapshot.main_cost_gap
+            : mainAvgCost !== null && selectedClose > 0
+              ? 100 * (selectedClose / mainAvgCost - 1)
+              : null;
+        const upperCostBurden =
+          typeof selectedCyqSnapshot.upper_cost_burden === "number" &&
+          Number.isFinite(selectedCyqSnapshot.upper_cost_burden)
+            ? selectedCyqSnapshot.upper_cost_burden
+            : null;
+
+        let threeDimOverlay: ReactNode = null;
+        if (mainAvgCost !== null && selectedClose > 0) {
+          const upperPrice = Math.max(selectedClose, mainAvgCost);
+          const lowerPrice = Math.min(selectedClose, mainAvgCost);
+          const yUpper = clampNumber(
+            yAt(upperPrice),
+            CHART_MARGIN.top,
+            plotBottom,
+          );
+          const yLower = clampNumber(
+            yAt(lowerPrice),
+            CHART_MARGIN.top,
+            plotBottom,
+          );
+          const isMainProfit =
+            mainCostGap !== null ? mainCostGap >= 0 : selectedClose >= mainAvgCost;
+          const klineWidth = Math.max(klinePlotRight - CHART_MARGIN.left, 0);
+          const yCloseLine = yAt(selectedClose);
+          const yCostLine = yAt(mainAvgCost);
+
+          cyqBackgroundSvgContent = (
+            <g key={`${panel.key}-cyq-3d-bg`}>
+              {yUpper > CHART_MARGIN.top ? (
+                <rect
+                  className="details-chart-cyq-zone-u"
+                  x={CHART_MARGIN.left}
+                  y={CHART_MARGIN.top}
+                  width={klineWidth}
+                  height={yUpper - CHART_MARGIN.top}
+                />
+              ) : null}
+              {yLower > yUpper ? (
+                <rect
+                  className={
+                    isMainProfit
+                      ? "details-chart-cyq-zone-g is-profit"
+                      : "details-chart-cyq-zone-g is-loss"
+                  }
+                  x={CHART_MARGIN.left}
+                  y={yUpper}
+                  width={klineWidth}
+                  height={yLower - yUpper}
+                />
+              ) : null}
+              {plotBottom > yLower ? (
+                <rect
+                  className="details-chart-cyq-zone-q"
+                  x={CHART_MARGIN.left}
+                  y={yLower}
+                  width={klineWidth}
+                  height={plotBottom - yLower}
+                />
+              ) : null}
+              {yCloseLine >= CHART_MARGIN.top && yCloseLine <= plotBottom ? (
+                <line
+                  className="details-chart-cyq-zone-line is-close"
+                  x1={CHART_MARGIN.left}
+                  y1={yCloseLine}
+                  x2={klinePlotRight}
+                  y2={yCloseLine}
+                />
+              ) : null}
+              {yCostLine >= CHART_MARGIN.top && yCostLine <= plotBottom ? (
+                <line
+                  className="details-chart-cyq-zone-line is-cost"
+                  x1={CHART_MARGIN.left}
+                  y1={yCostLine}
+                  x2={klinePlotRight}
+                  y2={yCostLine}
+                />
+              ) : null}
+            </g>
+          );
+
+          const toTopPct = (y: number) => (y / CHART_VIEWBOX_HEIGHT) * 100;
+          const minGap = 11;
+          let midTop = clampNumber(
+            toTopPct((yUpper + yLower) / 2),
+            18,
+            82,
+          );
+          let uTop = clampNumber(
+            Math.min(toTopPct((CHART_MARGIN.top + yUpper) / 2), midTop - minGap),
+            7,
+            82 - minGap,
+          );
+          let qTop = clampNumber(
+            Math.max(toTopPct((yLower + plotBottom) / 2), midTop + minGap),
+            18 + minGap,
+            93,
+          );
+          if (midTop - uTop < minGap) {
+            midTop = uTop + minGap;
+          }
+          if (qTop - midTop < minGap) {
+            midTop = qTop - minGap;
+            if (midTop - uTop < minGap) {
+              uTop = Math.max(7, midTop - minGap);
+            }
+          }
+          const badgeLeftPct =
+            ((CHART_MARGIN.left + 8) / CHART_VIEWBOX_WIDTH) * 100;
+
+          threeDimOverlay = (
+            <>
+              <span
+                className="details-chart-cyq-zone-badge is-u"
+                style={{ left: `${badgeLeftPct}%`, top: `${uTop}%` }}
+              >
+                上方负担 U{" "}
+                <strong>
+                  {upperCostBurden !== null
+                    ? `${upperCostBurden.toFixed(1)}%`
+                    : "--"}
+                </strong>
+              </span>
+              <span
+                className={`details-chart-cyq-zone-badge ${isMainProfit ? "is-g-profit" : "is-g-loss"}`}
+                style={{ left: `${badgeLeftPct}%`, top: `${midTop}%` }}
+              >
+                {isMainProfit ? "主力浮盈" : "主力浮亏"} G{" "}
+                <strong>
+                  {mainCostGap !== null
+                    ? `${mainCostGap > 0 ? "+" : ""}${mainCostGap.toFixed(1)}%`
+                    : "--"}
+                </strong>
+              </span>
+              <span
+                className="details-chart-cyq-zone-badge is-q"
+                style={{ left: `${badgeLeftPct}%`, top: `${qTop}%` }}
+              >
+                主力已知量 Q{" "}
+                <strong>
+                  {mainKnownTotal !== null
+                    ? `${mainKnownTotal.toFixed(1)}%`
+                    : "--"}
+                </strong>
+              </span>
+            </>
+          );
+        }
+
+        // 2. Right-side CYQ histogram, peak dashed line, and upper/lower ratios
         const visibleCyqBins = selectedCyqSnapshot.bins.filter((bin) => {
           const binLow = Math.min(bin.price_low, bin.price_high);
           const binHigh = Math.max(bin.price_low, bin.price_high);
@@ -3020,7 +3034,38 @@ function DetailChartPanel({
             : cyqHolderView === "mixed"
               ? totalScaleMaxChip
               : totalScaleMaxChip || selectedScaleMaxChip;
-        const peakBin = findCyqPeakBin(visibleCyqBins, cyqHolderView);
+        const peakBin = findCyqPeakBin(selectedCyqSnapshot.bins, cyqHolderView);
+        const peakY =
+          peakBin &&
+          peakBin.price >= currentDomain.min &&
+          peakBin.price <= currentDomain.max
+            ? yAt(peakBin.price)
+            : null;
+        const closeYInCyq =
+          selectedClose >= currentDomain.min &&
+          selectedClose <= currentDomain.max
+            ? yAt(selectedClose)
+            : null;
+
+        let upperChip = 0;
+        let lowerChip = 0;
+        for (const bin of selectedCyqSnapshot.bins) {
+          const value = Math.max(getCyqBinChipValue(bin, cyqHolderView), 0);
+          if (value <= 0) {
+            continue;
+          }
+          const representativePrice = (bin.price_low + bin.price_high) / 2;
+          if (representativePrice > selectedClose) {
+            upperChip += value;
+          } else {
+            lowerChip += value;
+          }
+        }
+        const totalViewChip = upperChip + lowerChip;
+        const upperRatio =
+          totalViewChip > Number.EPSILON ? upperChip / totalViewChip : null;
+        const lowerRatio =
+          totalViewChip > Number.EPSILON ? lowerChip / totalViewChip : null;
 
         if (visibleCyqBins.length > 0 && maxChip > 0) {
           cyqSvgContent = (
@@ -3031,7 +3076,7 @@ function DetailChartPanel({
                 x1={chipPanelLeft}
                 y1={CHART_MARGIN.top}
                 x2={chipPanelLeft}
-                y2={CHART_VIEWBOX_HEIGHT - CHART_MARGIN.bottom}
+                y2={plotBottom}
               />
               {visibleCyqBins.map((bin, binIndex) => {
                 const clampedLow = Math.max(
@@ -3148,12 +3193,86 @@ function DetailChartPanel({
                   </rect>
                 );
               })}
+              {closeYInCyq !== null ? (
+                <line
+                  className="details-chart-cyq-close-line"
+                  x1={chipPanelLeft}
+                  y1={closeYInCyq}
+                  x2={chipPanelRight}
+                  y2={closeYInCyq}
+                />
+              ) : null}
+              {peakY !== null ? (
+                <line
+                  className="details-chart-cyq-peak-line"
+                  x1={chipPanelLeft}
+                  y1={peakY}
+                  x2={chipPanelRight}
+                  y2={peakY}
+                />
+              ) : null}
             </g>
           );
         }
+
+        const clampedCloseY = clampNumber(
+          yAt(selectedClose),
+          CHART_MARGIN.top,
+          plotBottom,
+        );
+        const upperRatioTop = clampNumber(
+          (((CHART_MARGIN.top + clampedCloseY) / 2) / CHART_VIEWBOX_HEIGHT) * 100,
+          17,
+          78,
+        );
+        const lowerRatioTop = clampNumber(
+          Math.max(
+            (((clampedCloseY + plotBottom) / 2) / CHART_VIEWBOX_HEIGHT) * 100,
+            upperRatioTop + 12,
+          ),
+          29,
+          92,
+        );
+        const cyqLeftPct = ((chipPanelLeft + 5) / CHART_VIEWBOX_WIDTH) * 100;
+        const cyqRightInsetPct =
+          ((CHART_VIEWBOX_WIDTH - chipPanelRight + 4) / CHART_VIEWBOX_WIDTH) *
+          100;
+
+        cyqOverlayContent = (
+          <>
+            {threeDimOverlay}
+            {upperRatio !== null && lowerRatio !== null ? (
+              <>
+                <span
+                  className="details-chart-cyq-ratio-badge is-upper"
+                  style={{ left: `${cyqLeftPct}%`, top: `${upperRatioTop}%` }}
+                >
+                  上 <strong>{formatCyqRatio(upperRatio)}</strong>
+                </span>
+                <span
+                  className="details-chart-cyq-ratio-badge is-lower"
+                  style={{ left: `${cyqLeftPct}%`, top: `${lowerRatioTop}%` }}
+                >
+                  下 <strong>{formatCyqRatio(lowerRatio)}</strong>
+                </span>
+              </>
+            ) : null}
+            {peakBin && peakY !== null ? (
+              <span
+                className="details-chart-cyq-peak-badge"
+                style={{
+                  right: `${cyqRightInsetPct}%`,
+                  top: `${clampNumber((peakY / CHART_VIEWBOX_HEIGHT) * 100, 17, 92)}%`,
+                }}
+              >
+                峰 {formatNumber(peakBin.price)}
+              </span>
+            ) : null}
+          </>
+        );
       }
     }
-    return cyqSvgContent;
+    return { cyqBackgroundSvgContent, cyqSvgContent, cyqOverlayContent };
   }, [
     kind,
     domain,
@@ -3163,6 +3282,7 @@ function DetailChartPanel({
     activeVisibleIndex,
     cyqScaleMaxChip,
     cyqHolderView,
+    klinePlotRight,
     chipPanelLeft,
     chipPanelRight,
     plotHeight,
@@ -3175,6 +3295,8 @@ function DetailChartPanel({
         headerSeries={headerSeries}
         seriesKeys={seriesKeys}
         headerRuntimeRow={headerRuntimeRow}
+        showCyqHeader={showCyqPanel}
+        selectedCyqSnapshot={selectedCyqSnapshot}
       />
 
       <div
@@ -3211,6 +3333,7 @@ function DetailChartPanel({
             viewBox={`0 0 ${CHART_VIEWBOX_WIDTH} ${CHART_VIEWBOX_HEIGHT}`}
             preserveAspectRatio="none"
           >
+            {cyqBackgroundSvgContent}
             <DetailChartStaticSvg
               panelKey={panel.key}
               domain={domain}
@@ -3233,6 +3356,7 @@ function DetailChartPanel({
 
         <div className="details-chart-overlay-layer" aria-hidden="true">
           {staticOverlayContent}
+          {cyqOverlayContent}
 
           {isMainPanel && focusXPercent !== null && focusedEndDate ? (
             <span
@@ -3857,6 +3981,23 @@ function DetailChart({
     detailCyqSnapshots,
     selectedCyqTradeDate,
   ]);
+  const detailCyqCostSeries = useMemo<DetailCyqCostPoint[]>(() => {
+    if (detailCyqData?.cost_series && detailCyqData.cost_series.length > 0) {
+      return detailCyqData.cost_series;
+    }
+    return detailCyqSnapshots.flatMap((snapshot) =>
+      typeof snapshot.main_avg_cost === "number" &&
+      Number.isFinite(snapshot.main_avg_cost) &&
+      snapshot.main_avg_cost > 0
+        ? [
+            {
+              trade_date: snapshot.trade_date,
+              main_avg_cost: snapshot.main_avg_cost,
+            },
+          ]
+        : [],
+    );
+  }, [detailCyqData?.cost_series, detailCyqSnapshots]);
   const cyqScaleMaxChips = useMemo(() => {
     const mixedMaxima = detailCyqSnapshots.map((snapshot) =>
       getCyqSnapshotMaxChip(snapshot, "mixed"),
@@ -5363,6 +5504,7 @@ function DetailChart({
       onChartDoubleClick={onChartDoubleClick}
       isCyqPanelVisible={detailCyqVisible}
       selectedCyqSnapshot={selectedCyqSnapshot}
+      cyqCostSeries={detailCyqCostSeries}
       cyqScaleMaxChip={cyqScaleMaxChip}
       reserveCyqPanelWidthForAllPanels={
         shouldReserveCyqPanelWidth &&

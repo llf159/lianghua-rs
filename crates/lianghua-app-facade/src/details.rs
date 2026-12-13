@@ -297,6 +297,9 @@ pub struct DetailCyqSnapshot {
     pub main_profit_ratio: Option<f64>,
     pub main_trapped_ratio: Option<f64>,
     pub main_avg_cost: Option<f64>,
+    pub main_known_total: Option<f64>,
+    pub main_cost_gap: Option<f64>,
+    pub upper_cost_burden: Option<f64>,
     pub chip_peak_price: Option<f64>,
     pub percent_70_price_low: Option<f64>,
     pub percent_70_price_high: Option<f64>,
@@ -308,11 +311,18 @@ pub struct DetailCyqSnapshot {
 }
 
 #[derive(Debug, Serialize, Clone)]
+pub struct DetailCyqCostPoint {
+    pub trade_date: String,
+    pub main_avg_cost: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct StockDetailCyqData {
     pub resolved_ts_code: String,
     pub model: String,
     pub factor: Option<u32>,
     pub snapshots: Vec<DetailCyqSnapshot>,
+    pub cost_series: Vec<DetailCyqCostPoint>,
     pub has_earlier_snapshots: bool,
     pub has_later_snapshots: bool,
 }
@@ -1558,6 +1568,7 @@ pub fn get_stock_detail_cyq(
                     model: "chen".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    cost_series: Vec::new(),
                     has_earlier_snapshots: false,
                     has_later_snapshots: false,
                 });
@@ -1568,6 +1579,7 @@ pub fn get_stock_detail_cyq(
                     model: "chen".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    cost_series: Vec::new(),
                     has_earlier_snapshots: false,
                     has_later_snapshots: false,
                 });
@@ -1581,7 +1593,8 @@ pub fn get_stock_detail_cyq(
                    chip_peak_price,
                    percent_70_price_low, percent_70_price_high, percent_70_concentration,
                    percent_90_price_low, percent_90_price_high, percent_90_concentration,
-                   main_profit_ratio, main_trapped_ratio
+                   main_profit_ratio, main_trapped_ratio,
+                   main_known_total, main_cost_gap, upper_cost_burden
             FROM cyq_chen_snapshot
             WHERE ts_code = ? AND adj_type = ?
             ORDER BY trade_date ASC
@@ -1634,6 +1647,15 @@ pub fn get_stock_detail_cyq(
                     main_avg_cost: row
                         .get(9)
                         .map_err(|e| format!("读取新筹码主力平均成本失败: {e}"))?,
+                    main_known_total: row
+                        .get(19)
+                        .map_err(|e| format!("读取新筹码主力已知量失败: {e}"))?,
+                    main_cost_gap: row
+                        .get(20)
+                        .map_err(|e| format!("读取新筹码主力成本差失败: {e}"))?,
+                    upper_cost_burden: row
+                        .get(21)
+                        .map_err(|e| format!("读取新筹码上方套牢负担失败: {e}"))?,
                     chip_peak_price: row
                         .get(10)
                         .map_err(|e| format!("读取新筹码峰值价格失败: {e}"))?,
@@ -1665,10 +1687,24 @@ pub fn get_stock_detail_cyq(
                     model: "chen".to_string(),
                     factor: None,
                     snapshots,
+                    cost_series: Vec::new(),
                     has_earlier_snapshots: false,
                     has_later_snapshots: false,
                 });
             }
+
+            let cost_series = snapshots
+                .iter()
+                .filter_map(|snapshot| {
+                    snapshot
+                        .main_avg_cost
+                        .filter(|cost| cost.is_finite() && *cost > 0.0)
+                        .map(|main_avg_cost| DetailCyqCostPoint {
+                            trade_date: snapshot.trade_date.clone(),
+                            main_avg_cost,
+                        })
+                })
+                .collect();
 
             let selected_index = trade_date
                 .as_deref()
@@ -1784,6 +1820,7 @@ pub fn get_stock_detail_cyq(
                 model: "chen".to_string(),
                 factor: None,
                 snapshots,
+                cost_series,
                 has_earlier_snapshots,
                 has_later_snapshots,
             })
@@ -1808,6 +1845,7 @@ pub fn get_stock_detail_cyq(
                     model: "legacy".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    cost_series: Vec::new(),
                     has_earlier_snapshots: false,
                     has_later_snapshots: false,
                 });
@@ -1818,6 +1856,7 @@ pub fn get_stock_detail_cyq(
                     model: "legacy".to_string(),
                     factor: None,
                     snapshots: Vec::new(),
+                    cost_series: Vec::new(),
                     has_earlier_snapshots: false,
                     has_later_snapshots: false,
                 });
@@ -1882,6 +1921,9 @@ pub fn get_stock_detail_cyq(
                     main_profit_ratio: None,
                     main_trapped_ratio: None,
                     main_avg_cost: None,
+                    main_known_total: None,
+                    main_cost_gap: None,
+                    upper_cost_burden: None,
                     chip_peak_price: None,
                     percent_70_price_low: row
                         .get(6)
@@ -1911,6 +1953,7 @@ pub fn get_stock_detail_cyq(
                     model: "legacy".to_string(),
                     factor,
                     snapshots,
+                    cost_series: Vec::new(),
                     has_earlier_snapshots: false,
                     has_later_snapshots: false,
                 });
@@ -1995,6 +2038,7 @@ pub fn get_stock_detail_cyq(
                 model: "legacy".to_string(),
                 factor,
                 snapshots,
+                cost_series: Vec::new(),
                 has_earlier_snapshots,
                 has_later_snapshots,
             })

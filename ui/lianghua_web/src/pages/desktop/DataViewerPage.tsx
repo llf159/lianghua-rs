@@ -126,7 +126,7 @@ const DATASET_OPTIONS: DatasetOption[] = [
   {
     id: 'cyq-chen-bins',
     label: '新筹码分桶库',
-    description: '查看 cyq_chen.db 的 cyq_chen_bin。',
+    description: '查看 cyq_chen.db 的 cyq_chen_bin（新版已停写，通常为空表）。',
     requiredFileId: 'cyq-chen-db',
     supportsTradeDate: true,
     supportsTsCode: true,

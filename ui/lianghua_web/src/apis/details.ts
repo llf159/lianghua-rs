@@ -340,6 +340,9 @@ export type DetailCyqSnapshot = {
   main_profit_ratio?: number | null
   main_trapped_ratio?: number | null
   main_avg_cost?: number | null
+  main_known_total?: number | null
+  main_cost_gap?: number | null
+  upper_cost_burden?: number | null
   chip_peak_price?: number | null
   percent_70_price_low?: number | null
   percent_70_price_high?: number | null
@@ -350,11 +353,17 @@ export type DetailCyqSnapshot = {
   bins: DetailCyqBin[]
 }
 
+export type DetailCyqCostPoint = {
+  trade_date: string
+  main_avg_cost: number
+}
+
 export type StockDetailCyqData = {
   resolved_ts_code: string
   model?: 'legacy' | 'chen' | string
   factor?: number | null
   snapshots: DetailCyqSnapshot[]
+  cost_series?: DetailCyqCostPoint[]
   has_earlier_snapshots: boolean
   has_later_snapshots: boolean
 }
