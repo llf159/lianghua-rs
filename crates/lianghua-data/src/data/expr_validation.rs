@@ -10,7 +10,8 @@ use lianghua_core::expr::{
 
 use super::{
     RUNTIME_INDEX_COLS, STOCK_DATA_KEY_COLUMN_DEFS, STOCK_DATA_RUNTIME_FIELDS,
-    chip_fields::CYQ_CHEN_RUNTIME_FIELDS, download_state, panel, read_with_retry, source_db_path,
+    chip_fields::CYQ_CHEN_RUNTIME_FIELDS, download_state,
+    fundamental_fields::FUNDAMENTAL_RUNTIME_FIELDS, panel, read_with_retry, source_db_path,
 };
 
 const INDEX_PREFIXES: &[&str] = &["I", "ISZ", "I300", "I500", "ICY", "I50", "I1000"];
@@ -115,6 +116,9 @@ impl RegionValidationContext {
                 for (key, _) in CYQ_CHEN_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
+                for key in FUNDAMENTAL_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
             }
             ExpressionRegion::ExpressionStockPick | ExpressionRegion::ChartIndicator => {
                 allowed_fields.insert("ZHANG".to_string());
@@ -123,6 +127,9 @@ impl RegionValidationContext {
                 allowed_fields.insert("SCORE".to_string());
                 allowed_fields.insert("S_RANK".to_string());
                 for (key, _) in CYQ_CHEN_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
+                for key in FUNDAMENTAL_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }
@@ -136,6 +143,9 @@ impl RegionValidationContext {
                     allowed_fields.insert((*key).to_string());
                 }
                 for (key, _) in CYQ_CHEN_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
+                for key in FUNDAMENTAL_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }

@@ -6,7 +6,10 @@ use crate::{
     crawler::SinaQuote,
     data::{
         RowData, RuntimeKeyCollectOptions, collect_runtime_keys_from_expr_programs,
-        tools::{collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names},
+        tools::{
+            collect_used_cyq_chen_runtime_keys, collect_used_fundamental_runtime_keys,
+            cyq_chen_runtime_key_names, fundamental_runtime_key_names,
+        },
     },
     expr::{
         parser::Stmts,
@@ -62,21 +65,28 @@ pub(crate) enum CompiledIntradayMonitorTemplate {
 
 pub(crate) fn collect_intraday_template_runtime_keys(programs: &[&Stmts]) -> HashSet<String> {
     let cyq_chen_keys = cyq_chen_runtime_key_names();
+    let fundamental_keys = fundamental_runtime_key_names();
+    let used_fundamental = collect_used_fundamental_runtime_keys(programs);
     let injected_keys = (["RANK", "SCORE", "S_RANK", "ZHANG", "TOTAL_MV_YI"])
         .iter()
         .copied()
         .chain(INTRADAY_REALTIME_FIELDS.iter().map(|field| field.name))
         .chain(cyq_chen_keys)
+        .chain(fundamental_keys)
         .collect::<Vec<_>>();
 
-    collect_runtime_keys_from_expr_programs(
+    let mut keys = collect_runtime_keys_from_expr_programs(
         programs,
         RuntimeKeyCollectOptions {
             always_keys: &[],
             injected_keys: &injected_keys,
             aliases: &([]),
         },
-    )
+    );
+    if used_fundamental.contains("FREE_MV") {
+        keys.insert("C".to_string());
+    }
+    keys
 }
 
 pub(crate) fn collect_intraday_template_cyq_chen_keys(programs: &[&Stmts]) -> HashSet<String> {

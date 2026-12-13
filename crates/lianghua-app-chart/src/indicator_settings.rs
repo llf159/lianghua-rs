@@ -221,6 +221,11 @@ fn summarize_chart_indicator_config_with_columns(
             .into_iter()
             .map(str::to_string),
     );
+    database_indicator_columns.extend(
+        crate::data::fundamental_fields::fundamental_runtime_key_names()
+            .into_iter()
+            .map(str::to_string),
+    );
     database_indicator_columns.sort();
     database_indicator_columns.dedup();
 

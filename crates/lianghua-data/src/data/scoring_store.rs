@@ -195,6 +195,7 @@ pub fn write_trigger_batches_from_channel(
         .map_err(|e| format!("打开结果库失败:{e}"))?;
 
     let mut strategy_snapshot: Option<String> = None;
+    let mut computed_trade_dates: Vec<String> = Vec::new();
     let mut began = false;
 
     let receive_started = time::Instant::now();
@@ -226,6 +227,9 @@ pub fn write_trigger_batches_from_channel(
                 }
                 TriggerWriteMessage::StrategySnapshot(snapshot) => {
                     strategy_snapshot = Some(snapshot);
+                }
+                TriggerWriteMessage::ComputedTradeDates(dates) => {
+                    computed_trade_dates = dates;
                 }
                 TriggerWriteMessage::Batch(batch) => {
                     if !stage_ready {
@@ -328,9 +332,20 @@ pub fn write_trigger_batches_from_channel(
         tx.execute(
             "INSERT OR REPLACE INTO rank_compute_strategy (trade_date, strategy_text)
              SELECT DISTINCT trade_date, ? FROM strategy_triggers_stage",
-            params![snapshot],
+            params![snapshot.as_str()],
         )
         .map_err(|e| format!("写入策略快照失败:{e}"))?;
+        if !computed_trade_dates.is_empty() {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO rank_compute_strategy (trade_date, strategy_text) VALUES (?, ?)",
+                )
+                .map_err(|e| format!("准备策略快照写入失败:{e}"))?;
+            for trade_date in &computed_trade_dates {
+                stmt.execute(params![trade_date, snapshot.as_str()])
+                    .map_err(|e| format!("写入策略快照失败:{e}"))?;
+            }
+        }
     }
 
     tx.execute(
@@ -397,13 +412,20 @@ mod tests {
             }],
         }))
         .unwrap();
+        tx.send(TriggerWriteMessage::StrategySnapshot("s1".into()))
+            .unwrap();
+        tx.send(TriggerWriteMessage::ComputedTradeDates(vec![
+            "20260105".into(),
+            "20260106".into(),
+        ]))
+        .unwrap();
         tx.send(TriggerWriteMessage::Finish).unwrap();
 
         let profile = write_trigger_batches_from_channel(
             db.to_str().unwrap(),
             "qfq",
             "20260105",
-            "20260105",
+            "20260106",
             rx,
             None,
         )
@@ -419,6 +441,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+        let strategy_dates: i64 = conn
+            .query_row("SELECT COUNT(*) FROM rank_compute_strategy", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(strategy_dates, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

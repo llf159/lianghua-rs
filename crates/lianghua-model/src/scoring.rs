@@ -50,6 +50,7 @@ pub enum TriggerWriteMessage {
     Begin { resume_key: String, resume: bool },
     Finish,
     StrategySnapshot(String),
+    ComputedTradeDates(Vec<String>),
     Batch(TriggerBatch),
     BudgetedBatch(TriggerBatch, Arc<crate::resource::BytePermit>),
     Abort(String),

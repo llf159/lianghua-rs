@@ -17,7 +17,8 @@ use serde::Serialize;
 use crate::{
     crawler::{SinaQuote, default_realtime_index_ts_codes},
     data::tools::{
-        CyqChenFieldInjector, SimilarityRankFieldInjector, inject_empty_optional_cyq_chen_fields,
+        CyqChenFieldInjector, FundamentalFieldInjector, SimilarityRankFieldInjector,
+        collect_used_fundamental_runtime_keys, inject_empty_optional_cyq_chen_fields,
         inject_latest_num_fields, inject_stock_extra_fields, load_total_share_map, rt_max_len,
     },
     data::{
@@ -596,6 +597,7 @@ fn cached_template_runtime(
         .collect::<Vec<_>>();
     let mut required_runtime_keys = collect_intraday_template_runtime_keys(&ready_programs);
     let cyq_chen_runtime_keys = collect_intraday_template_cyq_chen_keys(&ready_programs);
+    let fundamental_runtime_keys = collect_used_fundamental_runtime_keys(&ready_programs);
     let similarity_rank_keys = HashSet::from(["S_RANK"]);
     let uses_similarity_rank = ready_programs
         .iter()
@@ -632,7 +634,8 @@ fn cached_template_runtime(
         || template_warmup_need > 0
         || indicator_warmup_need > 0
         || uses_similarity_rank
-        || !cyq_chen_runtime_keys.is_empty();
+        || !cyq_chen_runtime_keys.is_empty()
+        || !fundamental_runtime_keys.is_empty();
     let need_rows = template_warmup_need.max(indicator_warmup_need).max(1);
     let ts_codes = stocks
         .iter()
@@ -725,6 +728,8 @@ fn cached_template_runtime(
         .map(|item| (item.ts_code.as_str(), item.board.as_str()))
         .collect::<HashMap<_, _>>();
     let cyq_injector = CyqChenFieldInjector::new(source_path, &cyq_chen_runtime_keys);
+    let fundamental_injector =
+        FundamentalFieldInjector::new(source_path, &fundamental_runtime_keys);
     let similarity_rank_injector =
         SimilarityRankFieldInjector::new(source_path, uses_similarity_rank);
     let mut base_rows = HashMap::with_capacity(raw_rows.len());
@@ -745,6 +750,7 @@ fn cached_template_runtime(
             similarity_rank_injector.inject(&mut row_data, &ts_code)?;
         }
         let _ = cyq_injector.inject(&mut row_data, &ts_code);
+        let _ = fundamental_injector.inject(&mut row_data, &ts_code);
         row_data.validate()?;
         base_rows.insert(ts_code, row_data);
     }

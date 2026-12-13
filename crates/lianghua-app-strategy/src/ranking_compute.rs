@@ -315,50 +315,73 @@ fn get_rank_compute_status_inner(
         _ => None,
     };
     let result_db_continuity = (|source_path: &str,
-                                 result_db_range: &RankComputeDbRange|
+                                 result_db: &Path|
      -> Result<RankComputeResultContinuity, String> {
-        if !result_db_range.exists {
-            return Ok(RankComputeResultContinuity {
-                checked: false,
-                is_continuous: false,
-                range_start: None,
-                range_end: None,
-                expected_trade_dates: 0,
-                actual_trade_dates: 0,
-                missing_trade_dates_count: 0,
-                missing_trade_dates_sample: Vec::new(),
-                unexpected_trade_dates_count: 0,
-                unexpected_trade_dates_sample: Vec::new(),
-            });
+        let unchecked = || RankComputeResultContinuity {
+            checked: false,
+            is_continuous: false,
+            range_start: None,
+            range_end: None,
+            expected_trade_dates: 0,
+            actual_trade_dates: 0,
+            missing_trade_dates_count: 0,
+            missing_trade_dates_sample: Vec::new(),
+            unexpected_trade_dates_count: 0,
+            unexpected_trade_dates_sample: Vec::new(),
+        };
+        if !result_db.exists() {
+            return Ok(unchecked());
         }
 
-        let Some(range_start) = result_db_range.min_trade_date.clone() else {
-            return Ok(RankComputeResultContinuity {
-                checked: false,
-                is_continuous: false,
-                range_start: None,
-                range_end: None,
-                expected_trade_dates: 0,
-                actual_trade_dates: 0,
-                missing_trade_dates_count: 0,
-                missing_trade_dates_sample: Vec::new(),
-                unexpected_trade_dates_count: 0,
-                unexpected_trade_dates_sample: Vec::new(),
-            });
-        };
-        let Some(range_end) = result_db_range.max_trade_date.clone() else {
-            return Ok(RankComputeResultContinuity {
-                checked: false,
-                is_continuous: false,
-                range_start: None,
-                range_end: None,
-                expected_trade_dates: 0,
-                actual_trade_dates: 0,
-                missing_trade_dates_count: 0,
-                missing_trade_dates_sample: Vec::new(),
-                unexpected_trade_dates_count: 0,
-                unexpected_trade_dates_sample: Vec::new(),
-            });
+        let db_path_str = result_db
+            .to_str()
+            .ok_or_else(|| "scoring_result.db 路径不是有效 UTF-8".to_string())?;
+        let conn = crate::data::open_db_readonly(db_path_str)
+            .map_err(|e| format!("打开 scoring_result.db 失败: {e}"))?;
+        let mut union_parts = Vec::new();
+        for table_name in ["strategy_triggers", "rank_compute_strategy"] {
+            let exists = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+                    [table_name],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("检查 scoring_result.db 表结构失败: {e}"))?;
+            if exists > 0 {
+                union_parts.push(format!(
+                    "SELECT trade_date FROM {table_name} WHERE trade_date IS NOT NULL"
+                ));
+            }
+        }
+        if union_parts.is_empty() {
+            return Ok(unchecked());
+        }
+
+        let sql = format!(
+            "SELECT DISTINCT trade_date FROM ({}) ORDER BY trade_date",
+            union_parts.join(" UNION ")
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备 scoring_result.db 交易日列表失败: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("读取 scoring_result.db 交易日列表失败: {e}"))?;
+        let mut actual_dates = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("遍历 scoring_result.db 交易日列表失败: {e}"))?
+        {
+            let trade_date: String = row
+                .get(0)
+                .map_err(|e| format!("读取 scoring_result.db 交易日失败: {e}"))?;
+            actual_dates.push(trade_date);
+        }
+
+        let (Some(range_start), Some(range_end)) =
+            (actual_dates.first().cloned(), actual_dates.last().cloned())
+        else {
+            return Ok(unchecked());
         };
 
         let expected_dates: Vec<String> = load_trade_date_list(source_path)?
@@ -366,52 +389,6 @@ fn get_rank_compute_status_inner(
             .filter(|trade_date| trade_date >= &range_start && trade_date <= &range_end)
             .collect();
         let expected_set: HashSet<&str> = expected_dates.iter().map(String::as_str).collect();
-        let result_db = result_db_path(source_path);
-        let actual_dates = (|db_path: &Path,
-                             file_name: &str,
-                             table_name: &str|
-         -> Result<Vec<String>, String> {
-            if !db_path.exists() {
-                return Ok(Vec::new());
-            }
-
-            let db_path_str = db_path
-                .to_str()
-                .ok_or_else(|| format!("{file_name} 路径不是有效 UTF-8"))?;
-            let conn = crate::data::open_db_readonly(db_path_str)
-                .map_err(|e| format!("打开 {file_name} 失败: {e}"))?;
-            let table_exists = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
-                    [table_name],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|e| format!("检查 {file_name} 表结构失败: {e}"))?;
-            if table_exists <= 0 {
-                return Ok(Vec::new());
-            }
-
-            let sql = format!(
-                "SELECT DISTINCT trade_date FROM {table_name} WHERE trade_date IS NOT NULL ORDER BY trade_date"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| format!("准备 {file_name} 交易日列表失败: {e}"))?;
-            let mut rows = stmt
-                .query([])
-                .map_err(|e| format!("读取 {file_name} 交易日列表失败: {e}"))?;
-            let mut trade_dates = Vec::new();
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("遍历 {file_name} 交易日列表失败: {e}"))?
-            {
-                let trade_date: String = row
-                    .get(0)
-                    .map_err(|e| format!("读取 {file_name} 交易日失败: {e}"))?;
-                trade_dates.push(trade_date);
-            }
-            Ok(trade_dates)
-        })(&result_db, "scoring_result.db", "strategy_triggers")?;
         let actual_set: HashSet<&str> = actual_dates.iter().map(String::as_str).collect();
 
         let missing_dates: Vec<String> = expected_dates
@@ -437,7 +414,7 @@ fn get_rank_compute_status_inner(
             unexpected_trade_dates_count: unexpected_dates.len() as u64,
             unexpected_trade_dates_sample: sample_trade_dates(&unexpected_dates, 8),
         })
-    })(source_path, &result_db_range)?;
+    })(source_path, &result_db)?;
     let cyq_db_range = query_trade_date_range(&cyq_db, "cyq.db", "cyq_snapshot")?;
     let (similarity_rank_db, similarity_active_config) = (|db_path: &Path| -> Result<
         (
@@ -584,7 +561,10 @@ fn get_rank_compute_status_inner(
     let suggested_start_date = match (
         source_db_range.min_trade_date.as_deref(),
         source_db_range.max_trade_date.as_deref(),
-        result_db_range.max_trade_date.as_deref(),
+        result_db_continuity
+            .range_end
+            .as_deref()
+            .or(result_db_range.max_trade_date.as_deref()),
     ) {
         (_, None, _) => None,
         (Some(source_min), Some(_), None) => Some(source_min.to_string()),
@@ -1005,6 +985,18 @@ mod tests {
             status.result_db_continuity.missing_trade_dates_sample,
             vec!["20260106"]
         );
+        // Recording 20260106 in rank_compute_strategy marks it as computed with 0 triggers.
+        let results = duckdb::Connection::open(result_db_path(source)).unwrap();
+        results
+            .execute_batch(
+                "CREATE TABLE rank_compute_strategy(trade_date VARCHAR PRIMARY KEY, strategy_text VARCHAR NOT NULL);
+                INSERT INTO rank_compute_strategy VALUES ('20260105','s'),('20260106','s'),('20260109','s')",
+            )
+            .unwrap();
+        drop(results);
+        let status = get_ranking_compute_status(source, None).unwrap();
+        assert!(status.result_db_continuity.is_continuous);
+        assert_eq!(status.result_db_continuity.missing_trade_dates_count, 0);
         assert!(status.score_resume.is_none());
         std::fs::write(directory.join("score_rule.toml"), "rules = []\n").unwrap();
         let key = scoring_compute_resume_key(source, None, "qfq", "20260101", "20260111").unwrap();

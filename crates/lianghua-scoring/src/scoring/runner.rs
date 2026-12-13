@@ -24,10 +24,11 @@ use crate::scoring::{
     CachedRule, evaluate_cached_rule_triggers,
     rule_cache::cache_rule_build,
     tools::{
-        CyqChenFieldInjector, calc_query_need_rows, calc_query_start_date,
-        collect_used_cyq_chen_runtime_keys, cyq_chen_runtime_key_names, inject_stock_extra_fields,
-        load_st_list, load_total_share_map, preview_optional_cyq_chen_injection_warnings,
-        warmup_rows_estimate,
+        CyqChenFieldInjector, FundamentalFieldInjector, calc_query_need_rows,
+        calc_query_start_date, collect_used_cyq_chen_runtime_keys,
+        collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
+        fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
+        load_total_share_map, preview_optional_cyq_chen_injection_warnings, warmup_rows_estimate,
     },
 };
 
@@ -67,20 +68,27 @@ fn collect_scoring_runtime_keys(rules_cache: &[CachedRule]) -> HashSet<String> {
         .flat_map(CachedRule::expression_programs)
         .collect::<Vec<_>>();
     let cyq_chen_keys = cyq_chen_runtime_key_names();
+    let fundamental_keys = fundamental_runtime_key_names();
+    let used_fundamental = collect_used_fundamental_runtime_keys(&programs);
     let injected_keys = ["ZHANG", "TOTAL_MV_YI"]
         .iter()
         .copied()
         .chain(cyq_chen_keys)
+        .chain(fundamental_keys)
         .collect::<Vec<_>>();
 
-    collect_runtime_keys_from_expr_programs(
+    let mut keys = collect_runtime_keys_from_expr_programs(
         &programs,
         RuntimeKeyCollectOptions {
             always_keys: &[],
             injected_keys: &injected_keys,
             aliases: &[],
         },
-    )
+    );
+    if used_fundamental.contains("FREE_MV") {
+        keys.insert("C".to_string());
+    }
+    keys
 }
 
 pub fn preview_scoring_runtime_warnings(
@@ -167,6 +175,7 @@ fn eval_stock_group_batch(
     st_list: &HashSet<String>,
     total_share_map: &HashMap<String, f64>,
     cyq_chen_injector: &CyqChenFieldInjector,
+    fundamental_injector: &FundamentalFieldInjector,
     ts_group: &[String],
     check_stop: bool,
 ) -> Result<TriggerBatch, String> {
@@ -197,6 +206,7 @@ fn eval_stock_group_batch(
     }
 
     let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
+    let _ = fundamental_injector.inject_batch(&mut stock_rows);
 
     let mut group_batch = TriggerBatch::default();
     for (ts_code, mut row) in stock_rows {
@@ -262,6 +272,7 @@ pub fn scoring_all_to_db(
         .flat_map(CachedRule::expression_programs)
         .collect::<Vec<_>>();
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
+    let used_fundamental_keys = collect_used_fundamental_runtime_keys(&programs);
     let warnings = preview_optional_cyq_chen_injection_warnings(
         source_dir,
         start_date,
@@ -272,6 +283,7 @@ pub fn scoring_all_to_db(
     let required_runtime_keys = collect_scoring_runtime_keys(&rules_cache);
     let dr = DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?;
     let tc_list = DataReader::list_ts_code(&dr, adj_type, start_date, end_date)?;
+    let computed_trade_dates = dr.list_trade_dates(adj_type, start_date, end_date)?;
     let prepare_ms = prepare_started.elapsed().as_millis() as u64;
 
     let out_db_path = out_db
@@ -317,6 +329,8 @@ pub fn scoring_all_to_db(
     .map_err(|e| format!("发送触发计算开始信号失败:{e}"))?;
     tx.send(TriggerWriteMessage::StrategySnapshot(strategy_snapshot))
         .map_err(|e| format!("发送策略快照失败:{e}"))?;
+    tx.send(TriggerWriteMessage::ComputedTradeDates(computed_trade_dates))
+        .map_err(|e| format!("发送计算交易日列表失败:{e}"))?;
 
     let compute_started = time::Instant::now();
     let compute_result = if resume {
@@ -347,17 +361,23 @@ pub fn scoring_all_to_db(
         let worker_sources = Mutex::new((
             dr,
             CyqChenFieldInjector::new(source_dir, &used_cyq_chen_keys),
+            FundamentalFieldInjector::new(source_dir, &used_fundamental_keys),
         ));
         let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
         let res = compute_pool.install(|| {
             tc_list.par_chunks(group_size).try_for_each_init(
                 || -> Result<_, String> {
                     let sources = worker_sources.lock().map_err(|e| e.to_string())?;
-                    Ok((tx.clone(), sources.0.try_clone()?, sources.1.try_clone()?))
+                    Ok((
+                        tx.clone(),
+                        sources.0.try_clone()?,
+                        sources.1.try_clone()?,
+                        sources.2.try_clone()?,
+                    ))
                 },
                 |worker, ts_group| -> Result<(), String> {
                     lianghua_model::task::checkpoint()?;
-                    let (sender, worker_reader, cyq_chen_injector) =
+                    let (sender, worker_reader, cyq_chen_injector, fundamental_injector) =
                         worker.as_ref().map_err(Clone::clone)?;
                     let batch = eval_stock_group_batch(
                         worker_reader,
@@ -370,6 +390,7 @@ pub fn scoring_all_to_db(
                         &st_list,
                         &total_share_map,
                         cyq_chen_injector,
+                        fundamental_injector,
                         ts_group,
                         true,
                     )?;

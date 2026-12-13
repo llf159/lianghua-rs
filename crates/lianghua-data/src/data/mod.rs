@@ -11,6 +11,7 @@ pub mod download_state;
 pub mod dragon_tiger_data;
 pub mod expr_validation;
 pub mod extras;
+pub mod fundamental_fields;
 pub mod panel;
 mod panel_scale;
 mod read_retry;
@@ -1289,38 +1290,70 @@ impl DataReader {
         row.cols.insert("TOR_R".into(), values);
     }
 
-    pub fn list_ts_code(
+    fn list_distinct_stock_data_col(
         &self,
+        col: &str,
+        label: &str,
         adj_type: &str,
         start_date: &str,
         end_date: &str,
     ) -> Result<Vec<String>, String> {
-        let sql = r#"
-            SELECT DISTINCT ts_code
-            FROM stock_data
-            WHERE adj_type = ?
-              AND trade_date >= ?
-              AND trade_date <= ?
-            ORDER BY ts_code ASC
-        "#;
+        let sql = format!(
+            "SELECT DISTINCT {col}
+             FROM stock_data
+             WHERE adj_type = ?
+               AND trade_date >= ?
+               AND trade_date <= ?
+             ORDER BY {col} ASC"
+        );
 
-        read_with_retry("读取行情股票列表", || -> Result<_, String> {
+        read_with_retry(label, || -> Result<_, String> {
             let mut list = Vec::with_capacity(512);
             let mut stmt = self
                 .conn
-                .prepare(sql)
+                .prepare(&sql)
                 .map_err(|e| format!("sql预编译失败:{e}"))?;
             let mut rows = stmt
                 .query(params![adj_type, start_date, end_date])
                 .map_err(|e| format!("数据库查询失败:{e}"))?;
 
             while let Some(row) = rows.next().map_err(|e| format!("{e}"))? {
-                let ts_code: String = row.get(0).map_err(|e| format!("{e}"))?;
-                list.push(ts_code);
+                let value: String = row.get(0).map_err(|e| format!("{e}"))?;
+                list.push(value);
             }
 
             Ok(list)
         })
+    }
+
+    pub fn list_ts_code(
+        &self,
+        adj_type: &str,
+        start_date: &str,
+        end_date: &str,
+    ) -> Result<Vec<String>, String> {
+        self.list_distinct_stock_data_col(
+            "ts_code",
+            "读取行情股票列表",
+            adj_type,
+            start_date,
+            end_date,
+        )
+    }
+
+    pub fn list_trade_dates(
+        &self,
+        adj_type: &str,
+        start_date: &str,
+        end_date: &str,
+    ) -> Result<Vec<String>, String> {
+        self.list_distinct_stock_data_col(
+            "trade_date",
+            "读取行情交易日列表",
+            adj_type,
+            start_date,
+            end_date,
+        )
     }
 
     fn inject_runtime_index(&self, row_data: &mut RowData) -> Result<(), String> {
