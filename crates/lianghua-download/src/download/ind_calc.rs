@@ -833,7 +833,26 @@ mod tests {
         let result = calc_inds_for_rows_with_cache(&cache, &rows).expect("calculate indicators");
 
         assert_eq!(result.get("FLOW_SUM"), Some(&vec![Some(219.2)]));
+    }
 
+    #[test]
+    fn incremental_indicators_apply_tor_r_reports_and_default_to_none() {
+        let rows = vec![ProBarRow {
+            ts_code: "000001.SZ".to_string(),
+            trade_date: "20240102".to_string(),
+            open: 10.0,
+            high: 10.5,
+            low: 9.8,
+            close: 10.2,
+            pre_close: 10.0,
+            change: 0.2,
+            pct_chg: 2.0,
+            vol: 1000.0,
+            amount: 10000.0,
+            turnover_rate: Some(1.2),
+            volume_ratio: None,
+            moneyflow: None,
+        }];
         let conn = duckdb::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE, change DOUBLE, pct_chg DOUBLE, vol DOUBLE, amount DOUBLE, tor DOUBLE)").unwrap();
         let reader =
@@ -869,5 +888,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["ADJ"], vec![None]);
+    }
+
+    #[test]
+    fn calc_inds_with_cache_lossy_skips_failing_indicator_and_keeps_valid_ones() {
+        let defs = IndsData::parse_from_text(
+            r#"
+            version = 1
+
+            [[ind]]
+            name = "BAD"
+            expr = "H + 1"
+            prec = 2
+
+            [[ind]]
+            name = "GOOD"
+            expr = "C * 2"
+            prec = 2
+            "#,
+        )
+        .unwrap();
+        let cache = compile_indicator_defs(defs).unwrap();
+        let row_data = RowData {
+            trade_dates: vec!["20260101".to_string(), "20260102".to_string()],
+            cols: HashMap::from([("C".to_string(), vec![Some(1.5), Some(2.5)])]),
+        };
+
+        assert!(calc_inds_with_cache(&cache, row_data.clone()).is_err());
+        let lossy = super::calc_inds_with_cache_lossy(&cache, &row_data);
+        assert!(!lossy.contains_key("BAD"));
+        assert_eq!(lossy.get("GOOD"), Some(&vec![Some(3.0), Some(5.0)]));
     }
 }

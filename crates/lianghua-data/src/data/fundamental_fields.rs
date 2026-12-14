@@ -35,7 +35,11 @@ fn table_exists(conn: &Connection, table_name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn open_optional_table_conn(source_dir: &str, kind: CompanyDbKind, table_name: &str) -> Option<Connection> {
+fn open_optional_table_conn(
+    source_dir: &str,
+    kind: CompanyDbKind,
+    table_name: &str,
+) -> Option<Connection> {
     let db_path = Path::new(source_dir).join(kind.file_name());
     if !db_path.exists() {
         return None;
@@ -250,7 +254,8 @@ impl FundamentalFieldInjector {
 
         if self.need_holder_chg1 || self.need_holder_chg2 {
             let mut raw = Vec::new();
-            if let (Some(conn), Some(last_date)) = (&self.shareholder_conn, row_data.trade_dates.last())
+            if let (Some(conn), Some(last_date)) =
+                (&self.shareholder_conn, row_data.trade_dates.last())
                 && let Ok(mut stmt) = conn.prepare_cached(
                     "SELECT ann_date, end_date, CAST(holder_num AS DOUBLE) FROM stk_holdernumber \
                      WHERE ts_code=? AND ann_date IS NOT NULL AND ann_date<=? \
@@ -414,8 +419,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.to_str().unwrap();
 
-        let cf_conn =
-            Connection::open(dir.join(CompanyDbKind::Fundamentals.file_name())).unwrap();
+        let cf_conn = Connection::open(dir.join(CompanyDbKind::Fundamentals.file_name())).unwrap();
         cf_conn
             .execute_batch(
                 "CREATE TABLE daily_basic (ts_code VARCHAR, trade_date VARCHAR, free_share DOUBLE);

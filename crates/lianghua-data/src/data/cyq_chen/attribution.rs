@@ -495,8 +495,15 @@ bias=1
             .unwrap();
             let attribution = attribution.unwrap();
             assert!(attribution.unavailable_reason.is_none());
-            assert_close(attribution.days[0].sources[0].bought, 3.0 * 2.0 / 9.0);
-            assert_close(attribution.days[0].sources[1].bought, 3.0 * 4.0 / 9.0);
+            let day0_main_bought = snapshots[0].flow.as_ref().unwrap().main_bought;
+            assert_close(
+                attribution.days[0].sources[0].bought,
+                day0_main_bought / 3.0,
+            );
+            assert_close(
+                attribution.days[0].sources[1].bought,
+                day0_main_bought * 2.0 / 3.0,
+            );
             for ((snapshot, expected), day) in snapshots.iter().zip(&plain).zip(&attribution.days) {
                 assert_close(snapshot.main_total, expected.main_total);
                 assert_close(snapshot.main_avg_cost, expected.main_avg_cost);
@@ -586,7 +593,7 @@ bias=1
                 .find(|s| s.kind == "fallback" && s.holder == ChipHolder::Retail)
                 .unwrap()
                 .bought,
-            3.0,
+            super::super::CHEN_NORMAL_TURNOVER,
         );
     }
 

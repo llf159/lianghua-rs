@@ -58,14 +58,3 @@ pub(in crate::data::cyq_chen) fn assert_close(actual: f64, expected: f64) {
         "actual={actual}, expected={expected}"
     );
 }
-
-pub(in crate::data::cyq_chen) fn program_contains_call(
-    program: &crate::expr::parser::Stmts,
-) -> bool {
-    program.item.iter().any(|stmt| match stmt {
-        crate::expr::parser::Stmt::Assign { value, .. } => {
-            crate::expr::optimize::expr_contains_call(value)
-        }
-        crate::expr::parser::Stmt::Expr(expr) => crate::expr::optimize::expr_contains_call(expr),
-    })
-}

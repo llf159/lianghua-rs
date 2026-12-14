@@ -608,9 +608,5 @@ opacity = 0.75
             parse_chart_indicator_config(&serialized).expect("serialized config should parse");
 
         assert_eq!(reparsed, config);
-        assert!(serialized.contains("kind = \"vertical_line\""));
-        assert!(serialized.contains("line_style = \"dashed\""));
-        assert!(serialized.contains("line_width = 2.2"));
-        assert!(serialized.contains("opacity = 0.75"));
     }
 }

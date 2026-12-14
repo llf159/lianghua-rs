@@ -641,128 +641,160 @@ mod tests {
     }
 
     #[test]
-    fn realtime_url_keeps_comma_separated_symbol_list_unescaped() {
-        let url = sina_realtime_url("sh600000,sz000001");
-        assert_eq!(url, "http://hq.sinajs.cn/?list=sh600000,sz000001");
-        assert!(!url.contains("%2C"));
-    }
+    fn ts_code_conversion_and_batching() {
+        assert_eq!(ts_code_to_sina_code("600000.SH").unwrap(), "sh600000");
+        assert_eq!(ts_code_to_sina_code(" 000001.sz ").unwrap(), "sz000001");
+        assert_eq!(ts_code_to_sina_code("920002.BJ").unwrap(), "bj920002");
 
-    #[test]
-    fn tencent_realtime_url_keeps_comma_separated_symbol_list_unescaped() {
-        let url = tencent_realtime_url("sh600000,sz000001");
-        assert_eq!(url, "http://qt.gtimg.cn/q=sh600000,sz000001");
-        assert!(!url.contains("%2C"));
-    }
+        for invalid in [
+            "600000.HK",
+            "60000.SH",
+            "6000001.SH",
+            "60000a.SH",
+            "600000SH",
+        ] {
+            assert!(ts_code_to_sina_code(invalid).is_err(), "{invalid}");
+        }
 
-    #[test]
-    fn default_realtime_index_ts_codes_cover_major_a_share_indexes() {
+        let codes = vec![
+            "600000.SH".to_string(),
+            "000001.SZ".to_string(),
+            "920002.BJ".to_string(),
+        ];
         assert_eq!(
-            default_realtime_index_ts_codes(),
-            vec![
-                "000001.SH",
-                "399001.SZ",
-                "399006.SZ",
-                "899050.BJ",
-                "000300.SH",
-                "000905.SH",
-                "000852.SH",
-                "000510.SH",
-                "000688.SH",
-                "399673.SZ"
-            ]
+            sina_list_build(&codes, 2).unwrap(),
+            vec!["sh600000,sz000001", "bj920002"]
         );
+        assert!(sina_list_build(&codes, 0).is_err());
+        assert!(sina_list_build(&["600000.HK".to_string()], 2).is_err());
     }
 
     #[test]
-    fn parse_sina_quote_text_accepts_realtime_index_payload() {
-        let raw = r#"var hq_str_sh000001="上证指数,3979.7057,3993.2258,3987.0147,3997.4777,3958.4371,0,0,568545244,1185554610734,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-06-11,15:30:39,00,";"#;
+    fn parse_sina_quote_text_handles_valid_payload_zero_pre_close_and_malformed_lines() {
+        let raw = concat!(
+            r#"var hq_str_sh000001="上证指数,3979.7057,3993.2258,3987.0147,3997.4777,3958.4371,0,0,568545244,1185554610734,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-06-11,15:30:39,00,";"#,
+            "\n",
+            r#"var hq_str_sz000001="";"#,
+            "\n",
+            r#"var hq_str_bj920002="新股,10.0,0.0,12.0,12.5,9.5,0,0,1000,12000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-06-11,15:00:00,00,";"#
+        );
 
-        let quotes = parse_sina_quote_text(raw).expect("sina index quote should parse");
+        let quotes = parse_sina_quote_text(raw).expect("sina quotes should parse");
+        assert_eq!(quotes.len(), 2);
 
-        assert_eq!(quotes.len(), 1);
-        let quote = &quotes[0];
-        assert_eq!(quote.ts_code, "000001.SH");
-        assert_eq!(quote.name, "上证指数");
-        assert_eq!(quote.date, "2026-06-11");
-        assert_eq!(quote.time, "15:30:39");
-        assert_eq!(quote.open, 3979.7057);
-        assert_eq!(quote.pre_close, 3993.2258);
-        assert_eq!(quote.price, 3987.0147);
-        assert_eq!(quote.high, 3997.4777);
-        assert_eq!(quote.low, 3958.4371);
-        assert_close(quote.vol, 5685452.44);
-        assert_eq!(quote.amount, 1185554610734.0);
-        assert_close(quote.change_pct.unwrap(), -0.15554091631883038);
+        let index = &quotes[0];
+        assert_eq!(index.ts_code, "000001.SH");
+        assert_eq!(index.name, "上证指数");
+        assert_eq!(index.date, "2026-06-11");
+        assert_eq!(index.time, "15:30:39");
+        assert_eq!(index.open, 3979.7057);
+        assert_eq!(index.pre_close, 3993.2258);
+        assert_eq!(index.price, 3987.0147);
+        assert_eq!(index.high, 3997.4777);
+        assert_eq!(index.low, 3958.4371);
+        assert_close(index.vol, 5685452.44);
+        assert_eq!(index.amount, 1185554610734.0);
+        assert_close(index.change_pct.unwrap(), -0.15554091631883038);
+
+        assert_eq!(quotes[1].ts_code, "920002.BJ");
+        assert_eq!(quotes[1].change_pct, None);
+
+        for malformed in [
+            r#"invalid line without equals"#,
+            r#"let hq_str_sh000001="a,b";"#,
+            r#"var hq_str_sh000001="missing_ending""#,
+            r#"var hq_str_sh000001="too,few,fields";"#,
+            r#"var hq_str_hk00700="腾讯,1,1,1,1,1,0,0,100,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-06-11,15:00:00";"#,
+        ] {
+            assert!(parse_sina_quote_text(malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]
-    fn parse_tencent_quote_text_accepts_realtime_index_payload() {
-        let raw = r#"v_sh000001="1~上证指数~000001~3987.01~3993.23~3979.71~568545244~0~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~~20260611161416~-6.22~-0.16~3997.48~3958.44~3987.01/568545244/1185554610734~568545244~118555461~1.18~17.64~~3997.48~3958.44~0.98~616427.60~664964.51~0.00~-1~-1~0.91~0~3978.73~~~~~~118555461.0734~0.0000~0~ ~ZS~0.46~-1.74~~~~4258.86~3347.65~-2.72~-4.57~-2.65~4818965090870~~0.56~4.19~4818965090870~~~17.19~0.03~~CNY~0~~0.00~0~";"#;
+    fn parse_tencent_quote_text_parses_index_stock_and_skips_short_payloads() {
+        let raw = concat!(
+            r#"v_sh000001="1~上证指数~000001~3987.01~3993.23~3979.71~568545244~0~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~~20260611161416~-6.22~-0.16~3997.48~3958.44~3987.01/568545244/1185554610734~568545244~118555461~1.18~17.64~~3997.48~3958.44~0.98~616427.60~664964.51~0.00~-1~-1~0.91~0~3978.73~~~~~~118555461.0734~0.0000~0~ ~ZS~0.46~-1.74~~~~4258.86~3347.65~-2.72~-4.57~-2.65~4818965090870~~0.56~4.19~4818965090870~~~17.19~0.03~~CNY~0~~0.00~0~";"#,
+            r#"v_sz000002=""; v_sz000003="51~万科A";"#,
+            r#"v_sz000001="51~平安银行~000001~11.30~11.32~11.32~1156222~588658~567564~11.29~4714~11.28~6097~11.27~4340~11.26~5332~11.25~3510~11.30~1337~11.31~5129~11.32~12922~11.33~8979~11.34~9660~~20260611161409~-0.02~-0.18~11.39~11.25~11.30/1156222/1308133972~1156222~130813~0.60~5.09~~11.39~11.25~1.24~2192.83~2192.87~0.47~12.45~10.19~1.02~-14034~11.31~3.77~5.14~~~0.39~130813.3972~0.0000~0~ ~GP-A~-0.96~4.44~5.29~7.91~0.71~13.09~10.43~6.00~2.26~3.39~19405600653~19405918198~-22.63~-1.43~19405600653~~~0.43~0.00~~CNY~0~~11.35~-15597~";"#
+        );
 
-        let quotes = parse_tencent_quote_text(raw).expect("tencent index quote should parse");
+        let quotes = parse_tencent_quote_text(raw).expect("tencent quotes should parse");
+        assert_eq!(quotes.len(), 2);
 
-        assert_eq!(quotes.len(), 1);
-        let quote = &quotes[0];
-        assert_eq!(quote.ts_code, "000001.SH");
-        assert_eq!(quote.name, "上证指数");
-        assert_eq!(quote.date, "20260611");
-        assert_eq!(quote.time, "16:14:16");
-        assert_eq!(quote.open, 3979.71);
-        assert_eq!(quote.pre_close, 3993.23);
-        assert_eq!(quote.price, 3987.01);
-        assert_eq!(quote.high, 3997.48);
-        assert_eq!(quote.low, 3958.44);
-        assert_eq!(quote.vol, 568545244.0);
-        assert_eq!(quote.amount, 1185554610734.0);
-        assert_eq!(quote.change_pct, Some(-0.16));
-        assert_eq!(quote.volume_ratio, Some(0.91));
-        assert_eq!(quote.avg_price, Some(3978.73));
+        let index = &quotes[0];
+        assert_eq!(index.ts_code, "000001.SH");
+        assert_eq!(index.name, "上证指数");
+        assert_eq!(index.date, "20260611");
+        assert_eq!(index.time, "16:14:16");
+        assert_eq!(index.vol, 568545244.0);
+        assert_eq!(index.amount, 1185554610734.0);
+        assert_eq!(index.change_pct, Some(-0.16));
+        assert_eq!(index.volume_ratio, Some(0.91));
+        assert_eq!(index.avg_price, Some(3978.73));
+
+        let stock = &quotes[1];
+        assert_eq!(stock.ts_code, "000001.SZ");
+        assert_eq!(stock.name, "平安银行");
+        assert_eq!(stock.price, 11.30);
+        assert_eq!(stock.pre_close, 11.32);
+        assert_eq!(stock.open, 11.32);
+        assert_eq!(stock.high, 11.39);
+        assert_eq!(stock.low, 11.25);
+        assert_eq!(stock.vol, 1156222.0);
+        assert_eq!(stock.amount, 1308133972.0);
+        assert_eq!(stock.volume_ratio, Some(1.02));
+        assert_eq!(stock.avg_price, Some(11.31));
+
+        let compatible = stock.clone().into_sina_quote();
+        assert_eq!(compatible.ts_code, "000001.SZ");
+        assert_eq!(compatible.amount, 1308133972.0);
     }
 
     #[test]
-    fn parse_tencent_quote_text_maps_core_fields_to_sina_quote() {
-        let raw = r#"v_sz000001="51~平安银行~000001~11.30~11.32~11.32~1156222~588658~567564~11.29~4714~11.28~6097~11.27~4340~11.26~5332~11.25~3510~11.30~1337~11.31~5129~11.32~12922~11.33~8979~11.34~9660~~20260611161409~-0.02~-0.18~11.39~11.25~11.30/1156222/1308133972~1156222~130813~0.60~5.09~~11.39~11.25~1.24~2192.83~2192.87~0.47~12.45~10.19~1.02~-14034~11.31~3.77~5.14~~~0.39~130813.3972~0.0000~0~ ~GP-A~-0.96~4.44~5.29~7.91~0.71~13.09~10.43~6.00~2.26~3.39~19405600653~19405918198~-22.63~-1.43~19405600653~~~0.43~0.00~~CNY~0~~11.35~-15597~";"#;
+    fn parse_tencent_quote_text_amount_fallback_and_malformed_rejection() {
+        let mut fields = vec![""; 58];
+        fields[1] = "平安银行";
+        fields[3] = "11.30";
+        fields[4] = "11.32";
+        fields[5] = "11.32";
+        fields[30] = "20260611161409";
+        fields[32] = "-0.18";
+        fields[33] = "11.39";
+        fields[34] = "11.25";
+        fields[35] = "11.30/1156222/1308133972";
+        fields[36] = "1156222";
+        fields[37] = "130813";
+        fields[49] = "1.02";
+        fields[51] = "11.31";
 
-        let quotes = parse_tencent_quote_text(raw).expect("tencent quote should parse");
+        // Field 57 empty -> falls back to field 35 summary amount (in yuan).
+        let raw_summary = format!(r#"v_sz000001="{}";"#, fields.join("~"));
+        let summary_quotes = parse_tencent_quote_text(&raw_summary).unwrap();
+        assert_eq!(summary_quotes[0].amount, 1308133972.0);
 
-        assert_eq!(quotes.len(), 1);
-        let quote = &quotes[0];
-        assert_eq!(quote.ts_code, "000001.SZ");
-        assert_eq!(quote.name, "平安银行");
-        assert_eq!(quote.date, "20260611");
-        assert_eq!(quote.time, "16:14:09");
-        assert_eq!(quote.price, 11.30);
-        assert_eq!(quote.pre_close, 11.32);
-        assert_eq!(quote.open, 11.32);
-        assert_eq!(quote.high, 11.39);
-        assert_eq!(quote.low, 11.25);
-        assert_eq!(quote.vol, 1156222.0);
-        assert_eq!(quote.amount, 1308133972.0);
-        assert_eq!(quote.change_pct, Some(-0.18));
-        assert_eq!(quote.volume_ratio, Some(1.02));
-        assert_eq!(quote.avg_price, Some(11.31));
+        // Field 57 zero and field 35 missing amount -> falls back to field 37 (in 10k yuan).
+        fields[57] = "0";
+        fields[35] = "11.30/1156222/";
+        let raw_integer = format!(r#"v_sz000001="{}";"#, fields.join("~"));
+        let integer_quotes = parse_tencent_quote_text(&raw_integer).unwrap();
+        assert_eq!(integer_quotes[0].amount, 1308130000.0);
 
-        let compatible_quote = quote.clone().into_sina_quote();
-        assert_eq!(compatible_quote.ts_code, "000001.SZ");
-        assert_eq!(compatible_quote.amount, 1308133972.0);
-    }
+        // Malformed datetime and unknown market prefix are rejected.
+        fields[30] = "20260611";
+        assert!(
+            parse_tencent_quote_text(&format!(r#"v_sz000001="{}";"#, fields.join("~"))).is_err()
+        );
+        fields[30] = "20260611161409";
+        assert!(
+            parse_tencent_quote_text(&format!(r#"v_hk00700="{}";"#, fields.join("~"))).is_err()
+        );
 
-    #[test]
-    fn parse_tencent_quote_text_falls_back_to_integer_amount_field() {
-        let raw = r#"v_sz000001="51~平安银行~000001~11.30~11.32~11.32~1156222~588658~567564~11.29~4714~11.28~6097~11.27~4340~11.26~5332~11.25~3510~11.30~1337~11.31~5129~11.32~12922~11.33~8979~11.34~9660~~20260611161409~-0.02~-0.18~11.39~11.25~11.30/1156222/~1156222~130813~0.60~5.09~~11.39~11.25~1.24~2192.83~2192.87~0.47~12.45~10.19~1.02~-14034~11.31~3.77~5.14~~~~0.0000~0~ ~GP-A~-0.96~4.44~5.29~7.91~0.71~13.09~10.43~6.00~2.26~3.39~19405600653~19405918198~-22.63~-1.43~19405600653~~~0.43~0.00~~CNY~0~~11.35~-15597~";"#;
-
-        let quotes = parse_tencent_quote_text(raw).expect("tencent quote should parse");
-
-        assert_eq!(quotes[0].amount, 1308130000.0);
-    }
-
-    #[test]
-    fn parse_tencent_quote_text_skips_empty_or_short_payloads() {
-        let raw = r#"v_sz000001=""; v_sz000002="51~万科A";"#;
-
-        let quotes =
-            parse_tencent_quote_text(raw).expect("short tencent payload should be skipped");
-
-        assert!(quotes.is_empty());
+        for malformed in [
+            r#"invalid segment"#,
+            r#"x_sz000001="payload";"#,
+            r#"v_sz000001="missing_quote;"#,
+        ] {
+            assert!(parse_tencent_quote_text(malformed).is_err(), "{malformed}");
+        }
     }
 }

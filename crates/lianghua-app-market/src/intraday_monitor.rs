@@ -300,38 +300,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn template_validation_only_injects_uppercase_rank() {
+    fn template_validation_supports_current_realtime_and_injected_fields() {
         validate_intraday_monitor_template_expression(
             None,
-            "RANK <= 100 AND RT_OP >= 1 AND CYQ_TPR >= 0".to_string(),
+            "S_RANK <= 100 AND RT_OP >= 1 AND RT_FH <= 1 AND RT_VR > RT_VR5H AND CYQ_TPR >= 0"
+                .to_string(),
         )
-        .expect("uppercase RANK should validate");
+        .expect("current realtime and injected fields should validate");
 
-        let error = validate_intraday_monitor_template_expression(None, "rank <= 100".to_string())
-            .expect_err("lowercase rank should not be injected");
-        assert!(error.contains("rank"));
-    }
-
-    #[test]
-    fn template_validation_supports_short_realtime_fields_but_rejects_removed_long_aliases() {
-        validate_intraday_monitor_template_expression(
-            None,
-            "RT_OP >= 1 AND RT_FH <= 1 AND RT_VR > RT_VR5H".to_string(),
-        )
-        .expect("short realtime fields should validate");
-
-        for field in ["REALTIME_CHANGE_OPEN_PCT", "REALTIME_FALL_FROM_HIGH_PCT"] {
-            let error =
-                validate_intraday_monitor_template_expression(None, format!("{field} <= 1"))
-                    .expect_err("removed long alias should not validate");
-            assert!(error.contains(field));
-        }
+        let error =
+            validate_intraday_monitor_template_expression(None, "s_rank <= 100".to_string())
+                .expect_err("lowercase s_rank should not be injected");
+        assert!(error.contains("s_rank"));
     }
 
     #[test]
     fn intraday_template_runtime_key_collection_skips_injected_fields() {
         let program = parse_expression_program(
-            "M := MA(C, 5); M > MY_RT_IND AND RANK <= 50 AND SCORE > 0 AND RT_VR > RT_VR5H AND TOTAL_MV_YI > 10 AND CYQ_TPR > 0.6",
+            "M := MA(C, 5); M > MY_RT_IND AND S_RANK <= 50 AND RT_VR > RT_VR5H AND TOTAL_MV_YI > 10 AND CYQ_TPR > 0.6",
         )
         .expect("expression should parse");
 
@@ -342,8 +328,7 @@ mod tests {
         }
         assert!(!keys.contains("TOTAL_MV"));
         for injected_key in [
-            "RANK",
-            "SCORE",
+            "S_RANK",
             "RT_VR",
             "RT_VR5H",
             "TOTAL_MV_YI",

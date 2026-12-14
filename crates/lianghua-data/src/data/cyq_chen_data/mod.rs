@@ -117,10 +117,59 @@ pub struct CyqChenCheckpointRecovery<'a> {
     report: &'a dyn Fn(&str, &str),
 }
 
+const CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX: &str = "bz1:";
+
+fn compress_bytes_with_prefix(prefix: &str, bytes: &[u8]) -> Result<String, String> {
+    use base64::Engine as _;
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write as _;
+    let mut encoder = ZlibEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::fast());
+    encoder
+        .write_all(bytes)
+        .map_err(|e| format!("检查点压缩写入失败: {e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("检查点压缩收尾失败: {e}"))?;
+    let encoded_len = prefix.len() + compressed.len().div_ceil(3) * 4;
+    let mut out = String::with_capacity(encoded_len);
+    out.push_str(prefix);
+    base64::engine::general_purpose::STANDARD.encode_string(&compressed, &mut out);
+    Ok(out)
+}
+
+fn decompress_b64_bytes(b64: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    use flate2::read::ZlibDecoder;
+    use std::io::Read as _;
+    let compressed = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("检查点 base64 解码失败: {e}"))?;
+    let mut decoder = ZlibDecoder::new(compressed.as_slice());
+    let mut raw = Vec::new();
+    decoder
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("检查点 zlib 解压失败: {e}"))?;
+    Ok(raw)
+}
+
+pub(super) fn encode_cyq_chen_checkpoint_bins(bins: &[ChenChipBin]) -> Result<String, String> {
+    let bytes = bincode_next::encode_to_vec(bins, bincode_next::config::standard())
+        .map_err(|e| format!("新筹码分桶检查点编码失败: {e}"))?;
+    compress_bytes_with_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX, &bytes)
+}
+
+pub(super) fn encode_cyq_chen_checkpoint_state(
+    state: &crate::data::cyq_chen::ChenChipFeatureState,
+) -> Result<String, String> {
+    let bytes = bincode_next::encode_to_vec(state, bincode_next::config::standard())
+        .map_err(|e| format!("筹码特征检查点编码失败: {e}"))?;
+    compress_bytes_with_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX, &bytes)
+}
+
 pub(super) fn decode_cyq_chen_checkpoint(
     trade_date: &str,
-    bins_json: &str,
-    feature_json: Option<&str>,
+    bins_raw: &str,
+    feature_raw: Option<&str>,
 ) -> Result<
     (
         Vec<ChenChipBin>,
@@ -129,10 +178,25 @@ pub(super) fn decode_cyq_chen_checkpoint(
     String,
 > {
     let bins: Vec<ChenChipBin> =
-        serde_json::from_str(bins_json).map_err(|e| format!("新筹码分桶检查点损坏: {e}"))?;
+        if let Some(b64) = bins_raw.strip_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX) {
+            let bytes = decompress_b64_bytes(b64)?;
+            let (decoded, _) = bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
+                .map_err(|e| format!("新筹码分桶检查点二进制解码失败: {e}"))?;
+            decoded
+        } else {
+            serde_json::from_str(bins_raw).map_err(|e| format!("新筹码分桶检查点损坏: {e}"))?
+        };
+
+    let feature_raw = feature_raw.ok_or_else(|| "缺少筹码特征检查点".to_string())?;
     let state: crate::data::cyq_chen::ChenChipFeatureState =
-        serde_json::from_str(feature_json.ok_or_else(|| "缺少筹码特征检查点".to_string())?)
-            .map_err(|e| format!("筹码特征检查点损坏: {e}"))?;
+        if let Some(b64) = feature_raw.strip_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX) {
+            let bytes = decompress_b64_bytes(b64)?;
+            let (decoded, _) = bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
+                .map_err(|e| format!("筹码特征检查点二进制解码失败: {e}"))?;
+            decoded
+        } else {
+            serde_json::from_str(feature_raw).map_err(|e| format!("筹码特征检查点损坏: {e}"))?
+        };
     state.validate(trade_date, &bins)?;
     Ok((bins, state))
 }

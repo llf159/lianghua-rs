@@ -76,30 +76,45 @@ pub fn get_expression_capabilities() -> ExpressionCapabilitiesData {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        INTRADAY_REALTIME_FIELDS, RT_AVERAGE_PRICE, RT_FALL_FROM_HIGH_PCT, RT_OPEN_CHANGE_PCT,
-        RT_OPENING_VOLUME_RATIO_HIGH, RT_VOLUME_RATIO, get_expression_capabilities,
-    };
+    use std::collections::HashSet;
+
+    use super::get_expression_capabilities;
 
     #[test]
-    fn capabilities_are_derived_from_runtime_field_definitions() {
+    fn capabilities_expose_unique_core_functions_and_realtime_fields() {
         let capabilities = get_expression_capabilities();
-        let names = capabilities
-            .intraday_realtime_fields
-            .iter()
-            .map(|field| field.name.as_str())
-            .collect::<Vec<_>>();
 
-        assert_eq!(INTRADAY_REALTIME_FIELDS.len(), 5);
-        assert_eq!(
-            names,
-            [
-                RT_OPEN_CHANGE_PCT,
-                RT_FALL_FROM_HIGH_PCT,
-                RT_VOLUME_RATIO,
-                RT_OPENING_VOLUME_RATIO_HIGH,
-                RT_AVERAGE_PRICE,
-            ]
-        );
+        assert!(!capabilities.supported_functions.is_empty());
+        let fn_names: HashSet<&str> = capabilities
+            .supported_functions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(fn_names.len(), capabilities.supported_functions.len());
+        for core_fn in ["MA", "REF", "CROSS"] {
+            assert!(
+                fn_names.contains(core_fn),
+                "missing core function {core_fn}"
+            );
+        }
+
+        assert!(!capabilities.intraday_realtime_fields.is_empty());
+        let mut field_names = HashSet::new();
+        for field in &capabilities.intraday_realtime_fields {
+            assert!(!field.name.trim().is_empty());
+            assert!(!field.description.trim().is_empty());
+            assert!(!field.example.trim().is_empty());
+            assert!(
+                field_names.insert(field.name.as_str()),
+                "duplicate realtime field {}",
+                field.name
+            );
+        }
+        for core_field in ["RT_OP", "RT_FH", "RT_VR", "RT_VR5H", "RT_AVG"] {
+            assert!(
+                field_names.contains(core_field),
+                "missing realtime field {core_field}"
+            );
+        }
     }
 }

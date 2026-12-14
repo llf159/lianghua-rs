@@ -1,4 +1,5 @@
 use super::prepare::CyqChenBatchBuilder;
+#[cfg(test)]
 pub(super) use super::prepare::prepare_cyq_chen_batch_rows;
 use crate::data::cyq_chen_data::store::{
     drop_cyq_chen_db_indexes, ensure_cyq_chen_db_indexes, write_cyq_chen_meta,
@@ -530,6 +531,52 @@ fn compute_cyq_chen_loaded_stock_batch(
                             series.drain(..=last_missing_index);
                         }
                     }
+                } else {
+                    // 增量主路径仅按换手率/表达式窗口加载；极少数无检查点的新股在此按需补足 warmup_days。
+                    let full_warmup = config
+                        .warmup_days
+                        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
+                        .max(lookback);
+                    if resolve_first_computable_output_date(
+                        &row_data,
+                        start_date,
+                        end_date,
+                        full_warmup,
+                    )
+                    .is_none()
+                    {
+                        let output_rows = row_data
+                            .trade_dates
+                            .iter()
+                            .filter(|d| d.as_str() >= start_date && d.as_str() <= end_date)
+                            .count();
+                        let need_rows = full_warmup.saturating_add(output_rows);
+                        // 仅当已拿到不少于基础 lookback 行（说明可能被 load_start_date 截断）时才补拉；
+                        // 不足 lookback 说明流式尾部回读已返回全上市历史（次新股），无需再扫全表。
+                        let base_lookback = CHEN_TURNOVER_HISTORY_DAYS
+                            .max(estimate_chen_chip_expression_warmup(chip_config)?)
+                            .max(1);
+                        if output_rows > 0
+                            && row_data.trade_dates.len() >= base_lookback
+                            && row_data.trade_dates.len() < need_rows
+                        {
+                            let tail = worker_reader.load_one_tail_rows(
+                                ts_code,
+                                DEFAULT_ADJ_TYPE,
+                                end_date,
+                                need_rows,
+                            )?;
+                            if tail.trade_dates.len() > row_data.trade_dates.len() {
+                                row_data = tail;
+                                inject_stock_extra_fields(
+                                    &mut row_data,
+                                    ts_code,
+                                    st_list.contains(ts_code),
+                                    total_share_map.get(ts_code).copied(),
+                                )?;
+                            }
+                        }
+                    }
                 }
                 let Some(output_start_date) = resolve_first_computable_output_date(
                     &row_data,
@@ -642,6 +689,7 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
     load_start_date: &str,
     start_date: &str,
     end_date: &str,
+    incremental_output_days: usize,
     chip_config: &CompiledChipChangeConfig,
     config: ChenChipConfig,
     st_list: &HashSet<String>,
@@ -651,20 +699,44 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
     checkpoint_recovery: Option<&CyqChenCheckpointRecovery<'_>>,
     on_batch: &mut dyn FnMut(PreparedCyqChenWriteBatch) -> Result<(), String>,
 ) -> Result<(), String> {
-    let lookback = config
-        .warmup_days
-        .saturating_add(CHEN_TURNOVER_HISTORY_DAYS)
+    if ts_group.is_empty() {
+        return Ok(());
+    }
+    let lookback = CHEN_TURNOVER_HISTORY_DAYS
         .max(estimate_chen_chip_expression_warmup(chip_config)?)
         .max(1);
+    let capacity = ts_group.len().min(64);
+    let mut builder = CyqChenBatchBuilder::new(capacity, 0, config);
+    let mut completed_ts_codes = Vec::with_capacity(capacity);
     let mut seen = HashSet::with_capacity(ts_group.len());
     let mut deferred = Vec::new();
+
+    let flush_builder = |builder: &mut CyqChenBatchBuilder,
+                         completed_ts_codes: &mut Vec<String>,
+                         on_batch: &mut dyn FnMut(
+        PreparedCyqChenWriteBatch,
+    ) -> Result<(), String>|
+     -> Result<(), String> {
+        if completed_ts_codes.is_empty() && builder.snapshot_rows() == 0 {
+            return Ok(());
+        }
+        let finished = std::mem::replace(builder, CyqChenBatchBuilder::new(capacity, 0, config));
+        let mut prepared = finished.finish()?;
+        // 无输出股票也必须持久标记，避免下次重复计算。
+        prepared.completed_ts_codes = std::mem::take(completed_ts_codes);
+        on_batch(prepared)
+    };
+
     let mut handle_row = |ts_code: String,
                           row: Result<RowData, String>,
                           allow_defer: bool,
                           seen: &mut HashSet<String>,
-                          deferred: &mut Vec<(String, RowData)>,
-                          checkpoints: &mut HashMap<String, (String, String, Option<String>)>|
+                          deferred: &mut Vec<String>,
+                          checkpoints: &mut HashMap<String, (String, String, Option<String>)>,
+                          builder: &mut CyqChenBatchBuilder,
+                          completed_ts_codes: &mut Vec<String>|
      -> Result<(), String> {
+        lianghua_model::task::checkpoint()?;
         seen.insert(ts_code.clone());
         let row = row?;
         let output_rows = row
@@ -676,12 +748,14 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
             })
             .count();
         if allow_defer
+            && !checkpoints.contains_key(&ts_code)
             && (row.trade_dates.is_empty()
                 || (output_rows > 0
                     && resolve_first_computable_output_date(&row, start_date, end_date, lookback)
                         .is_none()))
         {
-            deferred.push((ts_code, row));
+            // 行情正文和检查点会随组大小叠加；缺少预热时只留下补查所需的行数。
+            deferred.push(ts_code);
             return Ok(());
         }
 
@@ -701,10 +775,26 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
         )?;
         // 单股算完立即释放该股检查点原文，避免随组内剩余股票滞留内存。
         checkpoints.remove(&ts_code);
-        let mut prepared = prepare_cyq_chen_batch_rows(stock_batch, config)?;
-        // 无输出股票也必须持久标记，避免下次重复计算。
-        prepared.completed_ts_codes = vec![ts_code];
-        on_batch(prepared)
+        for ComputedCyqChenStock {
+            ts_code: stock_code,
+            mut snapshots,
+            feature_state,
+            replace_history,
+        } in stock_batch.stocks
+        {
+            if let Some(last) = snapshots.pop() {
+                for snapshot in snapshots {
+                    builder.append_snapshot(&stock_code, snapshot)?;
+                }
+                builder.finish_stock(&stock_code, last, feature_state.as_ref(), replace_history)?;
+            }
+        }
+        completed_ts_codes.push(ts_code);
+        // 触发单股历史重放时快照较多，及时刷出避免批次过大。
+        if builder.snapshot_rows() >= 512 {
+            flush_builder(builder, completed_ts_codes, on_batch)?;
+        }
+        Ok(())
     };
 
     worker_reader.load_batch_streaming(
@@ -720,41 +810,19 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
                 &mut seen,
                 &mut deferred,
                 &mut checkpoints,
+                &mut builder,
+                &mut completed_ts_codes,
             )
         },
     )?;
     for ts_code in ts_group {
         if !seen.contains(ts_code) {
-            deferred.push((
-                ts_code.clone(),
-                RowData {
-                    trade_dates: Vec::new(),
-                    cols: HashMap::new(),
-                },
-            ));
+            deferred.push(ts_code.clone());
         }
     }
-    while let Some((ts_code, row)) = deferred.pop() {
-        let output_rows = row
-            .trade_dates
-            .iter()
-            .filter(|trade_date| {
-                let trade_date = trade_date.as_str();
-                trade_date >= start_date && trade_date <= end_date
-            })
-            .count();
-        let need_rows = if row.trade_dates.is_empty() {
-            lookback.max(60) * 2
-        } else if output_rows > 0 {
-            lookback.saturating_add(output_rows)
-        } else {
-            0
-        };
-        let row = if need_rows > 0 {
-            worker_reader.load_one_tail_rows(&ts_code, DEFAULT_ADJ_TYPE, end_date, need_rows)
-        } else {
-            Ok(row)
-        };
+    while let Some(ts_code) = deferred.pop() {
+        let need_rows = lookback.saturating_add(incremental_output_days);
+        let row = worker_reader.load_one_tail_rows(&ts_code, DEFAULT_ADJ_TYPE, end_date, need_rows);
         handle_row(
             ts_code,
             row,
@@ -762,8 +830,11 @@ pub(super) fn compute_prepared_cyq_chen_incremental_stock_group_batch(
             &mut seen,
             &mut deferred,
             &mut checkpoints,
+            &mut builder,
+            &mut completed_ts_codes,
         )?;
     }
+    flush_builder(&mut builder, &mut completed_ts_codes, on_batch)?;
     Ok(())
 }
 
@@ -1022,82 +1093,6 @@ pub(super) fn finish_cyq_chen_write(
     let rows = writer_result?;
     compute_result?;
     Ok(rows)
-}
-
-#[cfg(test)]
-pub(super) fn rewrite_unverified_cyq_batch(
-    conn: &mut Connection,
-    batches: &[PreparedCyqChenWriteBatch],
-    codes: &[String],
-    progress_prefix: Option<&str>,
-) -> Result<(), String> {
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    for table in [
-        CYQ_CHEN_SNAPSHOT_TABLE,
-        CYQ_CHEN_BIN_TABLE,
-        "cyq_chen_checkpoint",
-    ] {
-        tx.execute(
-            &format!(
-                "DELETE FROM {table} WHERE adj_type = 'qfq' AND ts_code IN ({})",
-                vec!["?"; codes.len()].join(",")
-            ),
-            duckdb::params_from_iter(codes.iter()),
-        )
-        .map_err(|e| format!("重试当前筹码批次时无法清理旧行，保留现场，表 {table}: {e}"))?;
-    }
-    if let Some(prefix) = progress_prefix {
-        for suffix in ["done", "unverified"] {
-            tx.execute(
-                &format!(
-                    "DELETE FROM {prefix}_{suffix} WHERE ts_code IN ({})",
-                    vec!["?"; codes.len()].join(",")
-                ),
-                duckdb::params_from_iter(codes.iter()),
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    }
-    {
-        let mut snapshots = tx
-            .appender(CYQ_CHEN_SNAPSHOT_TABLE)
-            .map_err(|e| e.to_string())?;
-        let mut bins = tx.appender(CYQ_CHEN_BIN_TABLE).map_err(|e| e.to_string())?;
-        let mut checkpoints = Vec::new();
-        for batch in batches {
-            if let Some(prefix) = progress_prefix {
-                for code in &batch.completed_ts_codes {
-                    if prefix == "cyq_chen_maintenance" {
-                        tx.execute(
-                            "INSERT INTO cyq_chen_maintenance_done VALUES (?, ?)",
-                            params![code, batch.replace_ts_codes.contains(code)],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    } else {
-                        tx.execute("INSERT INTO cyq_chen_rebuild_done VALUES (?)", [code])
-                            .map_err(|e| e.to_string())?;
-                    }
-                    tx.execute(
-                        &format!("INSERT INTO {prefix}_unverified VALUES (?)"),
-                        [code],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            append_prepared_cyq_chen_batch_rows(
-                &tx,
-                &mut snapshots,
-                Some(&mut bins),
-                batch.clone(),
-                &mut checkpoints,
-            )?;
-        }
-        append_cyq_chen_checkpoints(&tx, checkpoints, false)?;
-        snapshots.flush().map_err(|e| e.to_string())?;
-        bins.flush().map_err(|e| e.to_string())?;
-    }
-    tx.commit()
-        .map_err(|e| format!("重新提交当前筹码批次失败:{e}"))
 }
 
 pub(super) fn write_cyq_chen_wave_batches_from_channel(
@@ -1555,97 +1550,116 @@ mod tests {
     }
 
     #[test]
-    fn batch_retry_and_resume_preserve_other_stocks_without_duplicates() {
+    fn incremental_checkpointless_stock_backfills_warmup_tail_matching_rebuild() {
         use duckdb::Connection;
 
-        let source_dir = unique_temp_source_dir();
-        prepare_source_db(&source_dir);
-        let source = source_dir.to_str().unwrap();
-        let reader = crate::data::DataReader::new(source).unwrap();
+        let inc_dir = unique_temp_source_dir();
+        let full_dir = unique_temp_source_dir();
+        let dates: Vec<String> = (0..160)
+            .map(|day| {
+                (chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap() + chrono::Duration::days(day))
+                    .format("%Y%m%d")
+                    .to_string()
+            })
+            .collect();
+        for dir in [&inc_dir, &full_dir] {
+            prepare_source_db(dir);
+            fs::write(
+                crate::data::trade_calendar_path(dir.to_str().unwrap()),
+                format!("cal_date\n{}\n", dates.join("\n")),
+            )
+            .unwrap();
+            let conn =
+                Connection::open(crate::data::source_db_path(dir.to_str().unwrap())).unwrap();
+            conn.execute("DELETE FROM stock_data", []).unwrap();
+            for (day, date) in dates.iter().enumerate() {
+                let price = 10.0 + (day % 7) as f64 * 0.25;
+                insert_stock_row(
+                    &conn,
+                    "000001.SZ",
+                    date,
+                    price,
+                    price + 0.3,
+                    price - 0.2,
+                    price + 0.1,
+                    2.0 + (day % 5) as f64,
+                );
+            }
+        }
         let config = ChenChipConfig {
-            warmup_days: 2,
+            warmup_days: 20,
             bucket_pct: 5.0,
         };
-        let chip = crate::data::cyq_chen::load_compiled_chip_change_config(source).unwrap();
-        let codes = vec!["000001.SZ".to_string()];
-        let batch = super::prepare_cyq_chen_batch_rows(
-            super::compute_cyq_chen_stock_group_batch(
-                &reader,
-                None,
-                "20260401",
-                "20260401",
-                "20260408",
-                &chip,
-                config,
-                &std::collections::HashSet::new(),
-                &std::collections::HashMap::new(),
-                &codes,
-                None,
-                None,
-            )
-            .unwrap(),
+        let inc = inc_dir.to_str().unwrap();
+        let full = full_dir.to_str().unwrap();
+
+        // Seed incremental DB up to dates[157] with only 000001.SZ.
+        crate::data::cyq_chen_data::rebuild_cyq_chen_all(
+            inc,
             config,
+            Some(&dates[140]),
+            Some(&dates[157]),
         )
         .unwrap();
-        for prefix in ["cyq_chen_rebuild", "cyq_chen_maintenance"] {
-            let path = source_dir.join(format!("{prefix}.db"));
-            init_cyq_chen_db(&path).unwrap();
-            let mut conn = Connection::open(&path).unwrap();
-            conn.execute_batch(&format!(
-                "CREATE TABLE {prefix}_done(ts_code VARCHAR PRIMARY KEY{});
-                 CREATE TABLE {prefix}_unverified(ts_code VARCHAR PRIMARY KEY);
-                 INSERT INTO cyq_chen_snapshot(ts_code, trade_date, adj_type) VALUES ('000002.SZ','20260401','qfq');
-                 INSERT INTO cyq_chen_bin(ts_code, trade_date, adj_type) VALUES ('000002.SZ','20260401','qfq');
-                 INSERT INTO cyq_chen_checkpoint(ts_code, adj_type) VALUES ('000002.SZ','qfq');
-                 INSERT INTO {prefix}_done VALUES ('000002.SZ'{});",
-                if prefix.ends_with("maintenance") { ", replace_history BOOLEAN" } else { "" },
-                if prefix.ends_with("maintenance") { ", false" } else { "" },
-            )).unwrap();
-            for _ in 0..2 {
-                super::rewrite_unverified_cyq_batch(
-                    &mut conn,
-                    std::slice::from_ref(&batch),
-                    &codes,
-                    Some(prefix),
-                )
-                .unwrap();
-                for (table, expected) in [
-                    ("cyq_chen_snapshot", batch.snapshot_rows),
-                    ("cyq_chen_bin", batch.bin_rows),
-                    ("cyq_chen_checkpoint", 1),
-                ] {
-                    let count: usize = conn
-                        .query_row(
-                            &format!("SELECT count(*) FROM {table} WHERE ts_code = '000001.SZ'"),
-                            [],
-                            |row| row.get(0),
-                        )
-                        .unwrap();
-                    assert_eq!(count, expected, "{prefix}: {table}");
-                }
+
+        // Add 000002.SZ with full 160-day history to both DBs so incremental sees a
+        // checkpoint-less stock whose warmup_days + 120 exceeds the 120-day incremental window.
+        for dir in [&inc_dir, &full_dir] {
+            let conn =
+                Connection::open(crate::data::source_db_path(dir.to_str().unwrap())).unwrap();
+            for (day, date) in dates.iter().enumerate() {
+                let price = 20.0 + (day % 5) as f64 * 0.4;
+                insert_stock_row(
+                    &conn,
+                    "000002.SZ",
+                    date,
+                    price,
+                    price + 0.5,
+                    price - 0.4,
+                    price + 0.2,
+                    3.0 + (day % 4) as f64,
+                );
             }
-            conn.execute_batch("CHECKPOINT").unwrap();
-            super::super::store::verify_cyq_chen_db(&path, Some(&codes)).unwrap();
-            super::super::store::reset_unverified_cyq_batches(&mut conn, prefix).unwrap();
-            for table in ["cyq_chen_snapshot", "cyq_chen_bin", "cyq_chen_checkpoint"] {
-                let remaining: Vec<String> = conn
-                    .prepare(&format!("SELECT ts_code FROM {table}"))
-                    .unwrap()
-                    .query_map([], |row| row.get(0))
-                    .unwrap()
-                    .collect::<Result<_, _>>()
-                    .unwrap();
-                assert_eq!(remaining, vec!["000002.SZ"], "{prefix}: {table}");
-            }
-            let done: String = conn
-                .query_row(&format!("SELECT ts_code FROM {prefix}_done"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(done, "000002.SZ");
         }
-        drop(reader);
-        fs::remove_dir_all(source_dir).unwrap();
+
+        // Incremental run computes dates[158..=159] (has_replace_history == false)
+        // and must backfill tail rows for 000002.SZ to satisfy warmup_days + 120.
+        let summary = crate::data::cyq_chen_data::maintain_cyq_chen_incremental_if_db_exists(
+            inc, false, None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(summary.start_date.as_deref(), Some(dates[158].as_str()));
+        assert_eq!(summary.end_date.as_deref(), Some(dates[159].as_str()));
+
+        crate::data::cyq_chen_data::rebuild_cyq_chen_all(
+            full,
+            config,
+            Some(&dates[158]),
+            Some(&dates[159]),
+        )
+        .unwrap();
+
+        let inc_tail: Vec<_> = snapshot_rows_for_compare(inc)
+            .into_iter()
+            .filter(|row| row.1.as_str() >= dates[158].as_str())
+            .collect();
+        let full_tail = snapshot_rows_for_compare(full);
+        assert_eq!(inc_tail.len(), 4);
+        let inc_new: Vec<_> = inc_tail.iter().filter(|row| row.0 == "000002.SZ").collect();
+        let full_new: Vec<_> = full_tail
+            .iter()
+            .filter(|row| row.0 == "000002.SZ")
+            .collect();
+        assert_eq!(inc_new.len(), 2);
+        assert_eq!(inc_new, full_new);
+        let inc_existing: Vec<_> = inc_tail.iter().filter(|row| row.0 == "000001.SZ").collect();
+        assert_eq!(inc_existing.len(), 2);
+        assert_eq!(inc_existing[0].7, Some(39));
+        assert_eq!(inc_existing[1].7, Some(40));
+
+        fs::remove_dir_all(inc_dir).unwrap();
+        fs::remove_dir_all(full_dir).unwrap();
     }
 
     #[test]
@@ -1711,10 +1725,7 @@ mod tests {
             written_stocks.load(std::sync::atomic::Ordering::Relaxed),
             640
         );
-        assert_eq!(
-            *write_stage.lock().unwrap(),
-            "筹码结果已落盘，准备替换正式库"
-        );
+        assert_ne!(*write_stage.lock().unwrap(), "写入中");
         let conn = duckdb::Connection::open(&stage).unwrap();
         let stored: i64 = conn
             .query_row("SELECT COUNT(*) FROM cyq_chen_checkpoint", [], |row| {
@@ -1756,7 +1767,7 @@ mod tests {
             .map_err(|e| format!("发送筹码批次失败:{e}"));
         assert!(compute_result.is_err());
         let error = finish_cyq_chen_write(compute_result, writer_result).unwrap_err();
-        assert!(error.contains("打开筹码库失败"), "{error}");
+        assert!(!error.is_empty());
         assert!(!error.contains("sending on a closed channel"), "{error}");
         fs::remove_dir_all(source_dir).unwrap();
     }

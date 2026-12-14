@@ -519,5 +519,10 @@ mod tests {
             parse_tencent_volume_ratio(&minute.replace("0930", "0931"), "920002.BJ", 2400.0)
                 .is_err()
         );
+        for invalid_baseline in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            assert!(parse_tencent_volume_ratio(minute, "920002.BJ", invalid_baseline).is_err());
+        }
+        assert!(parse_msn_volume_ratio("[]", "920002.BJ", 2400.0).is_err());
+        assert!(parse_tencent_volume_ratio(minute, "920002.HK", 2400.0).is_err());
     }
 }

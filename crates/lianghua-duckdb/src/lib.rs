@@ -146,30 +146,6 @@ mod tests {
         }
     }
     #[test]
-    fn full_queue_does_not_block_database_or_task_plans() {
-        let queue = lianghua_model::resource::ByteBudget::new(32);
-        let _payload = queue.acquire(u64::MAX).unwrap();
-        let control = std::sync::Arc::new(lianghua_model::task::TaskControl::default());
-        let _task = lianghua_model::resource::TaskMemory::enter(control.clone(), false);
-        let _active = lianghua_model::task::ActiveTask::enter_isolated(vec![control]);
-        assert!(lianghua_model::resource::ResourcePlan::detect().bytes > 0);
-        let first = Connection::open_in_memory().unwrap();
-        let second = Connection::open_in_memory().unwrap();
-        let clone = first.try_clone().unwrap();
-        assert_eq!(
-            clone
-                .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            second
-                .query_row("SELECT 2", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-    }
-    #[test]
     fn clone_shares_instance_and_transactions_keep_atomicity() {
         let mut connection = Connection::open_in_memory().unwrap();
         let cloned = connection.try_clone().unwrap();

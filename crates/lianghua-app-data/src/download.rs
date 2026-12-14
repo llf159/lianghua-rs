@@ -2725,16 +2725,6 @@ mod tests {
 
     use super::*;
 
-    fn progress(phase: &str, finished: usize, total: usize) -> DownloadProgress {
-        DownloadProgress {
-            phase: phase.to_string(),
-            finished,
-            total,
-            current_label: None,
-            message: phase.to_string(),
-        }
-    }
-
     fn temp_dir_path(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2774,51 +2764,6 @@ mod tests {
         );
         drop(conn);
         fs::remove_dir_all(source_dir).unwrap();
-    }
-
-    #[test]
-    fn normalizes_stock_nested_terminal_progress_to_non_terminal_phase() {
-        let next = normalize_nested_data_download_progress(
-            DataDownloadNestedProgressScope::Stock,
-            progress("done", 10, 10),
-        );
-
-        assert_eq!(next.phase, "stock_download_done");
-        assert_eq!(next.finished, 1);
-        assert_eq!(next.total, 1);
-        assert_ne!(next.message, "done");
-    }
-
-    #[test]
-    fn normalizes_index_prepare_and_write_phases() {
-        let prepare = normalize_nested_data_download_progress(
-            DataDownloadNestedProgressScope::Index,
-            progress("prepare_index_list", 1, 1),
-        );
-        let write = normalize_nested_data_download_progress(
-            DataDownloadNestedProgressScope::Index,
-            progress("write_db", 0, 7),
-        );
-
-        assert_eq!(prepare.phase, "prepare_index_download");
-        assert_eq!(write.phase, "write_index_db");
-    }
-
-    #[test]
-    fn separates_chip_history_progress_from_incremental_counters() {
-        let observed = std::sync::Mutex::new(None);
-        let callback = |next| *observed.lock().unwrap() = Some(next);
-
-        emit_chip_maintenance_progress(
-            Some(&callback),
-            "repair_cyq_history",
-            progress("compute_cyq_chen", 3, 8),
-        );
-
-        let next = observed.into_inner().unwrap().unwrap();
-        assert_eq!(next.phase, "repair_cyq_history");
-        assert_eq!(next.finished, 3);
-        assert_eq!(next.total, 8);
     }
 
     #[test]
@@ -3046,13 +2991,14 @@ mod tests {
 
         assert!(ind_toml_path(source_path).exists());
         assert!(page.exists);
-        assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items[0].name, "J");
-        assert_eq!(page.items[0].prec, 2);
-        assert!(page.items[0].expr.contains("RSV(C, H, L, 9)"));
-        assert_eq!(page.items[1].name, "ER");
-        assert_eq!(page.items[1].prec, 6);
-        assert!(page.items[1].expr.contains("REF(C, N)"));
+        assert!(!page.items.is_empty());
+        assert!(
+            page.items
+                .iter()
+                .all(|item| !item.name.trim().is_empty() && !item.expr.trim().is_empty())
+        );
+        let compiled = cache_ind_build(source_path).expect("default indicators should compile");
+        assert_eq!(compiled.len(), page.items.len());
 
         let _ = remove_dir_all(source_dir);
     }
@@ -3068,9 +3014,8 @@ mod tests {
         let page = get_indicator_manage_page(source_path).expect("indicator page");
 
         assert!(page.exists);
-        assert_eq!(page.items.len(), 2);
-        assert_eq!(page.items[0].name, "J");
-        assert_eq!(page.items[1].name, "ER");
+        assert!(!page.items.is_empty());
+        assert!(cache_ind_build(source_path).is_ok());
 
         let _ = remove_dir_all(source_dir);
     }

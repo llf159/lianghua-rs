@@ -425,6 +425,13 @@ fn expr_uses_runtime_key(expr: &Expr, locals: &HashSet<String>, target_key: &str
     }
 }
 
+struct PreloadedMarketCache {
+    start_date: String,
+    end_date: String,
+    index_values: Option<HashMap<String, HashMap<String, Option<f64>>>>,
+    panel_values: Option<panel::PanelValues>,
+}
+
 pub struct DataReader {
     pub conn: Connection,
     pub query_sql: String,
@@ -435,6 +442,8 @@ pub struct DataReader {
     pub source_dir: String,
     shareholder_conn: Option<Connection>,
     inject_tor_r: bool,
+    runtime_panel_all_market: bool,
+    market_cache: Option<std::sync::Arc<PreloadedMarketCache>>,
 }
 
 #[derive(Debug, Clone)]
@@ -490,7 +499,41 @@ impl DataReader {
                 .transpose()
                 .map_err(|e| format!("克隆股东数据读取连接失败:{e}"))?,
             inject_tor_r: self.inject_tor_r,
+            runtime_panel_all_market: self.runtime_panel_all_market,
+            market_cache: self.market_cache.clone(),
         })
+    }
+
+    pub fn preload_market_cache(&mut self, start_date: &str, end_date: &str) -> Result<(), String> {
+        let preload_index = !self.runtime_index_cols.is_empty();
+        let preload_panel = !self.runtime_panel_fields.is_empty() && self.runtime_panel_all_market;
+        if !preload_index && !preload_panel {
+            return Ok(());
+        }
+        let index_values = if preload_index {
+            Some(self.load_runtime_index_values(start_date, end_date)?)
+        } else {
+            None
+        };
+        let panel_values = if preload_panel {
+            Some(panel::load_values(
+                &self.conn,
+                &self.source_dir,
+                &self.runtime_panel_fields,
+                &[],
+                start_date,
+                end_date,
+            )?)
+        } else {
+            None
+        };
+        self.market_cache = Some(std::sync::Arc::new(PreloadedMarketCache {
+            start_date: start_date.to_string(),
+            end_date: end_date.to_string(),
+            index_values,
+            panel_values,
+        }));
+        Ok(())
     }
 
     pub fn new_with_optional_tor_r(
@@ -617,7 +660,7 @@ impl DataReader {
             }
         }
         let include_panel = required_runtime_keys.is_none();
-        let runtime_panel_fields = configured_panel
+        let selected_panel = configured_panel
             .iter()
             .filter(|(key, _)| {
                 required_runtime_keys
@@ -625,6 +668,12 @@ impl DataReader {
                         keys.contains(key)
                     })
             })
+            .collect::<Vec<_>>();
+        let runtime_panel_all_market = selected_panel
+            .iter()
+            .all(|(_, scope)| *scope == IndicatorScope::Market);
+        let runtime_panel_fields = selected_panel
+            .into_iter()
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         if let Some(required_runtime_keys) = required_runtime_keys {
@@ -705,6 +754,8 @@ impl DataReader {
             conn,
             shareholder_conn,
             inject_tor_r,
+            runtime_panel_all_market,
+            market_cache: None,
             query_sql,
             query_tail_rows_sql,
             cols_table: db_cols_table,
@@ -985,29 +1036,278 @@ impl DataReader {
         }
         result.retain(|_, row_data| !row_data.trade_dates.is_empty());
         if !result.is_empty() && !self.runtime_index_cols.is_empty() {
-            let index_values_by_key = self.load_runtime_index_values(&start_date, end_date)?;
+            let cached = self
+                .market_cache
+                .as_deref()
+                .filter(|cache| {
+                    cache.start_date.as_str() <= start_date.as_str()
+                        && end_date <= cache.end_date.as_str()
+                })
+                .and_then(|cache| cache.index_values.as_ref());
+            let owned;
+            let index_values_by_key = match cached {
+                Some(values) => values,
+                None => {
+                    owned = self.load_runtime_index_values(&start_date, end_date)?;
+                    &owned
+                }
+            };
             for row_data in result.values_mut() {
-                self.inject_runtime_index_series(row_data, &index_values_by_key);
+                self.inject_runtime_index_series(row_data, index_values_by_key);
                 row_data.validate()?;
             }
         }
 
         if !result.is_empty() && !self.runtime_panel_fields.is_empty() {
-            let values = panel::load_values(
-                &self.conn,
-                &self.source_dir,
-                &self.runtime_panel_fields,
-                ts_codes,
-                &start_date,
-                end_date,
-            )?;
+            let cached = self
+                .market_cache
+                .as_deref()
+                .filter(|cache| {
+                    cache.start_date.as_str() <= start_date.as_str()
+                        && end_date <= cache.end_date.as_str()
+                })
+                .and_then(|cache| cache.panel_values.as_ref());
+            let owned;
+            let values = match cached {
+                Some(values) => values,
+                None => {
+                    owned = panel::load_values(
+                        &self.conn,
+                        &self.source_dir,
+                        &self.runtime_panel_fields,
+                        ts_codes,
+                        &start_date,
+                        end_date,
+                    )?;
+                    &owned
+                }
+            };
             for (code, row) in result.iter_mut() {
-                panel::inject_values(row, code, &self.runtime_panel_fields, &values);
+                panel::inject_values(row, code, &self.runtime_panel_fields, values);
                 row.validate()?;
             }
         }
 
         Ok(result)
+    }
+
+    /// 单次流式扫描指定日期区间行情，仅保留 `target_codes` 中的股票。
+    /// 去掉 SQL 全局排序以避免 DuckDB 排序内存峰值，改为在 Rust 侧按个股校验并按需排序。
+    pub fn load_all_in_range(
+        &self,
+        adj_type: &str,
+        load_start_date: &str,
+        end_date: &str,
+        target_codes: &HashSet<String>,
+    ) -> Result<HashMap<String, RowData>, String> {
+        if target_codes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut select_cols = vec!["ts_code".to_string(), "trade_date".to_string()];
+        for (db_col, _) in &self.cols_table {
+            select_cols.push(format!(
+                "TRY_CAST(\"{}\" AS DOUBLE) AS \"{}\"",
+                db_col, db_col
+            ));
+        }
+        let sql = format!(
+            r#"
+            SELECT
+                {}
+            FROM stock_data
+            WHERE adj_type = ?
+              AND trade_date >= ?
+              AND trade_date <= ?
+            "#,
+            select_cols.join(",\n"),
+        );
+
+        let mut result = read_with_retry(
+            "单次批量读取全市场行情",
+            || -> Result<_, String> {
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("预编译全市场区间查询SQL失败:{e}"))?;
+                stmt.execute(params![adj_type, load_start_date, end_date])
+                    .map_err(|e| format!("执行全市场区间查询失败:{e}"))?;
+
+                let col_count = self.cols_table.len();
+                let mut raw_rows: HashMap<String, (Vec<String>, Vec<Vec<Option<f64>>>)> =
+                    HashMap::with_capacity(target_codes.len());
+
+                while let Some(array) = stmt
+                    .step()
+                    .map_err(|e| format!("读取全市场区间行情数据块失败:{e}"))?
+                {
+                    lianghua_model::task::checkpoint()?;
+                    let batch = duckdb::arrow::record_batch::RecordBatch::from(&array);
+                    let codes = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or("全市场查询ts_code不是字符串")?;
+                    let dates = batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or("全市场查询trade_date不是字符串")?;
+                    let numeric = (0..col_count)
+                        .map(|index| {
+                            batch
+                                .column(index + 2)
+                                .as_any()
+                                .downcast_ref::<Float64Array>()
+                                .ok_or("全市场查询数值列不是DOUBLE")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for index in 0..batch.num_rows() {
+                        if codes.is_null(index) || dates.is_null(index) {
+                            return Err("全市场行情的股票代码或交易日为空".into());
+                        }
+                        let code = codes.value(index);
+                        if !target_codes.contains(code) {
+                            continue;
+                        }
+                        let (dates_vec, col_vecs) = match raw_rows.get_mut(code) {
+                            Some(entry) => entry,
+                            None => {
+                                raw_rows.insert(
+                                    code.to_string(),
+                                    (
+                                        Vec::with_capacity(140),
+                                        (0..col_count).map(|_| Vec::with_capacity(140)).collect(),
+                                    ),
+                                );
+                                raw_rows.get_mut(code).expect("inserted code")
+                            }
+                        };
+                        dates_vec.push(dates.value(index).to_string());
+                        for (col_vec, column) in col_vecs.iter_mut().zip(&numeric) {
+                            col_vec.push((!column.is_null(index)).then(|| column.value(index)));
+                        }
+                    }
+                }
+                drop(stmt);
+                let mut result: HashMap<String, RowData> = HashMap::with_capacity(raw_rows.len());
+                for (code, (mut trade_dates, mut col_vecs)) in raw_rows {
+                    let sorted = trade_dates.windows(2).all(|w| w[0] <= w[1]);
+                    if !sorted {
+                        let mut order: Vec<usize> = (0..trade_dates.len()).collect();
+                        order.sort_by(|&a, &b| trade_dates[a].cmp(&trade_dates[b]));
+                        trade_dates = order
+                            .iter()
+                            .map(|&i| std::mem::take(&mut trade_dates[i]))
+                            .collect();
+                        for col_vec in &mut col_vecs {
+                            *col_vec = order.iter().map(|&i| col_vec[i]).collect();
+                        }
+                    }
+                    let cols = self
+                        .cols_table
+                        .iter()
+                        .zip(col_vecs)
+                        .map(|((_, key), values)| (key.clone(), values))
+                        .collect();
+                    result.insert(code, RowData { trade_dates, cols });
+                }
+                Ok(result)
+            },
+        )?;
+
+        if result.is_empty() {
+            return Ok(result);
+        }
+
+        let shareholder_reports = if self.inject_tor_r {
+            self.load_all_tor_r_reports()
+        } else {
+            HashMap::new()
+        };
+        let cached_index = self
+            .market_cache
+            .as_deref()
+            .filter(|cache| {
+                cache.start_date.as_str() <= load_start_date && end_date <= cache.end_date.as_str()
+            })
+            .and_then(|cache| cache.index_values.as_ref());
+        let owned_index = if self.runtime_index_cols.is_empty() || cached_index.is_some() {
+            None
+        } else {
+            Some(self.load_runtime_index_values(load_start_date, end_date)?)
+        };
+        let index_values_by_key = cached_index.or(owned_index.as_ref());
+
+        let cached_panel = self
+            .market_cache
+            .as_deref()
+            .filter(|cache| {
+                cache.start_date.as_str() <= load_start_date && end_date <= cache.end_date.as_str()
+            })
+            .and_then(|cache| cache.panel_values.as_ref());
+        let owned_panel = if self.runtime_panel_fields.is_empty() || cached_panel.is_some() {
+            None
+        } else {
+            let codes = result.keys().cloned().collect::<Vec<_>>();
+            Some(panel::load_values(
+                &self.conn,
+                &self.source_dir,
+                &self.runtime_panel_fields,
+                &codes,
+                load_start_date,
+                end_date,
+            )?)
+        };
+        let panel_values = cached_panel.or(owned_panel.as_ref());
+
+        for (code, row_data) in &mut result {
+            self.inject_estimated_market_cap(row_data)?;
+            self.apply_tor_r(row_data, shareholder_reports.get(code));
+            if let Some(values) = index_values_by_key {
+                self.inject_runtime_index_series(row_data, values);
+            }
+            if let Some(values) = panel_values {
+                panel::inject_values(row_data, code, &self.runtime_panel_fields, values);
+            }
+            row_data.validate()?;
+        }
+
+        Ok(result)
+    }
+
+    fn load_all_tor_r_reports(&self) -> HashMap<String, Vec<(String, String, Option<f64>)>> {
+        if !self.inject_tor_r {
+            return HashMap::new();
+        }
+        (|| {
+            let conn = self.shareholder_conn.as_ref()?;
+            let sql = "SELECT ts_code, end_date, ann_date, CASE WHEN count(*) = count(TRY_CAST(hold_float_ratio AS DOUBLE)) AND count(*) = count(DISTINCT holder_name) AND count(*) BETWEEN 1 AND 10 AND min(TRY_CAST(hold_float_ratio AS DOUBLE)) >= 0 THEN sum(TRY_CAST(hold_float_ratio AS DOUBLE)) ELSE NULL END FROM top10_holders WHERE end_date IS NOT NULL AND ann_date IS NOT NULL GROUP BY ts_code, end_date, ann_date";
+            let mut stmt = conn.prepare(sql).ok()?;
+            let records = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<f64>>(3)?,
+                    ))
+                })
+                .ok()?;
+            let mut reports = HashMap::<String, Vec<(String, String, Option<f64>)>>::new();
+            for record in records {
+                let (code, end, announced, ratio) = record.ok()?;
+                reports.entry(code).or_default().push((end, announced, ratio));
+            }
+            for entries in reports.values_mut() {
+                entries.sort_by(|a, b| {
+                    a.0.as_str()
+                        .max(a.1.as_str())
+                        .cmp(b.0.as_str().max(b.1.as_str()))
+                });
+            }
+            Some(reports)
+        })()
+        .unwrap_or_default()
     }
 
     pub fn load_batch_streaming(
@@ -1021,12 +1321,28 @@ impl DataReader {
         if ts_codes.is_empty() {
             return Ok(());
         }
-        let index_values_by_key = if self.runtime_index_cols.is_empty() {
+        let cached_index = self
+            .market_cache
+            .as_deref()
+            .filter(|cache| {
+                cache.start_date.as_str() <= start_date && end_date <= cache.end_date.as_str()
+            })
+            .and_then(|cache| cache.index_values.as_ref());
+        let owned_index_values = if self.runtime_index_cols.is_empty() || cached_index.is_some() {
             None
         } else {
             Some(self.load_runtime_index_values(start_date, end_date)?)
         };
-        let panel_values = if self.runtime_panel_fields.is_empty() {
+        let index_values_by_key = cached_index.or(owned_index_values.as_ref());
+
+        let cached_panel = self
+            .market_cache
+            .as_deref()
+            .filter(|cache| {
+                cache.start_date.as_str() <= start_date && end_date <= cache.end_date.as_str()
+            })
+            .and_then(|cache| cache.panel_values.as_ref());
+        let owned_panel_values = if self.runtime_panel_fields.is_empty() || cached_panel.is_some() {
             None
         } else {
             Some(panel::load_values(
@@ -1038,6 +1354,7 @@ impl DataReader {
                 end_date,
             )?)
         };
+        let panel_values = cached_panel.or(owned_panel_values.as_ref());
         let shareholder_reports = self.load_tor_r_reports(ts_codes);
         let empty_row = || RowData {
             trade_dates: Vec::new(),
@@ -1191,15 +1508,27 @@ impl DataReader {
             return Ok(());
         }
         if let (Some(start), Some(end)) = (row.trade_dates.first(), row.trade_dates.last()) {
-            let values = panel::load_values(
-                &self.conn,
-                &self.source_dir,
-                &self.runtime_panel_fields,
-                &[ts_code.to_string()],
-                start,
-                end,
-            )?;
-            panel::inject_values(row, ts_code, &self.runtime_panel_fields, &values);
+            let cached = self
+                .market_cache
+                .as_deref()
+                .filter(|cache| {
+                    cache.start_date.as_str() <= start.as_str()
+                        && end.as_str() <= cache.end_date.as_str()
+                })
+                .and_then(|cache| cache.panel_values.as_ref());
+            if let Some(values) = cached {
+                panel::inject_values(row, ts_code, &self.runtime_panel_fields, values);
+            } else {
+                let values = panel::load_values(
+                    &self.conn,
+                    &self.source_dir,
+                    &self.runtime_panel_fields,
+                    &[ts_code.to_string()],
+                    start,
+                    end,
+                )?;
+                panel::inject_values(row, ts_code, &self.runtime_panel_fields, &values);
+            }
         }
         Ok(())
     }
@@ -1371,8 +1700,19 @@ impl DataReader {
             .last()
             .map(String::as_str)
             .ok_or_else(|| "trade_dates为空".to_string())?;
-        let index_values_by_key = self.load_runtime_index_values(start_date, end_date)?;
-        self.inject_runtime_index_series(row_data, &index_values_by_key);
+        let cached = self
+            .market_cache
+            .as_deref()
+            .filter(|cache| {
+                cache.start_date.as_str() <= start_date && end_date <= cache.end_date.as_str()
+            })
+            .and_then(|cache| cache.index_values.as_ref());
+        if let Some(index_values_by_key) = cached {
+            self.inject_runtime_index_series(row_data, index_values_by_key);
+        } else {
+            let index_values_by_key = self.load_runtime_index_values(start_date, end_date)?;
+            self.inject_runtime_index_series(row_data, &index_values_by_key);
+        }
         Ok(())
     }
 
@@ -1739,16 +2079,15 @@ mod tests {
     use crate::expr::validation::parse_expression_program;
     use duckdb::{Connection, params};
 
-    fn parse_score_config(text: &str) -> ScoreConfig {
-        toml::from_str(text).expect("score config should parse")
-    }
-
     fn temp_dir_path(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time")
             .as_nanos();
-        std::env::temp_dir().join(format!("lianghua-rs-{prefix}-{nanos}"))
+        std::env::temp_dir().join(format!(
+            "lianghua-rs-{prefix}-{}-{nanos}",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -1808,17 +2147,117 @@ mod tests {
     }
 
     #[test]
-    fn score_config_numeric_protocol_rejects_legacy_fields() {
-        let text = "version = 2\n[[scene]]\nname = '测试'\ndirection = 'long'\nobserve_threshold = 1\ntrigger_threshold = 2\nconfirm_threshold = 3\nfail_threshold = 1\n[[rule]]\nname = '测试'\nscene = '测试'\nstage = 'base'\nscore = '1'\nexplain = '测试'";
-        let cfg = parse_score_config(text);
-        ScoreConfig::validate(&cfg).unwrap();
-        assert!(toml::from_str::<ScoreConfig>(&text.replace("score =", "when =")).is_err());
-        assert!(
-            ScoreConfig::validate(&parse_score_config(
-                &text.replace("version = 2", "version = 1")
-            ))
-            .is_err()
+    fn score_config_validates_current_version_and_rejects_old_versions() {
+        let valid: ScoreConfig = toml::from_str(
+            "version = 3\n[[rule]]\nname = 'r1'\nwhen = 'C > 0'\nexplain = 'test'\n",
+        )
+        .expect("v3 score config should parse");
+        ScoreConfig::validate(&valid).unwrap();
+        let old: ScoreConfig = toml::from_str("version = 2\nrule = []\n").unwrap();
+        assert!(ScoreConfig::validate(&old).is_err());
+    }
+
+    #[test]
+    fn preload_market_cache_serves_hits_across_clones_and_falls_back_outside_range() {
+        let source_dir = temp_dir_path("preload-market-cache");
+        create_dir_all(&source_dir).unwrap();
+        let source = source_dir.to_str().unwrap();
+        std::fs::write(
+            source_dir.join("ind.toml"),
+            "version = 1\n[[ind]]\nname = 'MKT_AVG'\nscope = 'market'\nexpr = 'CS_MEAN(PCT_CHG)'\nprec = 4\n",
+        )
+        .unwrap();
+        let conn = Connection::open(source_dir.join("stock_data.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, close DOUBLE, pct_chg DOUBLE);
+             INSERT INTO stock_data VALUES
+               ('000001.SZ','20240102','qfq',10.0,1.0),
+               ('000001.SZ','20240103','qfq',11.0,2.0),
+               ('000001.SZ','20240104','qfq',12.0,3.0),
+               ('000001.SH','20240102','ind',3000.0,0.5),
+               ('000001.SH','20240103','ind',3010.0,0.7),
+               ('000001.SH','20240104','ind',3020.0,0.9);
+             CREATE TABLE indicator_panel_values(name VARCHAR, ts_code VARCHAR, trade_date VARCHAR, value DOUBLE);
+             CREATE TABLE indicator_panel_sessions(trade_date VARCHAR);
+             CREATE TABLE indicator_panel_state(id INTEGER, version INTEGER, signature VARCHAR, dirty_from VARCHAR);
+             INSERT INTO indicator_panel_sessions VALUES ('20240102'),('20240103'),('20240104');
+             INSERT INTO indicator_panel_values VALUES
+               ('MKT_AVG','','20240102',10.0),
+               ('MKT_AVG','','20240103',11.0),
+               ('MKT_AVG','','20240104',12.0);",
+        )
+        .unwrap();
+        let defs = super::panel::definitions(source).unwrap();
+        conn.execute(
+            "INSERT INTO indicator_panel_state VALUES (1, 1, ?, NULL)",
+            [super::panel::config_signature(source, &defs).unwrap()],
+        )
+        .unwrap();
+
+        let keys = ["C", "I", "MKT_AVG"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut reader =
+            DataReader::new_inner(source, Some(&keys), Some(conn.try_clone().unwrap()), None)
+                .unwrap();
+        reader.preload_market_cache("20240102", "20240103").unwrap();
+        let cloned = reader.try_clone().unwrap();
+
+        // Mutate underlying DB values after preload so cache hits are observably distinct from DB reads.
+        conn.execute_batch(
+            "UPDATE stock_data SET pct_chg = 99.0 WHERE ts_code = '000001.SH' AND trade_date IN ('20240102','20240103');
+             UPDATE indicator_panel_values SET value = 99.0 WHERE name = 'MKT_AVG' AND trade_date IN ('20240102','20240103');",
+        )
+        .unwrap();
+
+        // In-range queries hit the preloaded cache on both original and cloned readers.
+        let hit_one = cloned
+            .load_one("000001.SZ", "qfq", "20240102", "20240103")
+            .unwrap();
+        assert_eq!(hit_one.cols["I"], vec![Some(0.5), Some(0.7)]);
+        assert_eq!(hit_one.cols["MKT_AVG"], vec![Some(10.0), Some(11.0)]);
+
+        let hit_batch = cloned
+            .load_batch(&["000001.SZ".into()], "qfq", "20240102", "20240103")
+            .unwrap();
+        assert_eq!(hit_batch["000001.SZ"].cols["I"], vec![Some(0.5), Some(0.7)]);
+        assert_eq!(
+            hit_batch["000001.SZ"].cols["MKT_AVG"],
+            vec![Some(10.0), Some(11.0)]
         );
+
+        let mut hit_stream = None;
+        cloned
+            .load_batch_streaming(
+                &["000001.SZ".into()],
+                "qfq",
+                "20240102",
+                "20240103",
+                |_, row| {
+                    hit_stream = Some(row?);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let hit_stream = hit_stream.unwrap();
+        assert_eq!(hit_stream.cols["I"], vec![Some(0.5), Some(0.7)]);
+        assert_eq!(hit_stream.cols["MKT_AVG"], vec![Some(10.0), Some(11.0)]);
+
+        // Out-of-range query falls back to DB and observes updated + uncovered dates.
+        let fallback = cloned
+            .load_one("000001.SZ", "qfq", "20240102", "20240104")
+            .unwrap();
+        assert_eq!(fallback.cols["I"], vec![Some(99.0), Some(99.0), Some(0.9)]);
+        assert_eq!(
+            fallback.cols["MKT_AVG"],
+            vec![Some(99.0), Some(99.0), Some(12.0)]
+        );
+
+        drop(cloned);
+        drop(reader);
+        drop(conn);
+        let _ = remove_dir_all(source_dir);
     }
 
     #[test]
@@ -1875,6 +2314,33 @@ mod tests {
             row.cols["TOR_R"],
             vec![Some(10.0), Some(10.0), Some(5.0 / 0.6)]
         );
+        // Verify batch streaming TOR_R matches per-stock injection across multiple stocks.
+        reader
+            .conn
+            .execute_batch(
+                "INSERT INTO stock_data VALUES
+                 ('A','20240506','qfq',5.0),('A','20240510','qfq',5.0),('A','20240513','qfq',5.0),
+                 ('B','20240506','qfq',4.0),('B','20240510','qfq',4.0)",
+            )
+            .unwrap();
+        let mut streamed = std::collections::HashMap::new();
+        reader
+            .load_batch_streaming(
+                &["A".into(), "B".into()],
+                "qfq",
+                "20240506",
+                "20240513",
+                |code, r| {
+                    streamed.insert(code, r?);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            streamed["A"].cols["TOR_R"],
+            vec![Some(10.0), Some(10.0), Some(5.0 / 0.6)]
+        );
+        assert_eq!(streamed["B"].cols["TOR_R"], vec![None, None]);
         reader.shareholder_conn = None;
         reader.inject_tor_r("A", &mut row);
         assert_eq!(row.cols["TOR_R"], vec![None; 3]);

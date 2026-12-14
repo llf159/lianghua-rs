@@ -381,4 +381,35 @@ mod tests {
         let kinds: Vec<_> = tokens.into_iter().map(|t| t.kind).collect();
         assert_eq!(kinds, vec![TokenKind::Eof]);
     }
+
+    #[test]
+    fn tokenizes_numbers_keywords_operators_and_unknowns() {
+        let kinds: Vec<_> = lex_all("X := 12.5 and Or NOT in >= <= == = != ! : @ 3.")
+            .into_iter()
+            .map(|t| t.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Ident("X".into()),
+                TokenKind::ColonEq,
+                TokenKind::Number(12.5),
+                TokenKind::And,
+                TokenKind::Or,
+                TokenKind::Not,
+                TokenKind::In,
+                TokenKind::Ge,
+                TokenKind::Le,
+                TokenKind::Eq,
+                TokenKind::Eq,
+                TokenKind::Ne,
+                TokenKind::Not,
+                TokenKind::Unknown(':'),
+                TokenKind::Unknown('@'),
+                TokenKind::Number(3.0),
+                TokenKind::Unknown('.'),
+                TokenKind::Eof,
+            ]
+        );
+    }
 }

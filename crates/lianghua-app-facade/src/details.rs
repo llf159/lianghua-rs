@@ -1462,7 +1462,8 @@ fn fill_detail_cyq_chen_bins_on_demand(
     let end_date = last.trade_date.as_str();
     let compiled = lianghua_data::data::cyq_chen::load_compiled_chip_change_config(source_path)?;
     let required_keys = lianghua_data::data::cyq_chen::collect_chen_chip_runtime_keys(&compiled);
-    let reader = lianghua_data::data::DataReader::new_with_runtime_keys(source_path, &required_keys)?;
+    let reader =
+        lianghua_data::data::DataReader::new_with_runtime_keys(source_path, &required_keys)?;
     let mut row_data = reader.load_one(ts_code, DEFAULT_ADJ_TYPE, "00000000", end_date)?;
     if row_data.trade_dates.is_empty() {
         return Ok(());
@@ -1543,49 +1544,48 @@ pub fn get_stock_detail_cyq(
         .to_ascii_lowercase()
         .as_str()
     {
-        "chen" | "new" => (|source_path: &str,
-                            ts_code: &str|
-         -> Result<StockDetailCyqData, String> {
-            let normalized_ts_code = canonical_ts_code(ts_code);
-            let Some(conn) = (|source_path: &str| -> Result<Option<Connection>, String> {
-                let cyq_chen_db = cyq_chen_db_path(source_path);
-                if !cyq_chen_db.exists() {
-                    return Ok(None);
+        "chen" | "new" => {
+            (|source_path: &str, ts_code: &str| -> Result<StockDetailCyqData, String> {
+                let normalized_ts_code = canonical_ts_code(ts_code);
+                let Some(conn) = (|source_path: &str| -> Result<Option<Connection>, String> {
+                    let cyq_chen_db = cyq_chen_db_path(source_path);
+                    if !cyq_chen_db.exists() {
+                        return Ok(None);
+                    }
+                    let cyq_chen_db_str = cyq_chen_db
+                        .to_str()
+                        .ok_or_else(|| "新筹码库路径不是有效UTF-8".to_string())?;
+                    let config = Config::default()
+                        .access_mode(AccessMode::ReadOnly)
+                        .map_err(|e| format!("配置新筹码库只读模式失败: {e}"))?;
+                    Connection::open_with_flags(cyq_chen_db_str, config)
+                        .map(Some)
+                        .map_err(|e| format!("打开新筹码库失败: {e}"))
+                })(source_path)?
+                else {
+                    return Ok(StockDetailCyqData {
+                        resolved_ts_code: normalized_ts_code,
+                        model: "chen".to_string(),
+                        factor: None,
+                        snapshots: Vec::new(),
+                        cost_series: Vec::new(),
+                        has_earlier_snapshots: false,
+                        has_later_snapshots: false,
+                    });
+                };
+                if !cyq_table_exists(&conn, "cyq_chen_snapshot")? {
+                    return Ok(StockDetailCyqData {
+                        resolved_ts_code: normalized_ts_code,
+                        model: "chen".to_string(),
+                        factor: None,
+                        snapshots: Vec::new(),
+                        cost_series: Vec::new(),
+                        has_earlier_snapshots: false,
+                        has_later_snapshots: false,
+                    });
                 }
-                let cyq_chen_db_str = cyq_chen_db
-                    .to_str()
-                    .ok_or_else(|| "新筹码库路径不是有效UTF-8".to_string())?;
-                let config = Config::default()
-                    .access_mode(AccessMode::ReadOnly)
-                    .map_err(|e| format!("配置新筹码库只读模式失败: {e}"))?;
-                Connection::open_with_flags(cyq_chen_db_str, config)
-                    .map(Some)
-                    .map_err(|e| format!("打开新筹码库失败: {e}"))
-            })(source_path)?
-            else {
-                return Ok(StockDetailCyqData {
-                    resolved_ts_code: normalized_ts_code,
-                    model: "chen".to_string(),
-                    factor: None,
-                    snapshots: Vec::new(),
-                    cost_series: Vec::new(),
-                    has_earlier_snapshots: false,
-                    has_later_snapshots: false,
-                });
-            };
-            if !cyq_table_exists(&conn, "cyq_chen_snapshot")? {
-                return Ok(StockDetailCyqData {
-                    resolved_ts_code: normalized_ts_code,
-                    model: "chen".to_string(),
-                    factor: None,
-                    snapshots: Vec::new(),
-                    cost_series: Vec::new(),
-                    has_earlier_snapshots: false,
-                    has_later_snapshots: false,
-                });
-            }
 
-            let mut snapshot_stmt = conn
+                let mut snapshot_stmt = conn
                 .prepare(
                     r#"
             SELECT trade_date, close, min_price, max_price, main_total, retail_total,
@@ -1601,140 +1601,140 @@ pub fn get_stock_detail_cyq(
             "#,
                 )
                 .map_err(|e| format!("预编译新筹码摘要查询失败: {e}"))?;
-            let mut snapshot_rows = snapshot_stmt
-                .query(params![&normalized_ts_code, DEFAULT_ADJ_TYPE])
-                .map_err(|e| format!("查询新筹码摘要失败: {e}"))?;
+                let mut snapshot_rows = snapshot_stmt
+                    .query(params![&normalized_ts_code, DEFAULT_ADJ_TYPE])
+                    .map_err(|e| format!("查询新筹码摘要失败: {e}"))?;
 
-            let mut snapshots = Vec::new();
-            while let Some(row) = snapshot_rows
-                .next()
-                .map_err(|e| format!("读取新筹码摘要失败: {e}"))?
-            {
-                let trade_date: String = row
-                    .get(0)
-                    .map_err(|e| format!("读取新筹码摘要日期失败: {e}"))?;
-                let close: Option<f64> = row
-                    .get(1)
-                    .map_err(|e| format!("读取新筹码摘要收盘价失败: {e}"))?;
-                snapshots.push(DetailCyqSnapshot {
-                    trade_date,
-                    close: close.unwrap_or(0.0),
-                    min_price: row
-                        .get(2)
-                        .map_err(|e| format!("读取新筹码最低价失败: {e}"))?,
-                    max_price: row
-                        .get(3)
-                        .map_err(|e| format!("读取新筹码最高价失败: {e}"))?,
-                    main_total: row
-                        .get(4)
-                        .map_err(|e| format!("读取新筹码主力总量失败: {e}"))?,
-                    retail_total: row
-                        .get(5)
-                        .map_err(|e| format!("读取新筹码散户总量失败: {e}"))?,
-                    total_chips: row.get(6).map_err(|e| format!("读取新筹码总量失败: {e}"))?,
-                    total_profit_ratio: row
-                        .get(7)
-                        .map_err(|e| format!("读取新筹码获利比例失败: {e}"))?,
-                    total_trapped_ratio: row
-                        .get(8)
-                        .map_err(|e| format!("读取新筹码套牢比例失败: {e}"))?,
-                    main_profit_ratio: row
-                        .get(17)
-                        .map_err(|e| format!("读取新筹码主力获利比例失败: {e}"))?,
-                    main_trapped_ratio: row
-                        .get(18)
-                        .map_err(|e| format!("读取新筹码主力套牢比例失败: {e}"))?,
-                    main_avg_cost: row
-                        .get(9)
-                        .map_err(|e| format!("读取新筹码主力平均成本失败: {e}"))?,
-                    main_known_total: row
-                        .get(19)
-                        .map_err(|e| format!("读取新筹码主力已知量失败: {e}"))?,
-                    main_cost_gap: row
-                        .get(20)
-                        .map_err(|e| format!("读取新筹码主力成本差失败: {e}"))?,
-                    upper_cost_burden: row
-                        .get(21)
-                        .map_err(|e| format!("读取新筹码上方套牢负担失败: {e}"))?,
-                    chip_peak_price: row
-                        .get(10)
-                        .map_err(|e| format!("读取新筹码峰值价格失败: {e}"))?,
-                    percent_70_price_low: row
-                        .get(11)
-                        .map_err(|e| format!("读取新筹码70%下沿失败: {e}"))?,
-                    percent_70_price_high: row
-                        .get(12)
-                        .map_err(|e| format!("读取新筹码70%上沿失败: {e}"))?,
-                    percent_70_concentration: row
-                        .get(13)
-                        .map_err(|e| format!("读取新筹码70%集中度失败: {e}"))?,
-                    percent_90_price_low: row
-                        .get(14)
-                        .map_err(|e| format!("读取新筹码90%下沿失败: {e}"))?,
-                    percent_90_price_high: row
-                        .get(15)
-                        .map_err(|e| format!("读取新筹码90%上沿失败: {e}"))?,
-                    percent_90_concentration: row
-                        .get(16)
-                        .map_err(|e| format!("读取新筹码90%集中度失败: {e}"))?,
-                    bins: Vec::new(),
-                });
-            }
+                let mut snapshots = Vec::new();
+                while let Some(row) = snapshot_rows
+                    .next()
+                    .map_err(|e| format!("读取新筹码摘要失败: {e}"))?
+                {
+                    let trade_date: String = row
+                        .get(0)
+                        .map_err(|e| format!("读取新筹码摘要日期失败: {e}"))?;
+                    let close: Option<f64> = row
+                        .get(1)
+                        .map_err(|e| format!("读取新筹码摘要收盘价失败: {e}"))?;
+                    snapshots.push(DetailCyqSnapshot {
+                        trade_date,
+                        close: close.unwrap_or(0.0),
+                        min_price: row
+                            .get(2)
+                            .map_err(|e| format!("读取新筹码最低价失败: {e}"))?,
+                        max_price: row
+                            .get(3)
+                            .map_err(|e| format!("读取新筹码最高价失败: {e}"))?,
+                        main_total: row
+                            .get(4)
+                            .map_err(|e| format!("读取新筹码主力总量失败: {e}"))?,
+                        retail_total: row
+                            .get(5)
+                            .map_err(|e| format!("读取新筹码散户总量失败: {e}"))?,
+                        total_chips: row.get(6).map_err(|e| format!("读取新筹码总量失败: {e}"))?,
+                        total_profit_ratio: row
+                            .get(7)
+                            .map_err(|e| format!("读取新筹码获利比例失败: {e}"))?,
+                        total_trapped_ratio: row
+                            .get(8)
+                            .map_err(|e| format!("读取新筹码套牢比例失败: {e}"))?,
+                        main_profit_ratio: row
+                            .get(17)
+                            .map_err(|e| format!("读取新筹码主力获利比例失败: {e}"))?,
+                        main_trapped_ratio: row
+                            .get(18)
+                            .map_err(|e| format!("读取新筹码主力套牢比例失败: {e}"))?,
+                        main_avg_cost: row
+                            .get(9)
+                            .map_err(|e| format!("读取新筹码主力平均成本失败: {e}"))?,
+                        main_known_total: row
+                            .get(19)
+                            .map_err(|e| format!("读取新筹码主力已知量失败: {e}"))?,
+                        main_cost_gap: row
+                            .get(20)
+                            .map_err(|e| format!("读取新筹码主力成本差失败: {e}"))?,
+                        upper_cost_burden: row
+                            .get(21)
+                            .map_err(|e| format!("读取新筹码上方套牢负担失败: {e}"))?,
+                        chip_peak_price: row
+                            .get(10)
+                            .map_err(|e| format!("读取新筹码峰值价格失败: {e}"))?,
+                        percent_70_price_low: row
+                            .get(11)
+                            .map_err(|e| format!("读取新筹码70%下沿失败: {e}"))?,
+                        percent_70_price_high: row
+                            .get(12)
+                            .map_err(|e| format!("读取新筹码70%上沿失败: {e}"))?,
+                        percent_70_concentration: row
+                            .get(13)
+                            .map_err(|e| format!("读取新筹码70%集中度失败: {e}"))?,
+                        percent_90_price_low: row
+                            .get(14)
+                            .map_err(|e| format!("读取新筹码90%下沿失败: {e}"))?,
+                        percent_90_price_high: row
+                            .get(15)
+                            .map_err(|e| format!("读取新筹码90%上沿失败: {e}"))?,
+                        percent_90_concentration: row
+                            .get(16)
+                            .map_err(|e| format!("读取新筹码90%集中度失败: {e}"))?,
+                        bins: Vec::new(),
+                    });
+                }
 
-            if snapshots.is_empty() {
-                return Ok(StockDetailCyqData {
-                    resolved_ts_code: normalized_ts_code,
-                    model: "chen".to_string(),
-                    factor: None,
-                    snapshots,
-                    cost_series: Vec::new(),
-                    has_earlier_snapshots: false,
-                    has_later_snapshots: false,
-                });
-            }
+                if snapshots.is_empty() {
+                    return Ok(StockDetailCyqData {
+                        resolved_ts_code: normalized_ts_code,
+                        model: "chen".to_string(),
+                        factor: None,
+                        snapshots,
+                        cost_series: Vec::new(),
+                        has_earlier_snapshots: false,
+                        has_later_snapshots: false,
+                    });
+                }
 
-            let cost_series = snapshots
-                .iter()
-                .filter_map(|snapshot| {
-                    snapshot
-                        .main_avg_cost
-                        .filter(|cost| cost.is_finite() && *cost > 0.0)
-                        .map(|main_avg_cost| DetailCyqCostPoint {
-                            trade_date: snapshot.trade_date.clone(),
-                            main_avg_cost,
-                        })
-                })
-                .collect();
+                let cost_series = snapshots
+                    .iter()
+                    .filter_map(|snapshot| {
+                        snapshot
+                            .main_avg_cost
+                            .filter(|cost| cost.is_finite() && *cost > 0.0)
+                            .map(|main_avg_cost| DetailCyqCostPoint {
+                                trade_date: snapshot.trade_date.clone(),
+                                main_avg_cost,
+                            })
+                    })
+                    .collect();
 
-            let selected_index = trade_date
-                .as_deref()
-                .map(str::trim)
-                .filter(|date| !date.is_empty())
-                .map(|date| {
-                    snapshots
-                        .partition_point(|snapshot| snapshot.trade_date.as_str() <= date)
-                        .saturating_sub(1)
-                })
-                .unwrap_or(snapshots.len() - 1);
-            // Keep 60 days for scaling, plus 60 days in either direction for cursor movement.
-            let prefetch_days =
-                lianghua_model::resource::ResourcePlan::detect().batch(1 << 20, 180);
-            let window_start = selected_index.saturating_sub(59 + prefetch_days);
-            let window_end = (selected_index + 1 + prefetch_days).min(snapshots.len());
-            let has_earlier_snapshots = window_start > 0;
-            let has_later_snapshots = window_end < snapshots.len();
-            snapshots = snapshots.drain(window_start..window_end).collect();
+                let selected_index = trade_date
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|date| !date.is_empty())
+                    .map(|date| {
+                        snapshots
+                            .partition_point(|snapshot| snapshot.trade_date.as_str() <= date)
+                            .saturating_sub(1)
+                    })
+                    .unwrap_or(snapshots.len() - 1);
+                // Keep 60 days for scaling, plus 60 days in either direction for cursor movement.
+                let prefetch_days =
+                    lianghua_model::resource::ResourcePlan::detect().batch(1 << 20, 180);
+                let window_start = selected_index.saturating_sub(59 + prefetch_days);
+                let window_end = (selected_index + 1 + prefetch_days).min(snapshots.len());
+                let has_earlier_snapshots = window_start > 0;
+                let has_later_snapshots = window_end < snapshots.len();
+                snapshots = snapshots.drain(window_start..window_end).collect();
 
-            let mut snapshot_index_by_trade_date = HashMap::with_capacity(snapshots.len());
-            for (index, snapshot) in snapshots.iter().enumerate() {
-                snapshot_index_by_trade_date.insert(snapshot.trade_date.clone(), index);
-            }
+                let mut snapshot_index_by_trade_date = HashMap::with_capacity(snapshots.len());
+                for (index, snapshot) in snapshots.iter().enumerate() {
+                    snapshot_index_by_trade_date.insert(snapshot.trade_date.clone(), index);
+                }
 
-            let mut loaded_any_bin = false;
-            if cyq_table_exists(&conn, "cyq_chen_bin")? {
-                let mut bin_stmt = conn
-                    .prepare(
-                        r#"
+                let mut loaded_any_bin = false;
+                if cyq_table_exists(&conn, "cyq_chen_bin")? {
+                    let mut bin_stmt = conn
+                        .prepare(
+                            r#"
             SELECT trade_date, price, price_low, price_high,
                    main_chip, retail_chip, total_chip
             FROM cyq_chen_bin
@@ -1742,89 +1742,91 @@ pub fn get_stock_detail_cyq(
               AND trade_date BETWEEN ? AND ?
             ORDER BY trade_date ASC, bin_index ASC
             "#,
-                    )
-                    .map_err(|e| format!("预编译新筹码分布查询失败: {e}"))?;
-                let mut bin_rows = bin_stmt
-                    .query(params![
-                        &normalized_ts_code,
-                        DEFAULT_ADJ_TYPE,
-                        &snapshots[0].trade_date,
-                        &snapshots[snapshots.len() - 1].trade_date
-                    ])
-                    .map_err(|e| format!("查询新筹码分布失败: {e}"))?;
+                        )
+                        .map_err(|e| format!("预编译新筹码分布查询失败: {e}"))?;
+                    let mut bin_rows = bin_stmt
+                        .query(params![
+                            &normalized_ts_code,
+                            DEFAULT_ADJ_TYPE,
+                            &snapshots[0].trade_date,
+                            &snapshots[snapshots.len() - 1].trade_date
+                        ])
+                        .map_err(|e| format!("查询新筹码分布失败: {e}"))?;
 
-                while let Some(row) = bin_rows
-                    .next()
-                    .map_err(|e| format!("读取新筹码分布失败: {e}"))?
-                {
-                    let trade_date: String = row
-                        .get(0)
-                        .map_err(|e| format!("读取新筹码分布日期失败: {e}"))?;
-                    let Some(snapshot_index) = snapshot_index_by_trade_date.get(&trade_date).copied()
-                    else {
-                        continue;
-                    };
-                    let main_chip: f64 = row
-                        .get(4)
-                        .map_err(|e| format!("读取新筹码主力值失败: {e}"))?;
-                    let retail_chip: f64 = row
-                        .get(5)
-                        .map_err(|e| format!("读取新筹码散户值失败: {e}"))?;
-                    let total_chip: f64 = row
-                        .get(6)
-                        .map_err(|e| format!("读取新筹码混合值失败: {e}"))?;
-                    let main_total = snapshots[snapshot_index].main_total.unwrap_or(0.0);
-                    let retail_total = snapshots[snapshot_index].retail_total.unwrap_or(0.0);
-                    let total_chips = snapshots[snapshot_index].total_chips.unwrap_or(0.0);
-                    let pct = |value: f64, total: f64| {
-                        if total.abs() <= f64::EPSILON {
-                            0.0
-                        } else {
-                            value / total
-                        }
-                    };
+                    while let Some(row) = bin_rows
+                        .next()
+                        .map_err(|e| format!("读取新筹码分布失败: {e}"))?
+                    {
+                        let trade_date: String = row
+                            .get(0)
+                            .map_err(|e| format!("读取新筹码分布日期失败: {e}"))?;
+                        let Some(snapshot_index) =
+                            snapshot_index_by_trade_date.get(&trade_date).copied()
+                        else {
+                            continue;
+                        };
+                        let main_chip: f64 = row
+                            .get(4)
+                            .map_err(|e| format!("读取新筹码主力值失败: {e}"))?;
+                        let retail_chip: f64 = row
+                            .get(5)
+                            .map_err(|e| format!("读取新筹码散户值失败: {e}"))?;
+                        let total_chip: f64 = row
+                            .get(6)
+                            .map_err(|e| format!("读取新筹码混合值失败: {e}"))?;
+                        let main_total = snapshots[snapshot_index].main_total.unwrap_or(0.0);
+                        let retail_total = snapshots[snapshot_index].retail_total.unwrap_or(0.0);
+                        let total_chips = snapshots[snapshot_index].total_chips.unwrap_or(0.0);
+                        let pct = |value: f64, total: f64| {
+                            if total.abs() <= f64::EPSILON {
+                                0.0
+                            } else {
+                                value / total
+                            }
+                        };
 
-                    loaded_any_bin = true;
-                    snapshots[snapshot_index].bins.push(DetailCyqBin {
-                        price: row.get(1).map_err(|e| format!("读取新筹码价格失败: {e}"))?,
-                        price_low: row
-                            .get(2)
-                            .map_err(|e| format!("读取新筹码价格下沿失败: {e}"))?,
-                        price_high: row
-                            .get(3)
-                            .map_err(|e| format!("读取新筹码价格上沿失败: {e}"))?,
-                        chip: total_chip,
-                        chip_pct: pct(total_chip, total_chips),
-                        main_chip: Some(main_chip),
-                        main_chip_pct: Some(pct(main_chip, main_total)),
-                        retail_chip: Some(retail_chip),
-                        retail_chip_pct: Some(pct(retail_chip, retail_total)),
-                        total_chip: Some(total_chip),
-                        total_chip_pct: Some(pct(total_chip, total_chips)),
-                    });
+                        loaded_any_bin = true;
+                        snapshots[snapshot_index].bins.push(DetailCyqBin {
+                            price: row.get(1).map_err(|e| format!("读取新筹码价格失败: {e}"))?,
+                            price_low: row
+                                .get(2)
+                                .map_err(|e| format!("读取新筹码价格下沿失败: {e}"))?,
+                            price_high: row
+                                .get(3)
+                                .map_err(|e| format!("读取新筹码价格上沿失败: {e}"))?,
+                            chip: total_chip,
+                            chip_pct: pct(total_chip, total_chips),
+                            main_chip: Some(main_chip),
+                            main_chip_pct: Some(pct(main_chip, main_total)),
+                            retail_chip: Some(retail_chip),
+                            retail_chip_pct: Some(pct(retail_chip, retail_total)),
+                            total_chip: Some(total_chip),
+                            total_chip_pct: Some(pct(total_chip, total_chips)),
+                        });
+                    }
                 }
-            }
 
-            if !loaded_any_bin {
-                // 新版筹码库不再全历史落盘 cyq_chen_bin，单股详情页按需实时重算当前窗口分桶。
-                let _ = fill_detail_cyq_chen_bins_on_demand(
-                    source_path,
-                    &normalized_ts_code,
-                    &mut snapshots,
-                    &snapshot_index_by_trade_date,
-                );
-            }
+                if !loaded_any_bin {
+                    // 新版筹码库不再全历史落盘 cyq_chen_bin，单股详情页按需实时重算当前窗口分桶。
+                    let _ = fill_detail_cyq_chen_bins_on_demand(
+                        source_path,
+                        &normalized_ts_code,
+                        &mut snapshots,
+                        &snapshot_index_by_trade_date,
+                    );
+                }
 
-            Ok(StockDetailCyqData {
-                resolved_ts_code: normalized_ts_code,
-                model: "chen".to_string(),
-                factor: None,
-                snapshots,
-                cost_series,
-                has_earlier_snapshots,
-                has_later_snapshots,
-            })
-        })(&source_path, &ts_code),
+                Ok(StockDetailCyqData {
+                    resolved_ts_code: normalized_ts_code,
+                    model: "chen".to_string(),
+                    factor: None,
+                    snapshots,
+                    cost_series,
+                    has_earlier_snapshots,
+                    has_later_snapshots,
+                })
+            })(&source_path, &ts_code)
+        }
         _ => (|source_path: &str, ts_code: &str| -> Result<StockDetailCyqData, String> {
             let normalized_ts_code = canonical_ts_code(ts_code);
             let Some(conn) = (|source_path: &str| -> Result<Option<Connection>, String> {
@@ -2267,37 +2269,10 @@ mod tests {
     }
 
     #[test]
-    fn default_kline_panels_only_contains_price_panel() {
-        let panels = (|| -> Vec<DetailKlinePanel> {
-            let config = lianghua_app_chart::indicator::load_chart_indicator_config("")
-                .unwrap_or_else(|_| {
-                    lianghua_app_chart::indicator::default_chart_indicator_config()
-                });
-            let compiled =
-                lianghua_app_chart::indicator::compile_chart_indicator_config(&config, None)
-                    .expect("default chart indicator config should compile");
-            detail_kline_panels_from_compiled(&compiled)
-        })();
-        assert_eq!(panels.len(), 1);
-
-        let price_panel = panels
-            .iter()
-            .find(|panel| panel.key == "price")
-            .expect("missing price panel");
-        assert_eq!(price_panel.role.as_deref(), Some("main"));
-        assert!(
-            price_panel
-                .series
-                .as_ref()
-                .is_some_and(|series| series.is_empty())
-        );
-    }
-
-    #[test]
     fn query_kline_default_config_runs_chart_indicator_runtime() {
-        let conn = build_test_stock_data_conn();
         let source_path = unique_temp_dir("details_chart_default");
         fs::create_dir_all(&source_path).expect("temp dir should be created");
+        let conn = build_test_stock_data_conn(Some(&source_path));
 
         let payload = query_kline(
             &conn,
@@ -2314,6 +2289,7 @@ mod tests {
         let panels = payload.panels.expect("panels should exist");
         assert_eq!(panels.len(), 1);
         assert_eq!(panels[0].key, "price");
+        assert_eq!(panels[0].role.as_deref(), Some("main"));
         assert!(
             panels[0]
                 .series
@@ -2321,12 +2297,13 @@ mod tests {
                 .is_some_and(|series| series.is_empty())
         );
 
+        drop(conn);
         fs::remove_dir_all(source_path).ok();
     }
 
     #[test]
     fn query_kline_base_returns_candles_without_indicator_work() {
-        let conn = build_test_stock_data_conn();
+        let conn = build_test_stock_data_conn(None);
         let payload = query_kline_base(&conn, "000001.SZ", 280, Some("测试股".to_string()))
             .expect("base kline should query");
 
@@ -2339,9 +2316,9 @@ mod tests {
 
     #[test]
     fn query_kline_external_config_overrides_default_chart_indicators() {
-        let conn = build_test_stock_data_conn();
         let source_path = unique_temp_dir("details_chart_external");
         fs::create_dir_all(&source_path).expect("temp dir should be created");
+        let conn = build_test_stock_data_conn(Some(&source_path));
         write_ma2_chart_config(&source_path);
 
         let payload = query_kline(
@@ -2373,47 +2350,78 @@ mod tests {
             Some(vec!["ma2"])
         );
 
+        drop(conn);
         fs::remove_dir_all(source_path).ok();
     }
 
     #[test]
-    fn query_kline_chart_indicators_can_use_rank_and_score() {
-        let conn = build_test_stock_data_conn();
-        let source_path = unique_temp_dir("details_chart_rank_score");
+    fn query_kline_chart_indicators_inject_similarity_cyq_and_null_legacy_rank_score() {
+        let source_path = unique_temp_dir("details_chart_injected_fields");
         fs::create_dir_all(&source_path).expect("temp dir should be created");
-        (|source_path: &std::path::Path| {
-            let conn = Connection::open(result_db_path(source_path.to_str().expect("utf8 path")))
-                .expect("result db should open");
-            conn.execute_batch(
+        let source_str = source_path.to_str().expect("temp path should be utf8");
+        let conn = build_test_stock_data_conn(Some(&source_path));
+
+        let sim_conn =
+            Connection::open(crate::data::similarity_db_path(source_str)).expect("similarity db");
+        sim_conn
+            .execute_batch(
                 r#"
-            CREATE TABLE score_summary (
-                ts_code TEXT,
-                trade_date TEXT,
-                rank BIGINT,
-                total_score DOUBLE
-            );
-            "#,
+                CREATE TABLE strategy_trigger_similarity_active_config (
+                    id INTEGER,
+                    algorithm_version VARCHAR
+                );
+                CREATE TABLE strategy_trigger_similarity_summary (
+                    trade_date VARCHAR,
+                    ts_code VARCHAR,
+                    rank BIGINT
+                );
+                "#,
             )
-            .expect("score_summary should be created");
-            conn.execute(
-                "INSERT INTO score_summary VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+            .expect("similarity tables should be created");
+        sim_conn
+            .execute(
+                "INSERT INTO strategy_trigger_similarity_active_config VALUES (1, ?)",
+                params![crate::data::SIMILARITY_ALGORITHM_VERSION],
+            )
+            .expect("active config should insert");
+        sim_conn
+            .execute(
+                "INSERT INTO strategy_trigger_similarity_summary VALUES (?, ?, ?), (?, ?, ?)",
                 params![
-                    "000001.SZ",
                     "20240101",
-                    11_i64,
-                    88.5_f64,
                     "000001.SZ",
+                    11_i64,
                     "20240102",
-                    7_i64,
-                    91.25_f64,
+                    "000001.SZ",
+                    7_i64
                 ],
             )
-            .expect("rank score rows should be inserted");
-        })(&source_path);
-        (|source_path: &std::path::Path| {
-            fs::write(
-                source_path.join("chart_indicators.toml"),
-                r##"
+            .expect("similarity rows should insert");
+        drop(sim_conn);
+
+        let cyq_conn = Connection::open(cyq_chen_db_path(source_str)).expect("cyq db");
+        cyq_conn
+            .execute_batch(&format!(
+                "CREATE TABLE cyq_chen_meta (key VARCHAR, value VARCHAR);
+                 INSERT INTO cyq_chen_meta VALUES ('feature_version', '{0}');
+                 CREATE TABLE cyq_chen_snapshot (
+                     ts_code VARCHAR,
+                     trade_date VARCHAR,
+                     adj_type VARCHAR,
+                     main_total DOUBLE,
+                     feature_version INTEGER
+                 );
+                 INSERT INTO cyq_chen_snapshot VALUES
+                     ('000001.SZ', '20240101', 'qfq', 40.0, {0}),
+                     ('000001.SZ', '20240102', 'qfq', 60.0, {0});",
+                crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
+            ))
+            .expect("cyq rows should insert");
+        drop(cyq_conn);
+
+        fs::write(
+            source_path.join("chart_indicators.toml"),
+            r##"
 version = 1
 
 [[panel]]
@@ -2421,6 +2429,18 @@ key = "price"
 label = "Price"
 role = "main"
 kind = "candles"
+
+[[panel.series]]
+key = "s_rank_line"
+label = "SRank"
+expr = "S_RANK"
+kind = "line"
+
+[[panel.series]]
+key = "cyq_mt_line"
+label = "CyqMt"
+expr = "CYQ_MT"
+kind = "line"
 
 [[panel.series]]
 key = "rank_line"
@@ -2434,45 +2454,55 @@ label = "Score"
 expr = "SCORE"
 kind = "line"
 "##,
-            )
-            .expect("config should be written");
-        })(&source_path);
-
-        let payload = query_kline(
-            &conn,
-            source_path.to_str().expect("temp path should be utf8"),
-            "000001.SZ",
-            280,
-            None,
         )
-        .expect("kline should query");
+        .expect("config should be written");
+
+        let payload =
+            query_kline(&conn, source_str, "000001.SZ", 280, None).expect("kline should query");
 
         let items = payload.items.expect("items should exist");
         assert_eq!(
-            items[0].indicators.get("rank_line"),
+            items[0].indicators.get("s_rank_line"),
             Some(&serde_json::json!(11.0))
         );
         assert_eq!(
-            items[0].indicators.get("score_line"),
-            Some(&serde_json::json!(88.5))
-        );
-        assert_eq!(
-            items[1].indicators.get("rank_line"),
+            items[1].indicators.get("s_rank_line"),
             Some(&serde_json::json!(7.0))
         );
         assert_eq!(
+            items[0].indicators.get("cyq_mt_line"),
+            Some(&serde_json::json!(40.0))
+        );
+        assert_eq!(
+            items[1].indicators.get("cyq_mt_line"),
+            Some(&serde_json::json!(60.0))
+        );
+        assert_eq!(
+            items[0].indicators.get("rank_line"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            items[0].indicators.get("score_line"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            items[1].indicators.get("rank_line"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
             items[1].indicators.get("score_line"),
-            Some(&serde_json::json!(91.25))
+            Some(&serde_json::Value::Null)
         );
 
+        drop(conn);
         fs::remove_dir_all(source_path).ok();
     }
 
     #[test]
     fn realtime_chart_indicators_rerun_same_runtime_after_append() {
-        let conn = build_test_stock_data_conn();
         let source_path = unique_temp_dir("details_chart_realtime");
         fs::create_dir_all(&source_path).expect("temp dir should be created");
+        let conn = build_test_stock_data_conn(Some(&source_path));
         write_ma2_chart_config(&source_path);
 
         let (payload, compiled) = query_kline_with_compiled(
@@ -2521,18 +2551,18 @@ kind = "line"
         assert_eq!(latest.trade_date, "20240103");
         assert_eq!(latest.indicators.get("ma2"), Some(&serde_json::json!(12.0)));
 
+        drop(conn);
         fs::remove_dir_all(source_path).ok();
     }
 
     #[test]
     fn realtime_chart_indicators_can_use_ind_toml_outputs() {
-        let conn = build_test_stock_data_conn();
         let source_path = unique_temp_dir("details_chart_realtime_ind_toml");
         fs::create_dir_all(&source_path).expect("temp dir should be created");
-        (|source_path: &std::path::Path| {
-            fs::write(
-                source_path.join("ind.toml"),
-                r#"
+        let conn = build_test_stock_data_conn(Some(&source_path));
+        fs::write(
+            source_path.join("ind.toml"),
+            r#"
 version = 1
 
 [[ind]]
@@ -2547,21 +2577,14 @@ prec = 2
 
 [[ind]]
 name = "J"
-expr = "HELPER"
-prec = 2
-
-[[ind]]
-name = "UNUSED"
-expr = "RANK := 1; MISSING_RUNTIME_INPUT"
+expr = "SIDE_EFFECT"
 prec = 2
 "#,
-            )
-            .expect("ind config should be written");
-        })(&source_path);
-        (|source_path: &std::path::Path| {
-            fs::write(
-                source_path.join("chart_indicators.toml"),
-                r##"
+        )
+        .expect("ind config should be written");
+        fs::write(
+            source_path.join("chart_indicators.toml"),
+            r##"
 version = 1
 
 [[panel]]
@@ -2577,12 +2600,11 @@ expr = "J"
 kind = "line"
 
 [[panel.tooltip]]
-key = "rank"
-expr = "RANK"
+key = "s_rank"
+expr = "S_RANK"
 "##,
-            )
-            .expect("config should be written");
-        })(&source_path);
+        )
+        .expect("config should be written");
 
         let (payload, compiled) = query_kline_with_compiled(
             &conn,
@@ -2627,10 +2649,11 @@ expr = "RANK"
             Some(&serde_json::json!(12.0))
         );
         assert_eq!(
-            latest.indicators.get("__tooltip_price_rank"),
+            latest.indicators.get("__tooltip_price_s_rank"),
             Some(&serde_json::Value::Null)
         );
 
+        drop(conn);
         fs::remove_dir_all(source_path).ok();
     }
 
@@ -2656,8 +2679,12 @@ kind = "line"
         .expect("config should be written");
     }
 
-    fn build_test_stock_data_conn() -> Connection {
-        let conn = Connection::open_in_memory().expect("in-memory db should open");
+    fn build_test_stock_data_conn(source_path: Option<&std::path::Path>) -> Connection {
+        let conn = match source_path {
+            Some(dir) => Connection::open(source_db_path(dir.to_str().expect("utf8 path")))
+                .expect("test stock_data db should open"),
+            None => Connection::open_in_memory().expect("in-memory db should open"),
+        };
         conn.execute_batch(
             r#"
             CREATE TABLE stock_data (
@@ -2688,7 +2715,14 @@ kind = "line"
             "#,
         )
         .expect("test table should be created");
-        conn
+        match source_path {
+            Some(dir) => {
+                drop(conn);
+                open_source_conn(dir.to_str().expect("utf8 path"))
+                    .expect("readonly test stock_data db should open")
+            }
+            None => conn,
+        }
     }
 
     fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {

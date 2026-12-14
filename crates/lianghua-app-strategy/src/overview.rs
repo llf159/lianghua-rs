@@ -345,8 +345,14 @@ pub fn get_strategy_trigger_overview_page(
         }
     };
     out_rows.sort_by(|a, b| {
-        let oa = rule_order_map.get(&a.rule_id).copied().unwrap_or(usize::MAX);
-        let ob = rule_order_map.get(&b.rule_id).copied().unwrap_or(usize::MAX);
+        let oa = rule_order_map
+            .get(&a.rule_id)
+            .copied()
+            .unwrap_or(usize::MAX);
+        let ob = rule_order_map
+            .get(&b.rule_id)
+            .copied()
+            .unwrap_or(usize::MAX);
         oa.cmp(&ob)
             .then_with(|| a.rule_id.cmp(&b.rule_id))
             .then_with(|| match (row_progress(a), row_progress(b)) {
@@ -372,8 +378,14 @@ pub fn get_strategy_trigger_overview_page(
         )
         .collect();
     rules_meta.sort_by(|a, b| {
-        let oa = rule_order_map.get(&a.rule_id).copied().unwrap_or(usize::MAX);
-        let ob = rule_order_map.get(&b.rule_id).copied().unwrap_or(usize::MAX);
+        let oa = rule_order_map
+            .get(&a.rule_id)
+            .copied()
+            .unwrap_or(usize::MAX);
+        let ob = rule_order_map
+            .get(&b.rule_id)
+            .copied()
+            .unwrap_or(usize::MAX);
         oa.cmp(&ob).then_with(|| a.rule_id.cmp(&b.rule_id))
     });
 

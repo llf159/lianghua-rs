@@ -1538,7 +1538,11 @@ mod tests {
     };
 
     #[test]
-    fn strip_archive_root_removes_exported_source_prefix() {
+    fn archive_root_normalization_and_stripping_handle_prefixed_and_rootless_paths() {
+        assert_eq!(normalize_archive_root(""), "source");
+        assert_eq!(normalize_archive_root("source"), "source");
+        assert_eq!(normalize_archive_root("/nested/source/"), "nested/source");
+
         assert_eq!(
             strip_archive_root(Path::new("source/stock_data.db"), "source"),
             Path::new("stock_data.db")
@@ -1550,21 +1554,10 @@ mod tests {
             ),
             Path::new("strategy_backups/20240101/meta.json")
         );
-    }
-
-    #[test]
-    fn strip_archive_root_keeps_rootless_paths() {
         assert_eq!(
             strip_archive_root(Path::new("stock_list.csv"), "source"),
             Path::new("stock_list.csv")
         );
-    }
-
-    #[test]
-    fn normalize_archive_root_defaults_to_source() {
-        assert_eq!(normalize_archive_root(""), "source");
-        assert_eq!(normalize_archive_root("source"), "source");
-        assert_eq!(normalize_archive_root("/nested/source/"), "nested/source");
     }
 
     #[test]

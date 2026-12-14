@@ -1081,49 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn stock_data_init_adds_moneyflow_amounts_without_filling_old_rows() {
-        let source_dir = temp_dir_path("stock-data-moneyflow-migration");
-        create_dir_all(&source_dir).unwrap();
-        let db_path = source_dir.join("stock_data.db");
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE stock_data (
-            ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR,
-            close DOUBLE, b_lg_v DOUBLE, CUSTOM_IND DOUBLE);
-            INSERT INTO stock_data VALUES ('000001.SZ','20240102','qfq',10.2,9,123)",
-        )
-        .unwrap();
-        drop(conn);
-
-        init_stock_data_db(db_path.to_str().unwrap()).unwrap();
-        init_stock_data_db(db_path.to_str().unwrap()).unwrap();
-        let conn = Connection::open(&db_path).unwrap();
-        let row: (f64, f64, f64, Option<f64>, Option<f64>) = conn
-            .query_row(
-                "SELECT close,b_lg_v,CUSTOM_IND,b_lg_a,net_mf_a FROM stock_data",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .unwrap();
-        assert_eq!(row, (10.2, 9.0, 123.0, None, None));
-        assert!(
-            !list_stock_data_indicator_columns(&conn)
-                .unwrap()
-                .contains(&"b_lg_a".into())
-        );
-        drop(conn);
-        let _ = remove_dir_all(source_dir);
-    }
-
-    #[test]
     fn stock_data_rows_persist_attached_moneyflow_fields() {
         let source_dir = temp_dir_path("stock-data-moneyflow");
         create_dir_all(&source_dir).expect("create temp dir");

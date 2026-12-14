@@ -72,33 +72,34 @@ pub(super) fn build_outcome(
         }
         _ => None,
     };
-    let board_mv_excess_return_pct = board_mv_benchmarks
-        .and_then(|map| {
-            let anchor_obs = market_rows.last()?;
-            let bench = map.get(&anchor_obs.trade_date)?;
-            let board_idx = usize::from(is_wide_board_code(ts_code));
-            let float_mv = match (anchor_obs.amount, anchor_obs.turnover) {
-                (Some(amt), Some(tor)) if amt.is_finite() && tor.is_finite() && amt > 0.0 && tor > 0.0 => {
-                    Some(amt / tor)
-                }
-                _ => None,
-            };
-            let cell_mean = float_mv
-                .zip(bench.q33)
-                .zip(bench.q66)
-                .and_then(|((mv, q33), q66)| {
-                    let mv_bin = if mv <= q33 {
-                        0
-                    } else if mv <= q66 {
-                        1
-                    } else {
-                        2
-                    };
-                    bench.cell_means[board_idx][mv_bin]
-                })
-                .or(bench.market_mean);
-            cell_mean.map(|mean| return_pct - mean)
-        });
+    let board_mv_excess_return_pct = board_mv_benchmarks.and_then(|map| {
+        let anchor_obs = market_rows.last()?;
+        let bench = map.get(&anchor_obs.trade_date)?;
+        let board_idx = usize::from(is_wide_board_code(ts_code));
+        let float_mv = match (anchor_obs.amount, anchor_obs.turnover) {
+            (Some(amt), Some(tor))
+                if amt.is_finite() && tor.is_finite() && amt > 0.0 && tor > 0.0 =>
+            {
+                Some(amt / tor)
+            }
+            _ => None,
+        };
+        let cell_mean = float_mv
+            .zip(bench.q33)
+            .zip(bench.q66)
+            .and_then(|((mv, q33), q66)| {
+                let mv_bin = if mv <= q33 {
+                    0
+                } else if mv <= q66 {
+                    1
+                } else {
+                    2
+                };
+                bench.cell_means[board_idx][mv_bin]
+            })
+            .or(bench.market_mean);
+        cell_mean.map(|mean| return_pct - mean)
+    });
     Some(Outcome {
         start_trade_date: first.trade_date.clone(),
         end_trade_date: last.trade_date.clone(),
@@ -217,7 +218,8 @@ pub(super) fn load_board_mv_benchmarks(
             entry.q66 = q66.filter(|v| v.is_finite());
         }
         entry.market_mean = mkt_mean.filter(|v| v.is_finite());
-        if let (Some(w), Some(b), Some(mean)) = (is_wide, mv_bin, cell_mean.filter(|v| v.is_finite()))
+        if let (Some(w), Some(b), Some(mean)) =
+            (is_wide, mv_bin, cell_mean.filter(|v| v.is_finite()))
             && (0..=1).contains(&w)
             && (0..=2).contains(&b)
         {
@@ -610,7 +612,8 @@ mod tests {
                 },
             ),
         ]);
-        let outcome = build_outcome("000001.SZ", &[], &future, 2, &benchmark, None).expect("outcome");
+        let outcome =
+            build_outcome("000001.SZ", &[], &future, 2, &benchmark, None).expect("outcome");
         assert_eq!(outcome.start_trade_date, "20240102");
         assert!((outcome.return_pct - 21.0).abs() < 1e-9);
         assert!((outcome.excess_return_pct.expect("excess") - 11.0).abs() < 1e-9);

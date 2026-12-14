@@ -329,8 +329,10 @@ pub fn scoring_all_to_db(
     .map_err(|e| format!("发送触发计算开始信号失败:{e}"))?;
     tx.send(TriggerWriteMessage::StrategySnapshot(strategy_snapshot))
         .map_err(|e| format!("发送策略快照失败:{e}"))?;
-    tx.send(TriggerWriteMessage::ComputedTradeDates(computed_trade_dates))
-        .map_err(|e| format!("发送计算交易日列表失败:{e}"))?;
+    tx.send(TriggerWriteMessage::ComputedTradeDates(
+        computed_trade_dates,
+    ))
+    .map_err(|e| format!("发送计算交易日列表失败:{e}"))?;
 
     let compute_started = time::Instant::now();
     let compute_result = if resume {
@@ -456,4 +458,116 @@ pub fn scoring_all_to_db(
         warnings,
         rule_names: rules_cache.into_iter().map(|r| r.name).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{collect_scoring_runtime_keys, scoring_compute_resume_key};
+    use crate::{data::ScoreRule, scoring::rule_cache::cache_rules};
+
+    #[test]
+    fn collect_scoring_runtime_keys_filters_injected_and_adds_close_for_free_mv() {
+        let rules = cache_rules(vec![ScoreRule {
+            id: Some("r1".into()),
+            name: "r1".into(),
+            enabled: true,
+            tags: vec![],
+            explain: String::new(),
+            when: "FREE_MV > 10 AND ZHANG > 0 AND TOTAL_MV_YI > 50".into(),
+            fields: BTreeMap::from([("vol".to_string(), "V".to_string())]),
+        }])
+        .unwrap();
+
+        let keys = collect_scoring_runtime_keys(&rules);
+        assert!(keys.contains("C"), "FREE_MV requires C");
+        assert!(keys.contains("V"));
+        assert!(!keys.contains("FREE_MV"));
+        assert!(!keys.contains("ZHANG"));
+        assert!(!keys.contains("TOTAL_MV_YI"));
+    }
+
+    #[test]
+    fn scoring_compute_resume_key_normalizes_crlf_and_tracks_inputs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "lianghua_resume_key_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_str().unwrap();
+
+        let strat_lf = dir.join("strategy_lf.toml");
+        let strat_crlf = dir.join("strategy_crlf.toml");
+        std::fs::write(&strat_lf, "a = 1\nb = 2\n").unwrap();
+        std::fs::write(&strat_crlf, "a = 1\r\nb = 2\r\n").unwrap();
+
+        let k_lf = scoring_compute_resume_key(
+            dir_str,
+            Some(strat_lf.to_str().unwrap()),
+            "qfq",
+            "20260101",
+            "20260131",
+        )
+        .unwrap();
+        let k_crlf = scoring_compute_resume_key(
+            dir_str,
+            Some(strat_crlf.to_str().unwrap()),
+            "qfq",
+            "20260101",
+            "20260131",
+        )
+        .unwrap();
+        assert_eq!(k_lf, k_crlf);
+
+        let k_adj = scoring_compute_resume_key(
+            dir_str,
+            Some(strat_lf.to_str().unwrap()),
+            "hfq",
+            "20260101",
+            "20260131",
+        )
+        .unwrap();
+        assert_ne!(k_lf, k_adj);
+
+        let k_dates = scoring_compute_resume_key(
+            dir_str,
+            Some(strat_lf.to_str().unwrap()),
+            "qfq",
+            "20260102",
+            "20260131",
+        )
+        .unwrap();
+        assert_ne!(k_lf, k_dates);
+
+        // Result database changes must not invalidate the resume key.
+        std::fs::write(dir.join("scoring_result.db"), b"result").unwrap();
+        let k_after_result = scoring_compute_resume_key(
+            dir_str,
+            Some(strat_lf.to_str().unwrap()),
+            "qfq",
+            "20260101",
+            "20260131",
+        )
+        .unwrap();
+        assert_eq!(k_lf, k_after_result);
+
+        // Adding a source input file must change the resume key.
+        std::fs::write(dir.join("stock_data.db"), b"data").unwrap();
+        let k_after_input = scoring_compute_resume_key(
+            dir_str,
+            Some(strat_lf.to_str().unwrap()),
+            "qfq",
+            "20260101",
+            "20260131",
+        )
+        .unwrap();
+        assert_ne!(k_lf, k_after_input);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

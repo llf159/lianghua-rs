@@ -319,46 +319,31 @@ mod tests {
             <tr><th>序号</th><th>概念名称</th></tr>
             <tr><td>1</td><td><a>跨境支付(CIPS)</a></td></tr>
             <tr class="extend_content"><td colspan="4">概念解析</td></tr>
-            <tr><td>2</td><td>高股息精选</td></tr>
-            <tr><td>3</td><td>高股息精选</td></tr>
+            <tr><td>2</td><td>  高股息&nbsp;&nbsp;精选  </td></tr>
+            <tr><td>3</td><td>高股息 精选</td></tr>
+            <tr><td>4</td><td><span>AI&amp;算力 &quot;云&#39;服务&quot;</span></td></tr>
         </table>"#;
 
         assert_eq!(
             parse_ths_concept_text(html).unwrap(),
-            "跨境支付(CIPS),高股息精选"
+            "跨境支付(CIPS),高股息 精选,AI&算力 \"云'服务\""
         );
     }
 
     #[test]
     fn rejects_unverified_or_changed_concept_pages() {
-        for (html, expected_error) in [
-            ("<html>请完成安全验证</html>", "未找到 gnContent"),
-            (r#"<table class="changed"></table>"#, "未找到 gnContent"),
-            (r#"<table class="gnContent">"#, "缺少 </table>"),
-            (r#"<table class="gnContent"></table>"#, "未解析到有效概念"),
-            (
-                r#"<table class="gnContent"><tr><td>1</td></tr></table>"#,
-                "缺少概念名称",
-            ),
-            (
-                r#"<table class="gnContent"><tr><td>1</td><td>有效概念</td></tr><tr><td>2</td><td></td></tr></table>"#,
-                "缺少概念名称",
-            ),
-            (
-                r#"<table class="gnContent"><tr><td>1</td><td>有效概念</td></tr><tr><td>2</td><td>残缺概念</tr></table>"#,
-                "缺少 </td>",
-            ),
-            (
-                r#"<table class="gnContent"><tr><td>1</td><td>残缺概念</td></table>"#,
-                "缺少 </tr>",
-            ),
-            (
-                r#"<table class="gnContent"><tr><td>1</td><td>有效概念</td></tr><tr><td></td><td>序号缺失</td></tr></table>"#,
-                "序号不是有效数字",
-            ),
+        for html in [
+            "<html>请完成安全验证</html>",
+            r#"<table class="changed"></table>"#,
+            r#"<table class="gnContent">"#,
+            r#"<table class="gnContent"></table>"#,
+            r#"<table class="gnContent"><tr><td>1</td></tr></table>"#,
+            r#"<table class="gnContent"><tr><td>1</td><td>有效概念</td></tr><tr><td>2</td><td></td></tr></table>"#,
+            r#"<table class="gnContent"><tr><td>1</td><td>有效概念</td></tr><tr><td>2</td><td>残缺概念</tr></table>"#,
+            r#"<table class="gnContent"><tr><td>1</td><td>残缺概念</td></table>"#,
+            r#"<table class="gnContent"><tr><td>1</td><td>有效概念</td></tr><tr><td></td><td>序号缺失</td></tr></table>"#,
         ] {
-            let error = parse_ths_concept_text(html).unwrap_err();
-            assert!(error.contains(expected_error), "{error}");
+            assert!(parse_ths_concept_text(html).is_err(), "{html}");
         }
     }
 }

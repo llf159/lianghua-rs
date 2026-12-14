@@ -285,6 +285,22 @@ mod tests {
 
     #[test]
     fn build_simulated_runtime_keeps_latest_tail_values() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "lianghua-simulate-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let source_dir = temp_dir.to_str().expect("utf8 path");
+        std::fs::write(
+            crate::data::ind_toml_path(source_dir),
+            "version = 1\n[[ind]]\nname = \"SIM_DIFF\"\nexpr = \"C - O\"\nprec = 4\n",
+        )
+        .expect("write ind.toml");
+
         let input = SimulateBarInput {
             trade_date: Some("20260408".to_string()),
             open_gap_pct: 0.0,
@@ -295,9 +311,9 @@ mod tests {
             lower_shadow_pct: 0.0,
         };
 
-        let runtime =
-            build_simulated_runtime("/tmp/lianghua-simulate-test", sample_row_data(), &input)
-                .expect("simulate runtime");
+        let runtime = build_simulated_runtime(source_dir, sample_row_data(), &input);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let runtime = runtime.expect("simulate runtime");
 
         let close_series = match runtime.vars.get("C") {
             Some(Value::NumSeries(series)) => series.as_slice(),
@@ -309,9 +325,15 @@ mod tests {
             Some(Value::SharedNumSeries(series)) => series.as_slice(),
             _ => panic!("missing volume series"),
         };
+        let diff_series = match runtime.vars.get("SIM_DIFF") {
+            Some(Value::NumSeries(series)) => series.as_slice(),
+            Some(Value::SharedNumSeries(series)) => series.as_slice(),
+            _ => panic!("missing indicator series"),
+        };
 
         assert_close(close_series.last().copied().flatten(), Some(9.996));
         assert_close(volume_series.last().copied().flatten(), Some(60.0));
+        assert_close(diff_series.last().copied().flatten(), Some(-0.204));
     }
 
     #[test]
@@ -337,7 +359,73 @@ mod tests {
         assert_close(row_data.cols["L"].last().copied().flatten(), Some(10.19592));
         assert_close(
             row_data.cols["PCT_CHG"].last().copied().flatten(),
-            Some(5.060000000000006),
+            Some(5.06),
         );
+    }
+
+    #[test]
+    fn build_simulated_row_data_validates_inputs_and_handles_edge_cases() {
+        let base = SimulateBarInput {
+            trade_date: None,
+            open_gap_pct: 0.0,
+            pct_chg: 0.0,
+            pct_chg_relative_to_open: false,
+            volume_ratio: 1.0,
+            upper_shadow_pct: 0.0,
+            lower_shadow_pct: 0.0,
+        };
+
+        for invalid in [
+            SimulateBarInput {
+                open_gap_pct: f64::NAN,
+                ..base.clone()
+            },
+            SimulateBarInput {
+                pct_chg: f64::INFINITY,
+                ..base.clone()
+            },
+            SimulateBarInput {
+                volume_ratio: f64::NAN,
+                ..base.clone()
+            },
+            SimulateBarInput {
+                volume_ratio: -0.1,
+                ..base.clone()
+            },
+            SimulateBarInput {
+                upper_shadow_pct: f64::INFINITY,
+                ..base.clone()
+            },
+            SimulateBarInput {
+                upper_shadow_pct: -1.0,
+                ..base.clone()
+            },
+            SimulateBarInput {
+                lower_shadow_pct: f64::NAN,
+                ..base.clone()
+            },
+            SimulateBarInput {
+                lower_shadow_pct: -1.0,
+                ..base.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+            assert!(build_simulated_row_data(sample_row_data(), &invalid).is_err());
+        }
+
+        let edge = SimulateBarInput {
+            trade_date: None,
+            volume_ratio: 0.0,
+            lower_shadow_pct: 150.0,
+            ..base
+        };
+        let row_data = build_simulated_row_data(sample_row_data(), &edge).expect("edge case");
+        assert_eq!(
+            row_data.trade_dates.last().map(String::as_str),
+            Some("20260407")
+        );
+        assert_close(row_data.cols["V"].last().copied().flatten(), Some(0.0));
+        assert_close(row_data.cols["AMOUNT"].last().copied().flatten(), Some(0.0));
+        assert_close(row_data.cols["L"].last().copied().flatten(), Some(0.0));
     }
 }

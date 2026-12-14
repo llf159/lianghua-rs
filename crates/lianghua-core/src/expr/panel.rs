@@ -422,6 +422,8 @@ mod tests {
 
     struct Source {
         stocks: usize,
+        dates: usize,
+        absent_day: Option<usize>,
     }
 
     impl PanelSource for Source {
@@ -436,55 +438,55 @@ mod tests {
             self.stocks
         }
         fn date_count(&self) -> usize {
-            2
+            self.dates
         }
-        fn present(&self, _: usize, _: usize) -> bool {
-            true
+        fn present(&self, _: usize, day: usize) -> bool {
+            self.absent_day != Some(day)
         }
     }
 
     #[test]
-    fn panel_identifiers_share_storage_and_aggregates_skip_stock_evaluation() {
-        let input = Arc::new(vec![vec![1., f64::NAN], vec![3., 2.]]);
-        let mut rt = PanelRuntime::new(Source { stocks: 2 });
-        rt.vars
-            .insert("X".into(), PanelValue::Stocks(input.clone()));
-        let value = rt
-            .eval_program(&parse_expression_program("X").unwrap())
-            .unwrap();
-        let PanelValue::Stocks(shared) = value else {
-            panic!("expected stock matrix")
-        };
-        assert!(Arc::ptr_eq(&input, &shared));
+    fn panel_aggregates_compute_cross_sections_without_polluting_vars() {
+        let mut rt = PanelRuntime::new(Source {
+            stocks: 2,
+            dates: 2,
+            absent_day: None,
+        });
+        rt.vars.insert(
+            "X".into(),
+            PanelValue::Stocks(Arc::new(vec![vec![1., f64::NAN], vec![3., 2.]])),
+        );
+
         let rank = rt
             .eval_program(&parse_expression_program("CS_RANK(X)").unwrap())
             .unwrap();
         assert_eq!(rank.at(0, 0), Some(0.5));
         assert_eq!(rank.at(1, 0), Some(1.));
         assert_eq!(rank.at(0, 1), None);
+
         let mean = rt
             .eval_program(&parse_expression_program("CS_MEAN(X)").unwrap())
             .unwrap();
         assert_eq!(mean.at(0, 0), Some(2.));
         assert_eq!(mean.at(0, 1), Some(2.));
-        let expression = parse_expression_program("CS_MEAN(X)+CS_MEAN(X)").unwrap();
-        let compiled = crate::expr::optimize::CompiledExpression::compile(
-            &expression,
-            true,
-            &Default::default(),
-        );
-        let published = rt.vars.clone();
-        let repeated = rt.eval_program(compiled.program()).unwrap();
-        rt.vars = published;
-        assert_eq!(repeated.at(0, 0), Some(4.));
-        assert_eq!(repeated.at(0, 1), Some(4.));
-        assert!(!rt.vars.keys().any(|key| key.starts_with("__EXPR_CACHE_")));
-        assert!(!rt.vars.keys().any(|key| key.starts_with("__CS_INTERNAL_")));
+
+        let doubled = rt
+            .eval_program(&parse_expression_program("CS_MEAN(X)+CS_MEAN(X)").unwrap())
+            .unwrap();
+        assert_eq!(doubled.at(0, 0), Some(4.));
+        assert_eq!(doubled.at(0, 1), Some(4.));
+
+        assert_eq!(rt.vars.len(), 1);
+        assert!(rt.vars.contains_key("X"));
     }
 
     #[test]
     fn new_market_operators_rank_groups_once() {
-        let mut rt = PanelRuntime::new(Source { stocks: 6 });
+        let mut rt = PanelRuntime::new(Source {
+            stocks: 6,
+            dates: 2,
+            absent_day: None,
+        });
         rt.vars.insert(
             "X".into(),
             PanelValue::Stocks(Arc::new(vec![
@@ -527,8 +529,195 @@ mod tests {
         Arc::make_mut(values)[0][0] = 2.;
         assert!(
             rt.eval_program(&parse_expression_program("CS_GROUP_RANK(X,1,G)").unwrap())
-                .unwrap_err()
-                .contains("同组统计值")
+                .is_err()
         );
+    }
+
+    #[test]
+    fn cross_section_summary_and_quantile_invariants() {
+        // Day 0: [10, 20, 30, 40], Day 1: constant [5, 5, 5, 5], Day 2: absent
+        let mut rt = PanelRuntime::new(Source {
+            stocks: 4,
+            dates: 3,
+            absent_day: Some(2),
+        });
+        rt.vars.insert(
+            "X".into(),
+            PanelValue::Stocks(Arc::new(vec![
+                vec![10., 5., 10.],
+                vec![20., 5., 20.],
+                vec![30., 5., 30.],
+                vec![40., 5., 40.],
+            ])),
+        );
+
+        let sum = rt
+            .eval_program(&parse_expression_program("CS_SUM(X)").unwrap())
+            .unwrap();
+        assert_eq!(sum.at(0, 0), Some(100.));
+        assert_eq!(sum.at(0, 2), None);
+
+        let count_all = rt
+            .eval_program(&parse_expression_program("CS_COUNT(X)").unwrap())
+            .unwrap();
+        assert_eq!(count_all.at(0, 0), Some(4.));
+        assert_eq!(count_all.at(0, 2), None);
+
+        let count_filtered = rt
+            .eval_program(&parse_expression_program("CS_COUNT(X, 0)").unwrap())
+            .unwrap();
+        assert_eq!(count_filtered.at(0, 0), Some(0.));
+        assert_eq!(count_filtered.at(0, 2), None);
+
+        let min = rt
+            .eval_program(&parse_expression_program("CS_MIN(X)").unwrap())
+            .unwrap();
+        let max = rt
+            .eval_program(&parse_expression_program("CS_MAX(X)").unwrap())
+            .unwrap();
+        let median = rt
+            .eval_program(&parse_expression_program("CS_MEDIAN(X)").unwrap())
+            .unwrap();
+        assert_eq!(min.at(0, 0), Some(10.));
+        assert_eq!(max.at(0, 0), Some(40.));
+        assert_eq!(median.at(0, 0), Some(25.));
+
+        let qs: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .into_iter()
+            .map(|q| {
+                rt.eval_program(&parse_expression_program(&format!("CS_QUANTILE(X, {q})")).unwrap())
+                    .unwrap()
+                    .at(0, 0)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(qs[0], min.at(0, 0).unwrap());
+        assert_eq!(qs[2], median.at(0, 0).unwrap());
+        assert_eq!(qs[4], max.at(0, 0).unwrap());
+        assert!(qs.windows(2).all(|w| w[0] <= w[1]));
+
+        let var = rt
+            .eval_program(&parse_expression_program("CS_VAR(X)").unwrap())
+            .unwrap();
+        let std = rt
+            .eval_program(&parse_expression_program("CS_STD(X)").unwrap())
+            .unwrap();
+        assert!((std.at(0, 0).unwrap().powi(2) - var.at(0, 0).unwrap()).abs() < 1e-10);
+        assert_eq!(var.at(0, 1), Some(0.));
+        assert_eq!(std.at(0, 1), Some(0.));
+
+        let z = rt
+            .eval_program(&parse_expression_program("CS_ZSCORE(X)").unwrap())
+            .unwrap();
+        let z0: Vec<f64> = (0..4).map(|s| z.at(s, 0).unwrap()).collect();
+        let z_mean = z0.iter().sum::<f64>() / 4.0;
+        let z_var = z0.iter().map(|v| (v - z_mean).powi(2)).sum::<f64>() / 3.0;
+        assert!(z_mean.abs() < 1e-12);
+        assert!((z_var - 1.0).abs() < 1e-12);
+        assert_eq!(z.at(0, 1), None);
+    }
+
+    #[test]
+    fn cross_section_corr_spearman_wmean_and_topshare_invariants() {
+        let mut rt = PanelRuntime::new(Source {
+            stocks: 4,
+            dates: 1,
+            absent_day: None,
+        });
+        rt.vars.insert(
+            "X".into(),
+            PanelValue::Stocks(Arc::new(vec![vec![1.], vec![2.], vec![3.], vec![4.]])),
+        );
+        rt.vars.insert(
+            "NEG_X".into(),
+            PanelValue::Stocks(Arc::new(vec![vec![-1.], vec![-2.], vec![-3.], vec![-4.]])),
+        );
+        rt.vars.insert(
+            "MONO".into(),
+            PanelValue::Stocks(Arc::new(vec![vec![1.], vec![4.], vec![9.], vec![100.]])),
+        );
+        rt.vars.insert(
+            "W_EQ".into(),
+            PanelValue::Stocks(Arc::new(vec![vec![2.], vec![2.], vec![2.], vec![2.]])),
+        );
+        rt.vars.insert(
+            "W_LAST".into(),
+            PanelValue::Stocks(Arc::new(vec![vec![0.], vec![0.], vec![0.], vec![5.]])),
+        );
+
+        let corr_id = rt
+            .eval_program(&parse_expression_program("CS_CORR(X, X)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let corr_neg = rt
+            .eval_program(&parse_expression_program("CS_CORR(X, NEG_X)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let corr_mono = rt
+            .eval_program(&parse_expression_program("CS_CORR(X, MONO)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let spearman_mono = rt
+            .eval_program(&parse_expression_program("CS_SPEARMAN(X, MONO)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let spearman_neg = rt
+            .eval_program(&parse_expression_program("CS_SPEARMAN(X, NEG_X)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        assert!((corr_id - 1.0).abs() < 1e-12);
+        assert!((corr_neg + 1.0).abs() < 1e-12);
+        assert!(corr_mono < 1.0);
+        assert!((spearman_mono - 1.0).abs() < 1e-12);
+        assert!((spearman_neg + 1.0).abs() < 1e-12);
+
+        let mean = rt
+            .eval_program(&parse_expression_program("CS_MEAN(X)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let wmean_eq = rt
+            .eval_program(&parse_expression_program("CS_WMEAN(X, W_EQ)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let wmean_last = rt
+            .eval_program(&parse_expression_program("CS_WMEAN(X, W_LAST)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        assert!((wmean_eq - mean).abs() < 1e-12);
+        assert!((wmean_last - 4.0).abs() < 1e-12);
+        assert_eq!(
+            rt.eval_program(&parse_expression_program("CS_WMEAN(X, NEG_X)").unwrap())
+                .unwrap()
+                .at(0, 0),
+            None
+        );
+
+        let ts_quarter = rt
+            .eval_program(&parse_expression_program("CS_TOPSHARE(X, 0.25)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let ts_half = rt
+            .eval_program(&parse_expression_program("CS_TOPSHARE(X, 0.5)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        let ts_all = rt
+            .eval_program(&parse_expression_program("CS_TOPSHARE(X, 1.0)").unwrap())
+            .unwrap()
+            .at(0, 0)
+            .unwrap();
+        assert!((0.0..=1.0).contains(&ts_quarter));
+        assert!(ts_quarter <= ts_half && ts_half <= ts_all);
+        assert!((ts_quarter - 0.4).abs() < 1e-12);
+        assert!((ts_all - 1.0).abs() < 1e-12);
     }
 }

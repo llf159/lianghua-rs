@@ -16,6 +16,9 @@ csv = "1.4.0"
 chrono = "0.4.45"
 
 serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
+flate2 = "=1.1.9"
+base64 = "0.23.1"
+bincode-next = { version = "3.1.1", features = ["serde", "derive"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"

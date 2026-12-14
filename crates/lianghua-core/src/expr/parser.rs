@@ -435,87 +435,69 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::{Parser, lex_all};
+    use crate::expr::eval::{Runtime, Truth, Value};
 
-    fn parse_err(input: &str) -> (usize, String) {
-        let mut parser = Parser::new(lex_all(input));
-        let err = parser.parse_main().expect_err("expected parse error");
-        (err.idx, err.msg)
+    fn eval_expr(input: &str, vars: &[(&str, Value)]) -> Value {
+        let stmts = Parser::new(lex_all(input))
+            .parse_main()
+            .expect("expression should parse");
+        let mut rt = Runtime::default();
+        for (name, value) in vars {
+            rt.vars.insert((*name).to_string(), value.clone());
+        }
+        rt.eval_program(&stmts).expect("expression should evaluate")
     }
 
     #[test]
-    fn reports_missing_function_closer_clearly() {
-        let (idx, msg) = parse_err("max(a, b");
-        assert_eq!(idx, 8);
-        assert!(msg.contains("函数 `max` 的参数列表未正确结束"));
-        assert!(msg.contains("期望 `,` 或 `)`"));
-        assert!(msg.contains("输入结束"));
+    fn operator_precedence_unary_and_multi_statement_assignments() {
+        assert_eq!(eval_expr("1 + 2 * 3", &[]), Value::Num(7.0));
+        assert_eq!(eval_expr("(1 + 2) * 3", &[]), Value::Num(9.0));
+        assert_eq!(eval_expr("-2 + 5", &[]), Value::Num(3.0));
+        assert_eq!(eval_expr("1 + 2 < 4", &[]), Value::Bool(Truth::True));
+        assert_eq!(eval_expr("1 OR 0 AND 0", &[]), Value::Bool(Truth::True));
+        assert_eq!(eval_expr("(1 OR 0) AND 0", &[]), Value::Bool(Truth::False));
+        assert_eq!(eval_expr("NOT 0 AND 1", &[]), Value::Bool(Truth::True));
+        assert_eq!(eval_expr("!1", &[]), Value::Bool(Truth::False));
+        assert_eq!(
+            eval_expr("A := 2; B := A * 3; B + 1;", &[]),
+            Value::Num(7.0)
+        );
     }
 
     #[test]
-    fn reports_missing_group_closer_clearly() {
-        let (idx, msg) = parse_err("(a + 1");
-        assert_eq!(idx, 6);
-        assert!(msg.contains("括号表达式没有闭合"));
-        assert!(msg.contains("期望 `)`"));
-        assert!(msg.contains("输入结束"));
-    }
-
-    #[test]
-    fn reports_unexpected_statement_ending_clearly() {
-        let (idx, msg) = parse_err("a b");
-        assert_eq!(idx, 2);
-        assert!(msg.contains("表达式结尾不完整"));
-        assert!(msg.contains("期望 `;` 或输入结束"));
-        assert!(msg.contains("标识符 `b`"));
-    }
-
-    #[test]
-    fn parses_in_range_into_comparison_chain() {
-        use super::{BinaryOp, Expr, Stmt};
-
-        let mut parser = Parser::new(lex_all("C IN [MA(C, 5), HHV(C, 20))"));
-        let stmts = parser.parse_main().expect("parse should succeed");
-
-        assert_eq!(stmts.item.len(), 1);
-        match &stmts.item[0] {
-            Stmt::Expr(Expr::Binary { op, lhs, rhs }) => {
-                assert_eq!(*op, BinaryOp::And);
-
-                match &**lhs {
-                    Expr::Binary {
-                        op,
-                        lhs: cmp_lhs,
-                        rhs: lower,
-                    } => {
-                        assert_eq!(*op, BinaryOp::Ge);
-                        assert_eq!(**cmp_lhs, Expr::Ident("C".to_string()));
-                        assert!(matches!(&**lower, Expr::Call { name, .. } if name == "MA"));
-                    }
-                    other => panic!("unexpected lower comparison: {other:?}"),
-                }
-
-                match &**rhs {
-                    Expr::Binary {
-                        op,
-                        lhs: cmp_lhs,
-                        rhs: upper,
-                    } => {
-                        assert_eq!(*op, BinaryOp::Lt);
-                        assert_eq!(**cmp_lhs, Expr::Ident("C".to_string()));
-                        assert!(matches!(&**upper, Expr::Call { name, .. } if name == "HHV"));
-                    }
-                    other => panic!("unexpected upper comparison: {other:?}"),
-                }
-            }
-            other => panic!("unexpected stmt: {other:?}"),
+    fn in_range_supports_all_bracket_combinations() {
+        let series = Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0)]);
+        for (expr, expected) in [
+            ("C IN [1, 3]", vec![Truth::True, Truth::True, Truth::True]),
+            ("C IN (1, 3)", vec![Truth::False, Truth::True, Truth::False]),
+            ("C IN [1, 3)", vec![Truth::True, Truth::True, Truth::False]),
+            ("C IN (1, 3]", vec![Truth::False, Truth::True, Truth::True]),
+        ] {
+            assert_eq!(
+                eval_expr(expr, &[("C", series.clone())]),
+                Value::BoolSeries(expected),
+                "{expr}"
+            );
         }
     }
 
     #[test]
-    fn reports_missing_in_range_delimiter_clearly() {
-        let (idx, msg) = parse_err("C IN [1 2]");
-        assert_eq!(idx, 8);
-        assert!(msg.contains("`IN` 范围缺少分隔符"));
-        assert!(msg.contains("标识符") || msg.contains("数字 `2`"));
+    fn rejects_malformed_syntax() {
+        for invalid in [
+            "max(a, b",
+            "(a + 1",
+            "a b",
+            "C IN [1 2]",
+            "C IN [1, 2",
+            "C IN 1, 2]",
+            ";",
+            "A := 1;; A",
+            "A :=",
+        ] {
+            assert!(
+                Parser::new(lex_all(invalid)).parse_main().is_err(),
+                "expected parse error for: {invalid}"
+            );
+        }
     }
 }

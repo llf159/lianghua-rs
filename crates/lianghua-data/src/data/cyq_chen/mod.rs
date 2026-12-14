@@ -18,9 +18,7 @@ use crate::data::cyq_chen::bars::{
     bucket_step, build_initial_buckets, build_validated_bars, ensure_bucket_rate_series,
     expand_buckets_for_bar, validate_row_shape,
 };
-use crate::data::cyq_chen::buckets::{
-    build_snapshot, build_snapshot_with_bins, normalize_buckets,
-};
+use crate::data::cyq_chen::buckets::{build_snapshot, build_snapshot_with_bins, normalize_buckets};
 use crate::data::cyq_chen::config::validate_compute_config;
 use crate::data::cyq_chen::simulate::{
     build_new_participant_buy_runtime, inject_strategy_expression_caches,
@@ -156,6 +154,7 @@ pub struct CompiledChipChangeConfig {
     uses_main_cost_history: bool,
     uses_main_known_history: bool,
     uses_main_recent20_history: bool,
+    history_keep_days: usize,
     pub(in crate::data) sell_uses_main_ratio_history: bool,
     pub(in crate::data) sell_uses_bucket_dynamic_state: bool,
 }
@@ -212,7 +211,7 @@ impl Default for ChenChipConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
 #[serde(rename_all = "camelCase")]
 pub struct ChenChipBin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,7 +305,7 @@ pub struct ChenChipFlow {
 
 /// Surviving pre-simulation inventory, in shares out of 100, independent of holder labels.
 /// Missing on legacy checkpoints whose provenance cannot be reconstructed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
 #[serde(rename_all = "camelCase")]
 pub struct ChenChipOrigin {
     pub initial_main: f64,
@@ -748,8 +747,7 @@ pub(super) fn replay_chen_chip_snapshots(
         if day_index >= output_start_index
             && retention.as_ref().is_none_or(|capture| !capture.query_only)
         {
-            let include_bins =
-                include_intermediate_bins || Some(day_index) == last_valid_bar_index;
+            let include_bins = include_intermediate_bins || Some(day_index) == last_valid_bar_index;
             let mut snapshot = build_snapshot_with_bins(bar, &buckets, include_bins)?;
 
             snapshot.flow = Some(flow);

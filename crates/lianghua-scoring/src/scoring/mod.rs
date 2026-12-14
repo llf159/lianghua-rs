@@ -203,27 +203,36 @@ pub fn evaluate_cached_rule_triggers(
 mod tests {
     use std::collections::BTreeMap;
 
+    use serde_json::json;
+
     use crate::{
         data::ScoreRule,
         expr::eval::{Runtime, Value},
         scoring::{evaluate_cached_rule_triggers, rule_cache::cache_rules},
     };
 
+    fn make_rule(id: &str, when: &str, fields: &[(&str, &str)]) -> ScoreRule {
+        ScoreRule {
+            id: Some(id.into()),
+            name: id.into(),
+            enabled: true,
+            tags: vec!["测试".into()],
+            explain: "测试".into(),
+            when: when.into(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
     #[test]
     fn evaluates_when_streak_and_fields() {
-        let mut fields = BTreeMap::new();
-        fields.insert("pass".to_string(), "C > 11".to_string());
-        fields.insert("level".to_string(), "IF(C >= 12, 2, 1)".to_string());
-
-        let rules = cache_rules(vec![ScoreRule {
-            id: Some("r1".into()),
-            name: "测试规则".into(),
-            enabled: true,
-            tags: vec!["抄底".into()],
-            explain: "测试".into(),
-            when: "C >= 10".into(),
-            fields,
-        }])
+        let rules = cache_rules(vec![make_rule(
+            "r1",
+            "C >= 10",
+            &[("pass", "C > 11"), ("level", "IF(C >= 12, 2, 1)")],
+        )])
         .unwrap();
 
         let mut rt = Runtime::default();
@@ -249,9 +258,105 @@ mod tests {
         assert_eq!(rows[0].streak, 1);
         assert_eq!(rows[1].trade_date, "20260103");
         assert_eq!(rows[1].streak, 2);
-        assert!(rows[1].fields_json.contains("\"pass\":true"));
-        assert!(rows[1].fields_json.contains("\"level\":2.0"));
+        let parsed: serde_json::Value = serde_json::from_str(&rows[1].fields_json).unwrap();
+        assert_eq!(parsed, json!({ "pass": true, "level": 2.0 }));
         assert_eq!(rows[2].trade_date, "20260105");
         assert_eq!(rows[2].streak, 1);
+    }
+
+    #[test]
+    fn start_index_preserves_streak_from_warmup_prefix() {
+        let rules = cache_rules(vec![make_rule("r1", "C >= 10", &[])]).unwrap();
+        let mut rt = Runtime::default();
+        rt.vars.insert(
+            "C".into(),
+            Value::NumSeries(vec![
+                Some(10.0),
+                Some(11.0),
+                Some(12.0),
+                Some(9.0),
+                Some(13.0),
+            ]),
+        );
+        let dates: Vec<String> = ["20260101", "20260102", "20260103", "20260104", "20260105"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let rows =
+            evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 2, &mut rt).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].trade_date, "20260103");
+        assert_eq!(rows[0].streak, 3);
+        assert_eq!(rows[0].fields_json, "{}");
+        assert_eq!(rows[1].trade_date, "20260105");
+        assert_eq!(rows[1].streak, 1);
+    }
+
+    #[test]
+    fn isolates_runtime_variables_between_when_fields_and_rules() {
+        let rules = cache_rules(vec![
+            make_rule(
+                "r1",
+                "TMP := C + 100; C := C * 2; TMP > 105",
+                &[("f1", "TMP := C + 1; C := 999; TMP"), ("f2", "C")],
+            ),
+            make_rule("r2", "C == 10", &[]),
+        ])
+        .unwrap();
+
+        let mut rt = Runtime::default();
+        let original = Value::NumSeries(vec![Some(10.0), Some(20.0)]);
+        rt.vars.insert("C".into(), original.clone());
+        let dates = vec!["20260101".to_string(), "20260102".to_string()];
+
+        let r1_rows =
+            evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 0, &mut rt).unwrap();
+        assert_eq!(r1_rows.len(), 2);
+        let parsed: serde_json::Value = serde_json::from_str(&r1_rows[0].fields_json).unwrap();
+        assert_eq!(parsed, json!({ "f1": 11.0, "f2": 10.0 }));
+        assert!(!rt.vars.contains_key("TMP"));
+        assert_eq!(rt.vars.get("C"), Some(&original));
+
+        let r2_rows =
+            evaluate_cached_rule_triggers(&rules[1], "000001.SZ", &dates, 0, &mut rt).unwrap();
+        assert_eq!(r2_rows.len(), 1);
+        assert_eq!(r2_rows[0].trade_date, "20260101");
+    }
+
+    #[test]
+    fn serializes_unknown_and_non_finite_fields_as_null_and_short_circuits_zero_hits() {
+        let rules = cache_rules(vec![
+            make_rule(
+                "nulls",
+                "C > 0",
+                &[
+                    ("unk_bool", "X > 0"),
+                    ("missing_num", "X"),
+                    ("non_finite", "SQRT(-1)"),
+                ],
+            ),
+            make_rule("zero_hits", "C > 100", &[("bad", "MISSING_VAR + 1")]),
+        ])
+        .unwrap();
+
+        let mut rt = Runtime::default();
+        rt.vars
+            .insert("C".into(), Value::NumSeries(vec![Some(10.0)]));
+        rt.vars.insert("X".into(), Value::NumSeries(vec![None]));
+        let dates = vec!["20260101".to_string()];
+
+        let rows =
+            evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 0, &mut rt).unwrap();
+        assert_eq!(rows.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&rows[0].fields_json).unwrap();
+        assert_eq!(
+            parsed,
+            json!({ "unk_bool": null, "missing_num": null, "non_finite": null })
+        );
+
+        let no_hit_rows =
+            evaluate_cached_rule_triggers(&rules[1], "000001.SZ", &dates, 0, &mut rt).unwrap();
+        assert!(no_hit_rows.is_empty());
     }
 }

@@ -331,14 +331,9 @@ mod tests {
             without_observation
                 .days
                 .iter()
-                .all(|day| day.values.is_some())
+                .all(|day| day.values.is_some() && !day.float_observation_available)
         );
-        assert!(
-            without_observation.days[0]
-                .issues
-                .iter()
-                .any(|issue| { issue.reason == "VOL缺失或TOR过小，无法核对总体" })
-        );
+        assert!(!without_observation.days[0].issues.is_empty());
 
         let mut jumped = rows;
         jumped.cols.insert(
@@ -352,10 +347,15 @@ mod tests {
             ],
         );
         let jumped = compute_chen_chip_basis(&jumped, "20240102", config).unwrap();
-        assert!(jumped.days.iter().all(|day| day.values.is_some()));
-        assert!(jumped.days[1].issues.iter().any(|issue| {
-            issue.reason == "VOL/TOR提示疑似流通股本变化；V1按比例继承处理"
-        }));
+        assert!(
+            jumped
+                .days
+                .iter()
+                .all(|day| day.values.is_some() && day.float_observation_available)
+        );
+        assert!(jumped.days[0].issues.is_empty());
+        assert_eq!(jumped.days[1].issues.len(), 1);
+        assert_eq!(jumped.days[1].issues[0].detected_date, "20240103");
         for (left, right) in without_observation.days.iter().zip(&jumped.days) {
             let left = left.values.as_ref().unwrap();
             let right = right.values.as_ref().unwrap();

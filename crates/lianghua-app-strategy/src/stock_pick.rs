@@ -874,17 +874,21 @@ pub fn run_concept_stock_pick(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
-    fn parse_program(expression: &str) -> Stmts {
-        parse_expression_program(expression).expect("expression should parse")
-    }
+    use duckdb::Connection;
+
+    use super::*;
 
     #[test]
     fn expression_stock_pick_runtime_key_collection_skips_injected_fields() {
-        let program = parse_program(
-            "M := MA(C, 5); M > MY_IND AND RANK <= 100 AND SCORE > 0 AND ZHANG > 0 AND TOTAL_MV_YI <= 300 AND S_RANK <= 100 AND CYQ_TPR > 0.6",
-        );
+        let program = parse_expression_program(
+            "M := MA(C, 5); M > MY_IND AND ZHANG > 0 AND TOTAL_MV_YI <= 300 AND S_RANK <= 100 AND CYQ_TPR > 0.6",
+        )
+        .expect("expression should parse");
 
         let keys = collect_expression_stock_pick_runtime_keys(&program);
 
@@ -892,10 +896,117 @@ mod tests {
             assert!(keys.contains(required_key), "missing {required_key}");
         }
         assert!(!keys.contains("TOTAL_MV"));
-        for injected_key in ["RANK", "SCORE", "ZHANG", "TOTAL_MV_YI", "S_RANK", "CYQ_TPR"] {
+        for injected_key in ["ZHANG", "TOTAL_MV_YI", "S_RANK", "CYQ_TPR"] {
             assert!(!keys.contains(injected_key), "unexpected {injected_key}");
         }
         assert!(!keys.contains("O"));
-        assert!(expr_program_uses_runtime_key(&program, "RANK"));
+        assert!(expr_program_uses_runtime_key(&program, "S_RANK"));
+    }
+
+    #[test]
+    fn run_expression_stock_pick_filters_by_expression_board_and_st() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let source_dir = std::env::temp_dir().join(format!(
+            "lianghua_stock_pick_test_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&source_dir).expect("create temp dir");
+        let source_path = source_dir.to_str().expect("utf8 path");
+
+        fs::write(
+            crate::data::trade_calendar_path(source_path),
+            "cal_date\n20240101\n20240102\n20240103\n",
+        )
+        .expect("write trade_calendar");
+        fs::write(
+            crate::data::stock_list_path(source_path),
+            "ts_code,symbol,name,area,industry,list_date,trade_date\n\
+             000001.SZ,000001,平安银行,深圳,银行,19910403,20240103\n\
+             300001.SZ,300001,特锐德,青岛,电气,20091030,20240103\n\
+             000002.SZ,000002,*ST测试,深圳,地产,19910129,20240103\n\
+             600000.SH,600000,浦发银行,上海,银行,19991110,20240103\n",
+        )
+        .expect("write stock_list");
+
+        let conn = Connection::open(crate::data::source_db_path(source_path)).expect("open db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE stock_data (
+                ts_code VARCHAR,
+                adj_type VARCHAR,
+                trade_date VARCHAR,
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                vol DOUBLE,
+                amount DOUBLE,
+                pre_close DOUBLE,
+                change DOUBLE,
+                pct_chg DOUBLE,
+                tor DOUBLE
+            );
+            INSERT INTO stock_data VALUES
+                ('000001.SZ', 'qfq', '20240101', 9.9, 10.1, 9.8, 10.0, 100, 1000, 9.9, 0.1, 1.0, 1.0),
+                ('000001.SZ', 'qfq', '20240102', 10.0, 10.6, 9.9, 10.5, 110, 1100, 10.0, 0.5, 5.0, 1.1),
+                ('000001.SZ', 'qfq', '20240103', 10.6, 11.4, 10.5, 11.2, 120, 1300, 10.5, 0.7, 6.7, 1.2),
+                ('300001.SZ', 'qfq', '20240101', 9.9, 10.1, 9.8, 10.0, 100, 1000, 9.9, 0.1, 1.0, 1.0),
+                ('300001.SZ', 'qfq', '20240102', 10.1, 10.9, 10.0, 10.8, 110, 1100, 10.0, 0.8, 8.0, 1.1),
+                ('300001.SZ', 'qfq', '20240103', 10.9, 12.1, 10.8, 12.0, 130, 1500, 10.8, 1.2, 11.1, 1.3),
+                ('000002.SZ', 'qfq', '20240101', 9.9, 10.1, 9.8, 10.0, 100, 1000, 9.9, 0.1, 1.0, 1.0),
+                ('000002.SZ', 'qfq', '20240102', 10.1, 10.9, 10.0, 10.8, 110, 1100, 10.0, 0.8, 8.0, 1.1),
+                ('000002.SZ', 'qfq', '20240103', 10.9, 11.6, 10.8, 11.5, 120, 1350, 10.8, 0.7, 6.5, 1.2),
+                ('600000.SH', 'qfq', '20240101', 11.1, 11.2, 10.9, 11.0, 100, 1000, 11.0, 0.0, 0.0, 1.0),
+                ('600000.SH', 'qfq', '20240102', 11.0, 11.0, 10.7, 10.8, 100, 1000, 11.0, -0.2, -1.8, 1.0),
+                ('600000.SH', 'qfq', '20240103', 10.7, 10.8, 10.1, 10.2, 100, 1000, 10.8, -0.6, -5.5, 1.0);
+            "#,
+        )
+        .expect("populate stock_data");
+        drop(conn);
+
+        let all_non_st = run_expression_stock_pick(
+            source_path,
+            None,
+            Some(true),
+            Some("20240103".to_string()),
+            Some(1),
+            "LAST".to_string(),
+            "C > REF(C, 1) AND C > 10.5".to_string(),
+            None,
+        )
+        .expect("stock pick should succeed");
+        assert_eq!(all_non_st.resolved_start_date.as_deref(), Some("20240103"));
+        assert_eq!(all_non_st.resolved_end_date.as_deref(), Some("20240103"));
+        assert_eq!(
+            all_non_st
+                .rows
+                .iter()
+                .map(|row| row.ts_code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["000001.SZ", "300001.SZ"]
+        );
+
+        let main_board_only = run_expression_stock_pick(
+            source_path,
+            Some("主板".to_string()),
+            Some(true),
+            Some("20240103".to_string()),
+            Some(1),
+            "LAST".to_string(),
+            "C > REF(C, 1) AND C > 10.5".to_string(),
+            None,
+        )
+        .expect("main board stock pick should succeed");
+        assert_eq!(main_board_only.rows.len(), 1);
+        assert_eq!(main_board_only.rows[0].ts_code, "000001.SZ");
+        assert_eq!(
+            main_board_only.rows[0].latest_trigger_trade_date.as_deref(),
+            Some("20240103")
+        );
+
+        fs::remove_dir_all(source_dir).ok();
     }
 }

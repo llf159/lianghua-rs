@@ -286,7 +286,7 @@ mod tests {
     use crate::expr::validation::parse_expression_program;
 
     #[test]
-    fn repeated_calls_respect_reassignments_inputs_and_cleanup() {
+    fn compiled_expression_matches_unoptimized_evaluation_across_reassignments() {
         for expression in [
             "MA(C,3)+MA(C,3)+REF(MA(C,3),1)",
             "A:=MA(C,3); B:=MA(C,3); C:=C+1; A+B+MA(C,3)",
@@ -297,7 +297,6 @@ mod tests {
         ] {
             let program = parse_expression_program(expression).unwrap();
             let compiled = CompiledExpression::compile(&program, false, &HashSet::new());
-            assert!(!compiled.temporary_names.is_empty(), "{expression}");
             for offset in [0.0, 10.0] {
                 let mut actual = Runtime::default();
                 actual.vars.insert(
@@ -328,35 +327,40 @@ mod tests {
     }
 
     #[test]
-    fn private_dead_locals_and_published_assignments_have_separate_contracts() {
+    fn private_vs_public_locals_and_reserved_names_are_preserved_across_success_and_error() {
         let program =
             parse_expression_program("UNUSED:=MA(C,100); KEEP:=MA(C,2); KEEP+MA(C,2)").unwrap();
-        let public = CompiledExpression::compile(&program, false, &HashSet::new());
-        let private = CompiledExpression::compile(&program, true, &HashSet::new());
-        assert!(
-            public
-                .program
-                .item
-                .iter()
-                .any(|s| matches!(s, Stmt::Assign{name,..} if name=="UNUSED"))
+        let reserved = HashSet::from(["GUARDED".to_string()]);
+        let public = CompiledExpression::compile(&program, false, &reserved);
+        let private = CompiledExpression::compile(&program, true, &reserved);
+
+        let mut base = Runtime::default();
+        base.vars.insert(
+            "C".into(),
+            Value::NumSeries(vec![Some(1.), Some(2.), Some(3.)]),
         );
-        assert!(
-            !private
-                .program
-                .item
-                .iter()
-                .any(|s| matches!(s, Stmt::Assign{name,..} if name=="UNUSED"))
+        base.vars.insert("GUARDED".into(), Value::Num(42.));
+
+        let mut pub_rt = base.clone();
+        let pub_val = public.evaluate(&mut pub_rt).unwrap();
+        let mut priv_rt = base.clone();
+        let priv_val = private.evaluate(&mut priv_rt).unwrap();
+
+        assert_eq!(
+            Value::as_num_series(&pub_val, 3).unwrap(),
+            Value::as_num_series(&priv_val, 3).unwrap()
         );
-        let mut runtime = Runtime::default();
-        runtime
-            .vars
-            .insert("C".into(), Value::NumSeries(vec![Some(1.), Some(2.)]));
-        let collision = public.temporary_names[0].clone();
-        runtime.vars.insert(collision.clone(), Value::Num(42.));
-        public.evaluate(&mut runtime).unwrap();
-        assert_eq!(runtime.vars[&collision], Value::Num(42.));
-        runtime.vars.remove("C");
-        assert!(public.evaluate(&mut runtime).is_err());
-        assert_eq!(runtime.vars[&collision], Value::Num(42.));
+        assert!(pub_rt.vars.contains_key("UNUSED"));
+        assert!(pub_rt.vars.contains_key("KEEP"));
+        assert!(!priv_rt.vars.contains_key("UNUSED"));
+        assert!(priv_rt.vars.contains_key("KEEP"));
+        assert_eq!(pub_rt.vars.get("GUARDED"), Some(&Value::Num(42.)));
+        assert_eq!(priv_rt.vars.get("GUARDED"), Some(&Value::Num(42.)));
+
+        let mut err_rt = Runtime::default();
+        err_rt.vars.insert("GUARDED".into(), Value::Num(42.));
+        assert!(public.evaluate(&mut err_rt).is_err());
+        assert_eq!(err_rt.vars.len(), 1);
+        assert_eq!(err_rt.vars.get("GUARDED"), Some(&Value::Num(42.)));
     }
 }

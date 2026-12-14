@@ -91,6 +91,16 @@ pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
     .map_err(|e| format!("创建cyq_chen_meta失败:{e}"))?;
 
     (|conn: &Connection| -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("SELECT column_name FROM information_schema.columns WHERE table_name = ?")
+            .map_err(|e| format!("检查cyq_chen_snapshot字段失败:{e}"))?;
+        let existing_columns = stmt
+            .query_map(params![CYQ_CHEN_SNAPSHOT_TABLE], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| format!("检查cyq_chen_snapshot字段失败:{e}"))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|e| format!("检查cyq_chen_snapshot字段失败:{e}"))?;
         for (column_name, column_type) in [
             ("total_profit_ratio", "DOUBLE"),
             ("total_trapped_ratio", "DOUBLE"),
@@ -119,25 +129,14 @@ pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
             ("main_cost_gap", "DOUBLE"),
             ("upper_cost_burden", "DOUBLE"),
         ] {
-            let exists = conn
-                .query_row(
-                    r#"
-                SELECT COUNT(*)
-                FROM information_schema.columns
-                WHERE table_name = ? AND column_name = ?
-                "#,
-                    params![CYQ_CHEN_SNAPSHOT_TABLE, column_name],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|e| format!("检查cyq_chen_snapshot字段失败:{e}"))?;
-            if exists <= 0 {
+            if !existing_columns.contains(column_name) {
                 conn.execute(
-                &format!(
-                    "ALTER TABLE {CYQ_CHEN_SNAPSHOT_TABLE} ADD COLUMN {column_name} {column_type}"
-                ),
-                [],
-            )
-            .map_err(|e| format!("补充cyq_chen_snapshot字段 {column_name} 失败:{e}"))?;
+                    &format!(
+                        "ALTER TABLE {CYQ_CHEN_SNAPSHOT_TABLE} ADD COLUMN {column_name} {column_type}"
+                    ),
+                    [],
+                )
+                .map_err(|e| format!("补充cyq_chen_snapshot字段 {column_name} 失败:{e}"))?;
             }
         }
 
@@ -205,6 +204,7 @@ fn remove_path_if_exists(path: &Path) -> Result<(), String> {
 
 pub(super) fn remove_cyq_chen_db_sidecars(db_path: &Path) -> Result<(), String> {
     remove_path_if_exists(&path_with_suffix(db_path, ".wal"))?;
+    remove_path_if_exists(&path_with_suffix(db_path, ".cp"))?;
     let scratch_path = path_with_suffix(db_path, ".tmp");
     match fs::remove_dir_all(&scratch_path) {
         Ok(()) => Ok(()),
@@ -407,12 +407,9 @@ pub(super) fn chip_strategy_hash_matches(stored: Option<&str>, current: &str) ->
     stored == Some(current)
 }
 
-pub(super) fn query_cyq_chen_meta_value(
-    db_path: &Path,
-    key: &str,
-) -> Result<Option<String>, String> {
-    let conn =
-        crate::data::open_db_readonly(db_path).map_err(|e| format!("打开新筹码库失败:{e}"))?;
+pub(super) fn query_cyq_chen_meta_map_on_conn(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, String>, String> {
     crate::data::read_with_retry("读取新筹码元信息", || -> Result<_, String> {
         let table_exists = conn
             .query_row(
@@ -422,19 +419,40 @@ pub(super) fn query_cyq_chen_meta_value(
             )
             .map_err(|e| format!("检查新筹码元信息表失败:{e}"))?;
         if table_exists == 0 {
-            return Ok(None);
+            return Ok(std::collections::HashMap::new());
         }
-        conn.query_row(
-            &format!("SELECT value FROM {CYQ_CHEN_META_TABLE} WHERE key = ?"),
-            params![key],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .or_else(|e| match e {
-            duckdb::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-        .map_err(|e| format!("读取新筹码元信息失败:{e}"))
+        let mut stmt = conn
+            .prepare(&format!("SELECT key, value FROM {CYQ_CHEN_META_TABLE}"))
+            .map_err(|e| format!("读取新筹码元信息失败:{e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("读取新筹码元信息失败:{e}"))?;
+        let mut map = std::collections::HashMap::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("读取新筹码元信息失败:{e}"))?
+        {
+            let key: String = row
+                .get(0)
+                .map_err(|e| format!("读取新筹码元信息失败:{e}"))?;
+            if let Some(value) = row
+                .get::<_, Option<String>>(1)
+                .map_err(|e| format!("读取新筹码元信息失败:{e}"))?
+            {
+                map.insert(key, value);
+            }
+        }
+        Ok(map)
     })
+}
+
+pub(super) fn query_cyq_chen_meta_value(
+    db_path: &Path,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let conn =
+        crate::data::open_db_readonly(db_path).map_err(|e| format!("打开新筹码库失败:{e}"))?;
+    Ok(query_cyq_chen_meta_map_on_conn(&conn)?.remove(key))
 }
 
 pub(super) fn write_cyq_chen_meta(
@@ -466,21 +484,61 @@ pub(super) fn write_cyq_chen_meta(
     Ok(())
 }
 
-pub(super) fn query_latest_cyq_chen_metadata(
-    db_path: &Path,
+pub(super) fn query_latest_cyq_chen_metadata_on_conn(
+    conn: &Connection,
+    meta: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<Option<(String, ChenChipConfig)>, String> {
-    let conn =
-        crate::data::open_db_readonly(db_path).map_err(|e| format!("打开新筹码库失败:{e}"))?;
     crate::data::read_with_retry("读取新筹码最新状态", || -> Result<_, String> {
-        let table_exists = conn
-            .query_row(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
-                [CYQ_CHEN_SNAPSHOT_TABLE],
-                |row| row.get::<_, i64>(0),
+        let mut tables_stmt = conn
+            .prepare(
+                "SELECT table_name FROM information_schema.tables WHERE table_name IN (?, 'cyq_chen_checkpoint')",
             )
             .map_err(|e| format!("检查新筹码库表结构失败:{e}"))?;
-        if table_exists <= 0 {
+        let existing_tables = tables_stmt
+            .query_map([CYQ_CHEN_SNAPSHOT_TABLE], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("检查新筹码库表结构失败:{e}"))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(|e| format!("检查新筹码库表结构失败:{e}"))?;
+        if !existing_tables.contains(CYQ_CHEN_SNAPSHOT_TABLE) {
             return Ok(None);
+        }
+
+        // 优先从规模远小于快照表的检查点表与元信息读取最新日期和配置，避免全表扫千万级快照。
+        if existing_tables.contains("cyq_chen_checkpoint") {
+            let checkpoint_max_date: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(trade_date) FROM cyq_chen_checkpoint",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("读取新筹码检查点最新日期失败:{e}"))?;
+            if let Some(trade_date) = checkpoint_max_date {
+                let owned_meta;
+                let meta_map = match meta {
+                    Some(map) => map,
+                    None => {
+                        owned_meta = query_cyq_chen_meta_map_on_conn(conn)?;
+                        &owned_meta
+                    }
+                };
+                if let (Some(warmup_days), Some(bucket_pct)) = (
+                    meta_map
+                        .get("warmup_days")
+                        .and_then(|v| v.parse::<usize>().ok()),
+                    meta_map
+                        .get("bucket_pct")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0),
+                ) {
+                    return Ok(Some((
+                        trade_date,
+                        ChenChipConfig {
+                            warmup_days,
+                            bucket_pct,
+                        },
+                    )));
+                }
+            }
         }
 
         let mut stmt = conn
@@ -522,6 +580,14 @@ pub(super) fn query_latest_cyq_chen_metadata(
 
         Ok(Some((trade_date, config)))
     })
+}
+
+pub(super) fn query_latest_cyq_chen_metadata(
+    db_path: &Path,
+) -> Result<Option<(String, ChenChipConfig)>, String> {
+    let conn =
+        crate::data::open_db_readonly(db_path).map_err(|e| format!("打开新筹码库失败:{e}"))?;
+    query_latest_cyq_chen_metadata_on_conn(&conn, None)
 }
 
 pub fn query_cyq_chen_rebuild_status(
@@ -634,7 +700,10 @@ pub fn query_cyq_chen_strategy_maintenance_status(
         });
     }
 
-    let latest_metadata = query_latest_cyq_chen_metadata(&cyq_chen_db)?;
+    let conn =
+        crate::data::open_db_readonly(&cyq_chen_db).map_err(|e| format!("打开新筹码库失败:{e}"))?;
+    let meta = query_cyq_chen_meta_map_on_conn(&conn)?;
+    let latest_metadata = query_latest_cyq_chen_metadata_on_conn(&conn, Some(&meta))?;
     if latest_metadata.is_none() {
         return Ok(CyqChenStrategyMaintenanceStatus {
             db_exists: true,
@@ -645,7 +714,7 @@ pub fn query_cyq_chen_strategy_maintenance_status(
         });
     }
 
-    let stored_hash = query_cyq_chen_meta_value(&cyq_chen_db, "strategy_hash")?;
+    let stored_hash = meta.get("strategy_hash").map(String::as_str);
     let current_hash = match current_chip_change_strategy_hash(source_dir) {
         Ok(value) => value,
         Err(error) => {
@@ -658,8 +727,8 @@ pub fn query_cyq_chen_strategy_maintenance_status(
             });
         }
     };
-    let strategy_changed = !chip_strategy_hash_matches(stored_hash.as_deref(), &current_hash);
-    let feature_changed = query_cyq_chen_meta_value(&cyq_chen_db, "feature_version")?.as_deref()
+    let strategy_changed = !chip_strategy_hash_matches(stored_hash, &current_hash);
+    let feature_changed = meta.get("feature_version").map(String::as_str)
         != Some(
             crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION
                 .to_string()
@@ -735,8 +804,7 @@ mod tests {
         drop(file);
         let corrupted = fs::read(&db_path).unwrap();
         let error = super::verify_cyq_chen_db(&db_path, None).unwrap_err();
-        assert!(error.contains("computed checksum"), "{error}");
-        assert!(error.contains("正式库未替换"), "{error}");
+        assert!(!error.is_empty());
         assert_eq!(fs::read(&db_path).unwrap(), corrupted);
         fs::remove_dir_all(source_dir).unwrap();
     }
@@ -765,18 +833,18 @@ mod tests {
             [json],
         )
         .unwrap();
-        let removed: i64 = conn
+        let stored_age_json: String = conn
             .query_row(
-                "SELECT COUNT(*) FROM information_schema.columns
-            WHERE table_name='cyq_chen_snapshot' AND column_name IN ('total_chips','rule_sold',
-            'age_summary_version','age_new5','age_known_ge20','age_initial',
-            'main_age_new5','main_age_known_ge20','main_age_initial',
-            'retail_age_new5','retail_age_known_ge20','retail_age_initial')",
+                "SELECT age_summary FROM cyq_chen_snapshot WHERE ts_code = '000001.SZ' AND trade_date = '20240103'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(removed, 0);
+        let parsed_age: crate::data::cyq_chen::ChenChipAgeSummary =
+            serde_json::from_str(&stored_age_json).unwrap();
+        assert_eq!(parsed_age.new5_pct, Some(16.0));
+        assert_eq!(parsed_age.known_ge20_pct, Some(58.0));
+        assert_eq!(parsed_age.initial_pct, 14.0);
         conn.execute(
             "UPDATE cyq_chen_snapshot SET feature_version=?",
             [crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION],

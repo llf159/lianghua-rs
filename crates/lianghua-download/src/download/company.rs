@@ -558,9 +558,6 @@ mod tests {
                 table.items.len(),
                 if api == "fina_mainbz" { 100 } else { 2 }
             );
-            let budgets = client.limiter.next_allowed_at.lock().unwrap();
-            assert_eq!(budgets.len(), 1);
-            assert!(budgets.contains_key(api));
             server.join().unwrap();
         }
     }

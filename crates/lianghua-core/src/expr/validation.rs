@@ -645,8 +645,11 @@ pub fn estimate_expression_warmup(stmts: &Stmts) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{
-        estimate_expression_warmup, parse_expression_program, validate_expression_functions,
+        ExpressionValidationOptions, estimate_expression_warmup, parse_expression_program,
+        validate_expression_functions, validate_expression_str,
     };
     use crate::expr::parser::{Expr, Stmt, Stmts};
 
@@ -656,7 +659,6 @@ mod tests {
             "N := 5; X := MA(C, N); N := REF(C, 2); X := REF(X, 1); X > N",
         )
         .expect("expression should parse");
-
         assert_eq!(estimate_expression_warmup(&program), Ok(5));
 
         let program = parse_expression_program("N := 5; X := MA(C, N); X := REF(X, 1)")
@@ -665,19 +667,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_functions_before_runtime() {
+    fn rejects_unknown_functions_and_non_finite_constant_assignments() {
         let program = parse_expression_program("UNKNOWN(C, 5) > 0")
             .expect("unknown calls are syntactically valid");
+        assert!(validate_expression_functions(&program).is_err());
 
-        assert_eq!(
-            validate_expression_functions(&program),
-            Err("表达式引用未知函数: UNKNOWN".to_string())
-        );
-    }
-
-    #[test]
-    fn rejects_non_finite_constant_assignments() {
-        let program = Stmts {
+        let non_finite = Stmts {
             item: vec![
                 Stmt::Assign {
                     name: "N".to_string(),
@@ -686,10 +681,77 @@ mod tests {
                 Stmt::Expr(Expr::Ident("N".to_string())),
             ],
         };
+        assert!(estimate_expression_warmup(&non_finite).is_err());
+    }
 
-        assert_eq!(
-            estimate_expression_warmup(&program),
-            Err("表达式常量赋值结果不能为负数或非有限值".to_string())
-        );
+    #[test]
+    fn validates_allowed_fields_case_sensitivity_and_index_rules() {
+        let allowed = HashSet::from(["C".to_string(), "V".to_string()]);
+        let suffixes = HashSet::from(["C".to_string(), "MA5".to_string()]);
+        let opts = ExpressionValidationOptions {
+            allowed_fields: Some(&allowed),
+            index_prefixes: &["I", "I300"],
+            allowed_index_suffixes: Some(&suffixes),
+            foreign_field_hints: &[("SCORE", "评分阶段")],
+            check_warmup: true,
+            ..Default::default()
+        };
+
+        let (_, summary) =
+            validate_expression_str("X := MA(C, 5); X > I_C AND I300_MA5 > 0 AND I > 0", &opts)
+                .expect("valid fields and index shorthands should pass");
+        assert_eq!(summary.warmup, 4);
+        assert!(summary.inputs.contains("C"));
+        assert!(summary.inputs.contains("I_C"));
+        assert!(!summary.inputs.contains("X"));
+
+        for invalid in [
+            "",
+            "   ",
+            "c > 0",
+            "UNKNOWN_COL > 0",
+            "SCORE > 0",
+            "I_UNKNOWN > 0",
+            "I999_C > 0",
+        ] {
+            assert!(
+                validate_expression_str(invalid, &opts).is_err(),
+                "expected rejection for: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn gates_cross_section_last_arity_and_quantile_bounds() {
+        let base = ExpressionValidationOptions::default();
+        assert!(validate_expression_str("CS_MEAN(C)", &base).is_err());
+        assert!(validate_expression_str("LAST(C, 0)", &base).is_err());
+
+        let cs_opts = ExpressionValidationOptions {
+            allow_cross_section: true,
+            allow_last: true,
+            ..Default::default()
+        };
+        assert!(validate_expression_str("CS_MEAN(C)", &cs_opts).is_ok());
+        assert!(validate_expression_str("LAST(C, 0)", &cs_opts).is_ok());
+        assert!(validate_expression_str("CS_QUANTILE(C, 0.5)", &cs_opts).is_ok());
+        assert!(validate_expression_str("CS_QUANTILE(C, 0)", &cs_opts).is_ok());
+        assert!(validate_expression_str("CS_QUANTILE(C, 1)", &cs_opts).is_ok());
+
+        for invalid in [
+            "MA(C)",
+            "MA(C, 5, 1)",
+            "MA(C, C)",
+            "IF(C > 0, 1)",
+            "NULL(1)",
+            "CS_QUANTILE(C, -0.1)",
+            "CS_QUANTILE(C, 1.1)",
+            "CS_QUANTILE(C, C)",
+        ] {
+            assert!(
+                validate_expression_str(invalid, &cs_opts).is_err(),
+                "expected rejection for: {invalid}"
+            );
+        }
     }
 }

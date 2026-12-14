@@ -390,7 +390,8 @@ pub fn run_opportunity_research(
         let st_list = load_st_list(&req.source_path).unwrap_or_default();
         let total_share_map = load_total_share_map(&req.source_path).unwrap_or_default();
         let used_cyq_keys = collect_used_cyq_chen_runtime_keys(&rule.expression_programs());
-        let used_fundamental_keys = collect_used_fundamental_runtime_keys(&rule.expression_programs());
+        let used_fundamental_keys =
+            collect_used_fundamental_runtime_keys(&rule.expression_programs());
 
         let min_date = periods
             .iter()
@@ -2472,5 +2473,132 @@ mod tests {
             trace.rule_hit_counts
         );
         assert!(!trace.rows.is_empty());
+    }
+
+    #[test]
+    fn synthetic_sandbox_workflow_runs_init_opportunity_and_market_research() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let source_dir = std::env::temp_dir().join(format!(
+            "lianghua_research_sandbox_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&source_dir).expect("create temp dir");
+        let src = source_dir.to_str().expect("utf8 path");
+
+        fs::write(
+            crate::data::stock_list_path(src),
+            "ts_code,symbol,name,area,industry,list_date,trade_date\n\
+             000001.SZ,000001,平安银行,深圳,银行,19910403,20240115\n\
+             600000.SH,600000,浦发银行,上海,银行,19991110,20240115\n",
+        )
+        .expect("write stock_list");
+
+        let conn = duckdb::Connection::open(source_db_path(src)).expect("open stock_data.db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE stock_data (
+                ts_code VARCHAR,
+                adj_type VARCHAR,
+                trade_date VARCHAR,
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                vol DOUBLE,
+                amount DOUBLE,
+                pre_close DOUBLE,
+                change DOUBLE,
+                pct_chg DOUBLE,
+                tor DOUBLE
+            );
+            CREATE TABLE indicator_panel_values (
+                ts_code VARCHAR,
+                trade_date VARCHAR,
+                name VARCHAR,
+                value DOUBLE
+            );
+            "#,
+        )
+        .expect("create tables");
+
+        for day in 1..=15_u32 {
+            let td = format!("202401{day:02}");
+            let close_a = 10.0 + day as f64 * 0.4;
+            let close_b = 12.0 - day as f64 * 0.1;
+            conn.execute(
+                "INSERT INTO stock_data VALUES (?, 'qfq', ?, ?, ?, ?, ?, 1000, 10000, ?, 0.4, 3.0, 2.0)",
+                params!["000001.SZ", &td, close_a - 0.1, close_a + 0.2, close_a - 0.2, close_a, close_a - 0.4],
+            )
+            .expect("insert stock A");
+            conn.execute(
+                "INSERT INTO stock_data VALUES (?, 'qfq', ?, ?, ?, ?, ?, 1000, 10000, ?, -0.1, -0.8, 1.5)",
+                params!["600000.SH", &td, close_b + 0.1, close_b + 0.2, close_b - 0.2, close_b, close_b + 0.1],
+            )
+            .expect("insert stock B");
+            conn.execute(
+                "INSERT INTO indicator_panel_values VALUES ('', ?, 'MKT_RET', ?)",
+                params![&td, if day % 2 == 0 { 1.5_f64 } else { -0.5_f64 }],
+            )
+            .expect("insert market indicator");
+        }
+        drop(conn);
+
+        let meta = get_research_init_meta(src).expect("init meta");
+        assert_eq!(meta.market_indicators, vec!["MKT_RET".to_string()]);
+        assert_eq!(meta.stock_date_min.as_deref(), Some("20240101"));
+        assert_eq!(meta.stock_date_max.as_deref(), Some("20240115"));
+
+        let periods = vec![ResearchPeriod {
+            id: "all".to_string(),
+            name: "全部".to_string(),
+            start_date: "20240101".to_string(),
+            end_date: "20240115".to_string(),
+        }];
+        let objective = ResearchObjectiveConfig {
+            horizon: 3,
+            surge_window: 3,
+            ..ResearchObjectiveConfig::default()
+        };
+
+        let opp = run_opportunity_research(OpportunityResearchRequest {
+            source_path: src.to_string(),
+            sample_tier: "fast".to_string(),
+            eval_mode: "draft".to_string(),
+            rule_id: None,
+            rule_name: Some("上涨草稿".to_string()),
+            when_expr: "C > REF(C, 1)".to_string(),
+            fields: BTreeMap::new(),
+            first_only: false,
+            pre_rule_id: None,
+            pre_window_days: 5,
+            hold_ratio: None,
+            baseline_keys: None,
+            objective: objective.clone(),
+            periods: periods.clone(),
+            view: ResearchViewConfig::default(),
+        })
+        .expect("opportunity research");
+        assert_eq!(opp.stock_pool_size, 2);
+        assert!(opp.total_hits > 0);
+        assert!(opp.samples.iter().all(|s| s.ts_code == "000001.SZ"));
+
+        let mkt = run_market_research(MarketResearchRequest {
+            source_path: src.to_string(),
+            sample_tier: "fast".to_string(),
+            market_expr: "MKT_RET > 0".to_string(),
+            plot_indicator: "MKT_RET".to_string(),
+            objective,
+            periods,
+            view: ResearchViewConfig::default(),
+        })
+        .expect("market research");
+        assert_eq!(mkt.market_timeline.len(), 15);
+        assert_eq!(mkt.market_timeline.iter().filter(|p| p.matched).count(), 7);
+        assert_eq!(mkt.total_hits, 14);
+
+        fs::remove_dir_all(source_dir).ok();
     }
 }

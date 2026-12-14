@@ -1006,6 +1006,7 @@ mod tests {
     use std::{
         fs::{self, create_dir_all, remove_dir_all},
         path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -1014,28 +1015,19 @@ mod tests {
     use super::*;
 
     fn linshi_mulu() -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let weiyi = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        std::env::temp_dir().join(format!("lianghua_gdnm_bx_{weiyi}"))
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "lianghua_gdnm_bx_{}_{seq}_{weiyi}",
+            std::process::id()
+        ))
     }
 
-    fn xieru_stock_list(source_dir: &Path) {
-        let neirong = "\
-ts_code,symbol,name,area,industry,list_date,trade_date,total_share,float_share,total_mv,circ_mv,fullname,enname,cnspell,market,exchange,curr_type,list_status,delist_date,is_hs,act_name,act_ent_type
-000001.SZ,000001,平安银行,深圳,银行,19910403,20240103,0,0,100,80,平安银行,,,,,,,,,,\n\
-000002.SZ,000002,万科A,深圳,地产,19910129,20240103,0,0,300,250,万科A,,,,,,,,,,\n\
-000003.SZ,000003,测试股,深圳,软件,19910129,20240103,0,0,50,50,测试股,,,,,,,,,,\n";
-        fs::write(source_dir.join("stock_list.csv"), neirong).expect("write stock_list");
-    }
-
-    fn xieru_stock_list_with_issue(source_dir: &Path, missing_field: &str) {
-        let (industry_000002, total_mv_000002) = match missing_field {
-            "industry" => ("", "300"),
-            "total_mv" => ("地产", ""),
-            _ => ("地产", "300"),
-        };
+    fn xieru_stock_list(source_dir: &Path, industry_000002: &str, total_mv_000002: &str) {
         let neirong = format!(
             "\
 ts_code,symbol,name,area,industry,list_date,trade_date,total_share,float_share,total_mv,circ_mv,fullname,enname,cnspell,market,exchange,curr_type,list_status,delist_date,is_hs,act_name,act_ent_type
@@ -1057,7 +1049,7 @@ ts_code,concepts_code,concepts_name,stock_name
         fs::write(source_dir.join("stock_concepts.csv"), neirong).expect("write concepts");
     }
 
-    fn xieru_source_db(source_dir: &Path) {
+    fn create_test_stock_db(source_dir: &Path) -> Connection {
         let db_path = source_db_path(source_dir.to_str().expect("utf8 path"));
         let conn = Connection::open(db_path).expect("open source db");
         conn.execute(
@@ -1076,234 +1068,27 @@ ts_code,concepts_code,concepts_name,stock_name
             [],
         )
         .expect("create stock_data");
-        let mut app = conn
-            .appender_with_columns(
-                "stock_data",
-                &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
-            )
-            .expect("appender");
-        app.append_row(params!["000001.SZ", "20240102", "qfq", 10.0_f64, 1.0_f64])
-            .expect("row1");
-        app.append_row(params!["000002.SZ", "20240102", "qfq", 20.0_f64, 1.0_f64])
-            .expect("row2");
-        app.append_row(params!["000003.SZ", "20240102", "qfq", 30.0_f64, 1.0_f64])
-            .expect("row3");
-        app.append_row(params!["000001.SZ", "20240103", "qfq", -5.0_f64, 1.0_f64])
-            .expect("row4");
-        app.append_row(params!["000002.SZ", "20240103", "qfq", 15.0_f64, 1.0_f64])
-            .expect("row5");
-        app.flush().expect("flush");
-        drop(app);
-        conn.execute("UPDATE stock_data SET amount = CASE ts_code WHEN '000002.SZ' THEN 300 WHEN '000003.SZ' THEN 50 ELSE 100 END", []).unwrap();
-    }
-
-    fn xieru_source_db_with_sparse_invalid_pct(source_dir: &Path) {
-        let db_path = source_db_path(source_dir.to_str().expect("utf8 path"));
-        let conn = Connection::open(db_path).expect("open source db");
-        conn.execute(
-            r#"
-            CREATE TABLE stock_data (
-                ts_code VARCHAR,
-                trade_date VARCHAR,
-                adj_type VARCHAR,
-                pct_chg DOUBLE,
-                close DOUBLE,
-                open DOUBLE DEFAULT 1, high DOUBLE DEFAULT 1, low DOUBLE DEFAULT 1,
-                pre_close DOUBLE DEFAULT 1, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, tor DOUBLE DEFAULT 1,
-                change DOUBLE DEFAULT 0
-            )
-            "#,
-            [],
-        )
-        .expect("create stock_data");
-        let mut app = conn
-            .appender_with_columns(
-                "stock_data",
-                &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
-            )
-            .expect("appender");
-        app.append_row(params!["000001.SZ", "20240102", "qfq", 10.0_f64, 1.0_f64])
-            .expect("row1");
-        app.append_row(params![
-            "000002.SZ",
-            "20240102",
-            "qfq",
-            Option::<f64>::None,
-            1.0_f64
-        ])
-        .expect("row2");
-        app.append_row(params!["000003.SZ", "20240102", "qfq", 30.0_f64, 1.0_f64])
-            .expect("row3");
-        app.append_row(params![
-            "000001.SZ",
-            "20240103",
-            "qfq",
-            Option::<f64>::None,
-            1.0_f64
-        ])
-        .expect("row4");
-        app.append_row(params![
-            "000002.SZ",
-            "20240103",
-            "qfq",
-            Option::<f64>::None,
-            1.0_f64
-        ])
-        .expect("row5");
-        app.append_row(params![
-            "000003.SZ",
-            "20240103",
-            "qfq",
-            Option::<f64>::None,
-            1.0_f64
-        ])
-        .expect("row6");
-        app.flush().expect("flush");
+        conn
     }
 
     #[test]
-    fn rebuild_concept_performance_range_builds_weighted_rows() {
+    fn rebuild_concept_performance_computes_weighted_averages_and_rounds_to_three_decimals() {
         let source_dir = linshi_mulu();
         create_dir_all(&source_dir).expect("create dir");
-        xieru_stock_list(&source_dir);
+        xieru_stock_list(&source_dir, "地产", "300");
         xieru_gdnm_csv(&source_dir);
-        xieru_source_db(&source_dir);
-        let source_conn = Connection::open(source_db_path(source_dir.to_str().unwrap())).unwrap();
-        source_conn.execute("UPDATE stock_data SET close=0.5, low=0.5, amount=50 WHERE ts_code='000001.SZ' AND trade_date='20240102'; UPDATE stock_data SET pre_close=0.5 WHERE ts_code='000001.SZ' AND trade_date='20240103'", []).unwrap();
-        drop(source_conn);
-
-        let row_count = rebuild_concept_performance_range(
-            source_dir.to_str().expect("utf8 path"),
-            "20240102",
-            "20240103",
-        )
-        .expect("rebuild range");
-        assert_eq!(row_count, 11);
-
-        let bx_db = concept_performance_db_path(source_dir.to_str().expect("utf8 path"));
-        let conn = Connection::open(bx_db).expect("open bx db");
-        let mut stmt = conn
-            .prepare(
-                "SELECT trade_date, performance_type, concept, performance_pct FROM concept_performance ORDER BY trade_date, performance_type, concept",
-            )
-            .expect("prepare");
-        let mut rows = stmt.query([]).expect("query");
-        let mut shiji = Vec::new();
-        while let Some(row) = rows.next().expect("next") {
-            shiji.push(GdNmBXRow {
-                trade_date: row.get(0).expect("trade_date"),
-                performance_type: row.get(1).expect("performance_type"),
-                concept: row.get(2).expect("concept"),
-                performance_pct: row.get(3).expect("performance_pct"),
-            });
-        }
-
-        assert_eq!(
-            shiji,
-            vec![
-                GdNmBXRow {
-                    trade_date: "20240102".to_string(),
-                    performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
-                    concept: "AI".to_string(),
-                    performance_pct: 20.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240102".to_string(),
-                    performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
-                    concept: "国产替代".to_string(),
-                    performance_pct: 10.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240102".to_string(),
-                    performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
-                    concept: "算力".to_string(),
-                    performance_pct: 18.571,
-                },
-                GdNmBXRow {
-                    trade_date: "20240102".to_string(),
-                    performance_type: PERFORMANCE_TYPE_INDUSTRY.to_string(),
-                    concept: "地产".to_string(),
-                    performance_pct: 20.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240102".to_string(),
-                    performance_type: PERFORMANCE_TYPE_INDUSTRY.to_string(),
-                    concept: "软件".to_string(),
-                    performance_pct: 30.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240102".to_string(),
-                    performance_type: PERFORMANCE_TYPE_INDUSTRY.to_string(),
-                    concept: "银行".to_string(),
-                    performance_pct: 10.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240103".to_string(),
-                    performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
-                    concept: "AI".to_string(),
-                    performance_pct: -5.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240103".to_string(),
-                    performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
-                    concept: "国产替代".to_string(),
-                    performance_pct: -5.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240103".to_string(),
-                    performance_type: PERFORMANCE_TYPE_CONCEPT.to_string(),
-                    concept: "算力".to_string(),
-                    performance_pct: 10.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240103".to_string(),
-                    performance_type: PERFORMANCE_TYPE_INDUSTRY.to_string(),
-                    concept: "地产".to_string(),
-                    performance_pct: 15.0,
-                },
-                GdNmBXRow {
-                    trade_date: "20240103".to_string(),
-                    performance_type: PERFORMANCE_TYPE_INDUSTRY.to_string(),
-                    concept: "银行".to_string(),
-                    performance_pct: -5.0,
-                },
-            ]
-        );
-
-        let _ = remove_dir_all(source_dir);
-    }
-
-    #[test]
-    fn rebuild_concept_performance_range_skips_sparse_missing_industry_data() {
-        let source_dir = linshi_mulu();
-        create_dir_all(&source_dir).expect("create dir");
-        xieru_stock_list_with_issue(&source_dir, "industry");
-        xieru_gdnm_csv(&source_dir);
-        xieru_source_db(&source_dir);
-
-        let row_count = rebuild_concept_performance_range(
-            source_dir.to_str().expect("utf8 path"),
-            "20240102",
-            "20240103",
-        )
-        .expect("sparse missing industry should be skipped");
-
-        assert_eq!(row_count, 9);
-
-        let _ = remove_dir_all(source_dir);
-    }
-
-    #[test]
-    fn rebuild_concept_performance_range_skips_sparse_missing_turnover_data() {
-        let source_dir = linshi_mulu();
-        create_dir_all(&source_dir).expect("create dir");
-        xieru_stock_list_with_issue(&source_dir, "total_mv");
-        xieru_gdnm_csv(&source_dir);
-        xieru_source_db(&source_dir);
-        let conn = Connection::open(source_db_path(source_dir.to_str().unwrap())).unwrap();
-        conn.execute(
-            "UPDATE stock_data SET tor = NULL WHERE ts_code = '000002.SZ'",
-            [],
+        let conn = create_test_stock_db(&source_dir);
+        conn.execute_batch(
+            "INSERT INTO stock_data(ts_code,trade_date,adj_type,pct_chg,close,low,amount) VALUES
+               ('000001.SZ','20240102','qfq',10.0,0.5,0.5,50),
+               ('000002.SZ','20240102','qfq',20.0,1.0,1.0,300),
+               ('000003.SZ','20240102','qfq',30.0,1.0,1.0,50),
+               ('000001.SZ','20240103','qfq',-5.0,1.0,1.0,100),
+               ('000002.SZ','20240103','qfq',15.0,1.0,1.0,300),
+               ('000001.SZ','20240104','qfq',1.0,1.0,1.0,100),
+               ('000002.SZ','20240104','qfq',1.111111,1.0,1.0,300),
+               ('000003.SZ','20240104','qfq',0.0,1.0,1.0,50);
+             UPDATE stock_data SET pre_close=0.5 WHERE ts_code='000001.SZ' AND trade_date='20240103';",
         )
         .unwrap();
         drop(conn);
@@ -1311,52 +1096,125 @@ ts_code,concepts_code,concepts_name,stock_name
         let row_count = rebuild_concept_performance_range(
             source_dir.to_str().expect("utf8 path"),
             "20240102",
-            "20240103",
+            "20240104",
         )
-        .expect("sparse missing turnover should be skipped");
+        .expect("rebuild range");
+        assert_eq!(row_count, 17);
 
-        assert_eq!(row_count, 9);
+        let bx_db = concept_performance_db_path(source_dir.to_str().expect("utf8 path"));
+        let conn = Connection::open(bx_db).expect("open bx db");
+        let query_pct = |day: &str, kind: &str, name: &str| -> f64 {
+            conn.query_row(
+                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
+                params![day, kind, name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(query_pct("20240102", PERFORMANCE_TYPE_CONCEPT, "AI"), 20.0);
+        assert_eq!(
+            query_pct("20240102", PERFORMANCE_TYPE_CONCEPT, "国产替代"),
+            10.0
+        );
+        assert_eq!(
+            query_pct("20240102", PERFORMANCE_TYPE_CONCEPT, "算力"),
+            18.571
+        );
+        assert_eq!(
+            query_pct("20240102", PERFORMANCE_TYPE_INDUSTRY, "地产"),
+            20.0
+        );
+        assert_eq!(
+            query_pct("20240102", PERFORMANCE_TYPE_INDUSTRY, "软件"),
+            30.0
+        );
+        assert_eq!(
+            query_pct("20240102", PERFORMANCE_TYPE_INDUSTRY, "银行"),
+            10.0
+        );
+        assert_eq!(query_pct("20240103", PERFORMANCE_TYPE_CONCEPT, "AI"), -5.0);
+        assert_eq!(
+            query_pct("20240103", PERFORMANCE_TYPE_CONCEPT, "算力"),
+            10.0
+        );
+        // 3-decimal rounding invariant: (1.0*100 + 1.111111*300)/400 = 1.083333... -> 1.083
+        assert_eq!(
+            query_pct("20240104", PERFORMANCE_TYPE_CONCEPT, "算力"),
+            1.083
+        );
 
         let _ = remove_dir_all(source_dir);
     }
 
     #[test]
-    fn rebuild_concept_performance_range_skips_sparse_invalid_daily_rows() {
+    fn rebuild_concept_performance_skips_sparse_rows_and_errors_on_all_invalid_day() {
+        for (industry_2, mv_2, null_tor_2, expected_rows) in
+            [("", "300", false, 9usize), ("地产", "", true, 9usize)]
+        {
+            let source_dir = linshi_mulu();
+            create_dir_all(&source_dir).expect("create dir");
+            xieru_stock_list(&source_dir, industry_2, mv_2);
+            xieru_gdnm_csv(&source_dir);
+            let conn = create_test_stock_db(&source_dir);
+            conn.execute_batch(
+                "INSERT INTO stock_data(ts_code,trade_date,adj_type,pct_chg,close,amount) VALUES
+                   ('000001.SZ','20240102','qfq',10.0,1.0,100),
+                   ('000002.SZ','20240102','qfq',20.0,1.0,300),
+                   ('000003.SZ','20240102','qfq',30.0,1.0,50),
+                   ('000001.SZ','20240103','qfq',-5.0,1.0,100),
+                   ('000002.SZ','20240103','qfq',15.0,1.0,300);",
+            )
+            .unwrap();
+            if null_tor_2 {
+                conn.execute(
+                    "UPDATE stock_data SET tor = NULL WHERE ts_code = '000002.SZ'",
+                    [],
+                )
+                .unwrap();
+            }
+            drop(conn);
+            let rows = rebuild_concept_performance_range(
+                source_dir.to_str().unwrap(),
+                "20240102",
+                "20240103",
+            )
+            .unwrap();
+            assert_eq!(rows, expected_rows);
+            let _ = remove_dir_all(source_dir);
+        }
+
+        // Sparse invalid pct_chg on 20240102 succeeds; all-invalid 20240103 fails without creating DB.
         let source_dir = linshi_mulu();
         create_dir_all(&source_dir).expect("create dir");
-        xieru_stock_list(&source_dir);
+        xieru_stock_list(&source_dir, "地产", "300");
         xieru_gdnm_csv(&source_dir);
-        xieru_source_db_with_sparse_invalid_pct(&source_dir);
-
-        let rows = rebuild_concept_performance_range(
-            source_dir.to_str().expect("utf8 path"),
-            "20240102",
-            "20240102",
+        let conn = create_test_stock_db(&source_dir);
+        conn.execute_batch(
+            "INSERT INTO stock_data(ts_code,trade_date,adj_type,pct_chg,close) VALUES
+               ('000001.SZ','20240102','qfq',10.0,1.0),
+               ('000002.SZ','20240102','qfq',NULL,1.0),
+               ('000003.SZ','20240102','qfq',30.0,1.0),
+               ('000001.SZ','20240103','qfq',NULL,1.0),
+               ('000002.SZ','20240103','qfq',NULL,1.0),
+               ('000003.SZ','20240103','qfq',NULL,1.0);",
         )
-        .expect("valid rows should still participate in weighted performance");
-        assert_eq!(rows, 5);
+        .unwrap();
+        drop(conn);
 
-        let _ = remove_dir_all(source_dir);
-    }
-
-    #[test]
-    fn rebuild_concept_performance_range_errors_when_day_has_no_valid_rows() {
-        let source_dir = linshi_mulu();
-        create_dir_all(&source_dir).expect("create dir");
-        xieru_stock_list(&source_dir);
-        xieru_gdnm_csv(&source_dir);
-        xieru_source_db_with_sparse_invalid_pct(&source_dir);
-
-        let error = rebuild_concept_performance_range(
-            source_dir.to_str().expect("utf8 path"),
-            "20240103",
-            "20240103",
-        )
-        .expect_err("all invalid pct rows on a day should fail");
-
-        assert!(error.contains("没有可用于计算的有效数据"));
+        assert!(
+            rebuild_concept_performance_range(
+                source_dir.to_str().unwrap(),
+                "20240103",
+                "20240103",
+            )
+            .is_err()
+        );
         assert!(!source_dir.join("concept_performance.db").exists());
 
+        let valid_day_rows =
+            rebuild_concept_performance_range(source_dir.to_str().unwrap(), "20240102", "20240102")
+                .unwrap();
+        assert_eq!(valid_day_rows, 5);
         let _ = remove_dir_all(source_dir);
     }
 
@@ -1364,7 +1222,7 @@ ts_code,concepts_code,concepts_name,stock_name
     fn rebuild_concept_performance_range_handles_multi_date_chunks() {
         let source_dir = linshi_mulu();
         create_dir_all(&source_dir).expect("create dir");
-        xieru_stock_list(&source_dir);
+        xieru_stock_list(&source_dir, "地产", "300");
         xieru_gdnm_csv(&source_dir);
 
         let list_path = source_dir.join("stock_list.csv");
@@ -1380,47 +1238,29 @@ ts_code,concepts_code,concepts_name,stock_name
                 .to_string()
             })
             .collect();
-        (|source_dir: &Path, trade_dates: &[String]| {
-            let db_path = source_db_path(source_dir.to_str().expect("utf8 path"));
-            let conn = Connection::open(db_path).expect("open source db");
-            conn.execute(
-                r#"
-            CREATE TABLE stock_data (
-                ts_code VARCHAR,
-                trade_date VARCHAR,
-                adj_type VARCHAR,
-                pct_chg DOUBLE,
-                close DOUBLE,
-                open DOUBLE DEFAULT 1, high DOUBLE DEFAULT 1, low DOUBLE DEFAULT 1,
-                pre_close DOUBLE DEFAULT 1, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, tor DOUBLE DEFAULT 1,
-                change DOUBLE DEFAULT 0
+        let conn = create_test_stock_db(&source_dir);
+        let mut app = conn
+            .appender_with_columns(
+                "stock_data",
+                &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
             )
-            "#,
-                [],
-            )
-            .expect("create stock_data");
-
-            let mut app = conn
-                .appender_with_columns(
-                    "stock_data",
-                    &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
-                )
-                .expect("appender");
-            for (index, trade_date) in trade_dates.iter().enumerate() {
-                let day_pct = (index + 1) as f64;
-                app.append_row(params!["000001.SZ", trade_date, "qfq", day_pct, 1.0_f64])
-                    .expect("row stock1");
-                app.append_row(params![
-                    "000002.SZ",
-                    trade_date,
-                    "qfq",
-                    day_pct * 2.0_f64,
-                    1.0_f64
-                ])
-                .expect("row stock2");
-            }
-            app.flush().expect("flush");
-        })(&source_dir, &trade_dates);
+            .expect("appender");
+        for (index, trade_date) in trade_dates.iter().enumerate() {
+            let day_pct = (index + 1) as f64;
+            app.append_row(params!["000001.SZ", trade_date, "qfq", day_pct, 1.0_f64])
+                .expect("row stock1");
+            app.append_row(params![
+                "000002.SZ",
+                trade_date,
+                "qfq",
+                day_pct * 2.0_f64,
+                1.0_f64
+            ])
+            .expect("row stock2");
+        }
+        app.flush().expect("flush");
+        drop(app);
+        drop(conn);
 
         let row_count = rebuild_concept_performance_range(
             source_dir.to_str().expect("utf8 path"),
@@ -1429,83 +1269,6 @@ ts_code,concepts_code,concepts_name,stock_name
         )
         .expect("rebuild range");
         assert_eq!(row_count, 200);
-
-        let bx_db = concept_performance_db_path(source_dir.to_str().expect("utf8 path"));
-        let conn = Connection::open(bx_db).expect("open bx db");
-
-        let first_ai: f64 = conn
-            .query_row(
-                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
-                params![
-                    trade_dates.first().expect("first trade date"),
-                    PERFORMANCE_TYPE_CONCEPT,
-                    "AI"
-                ],
-                |row| row.get(0),
-            )
-            .expect("query first ai");
-        let first_suanli: f64 = conn
-            .query_row(
-                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
-                params![
-                    trade_dates.first().expect("first trade date"),
-                    PERFORMANCE_TYPE_CONCEPT,
-                    "算力"
-                ],
-                |row| row.get(0),
-            )
-            .expect("query first suanli");
-        let first_bank: f64 = conn
-            .query_row(
-                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
-                params![
-                    trade_dates.first().expect("first trade date"),
-                    PERFORMANCE_TYPE_INDUSTRY,
-                    "银行"
-                ],
-                |row| row.get(0),
-            )
-            .expect("query first bank");
-        let last_ai: f64 = conn
-            .query_row(
-                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
-                params![
-                    trade_dates.last().expect("last trade date"),
-                    PERFORMANCE_TYPE_CONCEPT,
-                    "AI"
-                ],
-                |row| row.get(0),
-            )
-            .expect("query last ai");
-        let last_suanli: f64 = conn
-            .query_row(
-                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
-                params![
-                    trade_dates.last().expect("last trade date"),
-                    PERFORMANCE_TYPE_CONCEPT,
-                    "算力"
-                ],
-                |row| row.get(0),
-            )
-            .expect("query last suanli");
-        let last_bank: f64 = conn
-            .query_row(
-                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
-                params![
-                    trade_dates.last().expect("last trade date"),
-                    PERFORMANCE_TYPE_INDUSTRY,
-                    "银行"
-                ],
-                |row| row.get(0),
-            )
-            .expect("query last bank");
-
-        assert_eq!(first_ai, 1.0);
-        assert_eq!(first_suanli, 1.75);
-        assert_eq!(first_bank, 1.0);
-        assert_eq!(last_ai, 40.0);
-        assert_eq!(last_suanli, 70.0);
-        assert_eq!(last_bank, 40.0);
 
         let concept_map = load_concept_trend_series_map(
             source_dir.to_str().expect("utf8 path"),
@@ -1517,6 +1280,10 @@ ts_code,concepts_code,concepts_name,stock_name
         assert_eq!(concept_map["AI"].len(), 40);
         assert_eq!(concept_map["算力"].len(), 40);
         assert!(concept_map["不存在"].is_empty());
+        assert_eq!(concept_map["AI"][&trade_dates[0]], 1.0);
+        assert_eq!(concept_map["算力"][&trade_dates[0]], 1.5);
+        assert_eq!(concept_map["AI"][&trade_dates[39]], 40.0);
+        assert_eq!(concept_map["算力"][&trade_dates[39]], 60.0);
 
         let industry_map = load_industry_trend_series_map(
             source_dir.to_str().expect("utf8 path"),
@@ -1527,75 +1294,8 @@ ts_code,concepts_code,concepts_name,stock_name
         .expect("load industry maps");
         assert_eq!(industry_map["银行"].len(), 40);
         assert_eq!(industry_map["地产"].len(), 40);
-
-        let _ = remove_dir_all(source_dir);
-    }
-
-    #[test]
-    fn rebuild_concept_performance_range_rounds_to_three_decimals() {
-        let source_dir = linshi_mulu();
-        create_dir_all(&source_dir).expect("create dir");
-        xieru_stock_list(&source_dir);
-        xieru_gdnm_csv(&source_dir);
-
-        let db_path = source_db_path(source_dir.to_str().expect("utf8 path"));
-        let conn = Connection::open(db_path).expect("open source db");
-        conn.execute(
-            r#"
-            CREATE TABLE stock_data (
-                ts_code VARCHAR,
-                trade_date VARCHAR,
-                adj_type VARCHAR,
-                pct_chg DOUBLE,
-                close DOUBLE,
-                open DOUBLE DEFAULT 1, high DOUBLE DEFAULT 1, low DOUBLE DEFAULT 1,
-                pre_close DOUBLE DEFAULT 1, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, tor DOUBLE DEFAULT 1,
-                change DOUBLE DEFAULT 0
-            )
-            "#,
-            [],
-        )
-        .expect("create stock_data");
-        let mut app = conn
-            .appender_with_columns(
-                "stock_data",
-                &["ts_code", "trade_date", "adj_type", "pct_chg", "close"],
-            )
-            .expect("appender");
-        app.append_row(params!["000001.SZ", "20240102", "qfq", 1.0_f64, 1.0_f64])
-            .expect("row1");
-        app.append_row(params![
-            "000002.SZ",
-            "20240102",
-            "qfq",
-            1.111111_f64,
-            1.0_f64
-        ])
-        .expect("row2");
-        app.append_row(params!["000003.SZ", "20240102", "qfq", 0.0_f64, 1.0_f64])
-            .expect("complete stock coverage");
-        app.flush().expect("flush");
-        drop(app);
-        drop(conn);
-
-        rebuild_concept_performance_range(
-            source_dir.to_str().expect("utf8 path"),
-            "20240102",
-            "20240102",
-        )
-        .expect("rebuild range");
-
-        let bx_db = concept_performance_db_path(source_dir.to_str().expect("utf8 path"));
-        let conn = Connection::open(bx_db).expect("open bx db");
-        let performance_pct: f64 = conn
-            .query_row(
-                "SELECT performance_pct FROM concept_performance WHERE trade_date = ? AND performance_type = ? AND concept = ?",
-                params!["20240102", PERFORMANCE_TYPE_CONCEPT, "算力"],
-                |row| row.get(0),
-            )
-            .expect("query rounded performance");
-
-        assert_eq!(performance_pct, 1.083);
+        assert_eq!(industry_map["银行"][&trade_dates[0]], 1.0);
+        assert_eq!(industry_map["银行"][&trade_dates[39]], 40.0);
 
         let _ = remove_dir_all(source_dir);
     }

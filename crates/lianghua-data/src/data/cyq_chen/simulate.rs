@@ -109,13 +109,34 @@ pub(super) fn apply_sell_for_day(
 
     let mut point_strategies = Vec::new();
     if point_rates {
+        if chip_config.sell_uses_bucket_dynamic_state {
+            if !main_chip_total.is_finite() || !retail_chip_total.is_finite() {
+                return Err("主力/散户总筹码出现非有限数值".to_string());
+            }
+            set_num_with_alias(
+                bucket_runtime,
+                "MAIN_CHIP_TOTAL",
+                "main_chip_total",
+                main_chip_total,
+            );
+            set_num_with_alias(
+                bucket_runtime,
+                "RETAIL_CHIP_TOTAL",
+                "retail_chip_total",
+                retail_chip_total,
+            );
+        }
         for (strategy_index, strategy) in chip_config
             .strategies
             .iter()
             .enumerate()
             .filter(|(_, strategy)| strategy.direction == ChipDirection::Sell)
         {
-            if strategy.sell_uses_bucket_state
+            if !stock_gates[strategy_index] {
+                continue;
+            }
+            if strategy.sell_uses_age
+                || strategy.sell_uses_bucket_state
                 || condition_triggered_at(
                     bucket_runtime,
                     &strategy.optimized_when_ast,
@@ -164,6 +185,17 @@ pub(super) fn apply_sell_for_day(
             ]) {
                 if *needed {
                     set_num_with_alias(bucket_runtime, key, alias, (price - cost) / cost * 100.0);
+                }
+            }
+            for &(_, strategy) in &point_strategies {
+                for cached in &strategy.bucket_cached_exprs {
+                    let value = bucket_runtime
+                        .eval_program_value_at(&cached.program, day_index)
+                        .map_err(|error| {
+                            format!("策略 {} 成本桶单点计算错误: {}", strategy.name, error.msg)
+                        })?
+                        .ok_or_else(|| format!("策略 {} 成本桶单点计算回退失败", strategy.name))?;
+                    set_runtime_value(bucket_runtime, &cached.key, value);
                 }
             }
         } else if chip_config.sell_uses_bucket_dynamic_state
@@ -232,7 +264,27 @@ pub(super) fn apply_sell_for_day(
         let (main_bias, retail_bias) = if point_rates {
             let mut main = 0.0;
             let mut retail = 0.0;
+            let mut seen_dynamic = false;
             for &(strategy_index, strategy) in &point_strategies {
+                if strategy.sell_uses_dynamic_state {
+                    seen_dynamic = true;
+                }
+                if strategy.sell_uses_age {
+                    if let Some(condition) = &strategy.age_condition {
+                        if !condition_triggered_at(
+                            bucket_runtime,
+                            &condition.gate,
+                            &condition.gate_assigned_names,
+                            &strategy.name,
+                            bars.len(),
+                            day_index,
+                        )? {
+                            continue;
+                        }
+                    }
+                    scoped_biases.push((strategy_index, strategy));
+                    continue;
+                }
                 if !strategy.sell_uses_bucket_state
                     || condition_triggered_at(
                         bucket_runtime,
@@ -243,12 +295,16 @@ pub(super) fn apply_sell_for_day(
                         day_index,
                     )?
                 {
-                    if track_triggers {
-                        base_fired.push(strategy_index);
-                    }
-                    match strategy.holder {
-                        ChipHolder::Main => main += strategy.value,
-                        ChipHolder::Retail => retail += strategy.value,
+                    if age_scoped && seen_dynamic {
+                        scoped_biases.push((strategy_index, strategy));
+                    } else {
+                        if track_triggers {
+                            base_fired.push(strategy_index);
+                        }
+                        match strategy.holder {
+                            ChipHolder::Main => main += strategy.value,
+                            ChipHolder::Retail => retail += strategy.value,
+                        }
                     }
                 }
             }
@@ -1096,69 +1152,209 @@ pub(super) fn holder_chip_totals(buckets: &[ChipBucket]) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use crate::data::RowData;
     use crate::data::cyq_chen::ChenChipConfig;
-    use crate::data::cyq_chen::ChipBucket;
+    use crate::data::cyq_chen::ChenChipFeatureState;
     use crate::data::cyq_chen::ChipChangeConfig;
     use crate::data::cyq_chen::test_support::*;
-    use crate::data::runtime::row_into_rt;
-    use std::collections::HashMap;
 
     #[test]
-    fn sell_releases_history_before_next_day_update() {
-        let compiled = ChipChangeConfig::from_toml_str(
-            r#"
+    fn point_rate_dynamic_age_sell_matches_full_replay_and_exact_evaluation() {
+        use super::super::{
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features,
+            compute_chen_chip_snapshots_with_compiled_config_with_features,
+        };
+        let text = r#"
 version = 5
+sell_fallback = "proportional"
 
 [[strategy]]
-name = "sell"
+name = "buy main"
+holder = "main"
+direction = "buy"
+when = "C > 0"
+bias = 1.0
+[[strategy]]
+name = "buy retail"
+holder = "retail"
+direction = "buy"
+when = "C > 0"
+bias = 1.0
+[[strategy]]
+name = "static prefix sell"
 holder = "main"
 direction = "sell"
-when = "MAIN_CHIP_RATIO > 0"
-bias = 1.0
-"#,
-        )
-        .unwrap()
-        .compile()
-        .unwrap();
-        assert!(compiled.sell_uses_main_ratio_history);
-        let row = sample_row_data();
-        let bars = super::super::bars::build_validated_bars(&row, 0).unwrap();
-        let mut runtime = row_into_rt(row).unwrap();
-        let mut buckets = vec![ChipBucket {
-            price_low: 9.0,
-            price_high: 12.0,
-            main_chip: 50.0,
-            retail_chip: 50.0,
+when = "RATEC > -50"
+bias = 0.2
+[[strategy]]
+name = "gated dynamic age sell"
+holder = "main"
+direction = "sell"
+when = "C >= 10 AND MAIN_CHIP_TOTAL > 10 AND ABS(RATEC) + MAX(RATEH, -100) > -10 AND AGE >= 3"
+bias = 1.1
+[[strategy]]
+name = "post dynamic static sell"
+holder = "main"
+direction = "sell"
+when = "RATEL < 100"
+bias = -0.15
+[[strategy]]
+name = "retail dynamic sell"
+holder = "retail"
+direction = "sell"
+when = "RETAIL_CHIP_TOTAL > 10 AND RATEC > -50"
+bias = 0.4
+"#;
+        let config = ChipChangeConfig::from_toml_str(text)
+            .unwrap()
+            .compile()
+            .unwrap();
+        let mut exact =
+            ChipChangeConfig::from_toml_str(&text.replace("AGE >= 3", "(AGE + 0) >= 3"))
+                .unwrap()
+                .compile()
+                .unwrap();
+        exact.sell_uses_point_rates = false;
 
-            origin: None,
-            rateo: None,
-            rateh: None,
-            ratel: None,
-            ratec: None,
-        }];
-        let mut history = vec![std::sync::Arc::new(vec![None; bars.len()])];
-        super::write_main_ratio_for_day(&buckets, &mut history, 0);
-        let original = std::sync::Arc::as_ptr(&history[0]);
-        super::apply_sell_for_day(
-            &mut buckets,
-            &bars,
-            &mut runtime,
-            &compiled,
-            &history,
-            &mut HashMap::new(),
-            0,
-            10.0,
-            false,
-            None,
-            None,
+        let row = RowData {
+            trade_dates: (0..40)
+                .map(|d| {
+                    (chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+                        + chrono::Duration::days(d))
+                    .format("%Y%m%d")
+                    .to_string()
+                })
+                .collect(),
+            cols: ["O", "H", "L", "C", "TOR"]
+                .into_iter()
+                .map(|key| {
+                    (
+                        key.into(),
+                        (0..40)
+                            .map(|day| {
+                                let base = [9.5, 10.2, 11.0, 10.6, 9.8][day % 5];
+                                Some(match key {
+                                    "O" => base,
+                                    "H" => base + 0.4,
+                                    "L" => base - 0.3,
+                                    "C" => base + 0.1,
+                                    _ => 3.0 + (day % 4) as f64,
+                                })
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        };
+        let settings = ChenChipConfig {
+            warmup_days: 0,
+            bucket_pct: 5.0,
+        };
+
+        let full = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &row,
+            &row.trade_dates[0],
+            &config,
+            settings,
+            &mut ChenChipFeatureState::default(),
         )
         .unwrap();
-        assert_close(buckets[0].main_chip, 40.0);
-        assert_eq!(std::sync::Arc::strong_count(&history[0]), 1);
-        super::write_main_ratio_for_day(&buckets, &mut history, 1);
-        assert_eq!(std::sync::Arc::as_ptr(&history[0]), original);
-        assert_eq!(history[0][0], Some(0.5));
-        assert_close(history[0][1].unwrap(), 40.0 / 90.0);
+        let exact_full = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &row,
+            &row.trade_dates[0],
+            &exact,
+            settings,
+            &mut ChenChipFeatureState::default(),
+        )
+        .unwrap();
+        for (actual, expected) in full.iter().zip(&exact_full) {
+            assert_close(actual.total_chips, 100.0);
+            assert_close(actual.main_total, expected.main_total);
+            assert_close(actual.main_avg_cost, expected.main_avg_cost);
+            assert_eq!(
+                actual.holder_age_pcts.is_some(),
+                expected.holder_age_pcts.is_some()
+            );
+            if let (Some(left), Some(right)) = (actual.holder_age_pcts, expected.holder_age_pcts) {
+                for (l_row, r_row) in left.iter().zip(&right) {
+                    for (l, r) in l_row.iter().zip(r_row) {
+                        match (l, r) {
+                            (Some(lv), Some(rv)) => assert_close(*lv, *rv),
+                            (None, None) => {}
+                            _ => panic!("holder_age_pcts mismatch: {left:?} vs {right:?}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resume only the final 5 of 40 days so production selects the short-span point-rate path.
+        let mut prefix = row.clone();
+        prefix.trade_dates.truncate(35);
+        for values in prefix.cols.values_mut() {
+            values.truncate(35);
+        }
+        let mut checkpoint = ChenChipFeatureState::default();
+        let head = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &prefix,
+            &prefix.trade_dates[0],
+            &config,
+            settings,
+            &mut checkpoint,
+        )
+        .unwrap();
+        let mut point_state: ChenChipFeatureState =
+            serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+        let resumed_point =
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[35],
+                &head.last().unwrap().bins,
+                &[],
+                &config,
+                settings,
+                &mut point_state,
+            )
+            .unwrap();
+        let mut non_point = config.clone();
+        non_point.sell_uses_point_rates = false;
+        let mut non_point_state: ChenChipFeatureState =
+            serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+        let resumed_non_point =
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[35],
+                &head.last().unwrap().bins,
+                &[],
+                &non_point,
+                settings,
+                &mut non_point_state,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&resumed_point).unwrap(),
+            serde_json::to_string(&resumed_non_point).unwrap()
+        );
+        for (actual, expected) in resumed_point.iter().zip(&full[35..]) {
+            assert_close(actual.total_chips, 100.0);
+            assert_close(actual.main_total, expected.main_total);
+            assert_close(actual.main_avg_cost, expected.main_avg_cost);
+            assert_eq!(
+                actual.holder_age_pcts.is_some(),
+                expected.holder_age_pcts.is_some()
+            );
+            if let (Some(left), Some(right)) = (actual.holder_age_pcts, expected.holder_age_pcts) {
+                for (l_row, r_row) in left.iter().zip(&right) {
+                    for (l, r) in l_row.iter().zip(r_row) {
+                        match (l, r) {
+                            (Some(lv), Some(rv)) => assert_close(*lv, *rv),
+                            (None, None) => {}
+                            _ => panic!("holder_age_pcts mismatch: {left:?} vs {right:?}"),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

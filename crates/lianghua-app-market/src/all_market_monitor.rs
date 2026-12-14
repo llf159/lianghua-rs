@@ -1712,7 +1712,10 @@ mod tests {
         let context = load_rank_context(&conn, 1, &rule_tags).unwrap();
         assert_eq!(context.rank_date, "20261013");
         assert_eq!(context.ranks["a"].strategy_triggers.len(), 2);
-        assert_eq!(context.ranks["a"].strategy_triggers[0].rule_name, "新高无量");
+        assert_eq!(
+            context.ranks["a"].strategy_triggers[0].rule_name,
+            "新高无量"
+        );
         assert_eq!(context.ranks["a"].strategy_triggers[0].tags, vec!["主升"]);
         assert_eq!(context.ranks["a"].strategy_triggers[0].days_ago, 0);
         assert_eq!(context.ranks["a"].max_trigger_progress, Some(78.5));
@@ -1722,11 +1725,20 @@ mod tests {
         let lookback = load_rank_context(&conn, 3, &rule_tags).unwrap();
         assert_eq!(lookback.rank_date, "20261013");
         assert_eq!(lookback.ranks["a"].strategy_triggers.len(), 3);
-        assert_eq!(lookback.ranks["a"].strategy_triggers[0].rule_name, "新高无量");
+        assert_eq!(
+            lookback.ranks["a"].strategy_triggers[0].rule_name,
+            "新高无量"
+        );
         assert_eq!(lookback.ranks["a"].strategy_triggers[0].days_ago, 0);
-        assert_eq!(lookback.ranks["a"].strategy_triggers[2].rule_name, "旧日策略");
+        assert_eq!(
+            lookback.ranks["a"].strategy_triggers[2].rule_name,
+            "旧日策略"
+        );
         assert_eq!(lookback.ranks["a"].strategy_triggers[2].days_ago, 1);
-        assert_eq!(lookback.ranks["a"].strategy_triggers[2].trade_date, "20261012");
+        assert_eq!(
+            lookback.ranks["a"].strategy_triggers[2].trade_date,
+            "20261012"
+        );
 
         conn.execute(
             "UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version='old'",
@@ -1871,10 +1883,16 @@ mod tests {
     }
 
     #[test]
-    fn history_dependency_detection_catches_rank_case_insensitively() {
-        let program = parse_program("rank <= 100 AND RT_OP > 1");
-        let rank_score_keys = HashSet::from(["RANK", "SCORE"]);
-        assert!(program_uses_ident(&program, &rank_score_keys));
+    fn similarity_rank_dependency_detection_matches_s_rank_only() {
+        let targets = HashSet::from(["S_RANK"]);
+        assert!(program_uses_ident(
+            &parse_program("S_RANK <= 100 AND RT_OP > 1"),
+            &targets
+        ));
+        assert!(!program_uses_ident(
+            &parse_program("RT_OP > 1 AND C > O"),
+            &targets
+        ));
     }
 
     #[test]

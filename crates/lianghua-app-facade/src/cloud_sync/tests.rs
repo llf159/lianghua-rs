@@ -140,8 +140,13 @@ impl MockDav {
     }
 }
 
+static CLOUD_SYNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn syncs_configs_including_market_panel_and_resolves_per_file_conflict() {
+    let _guard = CLOUD_SYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dav = MockDav::start();
     let app_a = tempfile::tempdir().unwrap();
     let src_a = tempfile::tempdir().unwrap();
@@ -227,6 +232,9 @@ fn syncs_configs_including_market_panel_and_resolves_per_file_conflict() {
 
 #[test]
 fn strategy_merge_preserves_unchosen_active_as_backup_and_unions_backups() {
+    let _guard = CLOUD_SYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dav = MockDav::start();
     let app_a = tempfile::tempdir().unwrap();
     let src_a = tempfile::tempdir().unwrap();
@@ -277,6 +285,9 @@ fn strategy_merge_preserves_unchosen_active_as_backup_and_unions_backups() {
 
 #[test]
 fn syncs_strategy_triggers_db_and_protects_different_strategy_history() {
+    let _guard = CLOUD_SYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dav = MockDav::start();
     let app_a = tempfile::tempdir().unwrap();
     let src_a = tempfile::tempdir().unwrap();
@@ -356,6 +367,9 @@ fn syncs_strategy_triggers_db_and_protects_different_strategy_history() {
 
 #[test]
 fn merges_watchlists_by_union() {
+    let _guard = CLOUD_SYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dav = MockDav::start();
     let app_a = tempfile::tempdir().unwrap();
     let src_a = tempfile::tempdir().unwrap();

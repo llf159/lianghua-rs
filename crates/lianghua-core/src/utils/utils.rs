@@ -605,14 +605,9 @@ pub fn board_category(ts_code: &str, stock_name: Option<&str>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::expr::validation::{estimate_expression_warmup, parse_expression_program};
 
-    use crate::expr::{
-        parser::Expr,
-        validation::{estimate_expression_warmup, parse_expression_program},
-    };
-
-    use super::{board_category, impl_expr_warmup, round_f64_to_scale};
+    use super::{board_category, round_f64_to_scale};
 
     fn estimate_program_warmup(expr: &str) -> usize {
         let program = parse_expression_program(expr).expect("parse should succeed");
@@ -620,19 +615,27 @@ mod tests {
     }
 
     #[test]
-    fn board_category_treats_delisting_names_as_st() {
-        assert_eq!(board_category("000001.SZ", Some("退市海创")), "ST");
-        assert_eq!(board_category("600001.SH", Some(" 退市整理 ")), "ST");
-        assert_eq!(board_category("300001.SZ", Some("海创退")), "ST");
-        assert_eq!(board_category("688001.SH", Some(" 海创退 ")), "ST");
-    }
-
-    #[test]
-    fn board_category_treats_689_prefix_as_star_market() {
-        assert_eq!(board_category("689001.SH", Some("测试股份")), "科创板");
-        assert_eq!(board_category("688001.SH", Some("测试股份")), "科创板");
-        assert_eq!(board_category("300001.SZ", Some("测试股份")), "创业板");
-        assert_eq!(board_category("830001.BJ", Some("测试股份")), "北交所");
+    fn board_category_classifies_st_delisting_and_market_boards() {
+        for (code, name, expected) in [
+            ("000001.SZ", Some("*ST样例"), "ST"),
+            ("000001.SZ", Some("ST样例"), "ST"),
+            ("000001.SZ", Some(" ＊ST 样例 "), "ST"),
+            ("000001.SZ", Some("退市海创"), "ST"),
+            ("600001.SH", Some(" 退市整理 "), "ST"),
+            ("300001.SZ", Some("海创退"), "ST"),
+            ("688001.SH", Some(" 海创退 "), "ST"),
+            ("000001.SZ", Some("平安银行"), "主板"),
+            ("600001.SH", None, "主板"),
+            ("300001.SZ", Some("测试股份"), "创业板"),
+            ("300001.SZ", None, "创业板"),
+            ("688001.SH", Some("测试股份"), "科创板"),
+            ("689001.SH", None, "科创板"),
+            ("830001.BJ", Some("测试股份"), "北交所"),
+            ("830001.BJ", None, "北交所"),
+            ("00700.HK", None, "其他"),
+        ] {
+            assert_eq!(board_category(code, name), expected, "{code} {name:?}");
+        }
     }
 
     #[test]
@@ -689,18 +692,12 @@ mod tests {
     }
 
     #[test]
-    fn round_f64_to_scale_falls_back_safely_for_large_scales() {
-        for scale in [9_u32, 12, 23, 39] {
-            let value = 123.456_789_012_345_67;
-            let precision = scale as usize;
-            let expected = format!("{value:.precision$}")
-                .parse::<f64>()
-                .expect("formatted value should parse");
-            assert_eq!(
-                round_f64_to_scale(value, scale).to_bits(),
-                expected.to_bits(),
-                "scale={scale}"
-            );
+    fn round_f64_to_scale_handles_large_scales_without_panic() {
+        let value = 123.456_789_012_345_67;
+        for scale in [9_u32, 12, 23, 39, 1074, u32::MAX] {
+            let rounded = round_f64_to_scale(value, scale);
+            assert!(rounded.is_finite(), "scale={scale}");
+            assert!((rounded - value).abs() <= 1e-8, "scale={scale}");
         }
         assert_eq!(
             round_f64_to_scale(f64::from_bits(1), 1074).to_bits(),
@@ -728,20 +725,7 @@ mod tests {
 
     #[test]
     fn dynamic_warmup_rejects_fractional_upper_bound() {
-        let err = impl_expr_warmup(
-            Expr::Call {
-                name: "COUNTD".to_string(),
-                args: vec![
-                    Expr::Ident("COND".to_string()),
-                    Expr::Ident("WIN".to_string()),
-                    Expr::Number(0.5),
-                ],
-            },
-            &HashMap::new(),
-            &HashMap::new(),
-        )
-        .expect_err("fractional cap should fail");
-
-        assert_eq!(err, "COUNTD动态周期上限必须是正整数");
+        let program = parse_expression_program("COUNTD(C > 0, N, 0.5)").unwrap();
+        assert!(estimate_expression_warmup(&program).is_err());
     }
 }

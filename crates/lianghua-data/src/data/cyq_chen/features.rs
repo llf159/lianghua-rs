@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 pub const CYQ_CHEN_FEATURE_VERSION: u32 = 3;
 pub const CYQ_CHEN_AGE_SUMMARY_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
 pub struct ChenChipFeatureState {
     pub version: u32,
     pub trade_date: Option<String>,
@@ -26,7 +26,7 @@ pub struct ChenChipFeatureState {
     losses: Vec<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
 #[serde(default)]
 pub(super) struct FeatureBucket {
     pub(super) low: f64,
@@ -192,17 +192,22 @@ impl ChenChipFeatureState {
             } else if old_len <= buckets.len() {
                 let first_low = self.buckets[0].low.to_bits();
                 let first_high = self.buckets[0].high.to_bits();
-                buckets.iter().position(|b| {
-                    b.price_low.to_bits() == first_low && b.price_high.to_bits() == first_high
-                }).filter(|&offset| {
-                    offset + old_len <= buckets.len()
-                        && self.buckets.iter().zip(&buckets[offset..offset + old_len]).all(
-                            |(s, b)| {
-                                s.low.to_bits() == b.price_low.to_bits()
-                                    && s.high.to_bits() == b.price_high.to_bits()
-                            },
-                        )
-                })
+                buckets
+                    .iter()
+                    .position(|b| {
+                        b.price_low.to_bits() == first_low && b.price_high.to_bits() == first_high
+                    })
+                    .filter(|&offset| {
+                        offset + old_len <= buckets.len()
+                            && self
+                                .buckets
+                                .iter()
+                                .zip(&buckets[offset..offset + old_len])
+                                .all(|(s, b)| {
+                                    s.low.to_bits() == b.price_low.to_bits()
+                                        && s.high.to_bits() == b.price_high.to_bits()
+                                })
+                    })
             } else {
                 None
             };

@@ -467,10 +467,12 @@ impl FingerprintCache {
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let prev_check = previous.as_ref().and_then(|(old_key, through, stamp, ready)| {
-            (*ready && old_key == key && through.as_str() <= target_date)
-                .then_some((through.as_str(), stamp.as_str()))
-        });
+        let prev_check = previous
+            .as_ref()
+            .and_then(|(old_key, through, stamp, ready)| {
+                (*ready && old_key == key && through.as_str() <= target_date)
+                    .then_some((through.as_str(), stamp.as_str()))
+            });
         let same_date = prev_check.is_some_and(|(through, _)| through == target_date);
         let prev_through_for_dual = prev_check
             .filter(|(through, _)| *through < target_date)
@@ -492,7 +494,10 @@ impl FingerprintCache {
                 stock_input_signatures_dual(input, prev_through_for_dual, target_date)?
             }
         } else {
-            (None, stock_input_signatures_dual(input, None, target_date)?.1)
+            (
+                None,
+                stock_input_signatures_dual(input, None, target_date)?.1,
+            )
         };
 
         let mut invalidated = Vec::new();

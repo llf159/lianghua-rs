@@ -204,8 +204,16 @@ pub(super) fn build_percent_range_pair(
         sum = next;
     }
     (
-        make_range(0.7, p70_low.unwrap_or(last_price), p70_high.unwrap_or(last_price)),
-        make_range(0.9, p90_low.unwrap_or(last_price), p90_high.unwrap_or(last_price)),
+        make_range(
+            0.7,
+            p70_low.unwrap_or(last_price),
+            p70_high.unwrap_or(last_price),
+        ),
+        make_range(
+            0.9,
+            p90_low.unwrap_or(last_price),
+            p90_high.unwrap_or(last_price),
+        ),
     )
 }
 

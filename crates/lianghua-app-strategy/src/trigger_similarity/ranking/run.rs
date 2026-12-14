@@ -905,8 +905,7 @@ fn score_ranking_target(
     rule_weights: &[f64],
     scratch: &mut RankingTargetScratch,
 ) -> (StrategyTriggerRankingRow, RankingPruneStats) {
-    let target_rule_weight_sum =
-        trigger_rule_weight_sum(&target.fingerprint.trigger, rule_weights);
+    let target_rule_weight_sum = trigger_rule_weight_sum(&target.fingerprint.trigger, rule_weights);
     let candidate_limit = 256;
     scratch.prepare(candidates.len(), candidate_limit);
     for (rule_name, target_hits) in &target.fingerprint.trigger.by_rule {
@@ -984,8 +983,7 @@ fn score_ranking_target(
             .then(|| candidate_market_similarities[candidate_index])
             .flatten();
         let market_upper_score = market_similarity.map_or(remaining_weight * 100.0, |score| {
-            score * MARKET_SIMILARITY_WEIGHT
-                + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
+            score * MARKET_SIMILARITY_WEIGHT + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
         });
         let final_upper =
             (trigger_upper * TRIGGER_SIMILARITY_WEIGHT + market_upper_score) / total_weight;
@@ -1092,8 +1090,12 @@ fn score_ranking_target(
             } else {
                 0.0
             };
-        let cutoff = (scratch.heap.len() >= candidate_limit)
-            .then(|| scratch.heap.peek().map_or(f64::NEG_INFINITY, |row| row.0.score));
+        let cutoff = (scratch.heap.len() >= candidate_limit).then(|| {
+            scratch
+                .heap
+                .peek()
+                .map_or(f64::NEG_INFINITY, |row| row.0.score)
+        });
         let rule_set = scratch.candidate_rule_set_similarities[candidate_index];
         let aggregate = scratch.candidate_aggregate_similarities[candidate_index];
         let trigger_upper_bound = scratch.candidate_trigger_upper_bounds[candidate_index];
@@ -1102,8 +1104,7 @@ fn score_ranking_target(
             .flatten();
         let remaining_weight = total_weight - TRIGGER_SIMILARITY_WEIGHT;
         let market_upper_score = market_similarity.map_or(remaining_weight * 100.0, |score| {
-            score * MARKET_SIMILARITY_WEIGHT
-                + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
+            score * MARKET_SIMILARITY_WEIGHT + (remaining_weight - MARKET_SIMILARITY_WEIGHT) * 100.0
         });
         if can_prune_exact_candidate(
             (trigger_upper_bound * TRIGGER_SIMILARITY_WEIGHT + market_upper_score) / total_weight,
@@ -1234,18 +1235,21 @@ fn score_ranking_target(
     let mut scored_candidates = scratch.heap.drain().map(|item| item.0).collect::<Vec<_>>();
     scored_candidates.sort_by(|left, right| right.cmp(left));
     let rating_candidates = crate::trigger_similarity::sample::select_rating_indices(
-        scored_candidates.iter().enumerate().filter_map(|(index, scored)| {
-            let candidate = &candidates[scored.candidate_index];
-            let outcome = candidate.outcome.as_ref()?;
-            outcome.excess_return_pct?;
-            Some(crate::trigger_similarity::sample::RatingWindow {
-                index,
-                ts_code: &candidate.anchor.ts_code,
-                anchor_end: &candidate.anchor.end_trade_date,
-                outcome_start: &outcome.start_trade_date,
-                outcome_end: &outcome.end_trade_date,
-            })
-        }),
+        scored_candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, scored)| {
+                let candidate = &candidates[scored.candidate_index];
+                let outcome = candidate.outcome.as_ref()?;
+                outcome.excess_return_pct?;
+                Some(crate::trigger_similarity::sample::RatingWindow {
+                    index,
+                    ts_code: &candidate.anchor.ts_code,
+                    anchor_end: &candidate.anchor.end_trade_date,
+                    outcome_start: &outcome.start_trade_date,
+                    outcome_end: &outcome.end_trade_date,
+                })
+            }),
         all_trade_dates,
         window_trade_days,
         outcome_trade_days,

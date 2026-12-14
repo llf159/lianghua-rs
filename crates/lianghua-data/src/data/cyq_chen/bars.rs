@@ -364,15 +364,14 @@ pub(super) fn expand_buckets_for_bar(
 
 #[cfg(test)]
 mod tests {
-    use crate::data::cyq_chen::ChenChipBar;
-    use crate::data::cyq_chen::ChipBucket;
-    use crate::data::cyq_chen::ChipChangeConfig;
-    use crate::data::cyq_chen::bars::expand_buckets_for_bar;
-    use std::sync::Arc;
+    use crate::data::cyq_chen::{
+        CHEN_TURNOVER_HISTORY_DAYS, ChenChipConfig, ChipChangeConfig,
+        compute_chen_chip_snapshots_with_compiled_config,
+        test_support::{assert_close, sample_row_data},
+    };
 
     #[test]
     fn normalized_turnover_uses_only_previous_120_valid_bars() {
-        use crate::data::cyq_chen::{CHEN_TURNOVER_HISTORY_DAYS, test_support::sample_row_data};
         let mut row = sample_row_data();
         row.trade_dates = (0..123).map(|i| format!("{i:08}")).collect();
         for key in ["O", "H", "L", "C"] {
@@ -423,141 +422,63 @@ mod tests {
     }
 
     #[test]
-    fn sell_bucket_rate_series_are_enabled_only_when_strategy_uses_rate_fields() {
-        let no_rate = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 5
-
+    fn bucket_expansion_works_with_and_without_sell_rate_fields() {
+        let mut row = sample_row_data();
+        row.cols.insert(
+            "O".into(),
+            vec![Some(10.0), Some(13.0), Some(7.0), Some(15.0), Some(6.0)],
+        );
+        row.cols.insert(
+            "H".into(),
+            vec![Some(10.5), Some(13.5), Some(7.5), Some(15.5), Some(6.5)],
+        );
+        row.cols.insert(
+            "L".into(),
+            vec![Some(9.5), Some(12.5), Some(6.5), Some(14.5), Some(5.5)],
+        );
+        row.cols.insert(
+            "C".into(),
+            vec![Some(10.2), Some(13.2), Some(7.2), Some(15.2), Some(6.2)],
+        );
+        let settings = ChenChipConfig {
+            warmup_days: 0,
+            bucket_pct: 5.0,
+        };
+        for sell_when in ["C > O", "HHV(RATEO, 2) > 1", "RATEH := C; RATEH > O"] {
+            let config = ChipChangeConfig::from_toml_str(&format!(
+                r#"
+version = 5
 [[strategy]]
-    name = "plain sell"
-    holder = "main"
-    direction = "sell"
-    when = "C > O"
-    bias = 1.0
-
-    [[strategy]]
-    name = "rate buy"
-    holder = "main"
-    direction = "buy"
-    when = "rateh > 1"
-    bias = 1.0
-    "#,
-        )
-        .expect("config should parse")
-        .compile()
-        .expect("config should compile");
-        assert_eq!(no_rate.sell_rate_fields, [false; 4]);
-
-        let with_rate = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 5
-
+name = "sell"
+holder = "main"
+direction = "sell"
+when = "{sell_when}"
+bias = 1.0
 [[strategy]]
-    name = "rate sell"
-    holder = "main"
-    direction = "sell"
-    when = "HHV(rateo, 2) > 1"
-    bias = 1.0
-    "#,
-        )
-        .expect("config should parse")
-        .compile()
-        .expect("config should compile");
-        assert!(!with_rate.sell_uses_point_rates);
-        assert_eq!(with_rate.sell_rate_fields, [true, false, false, false]);
-
-        let shadowed_rate = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 5
-
-[[strategy]]
-    name = "local rate name"
-    holder = "main"
-    direction = "sell"
-    when = "RATEH := C; RATEH > O"
-    bias = 1.0
-    "#,
-        )
-        .expect("config should parse")
-        .compile()
-        .expect("config should compile");
-        assert_eq!(shadowed_rate.sell_rate_fields, [false; 4]);
-    }
-
-    #[test]
-    fn rate_history_allocates_only_referenced_fields() {
-        let bars = vec![
-            Some(ChenChipBar {
-                trade_date: "20240102".into(),
-                open: 10.0,
-                high: 11.0,
-                low: 9.0,
-                close: 10.5,
-                turnover_rate: 1.0,
-                model_turnover_rate: 1.0,
-            }),
-            None,
-        ];
-        let [open, high, low, close] =
-            super::compute_bucket_rate_series(&bars, 10.0, [false, false, false, true]);
-        assert!(open.is_none() && high.is_none() && low.is_none());
-        assert_eq!(close.unwrap().as_ref(), &vec![Some(5.0), None]);
-    }
-
-    #[test]
-    fn incremental_bucket_expansion_skips_rate_history_when_unused() {
-        let bars = vec![
-            Some(ChenChipBar {
-                trade_date: "20240102".to_string(),
-                open: 10.0,
-                high: 10.2,
-                low: 9.8,
-                close: 10.1,
-                turnover_rate: 1.0,
-                model_turnover_rate: 1.0,
-            }),
-            Some(ChenChipBar {
-                trade_date: "20240103".to_string(),
-                open: 12.0,
-                high: 12.2,
-                low: 11.8,
-                close: 12.1,
-                turnover_rate: 1.0,
-                model_turnover_rate: 1.0,
-            }),
-        ];
-        let mut buckets = vec![ChipBucket {
-            price_low: 9.0,
-            price_high: 11.0,
-            main_chip: 50.0,
-            retail_chip: 50.0,
-
-            origin: None,
-            rateo: None,
-            rateh: None,
-            ratel: None,
-            ratec: None,
-        }];
-        let mut main_ratio_history = vec![Arc::new(vec![None; bars.len()])];
-
-        expand_buckets_for_bar(
-            &mut buckets,
-            &mut main_ratio_history,
-            bars.len(),
-            11.8,
-            12.2,
-            1.1,
-            &bars,
-            [false; 4],
-        )
-        .expect("expand buckets");
-
-        assert!(buckets.len() > 1);
-        assert!(buckets.iter().all(|bucket| {
-            bucket.rateo.is_none()
-                && bucket.rateh.is_none()
-                && bucket.ratel.is_none()
-                && bucket.ratec.is_none()
-        }));
+name = "buy"
+holder = "main"
+direction = "buy"
+when = "RATEH > 1"
+bias = 1.0
+"#
+            ))
+            .unwrap()
+            .compile()
+            .unwrap();
+            let snapshots = compute_chen_chip_snapshots_with_compiled_config(
+                &row,
+                &row.trade_dates[0],
+                &config,
+                settings,
+            )
+            .unwrap();
+            assert_eq!(snapshots.len(), row.trade_dates.len());
+            assert!(snapshots.last().unwrap().min_price <= 5.5 + 1e-8);
+            assert!(snapshots.last().unwrap().max_price >= 15.5 - 1e-8);
+            for snapshot in &snapshots {
+                assert_close(snapshot.total_chips, 100.0);
+                assert!(snapshot.main_total.is_finite() && snapshot.retail_total.is_finite());
+            }
+        }
     }
 }

@@ -766,21 +766,22 @@ impl PackedChannelMatrix {
                 }
             }
         }
-        let weighted_values = if all_nz && !self.all_group_zero && self.num_states == 0 && self.active_groups > 0 {
-            let mut wv = raw_values.clone();
-            for c in 0..self.num_channels {
-                let g = usize::from(self.channel_groups[c]);
-                let scale = 50.0f32 / (self.active_groups as f32 * self.group_counts[g] as f32);
-                let start = self.channel_offsets[c];
-                let end = self.channel_offsets[c + 1];
-                for val in &mut wv[start..end] {
-                    *val *= scale;
+        let weighted_values =
+            if all_nz && !self.all_group_zero && self.num_states == 0 && self.active_groups > 0 {
+                let mut wv = raw_values.clone();
+                for c in 0..self.num_channels {
+                    let g = usize::from(self.channel_groups[c]);
+                    let scale = 50.0f32 / (self.active_groups as f32 * self.group_counts[g] as f32);
+                    let start = self.channel_offsets[c];
+                    let end = self.channel_offsets[c + 1];
+                    for val in &mut wv[start..end] {
+                        *val *= scale;
+                    }
                 }
-            }
-            wv
-        } else {
-            Vec::new()
-        };
+                wv
+            } else {
+                Vec::new()
+            };
         let mut state_vals = vec![[0.0f32; 2]; self.num_states];
         let mut state_valid = vec![0u8; self.num_states];
         for (s, sv) in fp.state_values.iter().enumerate() {
@@ -865,7 +866,8 @@ impl PackedChannelMatrix {
             } else if ls == 1 || rs == 1 {
                 0.0
             } else {
-                let dot = dot_product_f32(&target.raw_values[start..end], &cand_vals[start..end]) as f64;
+                let dot =
+                    dot_product_f32(&target.raw_values[start..end], &cand_vals[start..end]) as f64;
                 (50.0 * (1.0 + dot)).clamp(0.0, 100.0)
             };
             let g = usize::from(self.channel_groups[c]);
@@ -927,7 +929,6 @@ mod tests {
     use crate::trigger_similarity::sample::load_benchmark_rows;
 
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     #[test]
     fn market_fingerprints_retain_level_and_use_only_past_observations() {
@@ -1082,6 +1083,20 @@ mod tests {
             crate::trigger_similarity::channel::cached_channel_similarity(&missing, &present),
             None
         );
+
+        let packed_target =
+            build_channel_fingerprint(vec![Some(vec![3.0, 4.0]), Some(vec![0.0, 0.0]), None]);
+        let packed_candidate = build_channel_fingerprint(vec![
+            Some(vec![4.0, 3.0]),
+            Some(vec![0.0, 0.0]),
+            Some(vec![1.0, 2.0]),
+        ]);
+        assert!(
+            (cached_channel_similarity(&packed_target, &packed_candidate).expect("similarity")
+                - 99.0)
+                .abs()
+                < 1e-9
+        );
     }
 
     #[test]
@@ -1233,34 +1248,6 @@ mod tests {
         assert!(candidate.has_vectors);
         assert!(
             (cached_channel_similarity(&target, &candidate).expect("similarity") - 100.0).abs()
-                < 1e-9
-        );
-    }
-
-    #[test]
-    fn market_fingerprints_are_shared_by_trade_date() {
-        let shared = share_environment_fingerprints(HashMap::from([(
-            "20240102".to_string(),
-            build_channel_fingerprint(vec![Some(vec![1.0, 2.0, 3.0])]),
-        )]));
-        let first = shared.get("20240102").expect("market fingerprint");
-        let second = Arc::clone(first);
-        assert!(Arc::ptr_eq(first, &second));
-        assert_eq!(first.normalized_values, second.normalized_values);
-    }
-
-    #[test]
-    fn packed_channel_similarity_preserves_missing_and_zero_channel_semantics() {
-        let target =
-            build_channel_fingerprint(vec![Some(vec![3.0, 4.0]), Some(vec![0.0, 0.0]), None]);
-        let candidate = build_channel_fingerprint(vec![
-            Some(vec![4.0, 3.0]),
-            Some(vec![0.0, 0.0]),
-            Some(vec![1.0, 2.0]),
-        ]);
-        let expected = (98.0 + 100.0) / 2.0;
-        assert!(
-            (cached_channel_similarity(&target, &candidate).expect("similarity") - expected).abs()
                 < 1e-9
         );
     }

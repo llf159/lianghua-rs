@@ -1534,10 +1534,7 @@ async fn run_cyq_chen_compute(
                                 run_result.snapshot_rows, run_result.bin_rows
                             )
                         } else {
-                            format!(
-                                "新筹码计算完成，写入 {} 条摘要。",
-                                run_result.snapshot_rows
-                            )
+                            format!("新筹码计算完成，写入 {} 条摘要。", run_result.snapshot_rows)
                         },
                     },
                 ),

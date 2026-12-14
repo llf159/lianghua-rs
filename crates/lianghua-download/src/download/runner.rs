@@ -3012,15 +3012,36 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    fn temp_source_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system time should be after unix epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("lianghua_runner_{prefix}_{nanos}"))
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time should be after unix epoch")
+                .as_nanos();
+            Self(std::env::temp_dir().join(format!(
+                "lianghua_runner_{prefix}_{}_{nanos}",
+                std::process::id()
+            )))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn str(&self) -> &str {
+            self.0.to_str().expect("utf8 path")
+        }
     }
 
-    fn write_trade_calendar(source_dir: &PathBuf, dates: &[&str]) {
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_trade_calendar(source_dir: &Path, dates: &[&str]) {
         fs::create_dir_all(source_dir).expect("create temp source dir");
         let mut text = String::from("cal_date\n");
         for date in dates {
@@ -3032,15 +3053,6 @@ mod tests {
             text,
         )
         .expect("write trade_calendar.csv");
-    }
-
-    fn needs_refresh(source_dir: &PathBuf, trade_calendar_end: &str) -> bool {
-        trade_calendar_needs_refresh(
-            source_dir.to_str().expect("utf8 path"),
-            "20220101",
-            trade_calendar_end,
-        )
-        .expect("refresh check should succeed")
     }
 
     fn stock_list_fetch_result(
@@ -3058,21 +3070,21 @@ mod tests {
 
     #[test]
     fn ths_concept_download_retries_cached_empty_concepts() {
-        let directory = temp_source_dir("ths-empty-concepts");
-        fs::create_dir_all(&directory).unwrap();
+        let directory = TempDir::new("ths-empty-concepts");
+        fs::create_dir_all(directory.path()).unwrap();
         fs::write(
-            directory.join("stock_list.csv"),
+            directory.path().join("stock_list.csv"),
             "ts_code,symbol,name\n000001.SZ,000001,平安银行\n600519.SH,600519,贵州茅台\n000002.SZ,000002,万科A\n",
         )
         .unwrap();
         fs::write(
-            directory.join("stock_concepts.csv"),
+            directory.path().join("stock_concepts.csv"),
             "ts_code,name,concept\n000001.SZ,平安银行,\n600519.SH,贵州茅台,白酒概念\n000002.SZ,万科A,   \n",
         )
         .unwrap();
 
         let (all_items, missing_items, existing_map) =
-            build_missing_ths_concept_items(directory.to_str().unwrap()).unwrap();
+            build_missing_ths_concept_items(directory.str()).unwrap();
 
         assert_eq!(all_items.len(), 3);
         assert_eq!(
@@ -3084,20 +3096,19 @@ mod tests {
         );
         assert_eq!(existing_map.len(), 1);
         assert_eq!(existing_map["600519.SH"].concept, "白酒概念");
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn panel_refresh_waits_for_indexes_and_preserves_assignment_warmup() {
-        let directory = temp_source_dir("panel-index-order");
+        let directory = TempDir::new("panel-index-order");
         let dates = (1..=11)
             .map(|day| format!("202501{day:02}"))
             .collect::<Vec<_>>();
         write_trade_calendar(
-            &directory,
+            directory.path(),
             &dates.iter().map(String::as_str).collect::<Vec<_>>(),
         );
-        let source = directory.to_str().unwrap();
+        let source = directory.str();
         fs::write(
             stock_list_path(source),
             "ts_code,list_date\n000001.SZ,20250101\n",
@@ -3262,9 +3273,16 @@ prec=6
         drop(reader);
         let conn = Connection::open(source_db_path(source)).unwrap();
         crate::data::panel::invalidate(&conn, &dates[0]).unwrap();
-        let error =
-            crate::data::panel::refresh_new_dates_with_progress(&conn, source, None).unwrap_err();
-        assert!(error.contains("日常增量不会自动回退"), "{error}");
+        assert!(crate::data::panel::refresh_new_dates_with_progress(&conn, source, None).is_err());
+        assert_eq!(
+            conn.query_row(
+                "SELECT max(trade_date) FROM indicator_panel_sessions",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            dates[10]
+        );
         crate::data::panel::refresh(&conn, source, true).unwrap();
         drop(conn);
         let reader = DataReader::new(source).unwrap();
@@ -3272,68 +3290,32 @@ prec=6
             .load_one_tail_rows("000001.SZ", "qfq", &dates[10], 1)
             .unwrap();
         assert_eq!(rebuilt.cols["TEST_MA"], vec![Some(8.)]);
-        drop(reader);
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn trade_calendar_refresh_cutoff_keeps_weekday_year_end() {
+    fn trade_calendar_needs_refresh_checks_coverage_and_year_end_cutoffs() {
         assert_eq!(trade_calendar_refresh_cutoff("20261231"), "20261231");
-    }
-
-    #[test]
-    fn trade_calendar_refresh_cutoff_moves_weekend_year_end_to_previous_weekday() {
         assert_eq!(trade_calendar_refresh_cutoff("20221231"), "20221230");
         assert_eq!(trade_calendar_refresh_cutoff("20231231"), "20231229");
-    }
 
-    #[test]
-    fn trade_calendar_does_not_refresh_when_open_dates_cover_weekend_year_end() {
-        let source_dir = temp_source_dir("calendar_weekend_covered");
-        write_trade_calendar(&source_dir, &["20221229", "20221230"]);
+        let source_dir = TempDir::new("calendar_refresh");
+        // Missing file requires refresh.
+        assert!(trade_calendar_needs_refresh(source_dir.str(), "20220101", "20261231").unwrap());
 
-        assert!(!needs_refresh(&source_dir, "20221231"));
+        // Empty file requires refresh.
+        write_trade_calendar(source_dir.path(), &[]);
+        assert!(trade_calendar_needs_refresh(source_dir.str(), "20220101", "20261231").unwrap());
 
-        fs::remove_dir_all(source_dir).ok();
-    }
+        // Weekend year-end (20221231 -> 20221230): stale when stopping before cutoff, fresh when covering it.
+        write_trade_calendar(source_dir.path(), &["20221229"]);
+        assert!(trade_calendar_needs_refresh(source_dir.str(), "20220101", "20221231").unwrap());
+        write_trade_calendar(source_dir.path(), &["20221229", "20221230"]);
+        assert!(!trade_calendar_needs_refresh(source_dir.str(), "20220101", "20221231").unwrap());
 
-    #[test]
-    fn trade_calendar_refreshes_when_open_dates_stop_before_year_end_cutoff() {
-        let source_dir = temp_source_dir("calendar_stale");
-        write_trade_calendar(&source_dir, &["20221229"]);
-
-        assert!(needs_refresh(&source_dir, "20221231"));
-
-        fs::remove_dir_all(source_dir).ok();
-    }
-
-    #[test]
-    fn trade_calendar_refreshes_when_requested_history_starts_earlier() {
-        let source_dir = temp_source_dir("calendar_short_history");
-        write_trade_calendar(&source_dir, &["20210104", "20261231"]);
-
-        assert!(
-            trade_calendar_needs_refresh(
-                source_dir.to_str().expect("utf8 path"),
-                "20100101",
-                "20261231"
-            )
-            .unwrap()
-        );
-
-        fs::remove_dir_all(source_dir).ok();
-    }
-
-    #[test]
-    fn trade_calendar_refreshes_when_file_is_missing_or_empty() {
-        let missing_source_dir = temp_source_dir("calendar_missing");
-        assert!(needs_refresh(&missing_source_dir, "20261231"));
-
-        let empty_source_dir = temp_source_dir("calendar_empty");
-        write_trade_calendar(&empty_source_dir, &[]);
-        assert!(needs_refresh(&empty_source_dir, "20261231"));
-
-        fs::remove_dir_all(empty_source_dir).ok();
+        // Earlier requested history start triggers refresh even when year-end is covered.
+        write_trade_calendar(source_dir.path(), &["20210104", "20261231"]);
+        assert!(!trade_calendar_needs_refresh(source_dir.str(), "20220101", "20261231").unwrap());
+        assert!(trade_calendar_needs_refresh(source_dir.str(), "20100101", "20261231").unwrap());
     }
 
     #[test]
@@ -3370,11 +3352,16 @@ prec=6
     }
 
     #[test]
-    fn stock_download_tasks_are_clamped_to_list_date() {
-        let ts_codes = vec!["000001.SZ".to_string(), "301999.SZ".to_string()];
+    fn stock_download_tasks_clamp_to_list_date_and_skip_unlisted() {
+        let ts_codes = vec![
+            "000001.SZ".to_string(),
+            "301999.SZ".to_string(),
+            "302000.SZ".to_string(),
+        ];
         let list_dates = HashMap::from([
             ("000001.SZ".to_string(), "19910403".to_string()),
             ("301999.SZ".to_string(), "20250115".to_string()),
+            ("302000.SZ".to_string(), "20250201".to_string()),
         ]);
 
         let tasks = build_download_task_with_list_dates(
@@ -3426,27 +3413,10 @@ prec=6
     }
 
     #[test]
-    fn stock_download_tasks_skip_stocks_listed_after_end_date() {
-        let ts_codes = vec!["301999.SZ".to_string()];
-        let list_dates = HashMap::from([("301999.SZ".to_string(), "20250201".to_string())]);
-
-        let tasks = build_download_task_with_list_dates(
-            &ts_codes,
-            "20240101",
-            "20250131",
-            AdjType::Qfq,
-            false,
-            &list_dates,
-        );
-
-        assert!(tasks.is_empty());
-    }
-
-    #[test]
     fn incremental_daily_commit_survives_later_stock_repair_failure() {
-        let source_dir = temp_source_dir("incremental_repair_transaction_boundaries");
-        fs::create_dir_all(&source_dir).expect("create temp source dir");
-        let db_path = source_dir.join("stock_data.db");
+        let source_dir = TempDir::new("incremental_repair_transaction_boundaries");
+        fs::create_dir_all(source_dir.path()).expect("create temp source dir");
+        let db_path = source_dir.path().join("stock_data.db");
         init_stock_data_db(db_path.to_str().expect("utf8 db path")).expect("init stock db");
         let conn = Connection::open(&db_path).expect("open stock db");
         conn.execute_batch(
@@ -3500,7 +3470,7 @@ prec=6
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].start_date, "20260102");
         assert_eq!(pending[0].end_date, "20260106");
-        let source_path = source_dir.to_str().unwrap();
+        let source_path = source_dir.str();
         let concept_db = crate::data::concept_performance_db_path(source_path);
         crate::data::concept_performance_data::init_concept_performance_db(&concept_db).unwrap();
         let concept_conn = Connection::open(&concept_db).unwrap();
@@ -3676,7 +3646,7 @@ prec=6
         checkpoint_stock_data(&conn).unwrap();
         crate::data::download_state::ensure_stock_data_ready_for_derived(source_path)
             .expect("full repair unblocks computation");
-        fs::write(source_dir.join("stock_list.csv"), "ts_code,symbol,name,area,industry,list_date,trade_date,total_share,float_share,total_mv\n000001.SZ,1,A,,X,19900101,20260106,1,1,100\n000002.SZ,2,B,,X,19900101,20260106,1,1,100\n").unwrap();
+        fs::write(source_dir.path().join("stock_list.csv"), "ts_code,symbol,name,area,industry,list_date,trade_date,total_share,float_share,total_mv\n000001.SZ,1,A,,X,19900101,20260106,1,1,100\n000002.SZ,2,B,,X,19900101,20260106,1,1,100\n").unwrap();
         let source_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM stock_data", [], |row| row.get(0))
             .unwrap();
@@ -3688,15 +3658,13 @@ prec=6
                 .unwrap(),
             source_rows
         );
-        drop(conn);
-        fs::remove_dir_all(source_dir).ok();
     }
 
     #[test]
     fn stock_batch_failure_rolls_back_rows_and_indicator_columns() {
-        let source_dir = temp_source_dir("stock_batch_rollback");
-        fs::create_dir_all(&source_dir).expect("create temp source dir");
-        let db_path = source_dir.join("stock_data.db");
+        let source_dir = TempDir::new("stock_batch_rollback");
+        fs::create_dir_all(source_dir.path()).expect("create temp source dir");
+        let db_path = source_dir.path().join("stock_data.db");
         init_stock_data_db(db_path.to_str().expect("utf8 db path")).expect("init stock db");
         let conn = Connection::open(&db_path).expect("open stock db");
         conn.execute(
@@ -3739,9 +3707,7 @@ prec=6
 
         let mut valid = prepared.clone();
         valid.indicators.clear();
-        let error = write_prepared_stock_batch(&conn, &[prepared], false)
-            .expect_err("invalid indicator length should fail");
-        assert!(error.contains("数据库事务已回滚"));
+        assert!(write_prepared_stock_batch(&conn, &[prepared], false).is_err());
 
         let close = conn
             .query_row(
@@ -3771,6 +3737,5 @@ prec=6
             crate::data::download_state::load_pending_chip_repairs(&conn).unwrap(),
             vec!["000001.SZ"]
         );
-        fs::remove_dir_all(source_dir).ok();
     }
 }

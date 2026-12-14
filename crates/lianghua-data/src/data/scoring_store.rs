@@ -386,15 +386,30 @@ mod tests {
 
     #[test]
     fn write_and_replace_trigger_range() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "lianghua_trigger_store_test_{}",
+            "lianghua_trigger_store_test_{}_{nanos}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("scoring_result.db");
         init_result_db(&db).unwrap();
+        let db_str = db.to_str().unwrap();
 
+        let make_row = |code: &str, date: &str, rule: &str| StrategyTriggerRow {
+            ts_code: code.into(),
+            trade_date: date.into(),
+            rule_id: rule.into(),
+            rule_name: rule.into(),
+            streak: 1,
+            fields_json: r#"{"mkt":2,"chip":2}"#.into(),
+        };
+
+        // 1. Initial write across 20260105..=20260106.
         let (tx, rx) = channel();
         tx.send(TriggerWriteMessage::Begin {
             resume_key: "k1".into(),
@@ -402,14 +417,10 @@ mod tests {
         })
         .unwrap();
         tx.send(TriggerWriteMessage::Batch(TriggerBatch {
-            rows: vec![StrategyTriggerRow {
-                ts_code: "000001.SZ".into(),
-                trade_date: "20260105".into(),
-                rule_id: "r1".into(),
-                rule_name: "双线归零".into(),
-                streak: 1,
-                fields_json: r#"{"mkt":2,"chip":2}"#.into(),
-            }],
+            rows: vec![
+                make_row("000001.SZ", "20260105", "r1"),
+                make_row("000001.SZ", "20260106", "r1"),
+            ],
         }))
         .unwrap();
         tx.send(TriggerWriteMessage::StrategySnapshot("s1".into()))
@@ -421,30 +432,110 @@ mod tests {
         .unwrap();
         tx.send(TriggerWriteMessage::Finish).unwrap();
 
-        let profile = write_trigger_batches_from_channel(
-            db.to_str().unwrap(),
-            "qfq",
-            "20260105",
-            "20260106",
-            rx,
-            None,
-        )
-        .unwrap();
-        assert_eq!(profile.written_rows, 1);
+        let profile =
+            write_trigger_batches_from_channel(db_str, "qfq", "20260105", "20260106", rx, None)
+                .unwrap();
+        assert_eq!(profile.written_rows, 2);
 
-        let conn = duckdb::Connection::open(&db).unwrap();
-        let count: i64 = conn
-            .query_row(
-                &format!("SELECT COUNT(*) FROM {STRATEGY_TRIGGERS_TABLE}"),
-                [],
-                |r| r.get(0),
-            )
+        let load_rows = || -> Vec<(String, String, String)> {
+            let conn = duckdb::Connection::open(&db).unwrap();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT ts_code, trade_date, rule_id FROM {STRATEGY_TRIGGERS_TABLE} ORDER BY trade_date, ts_code, rule_id"
+                ))
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            load_rows(),
+            vec![
+                ("000001.SZ".into(), "20260105".into(), "r1".into()),
+                ("000001.SZ".into(), "20260106".into(), "r1".into()),
+            ]
+        );
+        {
+            let conn = duckdb::Connection::open(&db).unwrap();
+            let strategy_dates: i64 = conn
+                .query_row("SELECT COUNT(*) FROM rank_compute_strategy", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(strategy_dates, 2);
+        }
+
+        // 2. Replace only 20260106..=20260106: 20260105 must remain untouched.
+        let (tx, rx) = channel();
+        tx.send(TriggerWriteMessage::Begin {
+            resume_key: "k2".into(),
+            resume: false,
+        })
+        .unwrap();
+        tx.send(TriggerWriteMessage::Batch(TriggerBatch {
+            rows: vec![make_row("000002.SZ", "20260106", "r2")],
+        }))
+        .unwrap();
+        tx.send(TriggerWriteMessage::Finish).unwrap();
+        write_trigger_batches_from_channel(db_str, "qfq", "20260106", "20260106", rx, None)
             .unwrap();
-        assert_eq!(count, 1);
-        let strategy_dates: i64 = conn
-            .query_row("SELECT COUNT(*) FROM rank_compute_strategy", [], |r| r.get(0))
+        assert_eq!(
+            load_rows(),
+            vec![
+                ("000001.SZ".into(), "20260105".into(), "r1".into()),
+                ("000002.SZ".into(), "20260106".into(), "r2".into()),
+            ]
+        );
+
+        // 3. Aborted run stages rows but leaves committed strategy_triggers unchanged.
+        let (tx, rx) = channel();
+        tx.send(TriggerWriteMessage::Begin {
+            resume_key: "k3".into(),
+            resume: false,
+        })
+        .unwrap();
+        tx.send(TriggerWriteMessage::Batch(TriggerBatch {
+            rows: vec![make_row("000003.SZ", "20260106", "r3")],
+        }))
+        .unwrap();
+        tx.send(TriggerWriteMessage::Abort("simulated abort".into()))
             .unwrap();
-        assert_eq!(strategy_dates, 2);
+        assert!(
+            write_trigger_batches_from_channel(db_str, "qfq", "20260106", "20260106", rx, None)
+                .is_err()
+        );
+        assert_eq!(
+            load_rows(),
+            vec![
+                ("000001.SZ".into(), "20260105".into(), "r1".into()),
+                ("000002.SZ".into(), "20260106".into(), "r2".into()),
+            ]
+        );
+
+        // 4. Resuming with resume: true preserves the previously staged row and commits both.
+        let (tx, rx) = channel();
+        tx.send(TriggerWriteMessage::Begin {
+            resume_key: "k3".into(),
+            resume: true,
+        })
+        .unwrap();
+        tx.send(TriggerWriteMessage::Batch(TriggerBatch {
+            rows: vec![make_row("000004.SZ", "20260106", "r4")],
+        }))
+        .unwrap();
+        tx.send(TriggerWriteMessage::Finish).unwrap();
+        write_trigger_batches_from_channel(db_str, "qfq", "20260106", "20260106", rx, None)
+            .unwrap();
+        assert_eq!(
+            load_rows(),
+            vec![
+                ("000001.SZ".into(), "20260105".into(), "r1".into()),
+                ("000003.SZ".into(), "20260106".into(), "r3".into()),
+                ("000004.SZ".into(), "20260106".into(), "r4".into()),
+            ]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

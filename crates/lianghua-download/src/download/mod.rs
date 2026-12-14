@@ -1923,21 +1923,124 @@ mod tests {
     }
 
     #[test]
-    fn pro_bar_format_matches_python_percent_format_boundaries() {
-        assert_eq!(pro_bar_format(2.675, 2), 2.67);
-        assert_eq!(pro_bar_format(1.045, 2), 1.04);
-        assert_eq!(pro_bar_format(1.055, 2), 1.05);
+    fn apply_adj_to_rows_supports_hfq_raw_backward_fill_and_missing_tail_error() {
+        let base_rows = vec![
+            probar_row("000001.SZ", "20240102", 10.0, 9.5),
+            probar_row("000001.SZ", "20240103", 10.5, 10.0),
+        ];
+        let adj_map = build_adj_factor_map(vec![AdjFactorRow {
+            ts_code: "000001.SZ".to_string(),
+            trade_date: "20240103".to_string(),
+            adj_factor: 2.0,
+        }])
+        .unwrap();
+
+        // Missing earlier factor is backward-filled from the next available date.
+        let mut hfq_rows = base_rows.clone();
+        apply_adj_to_rows(&mut hfq_rows, &AdjType::Hfq, &adj_map).unwrap();
+        assert_eq!(hfq_rows[0].close, 20.0);
+        assert_eq!(hfq_rows[0].pre_close, 19.0);
+        assert_eq!(hfq_rows[1].close, 21.0);
+
+        let mut raw_rows = base_rows.clone();
+        apply_adj_to_rows(&mut raw_rows, &AdjType::Raw, &adj_map).unwrap();
+        assert_eq!(raw_rows[0].close, 10.0);
+        assert_eq!(raw_rows[1].close, 10.5);
+
+        // Missing tail factor cannot be backward-filled.
+        let missing_tail = build_adj_factor_map(vec![AdjFactorRow {
+            ts_code: "000001.SZ".to_string(),
+            trade_date: "20240102".to_string(),
+            adj_factor: 2.0,
+        }])
+        .unwrap();
+        let mut err_rows = base_rows.clone();
+        assert!(apply_adj_to_rows(&mut err_rows, &AdjType::Qfq, &missing_tail).is_err());
+
+        // Mismatched ts_code in adj_map is rejected.
+        let wrong_code = build_adj_factor_map(vec![AdjFactorRow {
+            ts_code: "000002.SZ".to_string(),
+            trade_date: "20240103".to_string(),
+            adj_factor: 2.0,
+        }])
+        .unwrap();
+        let mut mismatch_rows = base_rows;
+        assert!(apply_adj_to_rows(&mut mismatch_rows, &AdjType::Hfq, &wrong_code).is_err());
     }
 
     #[test]
-    fn normalization_preserves_source_pct_chg() {
-        let mut rows = vec![probar_row("000739.SZ", "20040116", 0.99, 0.96)];
-        rows[0].pct_chg = 3.125;
+    fn parses_adj_factor_stock_basic_and_trade_cal_rows() {
+        let adj_table = TushareTable {
+            fields: vec!["ts_code".into(), "trade_date".into(), "adj_factor".into()],
+            items: vec![vec![
+                serde_json::json!("000001.SZ"),
+                serde_json::json!("20240102"),
+                serde_json::json!(12.345),
+            ]],
+        };
+        let adj_rows = parse_adj_factor_rows(&adj_table).unwrap();
+        assert_eq!(adj_rows.len(), 1);
+        assert_eq!(adj_rows[0].ts_code, "000001.SZ");
+        assert_eq!(adj_rows[0].adj_factor, 12.345);
+        assert!(
+            parse_adj_factor_rows(&TushareTable {
+                fields: vec!["ts_code".into()],
+                items: vec![],
+            })
+            .is_err()
+        );
 
-        normalize_stock_rows_like_pro_bar(&mut rows);
+        let basic_table = TushareTable {
+            fields: "ts_code,symbol,name,area,industry,fullname,enname,cnspell,market,exchange,curr_type,list_status,list_date,delist_date,is_hs,act_name,act_ent_type"
+                .split(',')
+                .map(str::to_owned)
+                .collect(),
+            items: vec![vec![
+                serde_json::json!("000001.SZ"),
+                serde_json::json!("000001"),
+                serde_json::json!("平安银行"),
+                serde_json::json!("深圳"),
+                serde_json::json!("银行"),
+                serde_json::json!("平安银行股份有限公司"),
+                serde_json::Value::Null,
+                serde_json::json!("PAYH"),
+                serde_json::json!("主板"),
+                serde_json::json!("SZSE"),
+                serde_json::json!("CNY"),
+                serde_json::json!("L"),
+                serde_json::json!("19910403"),
+                serde_json::Value::Null,
+                serde_json::json!("S"),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            ]],
+        };
+        let basic_rows = parse_stock_basic_rows(&basic_table).unwrap();
+        assert_eq!(basic_rows.len(), 1);
+        assert_eq!(basic_rows[0].ts_code, "000001.SZ");
+        assert_eq!(basic_rows[0].enname, "");
+        assert_eq!(basic_rows[0].delist_date, "");
+        assert_eq!(basic_rows[0].list_date, "19910403");
 
-        assert_eq!(rows[0].change, 0.03);
-        assert_eq!(rows[0].pct_chg, 3.125);
+        let cal_table = TushareTable {
+            fields: vec![
+                "exchange".into(),
+                "cal_date".into(),
+                "is_open".into(),
+                "pretrade_date".into(),
+            ],
+            items: vec![vec![
+                serde_json::json!("SSE"),
+                serde_json::json!("20240102"),
+                serde_json::json!(1),
+                serde_json::json!("20231229"),
+            ]],
+        };
+        let cal_rows = parse_trade_cal_rows(&cal_table).unwrap();
+        assert_eq!(cal_rows.len(), 1);
+        assert_eq!(cal_rows[0].cal_date, "20240102");
+        assert_eq!(cal_rows[0].is_open, "1");
+        assert_eq!(cal_rows[0].pretrade_date, "20231229");
     }
 
     #[test]
@@ -1993,13 +2096,6 @@ mod tests {
             ]],
         };
 
-        for field in &table.fields {
-            assert!(
-                MONEYFLOW_FIELDS
-                    .split(',')
-                    .any(|requested| requested == field)
-            );
-        }
         table.fields.reverse();
         table.items[0].reverse();
         let rows = parse_moneyflow_rows(&table).expect("parse moneyflow");

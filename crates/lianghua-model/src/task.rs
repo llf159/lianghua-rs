@@ -181,4 +181,27 @@ mod tests {
         drop(active);
         assert!(checkpoint().is_ok());
     }
+
+    #[test]
+    fn nested_enter_isolated_restores_outer_controls_on_drop() {
+        let outer_ctrl = Arc::new(TaskControl::default());
+        let inner_ctrl = Arc::new(TaskControl::default());
+        outer_ctrl.request().unwrap();
+
+        let outer = ActiveTask::enter_isolated(vec![outer_ctrl.clone()]);
+        assert!(checkpoint().is_err());
+
+        {
+            let _inner = ActiveTask::enter_isolated(vec![inner_ctrl.clone()]);
+            assert!(checkpoint().is_ok());
+            assert_eq!(current_controls().len(), 1);
+            inner_ctrl.request().unwrap();
+            assert!(checkpoint().is_err());
+        }
+
+        // Dropping inner restores outer (which is stopped).
+        assert!(checkpoint().is_err());
+        drop(outer);
+        assert!(checkpoint().is_ok());
+    }
 }

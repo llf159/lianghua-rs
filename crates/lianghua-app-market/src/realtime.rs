@@ -736,69 +736,49 @@ mod tests {
     }
 
     #[test]
-    fn realtime_fetch_meta_uses_available_quote_time() {
+    fn realtime_fetch_meta_picks_latest_available_date_and_time() {
         let ts_codes = vec![
             "000001.SZ".to_string(),
             "000002.SZ".to_string(),
             "000003.SZ".to_string(),
         ];
-        let mut quote_map = HashMap::new();
-        quote_map.insert("000001.SZ".to_string(), sample_quote("000001.SZ", "", ""));
-        quote_map.insert(
-            "000002.SZ".to_string(),
-            sample_quote("000002.SZ", "2024-06-03", "093105"),
-        );
-        quote_map.insert(
-            "000003.SZ".to_string(),
-            sample_quote("000003.SZ", "2024-06-03", "09:34:08"),
-        );
-
-        let meta = build_realtime_fetch_meta(&ts_codes, &quote_map);
-
-        assert_eq!(meta.refreshed_at.as_deref(), Some("20240603 09:34:08"));
-        assert_eq!(meta.quote_trade_date.as_deref(), Some("20240603"));
-        assert_eq!(meta.quote_time.as_deref(), Some("09:34:08"));
-    }
-
-    #[test]
-    fn tencent_realtime_fetch_meta_uses_available_quote_time() {
-        let ts_codes = vec![
-            "000001.SZ".to_string(),
-            "000002.SZ".to_string(),
-            "000003.SZ".to_string(),
-        ];
-        let mut quote_map = HashMap::new();
-        quote_map.insert(
-            "000001.SZ".to_string(),
-            sample_tencent_quote("000001.SZ", "", ""),
-        );
-        quote_map.insert(
-            "000002.SZ".to_string(),
-            sample_tencent_quote("000002.SZ", "20240603", "093105"),
-        );
-        quote_map.insert(
-            "000003.SZ".to_string(),
-            sample_tencent_quote("000003.SZ", "20240603", "09:34:08"),
-        );
-
-        let meta = build_tencent_realtime_fetch_meta(&ts_codes, &quote_map);
-
-        assert_eq!(meta.refreshed_at.as_deref(), Some("20240603 09:34:08"));
-        assert_eq!(meta.quote_trade_date.as_deref(), Some("20240603"));
-        assert_eq!(meta.quote_time.as_deref(), Some("09:34:08"));
-    }
-
-    #[test]
-    fn latest_quote_time_meta_prefers_latest_date_and_time() {
-        let (refreshed_at, quote_trade_date, quote_time) = build_latest_quote_time_meta([
-            ("20240603", "09:31:05"),
-            ("20240603", "09:35:01"),
-            ("20240604", "09:29:59"),
+        let sina_quotes = HashMap::from([
+            ("000001.SZ".to_string(), sample_quote("000001.SZ", "", "")),
+            (
+                "000002.SZ".to_string(),
+                sample_quote("000002.SZ", "2024-06-03", "093105"),
+            ),
+            (
+                "000003.SZ".to_string(),
+                sample_quote("000003.SZ", "2024-06-03", "09:34:08"),
+            ),
         ]);
+        let sina_meta = build_realtime_fetch_meta(&ts_codes, &sina_quotes);
+        assert_eq!(sina_meta.refreshed_at.as_deref(), Some("20240603 09:34:08"));
+        assert_eq!(sina_meta.quote_trade_date.as_deref(), Some("20240603"));
+        assert_eq!(sina_meta.quote_time.as_deref(), Some("09:34:08"));
 
-        assert_eq!(refreshed_at.as_deref(), Some("20240604 09:29:59"));
-        assert_eq!(quote_trade_date.as_deref(), Some("20240604"));
-        assert_eq!(quote_time.as_deref(), Some("09:29:59"));
+        let tencent_quotes = HashMap::from([
+            (
+                "000001.SZ".to_string(),
+                sample_tencent_quote("000001.SZ", "", ""),
+            ),
+            (
+                "000002.SZ".to_string(),
+                sample_tencent_quote("000002.SZ", "20240603", "093501"),
+            ),
+            (
+                "000003.SZ".to_string(),
+                sample_tencent_quote("000003.SZ", "20240604", "09:29:59"),
+            ),
+        ]);
+        let tencent_meta = build_tencent_realtime_fetch_meta(&ts_codes, &tencent_quotes);
+        assert_eq!(
+            tencent_meta.refreshed_at.as_deref(),
+            Some("20240604 09:29:59")
+        );
+        assert_eq!(tencent_meta.quote_trade_date.as_deref(), Some("20240604"));
+        assert_eq!(tencent_meta.quote_time.as_deref(), Some("09:29:59"));
     }
 
     #[test]

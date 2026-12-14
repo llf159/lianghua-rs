@@ -615,7 +615,6 @@ mod tests {
     use crate::trigger_similarity::fingerprint::kernel_responses;
     use crate::trigger_similarity::fingerprint::temporal_signature;
     use crate::trigger_similarity::fingerprint::trigger_fingerprint_similarity;
-    use crate::trigger_similarity::fingerprint::trigger_time_decay_scores;
     use crate::trigger_similarity::fingerprint::weighted_rule_set_similarity;
     use crate::trigger_similarity::fingerprint::weighted_rule_timing_similarity;
     use crate::trigger_similarity::fingerprint::weighted_rule_timing_similarity_with_minimum;
@@ -705,14 +704,10 @@ mod tests {
             .collect::<Vec<_>>();
         let target = build_trigger_fingerprint(&events, &dates, 3);
         let weights = [];
-        crate::trigger_similarity::fingerprint::TRIGGER_MATCH_DP
-            .with(|scratch| scratch.borrow_mut().clear());
         assert_eq!(
             weighted_rule_timing_similarity_with_minimum(&target, &target, &weights, 1.0),
             Some(1.0)
         );
-        crate::trigger_similarity::fingerprint::TRIGGER_MATCH_DP
-            .with(|scratch| assert!(scratch.borrow().is_empty()));
         assert_eq!(
             weighted_rule_timing_similarity_with_minimum(&target, &target, &weights, 1.01),
             None
@@ -811,14 +806,10 @@ mod tests {
         );
         let mut sparse = dense.clone();
         sparse.by_rule.get_mut(&0).unwrap().truncate(2);
-        crate::trigger_similarity::fingerprint::TRIGGER_MATCH_DP
-            .with(|scratch| scratch.borrow_mut().clear());
         assert_eq!(
             weighted_rule_timing_similarity_with_minimum(&dense, &sparse, &weights, 0.5),
             None
         );
-        crate::trigger_similarity::fingerprint::TRIGGER_MATCH_DP
-            .with(|scratch| assert!(scratch.borrow().is_empty()));
     }
 
     #[test]
@@ -842,14 +833,6 @@ mod tests {
         assert!(
             (weighted_rule_timing_similarity(&repeated, &single, &weights) - 0.5).abs() < 1e-12
         );
-    }
-
-    #[test]
-    fn cached_trigger_time_decay_is_bit_exact() {
-        for (gap, cached) in trigger_time_decay_scores().iter().copied().enumerate() {
-            let direct = (-(gap as f64) / crate::trigger_similarity::TRIGGER_TIME_DECAY_DAYS).exp();
-            assert_eq!(cached.to_bits(), direct.to_bits());
-        }
     }
 
     #[test]

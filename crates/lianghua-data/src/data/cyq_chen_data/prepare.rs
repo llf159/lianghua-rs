@@ -1,4 +1,6 @@
-use super::{ComputedCyqChenStock, CyqChenWriteBatch, DEFAULT_ADJ_TYPE, PreparedCyqChenWriteBatch};
+#[cfg(test)]
+use super::{ComputedCyqChenStock, CyqChenWriteBatch};
+use super::{DEFAULT_ADJ_TYPE, PreparedCyqChenWriteBatch};
 use crate::data::cyq_chen::{
     ChenChipConfig, ChenChipFeatureState, ChenChipSnapshot, round_chen_chip_snapshot,
     round_chen_chip_value,
@@ -214,14 +216,17 @@ impl CyqChenBatchBuilder {
         self.checkpoints.push((
             ts_code.to_string(),
             date.to_string(),
-            serde_json::to_string(&last.bins).map_err(|e| e.to_string())?,
-            Some(serde_json::to_string(state).map_err(|e| e.to_string())?),
+            super::encode_cyq_chen_checkpoint_bins(&last.bins)?,
+            Some(super::encode_cyq_chen_checkpoint_state(state)?),
         ));
         if replace_history {
             self.replace_ts_codes.push(ts_code.to_string());
         }
         self.stock_count += 1;
         self.append_snapshot(ts_code, last)
+    }
+    pub(super) fn snapshot_rows(&self) -> usize {
+        self.snapshot_close.len()
     }
     pub(super) fn finish(mut self) -> Result<PreparedCyqChenWriteBatch, String> {
         let snapshot_rows = self.snapshot_close.len();
@@ -334,6 +339,7 @@ impl CyqChenBatchBuilder {
     }
 }
 
+#[cfg(test)]
 pub(super) fn prepare_cyq_chen_batch_rows(
     batch: CyqChenWriteBatch,
     config: ChenChipConfig,

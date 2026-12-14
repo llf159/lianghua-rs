@@ -58,8 +58,58 @@ pub fn managed_source_file_name(file_id: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_managed_source_temporary_path, managed_source_file_name};
+    use super::{
+        is_managed_source_temporary_path, managed_source_file_name,
+        resolve_managed_source_file_path, resolve_source_root, validate_target_relative_path,
+    };
     use std::path::Path;
+
+    #[test]
+    fn relative_path_validation_rejects_traversal_absolute_and_empty_paths() {
+        for invalid in [
+            "",
+            "   ",
+            "/etc/passwd",
+            "\\absolute\\path",
+            "..",
+            "../escape",
+            "source/../../escape",
+            "source\\..\\escape",
+        ] {
+            assert!(
+                validate_target_relative_path(invalid).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+            assert!(
+                resolve_source_root(Path::new("/app-data"), invalid).is_err(),
+                "resolve_source_root should reject {invalid:?}"
+            );
+        }
+
+        for valid in ["source", "nested/source", "nested\\source", "./source"] {
+            assert!(
+                validate_target_relative_path(valid).is_ok(),
+                "expected acceptance for {valid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_source_root_and_managed_file_paths_normalize_and_enforce_boundaries() {
+        let root = Path::new("/app-data");
+        assert_eq!(
+            resolve_source_root(root, "  nested\\source ").unwrap(),
+            root.join("nested/source")
+        );
+
+        let (rel, full) = resolve_managed_source_file_path(root, "nested\\source", "source-db")
+            .expect("valid managed file should resolve");
+        assert_eq!(rel, "nested/source/stock_data.db");
+        assert_eq!(full, root.join("nested/source").join("stock_data.db"));
+
+        assert!(resolve_managed_source_file_path(root, "../escape", "source-db").is_err());
+        assert!(resolve_managed_source_file_path(root, "source", "unknown-asset").is_err());
+    }
 
     #[test]
     fn export_skips_temporary_artifacts_but_keeps_database_wal_and_backups() {

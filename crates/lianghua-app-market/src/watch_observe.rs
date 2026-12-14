@@ -477,43 +477,24 @@ mod tests {
         query_latest_snapshot_map, query_post_watch_open_map, resolve_watch_date_for_clock,
     };
 
-    fn dates() -> Vec<String> {
-        ["20260727", "20260728", "20260729", "20260731"]
+    #[test]
+    fn watch_date_resolves_across_session_boundaries() {
+        let trade_dates: Vec<String> = ["20260727", "20260728", "20260729", "20260731"]
             .into_iter()
             .map(str::to_string)
-            .collect()
-    }
-
-    #[test]
-    fn watch_date_stays_on_previous_trade_day_before_open() {
-        assert_eq!(
-            resolve_watch_date_for_clock(&dates(), "20260729", 929).unwrap(),
-            "20260728"
-        );
-    }
-
-    #[test]
-    fn watch_date_switches_to_today_at_open() {
-        assert_eq!(
-            resolve_watch_date_for_clock(&dates(), "20260729", 930).unwrap(),
-            "20260729"
-        );
-    }
-
-    #[test]
-    fn watch_date_stays_on_today_after_close() {
-        assert_eq!(
-            resolve_watch_date_for_clock(&dates(), "20260729", 1700).unwrap(),
-            "20260729"
-        );
-    }
-
-    #[test]
-    fn watch_date_stays_on_last_trade_day_during_market_break() {
-        assert_eq!(
-            resolve_watch_date_for_clock(&dates(), "20260730", 1200).unwrap(),
-            "20260729"
-        );
+            .collect();
+        for (date, hhmm, expected) in [
+            ("20260729", 929, "20260728"),
+            ("20260729", 930, "20260729"),
+            ("20260729", 1700, "20260729"),
+            ("20260730", 1200, "20260729"),
+        ] {
+            assert_eq!(
+                resolve_watch_date_for_clock(&trade_dates, date, hhmm).unwrap(),
+                expected,
+                "date={date}, hhmm={hhmm}"
+            );
+        }
     }
 
     #[test]

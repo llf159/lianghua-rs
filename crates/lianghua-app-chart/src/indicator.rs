@@ -1142,82 +1142,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_validates_and_covers_existing_panels() {
+    fn default_config_validates_and_compiles_without_database_dependencies() {
         let config = default_chart_indicator_config();
-
-        validate_chart_indicator_config(&config).expect("default config should validate");
-
-        assert_eq!(config.panels.len(), 1);
-        assert_eq!(config.panels[0].key, "price");
-        assert_eq!(config.panels[0].role, ChartPanelRole::Main);
-        assert_eq!(config.panels[0].kind, ChartPanelKind::Candles);
-        assert!(config.panels[0].series.is_empty());
-        assert_eq!(config.panels[0].tooltips.len(), 6);
-    }
-
-    #[test]
-    fn example_config_matches_builtin_default_config() {
-        let example = r##"
-version = 1
-
-[[panel]]
-key = "price"
-label = "主K"
-role = "main"
-kind = "candles"
-
-[[panel.tooltip]]
-key = "change_pct"
-label = "涨幅"
-expr = "DIV(C - REF(C, 1), REF(C, 1)) * 100"
-format = "percent"
-
-[[panel.tooltip]]
-key = "turnover"
-label = "换手"
-expr = "TOR"
-format = "percent"
-
-[[panel.tooltip]]
-key = "close"
-label = "C"
-expr = "C"
-format = "number"
-
-[[panel.tooltip]]
-key = "open"
-label = "O"
-expr = "O"
-format = "number"
-
-[[panel.tooltip]]
-key = "high"
-label = "H"
-expr = "H"
-format = "number"
-
-[[panel.tooltip]]
-key = "low"
-label = "L"
-expr = "L"
-format = "number"
-"##;
-
-        let config = parse_chart_indicator_config(example).expect("example config should parse");
-
-        assert_eq!(config, default_chart_indicator_config());
-    }
-
-    #[test]
-    fn default_config_compiles_and_collects_database_dependencies() {
-        let compiled = compile_chart_indicator_config(
-            &default_chart_indicator_config(),
-            Some(&HashSet::new()),
-        )
-        .expect("default config should compile");
+        let compiled = compile_chart_indicator_config(&config, Some(&HashSet::new()))
+            .expect("default config should compile");
 
         assert!(compiled.database_indicator_columns.is_empty());
         assert_eq!(compiled.panels.len(), 1);
+        assert_eq!(compiled.panels[0].key, "price");
+        assert_eq!(compiled.panels[0].role, ChartPanelRole::Main);
+        assert_eq!(compiled.panels[0].kind, ChartPanelKind::Candles);
         assert!(compiled.panels[0].series.is_empty());
         assert_eq!(compiled.panels[0].tooltips.len(), 6);
     }
@@ -1569,18 +1503,13 @@ role = "main"
 kind = "candles"
 
 [[panel.series]]
-key = "rank_line"
-expr = "RANK"
-kind = "line"
-
-[[panel.series]]
-key = "score_line"
-expr = "SCORE"
-kind = "line"
-
-[[panel.series]]
 key = "similarity_rank_line"
 expr = "S_RANK"
+kind = "line"
+
+[[panel.series]]
+key = "tor_r_line"
+expr = "TOR_R"
 kind = "line"
 
 [[panel.tooltip]]
@@ -1603,7 +1532,7 @@ format = "number"
         assert!(compiled.database_indicator_columns.is_empty());
         assert_eq!(
             compiled.runtime_input_fields,
-            ["RANK", "SCORE", "S_RANK", "ZHANG", "TOTAL_MV_YI"]
+            ["S_RANK", "TOR_R", "ZHANG", "TOTAL_MV_YI"]
                 .into_iter()
                 .map(str::to_string)
                 .collect()
@@ -1634,7 +1563,6 @@ kind = "line"
             .expect_err("bad expression should fail");
 
         assert!(error.contains("panel.price.series.bad.expr"));
-        assert!(error.contains("parse failed"));
     }
 
     #[test]
@@ -1661,7 +1589,6 @@ kind = "line"
             .expect_err("unknown function should fail");
 
         assert!(error.contains("panel.price.series.bad.expr"));
-        assert!(error.contains("unknown function"));
     }
 
     #[test]

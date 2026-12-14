@@ -396,53 +396,92 @@ impl<K: Eq + std::hash::Hash + Clone, V> MemoryCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn oversized_payload_is_exclusive_and_cancelled_wait_releases_nothing_twice() {
-        let queue = Arc::new(ByteBudget {
-            capacity: 8,
-            used: Mutex::new(0),
-            released: Condvar::new(),
+    fn byte_budget_blocks_until_permit_drops_and_respects_cancellation() {
+        let budget = ByteBudget::new(u64::MAX);
+        // Oversized request claims exclusive capacity without deadlocking.
+        let exclusive = budget.acquire(u64::MAX).unwrap();
+
+        let cancelled = Arc::new(crate::task::TaskControl::default());
+        cancelled.request().unwrap();
+        {
+            let _active = crate::task::ActiveTask::enter_isolated(vec![cancelled]);
+            assert!(budget.acquire(1).is_err());
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let worker_budget = budget.clone();
+        let handle = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let permit = worker_budget.acquire(1).unwrap();
+            acquired_tx.send(()).unwrap();
+            drop(permit);
         });
-        let oversized = queue.acquire(16).unwrap();
-        assert_eq!(*queue.used.lock().unwrap(), 8);
-        let control = Arc::new(crate::task::TaskControl::default());
-        control.request().unwrap();
-        let _active = crate::task::ActiveTask::enter_isolated(vec![control]);
-        assert!(queue.acquire(1).is_err());
-        drop(oversized);
-        let next = queue.acquire(4).unwrap();
-        assert_eq!(*queue.used.lock().unwrap(), 4);
-        drop(next);
-        assert_eq!(*queue.used.lock().unwrap(), 0);
+
+        entered_rx.recv().unwrap();
+        assert!(
+            acquired_rx
+                .recv_timeout(std::time::Duration::from_millis(40))
+                .is_err(),
+            "waiter must remain blocked while exclusive permit is held"
+        );
+
+        drop(exclusive);
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("waiter should wake up after permit drop");
+        handle.join().unwrap();
+
+        let _after = budget.acquire(1).unwrap();
     }
+
     #[test]
     fn independent_queues_do_not_consume_task_headroom() {
         let control = Arc::new(crate::task::TaskControl::default());
-        *control.memory.write().unwrap() = Some(ResourcePlan { bytes: 0, cpus: 1 });
+        let _task = TaskMemory::enter(control.clone(), false);
         let _active = crate::task::ActiveTask::enter_isolated(vec![control]);
-        let first = ByteBudget::new(32);
-        assert_eq!(first.capacity, 1 << 20);
-        let _payload = first.acquire(first.capacity).unwrap();
-        let second = ByteBudget::new(32);
-        let _other_payload = second.acquire(second.capacity).unwrap();
-        assert_eq!(ResourcePlan::detect().bytes, 0);
+        let before = ResourcePlan::detect().bytes;
+
+        let first = ByteBudget::new(u64::MAX);
+        let _p1 = first.acquire(u64::MAX).unwrap();
+        let second = ByteBudget::new(u64::MAX);
+        let _p2 = second.acquire(u64::MAX).unwrap();
+
+        assert_eq!(ResourcePlan::detect().bytes, before);
     }
+
     #[test]
-    fn cache_replacement_and_eviction_keep_byte_accounting() {
+    fn cache_replacement_eviction_and_oversized_rejection_respect_budget() {
+        let control = Arc::new(crate::task::TaskControl::default());
+        // Bound task working set to 64 KiB so MemoryCache's 1/64 cap is deterministically 1024 B.
+        *control.memory.write().unwrap() = Some(ResourcePlan {
+            bytes: 64 * 1024,
+            cpus: 1,
+        });
+        let _active = crate::task::ActiveTask::enter_isolated(vec![control]);
+
         let mut cache = MemoryCache::default();
         cache.insert("a", 1, 256);
         cache.insert("a", 2, 512);
-        assert_eq!(cache.bytes, 512);
         assert_eq!(cache.get(&"a"), Some(&2));
-        let maximum = ResourcePlan::detect().bytes / 64;
-        cache.insert("b", 3, maximum);
-        assert_eq!(cache.bytes, maximum);
-        assert!(cache.get(&"a").is_none());
+
+        cache.insert("b", 3, 512);
+        assert_eq!(cache.get(&"a"), Some(&2));
         assert_eq!(cache.get(&"b"), Some(&3));
-        cache.insert("b", 4, maximum + 1);
-        assert_eq!(cache.bytes, 0);
+
+        // 768 B cannot coexist with either 512 B entry under a 1024 B cap.
+        cache.insert("c", 4, 768);
+        assert_eq!(cache.get(&"c"), Some(&4));
+        assert!(cache.get(&"a").is_none());
         assert!(cache.get(&"b").is_none());
+
+        // Replacing with an entry larger than the cap removes the old entry without storing it.
+        cache.insert("c", 5, 1025);
+        assert!(cache.get(&"c").is_none());
     }
+
     #[test]
     fn constrained_device_never_gains_a_minimum_floor() {
         let mut device = DeviceMemory {

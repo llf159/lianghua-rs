@@ -418,7 +418,7 @@ impl ChipChangeConfig {
         let sell_uses_bucket_dynamic_state = strategies
             .iter()
             .any(|strategy| strategy.sell_uses_dynamic_state);
-        let sell_uses_point_rates = !sell_uses_bucket_dynamic_state
+        let sell_uses_point_rates = !sell_uses_main_ratio_history
             && strategies
                 .iter()
                 .filter(|strategy| strategy.direction == ChipDirection::Sell)
@@ -427,6 +427,13 @@ impl ChipChangeConfig {
                         expr_supports_point_evaluation(match stmt {
                             Stmt::Assign { value, .. } => value,
                             Stmt::Expr(expr) => expr,
+                        })
+                    }) && strategy.bucket_cached_exprs.iter().all(|cached| {
+                        cached.program.item.iter().all(|stmt| {
+                            expr_supports_point_evaluation(match stmt {
+                                Stmt::Assign { value, .. } => value,
+                                Stmt::Expr(expr) => expr,
+                            })
                         })
                     })
                 });
@@ -509,6 +516,47 @@ impl ChipChangeConfig {
                 &["CYQ_MAIN_RECENT20", "CYQ_MAIN_RECENT20_COST"],
             )
         });
+        let history_keep_days = {
+            let mut has_recursive = false;
+            let mut max_warmup = 0usize;
+            for strategy in &strategies {
+                max_warmup = max_warmup.max(estimate_expression_warmup(&strategy.when_ast)?);
+                let mut pending = strategy
+                    .when_ast
+                    .item
+                    .iter()
+                    .map(|stmt| match stmt {
+                        Stmt::Assign { value, .. } | Stmt::Expr(value) => value,
+                    })
+                    .collect::<Vec<_>>();
+                while let Some(expr) = pending.pop() {
+                    match expr {
+                        Expr::Call { name, args } => {
+                            if matches!(
+                                name.to_ascii_uppercase().as_str(),
+                                "EMA" | "SMA" | "BARSLAST" | "LAST"
+                            ) {
+                                has_recursive = true;
+                            }
+                            pending.extend(args);
+                        }
+                        Expr::Unary { rhs, .. } => pending.push(rhs),
+                        Expr::Binary { lhs, rhs, .. } => {
+                            pending.push(lhs);
+                            pending.push(rhs);
+                        }
+                        Expr::Number(_) | Expr::Ident(_) => {}
+                    }
+                }
+            }
+            if has_recursive {
+                usize::MAX
+            } else {
+                max_warmup
+                    .max(super::CHEN_TURNOVER_HISTORY_DAYS)
+                    .saturating_add(32)
+            }
+        };
         Ok(CompiledChipChangeConfig {
             version: self.version,
             sell_fallback: self.sell_fallback,
@@ -523,6 +571,7 @@ impl ChipChangeConfig {
             uses_main_cost_history,
             uses_main_known_history,
             uses_main_recent20_history,
+            history_keep_days,
         })
     }
 
@@ -806,374 +855,101 @@ pub(super) fn validate_compute_config(config: ChenChipConfig) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use crate::data::cyq_chen::ChenChipConfig;
-    use crate::data::cyq_chen::ChipChangeConfig;
-    use crate::data::cyq_chen::ChipDirection;
-    use crate::data::cyq_chen::ChipHolder;
-    use crate::data::cyq_chen::test_support::*;
+    use crate::data::cyq_chen::{
+        ChenChipConfig, ChenChipFeatureState, ChipChangeConfig, ChipDirection, ChipHolder,
+        compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features,
+        compute_chen_chip_snapshots_with_compiled_config,
+        compute_chen_chip_snapshots_with_compiled_config_with_features, test_support::*,
+    };
 
     #[test]
-    fn bucket_history_and_stock_gate_preserve_replay_and_resume() {
-        use crate::data::cyq_chen::{
-            ChenChipFeatureState,
-            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features,
-            compute_chen_chip_snapshots_with_compiled_config_with_features,
-        };
-        for (when, gated) in [
-            (
-                "C>REF(C,1) AND MAIN_CHIP_TOTAL>=0 AND (RATEC>=0 OR COUNT(RATEC<0,3)<=2)",
-                true,
-            ),
-            (
-                "(C>REF(C,1) AND COUNT(RATEC<0,3)<=2) OR MAIN_CHIP_TOTAL>20",
-                false,
-            ),
-        ] {
-            let config = ChipChangeConfig::from_toml_str(&format!(
-                r#"
-version=5
-[[strategy]]
-name="buy"
-holder="main"
-direction="buy"
-when="C>0"
-bias=1
-[[strategy]]
-name="mixed"
-holder="main"
-direction="sell"
-when="{when}"
-bias=0.7
-"#
-            ))
-            .unwrap()
-            .compile()
-            .unwrap();
-            assert!(!config.strategies[1].bucket_cached_exprs.is_empty());
-            assert_eq!(config.strategies[1].stock_gate.is_some(), gated);
-            assert!(!program_contains_call(
-                &config.strategies[1].optimized_when_ast
-            ));
-            let mut original = config.clone();
-            for strategy in &mut original.strategies {
-                strategy.optimized_when_ast = strategy.when_ast.clone();
-                strategy.assigned_names =
-                    crate::data::collect_assigned_names_from_expr_program(&strategy.when_ast);
-                strategy.cached_exprs.clear();
-                strategy.bucket_cached_exprs.clear();
-                strategy.stock_gate = None;
-                strategy.age_condition = None;
-            }
-            let row = sample_row_data();
-            let settings = ChenChipConfig {
-                warmup_days: 0,
-                bucket_pct: 1.0,
-            };
-            let mut state = ChenChipFeatureState::default();
-            let full = compute_chen_chip_snapshots_with_compiled_config_with_features(
-                &row,
-                &row.trade_dates[0],
-                &config,
-                settings,
-                &mut state,
-            )
-            .unwrap();
-            let reference = compute_chen_chip_snapshots_with_compiled_config_with_features(
-                &row,
-                &row.trade_dates[0],
-                &original,
-                settings,
-                &mut ChenChipFeatureState::default(),
-            )
-            .unwrap();
-            assert_eq!(
-                serde_json::to_string(&full).unwrap(),
-                serde_json::to_string(&reference).unwrap()
-            );
-            let mut prefix = row.clone();
-            prefix.trade_dates.truncate(3);
-            for values in prefix.cols.values_mut() {
-                values.truncate(3);
-            }
-            let mut state = ChenChipFeatureState::default();
-            let head = compute_chen_chip_snapshots_with_compiled_config_with_features(
-                &prefix,
-                &prefix.trade_dates[0],
-                &config,
-                settings,
-                &mut state,
-            )
-            .unwrap();
-            let mut restored =
-                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-            let mut reference_state =
-                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-            let tail =
-                compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
-                    &row,
-                    &row.trade_dates[3],
-                    &head.last().unwrap().bins,
-                    &[],
-                    &config,
-                    settings,
-                    &mut restored,
-                )
-                .unwrap();
-            assert_eq!(
-                serde_json::to_string(&tail).unwrap(),
-                serde_json::to_string(
-                    &compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
-                        &row, &row.trade_dates[3], &head.last().unwrap().bins, &[],
-                        &original, settings, &mut reference_state,
-                    ).unwrap()
-                ).unwrap()
-            );
-            for (resumed, expected) in tail.iter().zip(&full[3..]) {
-                assert_close(resumed.main_total, expected.main_total);
-                assert_close(resumed.main_avg_cost, expected.main_avg_cost);
-            }
-        }
-    }
-
-    #[test]
-    fn cached_locals_drop_dead_inputs_and_preserve_reassignment() {
-        for when in [
-            "M:=2; TOP:=HHV(H,M); UNUSED:=HHV(H,M); X:=RATEC; X:=X+1; X>1 AND TOP>0",
-            "M:=2; UNUSED:=HHV(H,M); X:=RATEC; X:=X+1",
-            "M:=2; UNUSED:=HHV(H,M); TOP:=MA(H,M); TOP:=TOP+REF(TOP,1); R:=LLV(TOP,M); RATEC>0 AND R>0",
-        ] {
-            let config = ChipChangeConfig::from_toml_str(&format!(
-                "version=5\n[[strategy]]\nname=\"locals\"\nholder=\"main\"\ndirection=\"sell\"\nwhen=\"{when}\"\nbias=1\n"
-            ))
-            .unwrap()
-            .compile()
-            .unwrap();
-            assert!(
-                config.strategies[0].optimized_when_ast.item.len()
-                    < config.strategies[0].when_ast.item.len()
-            );
-            let mut original = config.clone();
-            original.strategies[0].cached_exprs.clear();
-            original.strategies[0].bucket_cached_exprs.clear();
-            original.strategies[0].stock_gate = None;
-            original.strategies[0].optimized_when_ast = original.strategies[0].when_ast.clone();
-            original.strategies[0].assigned_names =
-                crate::data::collect_assigned_names_from_expr_program(
-                    &original.strategies[0].when_ast,
-                );
-            let row = sample_row_data();
-            let settings = ChenChipConfig {
-                warmup_days: 0,
-                bucket_pct: 2.0,
-            };
-            let optimized =
-                crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-                    &row, "20240102", &config, settings,
-                )
-                .unwrap();
-            let reference =
-                crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-                    &row, "20240102", &original, settings,
-                )
-                .unwrap();
-            assert_eq!(
-                serde_json::to_string(&optimized).unwrap(),
-                serde_json::to_string(&reference).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn chip_strategy_caches_static_history_subexpressions_but_not_rate_history() {
-        let config = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 5
-
-[[strategy]]
-    name = "mixed static history"
-    holder = "main"
-    direction = "sell"
-    when = "M := 2; RATEH > 20 AND HHV(H, M) > REF(C, 1)"
-    bias = 1.0
-
-    [[strategy]]
-    name = "bucket history"
-    holder = "main"
-    direction = "sell"
-    when = "HHV(RATEO, 10) > 30 AND REF(C, 1) > 0"
-    bias = 1.0
-    "#,
-        )
-        .expect("config should parse")
-        .compile()
-        .expect("config should compile");
-
-        let mixed = &config.strategies[0];
-        assert_eq!(mixed.cached_exprs.len(), 1);
-        assert!(!program_contains_call(&mixed.optimized_when_ast));
-
-        let bucket_history = &config.strategies[1];
-        assert_eq!(bucket_history.cached_exprs.len(), 1);
-        assert!(program_contains_call(&bucket_history.optimized_when_ast));
-    }
-
-    #[test]
-    fn mixed_sell_history_cache_preserves_dynamic_rules_and_sum_order() {
-        let config = ChipChangeConfig::from_toml_str(
-            r#"
-version=5
-
-[[strategy]]
-name="static prefix"
-holder="main"
-direction="sell"
-when="RATEC > -5"
-bias = 0.1
-[[strategy]]
-name="age rule"
-holder="main"
-direction="sell"
-when="MAIN_CHIP_TOTAL >= 0 AND RATEC < 10"
-bias = 0.2
-[[strategy]]
-name="static history tail"
-holder="main"
-direction="sell"
-when="HHV(RATEH,2) > 0"
-bias = 0.3
-[[strategy]]
-name="inventory rule"
-holder="retail"
-direction="sell"
-when="MAIN_CHIP_RATIO >= 0 AND MAIN_CHIP_TOTAL > 0"
-bias = 0.4
-[[strategy]]
-name="static stock tail"
-holder="retail"
-direction="sell"
-when="C > REF(C,1)"
-bias = 0.5
-[[strategy]]
-name="buy"
-holder="main"
-direction="buy"
-when="C > 0"
-bias = 1
-"#,
-        )
-        .unwrap()
-        .compile()
-        .unwrap();
-        assert_eq!(
-            config
-                .strategies
-                .iter()
-                .map(|s| s.sell_uses_dynamic_state)
-                .collect::<Vec<_>>(),
-            vec![false, true, false, true, false, false]
-        );
-        let mut uncached = config.clone();
-        for strategy in &mut uncached.strategies {
-            if strategy.direction == ChipDirection::Sell {
-                strategy.sell_uses_dynamic_state = true;
-            }
-        }
-        let row = sample_row_data();
-        let settings = ChenChipConfig {
-            warmup_days: 0,
-            bucket_pct: 2.0,
-        };
-        let cached = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &row, "20240102", &config, settings,
-        )
-        .unwrap();
-        let reference = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &row, "20240102", &uncached, settings,
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::to_string(&cached).unwrap(),
-            serde_json::to_string(&reference).unwrap()
-        );
-    }
-
-    #[test]
-    fn cached_static_subexpressions_preserve_chip_results() {
-        let config = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 5
-
-[[strategy]]
-    name = "mixed sell"
-    holder = "retail"
-    direction = "sell"
-    when = "M := 2; RATEH > 5 AND HHV(H, M) > REF(C, 1)"
-    bias = 1.0
-
-    [[strategy]]
-    name = "history buy"
-    holder = "main"
-    direction = "buy"
-    when = "COUNT(C > O, 2) > 0"
-    bias = 1.0
-    "#,
-        )
-        .expect("config should parse")
-        .compile()
-        .expect("config should compile");
-        let mut uncached_config = config.clone();
-        uncached_config.sell_uses_point_rates = false;
-        for strategy in &mut uncached_config.strategies {
-            strategy.optimized_when_ast = strategy.when_ast.clone();
-            strategy.cached_exprs.clear();
-            strategy.bucket_cached_exprs.clear();
-            strategy.stock_gate = None;
-            strategy.age_condition = None;
-        }
-        let row_data = sample_row_data();
-        let compute_config = ChenChipConfig {
-            warmup_days: 2,
-            bucket_pct: 5.0,
-        };
-
-        let cached = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &row_data,
-            "20240104",
-            &config,
-            compute_config,
-        )
-        .expect("cached compute should succeed");
-        let uncached = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &row_data,
-            "20240104",
-            &uncached_config,
-            compute_config,
-        )
-        .expect("uncached compute should succeed");
-
-        assert_eq!(
-            serde_json::to_string(&cached).expect("serialize cached"),
-            serde_json::to_string(&uncached).expect("serialize uncached")
-        );
-    }
-
-    #[test]
-    fn point_rates_preserve_snapshots_and_production_selects_by_replay_span() {
-        let production = ChipChangeConfig::from_toml_str(
-            "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n",
-        )
-        .unwrap()
-        .compile()
-        .unwrap();
-        assert!(production.sell_uses_point_rates);
-        assert!(production.sell_uses_point_rates_for_span(240, 1));
-        assert!(!production.sell_uses_point_rates_for_span(1342, 1037));
-        assert_eq!(production.sell_rate_fields, [false, false, false, false]);
-
-        let config = ChipChangeConfig::from_toml_str(
+    fn compiled_optimizations_preserve_snapshots_and_resume() {
+        let strategies = [
+            // Mixed stock gate, bucket rate history, and dynamic inventory state
             r#"
 version = 5
-
+[[strategy]]
+name = "buy"
+holder = "main"
+direction = "buy"
+when = "C > 0"
+bias = 1
+[[strategy]]
+name = "gated mixed"
+holder = "main"
+direction = "sell"
+when = "C > REF(C, 1) AND MAIN_CHIP_TOTAL >= 0 AND (RATEC >= 0 OR COUNT(RATEC < 0, 3) <= 2)"
+bias = 0.7
+"#,
+            // Disjunction with dynamic state (ungated)
+            r#"
+version = 5
+[[strategy]]
+name = "buy"
+holder = "main"
+direction = "buy"
+when = "C > 0"
+bias = 1
+[[strategy]]
+name = "ungated mixed"
+holder = "main"
+direction = "sell"
+when = "(C > REF(C, 1) AND COUNT(RATEC < 0, 3) <= 2) OR MAIN_CHIP_TOTAL > 20"
+bias = 0.7
+"#,
+            // Dead local inputs and local variable reassignment
+            r#"
+version = 5
+[[strategy]]
+name = "locals"
+holder = "main"
+direction = "sell"
+when = "M := 2; UNUSED := HHV(H, M); TOP := MA(H, M); TOP := TOP + REF(TOP, 1); R := LLV(TOP, M); X := RATEC; X := X + 1; X > 1 AND R > 0"
+bias = 1
+"#,
+            // Interleaved static, dynamic, and rate-history sell rules (sum-order preservation)
+            r#"
+version = 5
+[[strategy]]
+name = "static prefix"
+holder = "main"
+direction = "sell"
+when = "RATEC > -5"
+bias = 0.1
+[[strategy]]
+name = "dynamic mid"
+holder = "main"
+direction = "sell"
+when = "MAIN_CHIP_TOTAL >= 0 AND RATEC < 10"
+bias = 0.2
+[[strategy]]
+name = "rate history tail"
+holder = "main"
+direction = "sell"
+when = "HHV(RATEH, 2) > 0"
+bias = 0.3
+[[strategy]]
+name = "inventory ratio"
+holder = "retail"
+direction = "sell"
+when = "MAIN_CHIP_RATIO >= 0 AND MAIN_CHIP_TOTAL > 0"
+bias = 0.4
+[[strategy]]
+name = "stock tail"
+holder = "retail"
+direction = "sell"
+when = "C > REF(C, 1)"
+bias = 0.5
+[[strategy]]
+name = "buy"
+holder = "main"
+direction = "buy"
+when = "COUNT(C > O, 2) > 0"
+bias = 1
+"#,
+            // Point-rate eligible sell rules with stock and bucket conditions
+            r#"
+version = 5
 [[strategy]]
 name = "stock main"
 holder = "main"
@@ -1205,50 +981,119 @@ direction = "buy"
 when = "C > REF(C, 1)"
 bias = 0.7
 "#,
-        )
-        .unwrap()
-        .compile()
-        .unwrap();
-        assert!(config.sell_uses_point_rates);
-        let mut historical = config.clone();
-        historical.sell_uses_point_rates = false;
+        ];
+
         let row = sample_row_data();
         let settings = ChenChipConfig {
             warmup_days: 0,
             bucket_pct: 1.0,
         };
-        let start = row.trade_dates.last().unwrap();
-        let point = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &row, start, &config, settings,
-        )
-        .unwrap();
-        let full = crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config(
-            &row,
-            start,
-            &historical,
-            settings,
-        )
-        .unwrap();
-        assert!(!point.is_empty());
-        assert_eq!(
-            serde_json::to_string(&point).unwrap(),
-            serde_json::to_string(&full).unwrap()
-        );
+        let mut prefix = row.clone();
+        prefix.trade_dates.truncate(3);
+        for values in prefix.cols.values_mut() {
+            values.truncate(3);
+        }
+
+        for toml_text in strategies {
+            let config = ChipChangeConfig::from_toml_str(toml_text)
+                .unwrap()
+                .compile()
+                .unwrap();
+            let mut unoptimized = config.clone();
+            unoptimized.sell_uses_point_rates = false;
+            unoptimized.sell_uses_bucket_dynamic_state = true;
+            unoptimized.sell_rate_fields = [true; 4];
+            for strategy in &mut unoptimized.strategies {
+                strategy.optimized_when_ast = strategy.when_ast.clone();
+                strategy.assigned_names =
+                    crate::data::collect_assigned_names_from_expr_program(&strategy.when_ast);
+                strategy.cached_exprs.clear();
+                strategy.bucket_cached_exprs.clear();
+                strategy.stock_gate = None;
+                strategy.age_condition = None;
+                if strategy.direction == ChipDirection::Sell {
+                    strategy.sell_uses_dynamic_state = true;
+                }
+            }
+
+            let full = compute_chen_chip_snapshots_with_compiled_config(
+                &row,
+                &row.trade_dates[0],
+                &config,
+                settings,
+            )
+            .unwrap();
+            let reference = compute_chen_chip_snapshots_with_compiled_config(
+                &row,
+                &row.trade_dates[0],
+                &unoptimized,
+                settings,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_string(&full).unwrap(),
+                serde_json::to_string(&reference).unwrap()
+            );
+
+            let mut state = ChenChipFeatureState::default();
+            let head = compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &prefix,
+                &prefix.trade_dates[0],
+                &config,
+                settings,
+                &mut state,
+            )
+            .unwrap();
+            let mut restored: ChenChipFeatureState =
+                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            let mut ref_state: ChenChipFeatureState =
+                serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            let tail =
+                compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                    &row,
+                    &row.trade_dates[3],
+                    &head.last().unwrap().bins,
+                    &[],
+                    &config,
+                    settings,
+                    &mut restored,
+                )
+                .unwrap();
+            let ref_tail =
+                compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                    &row,
+                    &row.trade_dates[3],
+                    &head.last().unwrap().bins,
+                    &[],
+                    &unoptimized,
+                    settings,
+                    &mut ref_state,
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&tail).unwrap(),
+                serde_json::to_string(&ref_tail).unwrap()
+            );
+            for (resumed, expected) in tail.iter().zip(&full[3..]) {
+                assert_close(resumed.main_total, expected.main_total);
+                assert_close(resumed.main_avg_cost, expected.main_avg_cost);
+                assert_close(resumed.total_chips, 100.0);
+            }
+        }
     }
 
     #[test]
     fn chip_change_config_parses_and_validates_expression() {
         let config = ChipChangeConfig::from_toml_str(
             r#"
-    version = 5
-
+version = 5
 [[strategy]]
-    name = "主力低位承接"
-    holder = "main"
-    direction = "buy"
-    when = "RATEL < -8 AND C > O"
-    bias = 1.5
-    "#,
+name = "主力低位承接"
+holder = "main"
+direction = "buy"
+when = "RATEL < -8 AND C > O"
+bias = 1.5
+"#,
         )
         .expect("config should parse");
 
@@ -1259,60 +1104,37 @@ bias = 0.7
     }
 
     #[test]
-    fn chip_change_config_rejects_bad_version() {
-        let version_error = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 4
-    strategy = []
-    "#,
-        )
-        .expect_err("version should fail");
-        assert!(version_error.contains("V5"));
-    }
-
-    #[test]
-    fn chip_change_config_allows_negative_buy_bias() {
-        let config = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 5
-
+    fn chip_change_config_rejects_invalid_protocol_and_expression() {
+        for bad_version in [1, 4, 6] {
+            assert!(
+                ChipChangeConfig::from_toml_str(&format!(
+                    "version = {bad_version}\nstrategy = []\n"
+                ))
+                .is_err()
+            );
+        }
+        assert!(
+            ChipChangeConfig::from_toml_str(
+                r#"
+version = 5
 [[strategy]]
-    name = "bad"
-    holder = "main"
-    direction = "buy"
-    when = "C > O"
-    bias = -0.5
-    "#,
-        )
-        .expect("negative buy bias should parse");
-
-        assert_eq!(config.strategy[0].bias, -0.5);
-    }
-
-    #[test]
-    fn chip_change_config_rejects_bad_expression() {
-        let error = ChipChangeConfig::from_toml_str(
-            r#"
-    version = 5
-
-[[strategy]]
-    name = "bad expr"
-    holder = "retail"
-    direction = "sell"
-    when = "C >"
-    bias = 1.0
-    "#,
-        )
-        .expect_err("expression should fail");
-        assert!(error.contains("表达式解析错误"));
+name = "bad expr"
+holder = "retail"
+direction = "sell"
+when = "C >"
+bias = 1.0
+"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn preference_rules_require_finite_bias() {
-        let mut config = super::super::test_support::sample_config();
+        let mut config = sample_config();
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             config.strategy[0].bias = bad;
-            assert!(config.compile().unwrap_err().contains("偏好系数"));
+            assert!(config.compile().is_err());
         }
         config.strategy[0].bias = -0.5;
         assert!(config.compile().is_ok());

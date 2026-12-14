@@ -493,6 +493,30 @@ mod tests {
             parse_volume_ratio_from_source(&raw, IntradayVolumeSource::Xueqiu, "000001.SZ", 2400.0)
                 .is_err()
         );
+        raw["error_code"] = json!(0);
+        for invalid_baseline in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                parse_volume_ratio_from_source(
+                    &raw,
+                    IntradayVolumeSource::Xueqiu,
+                    "000001.SZ",
+                    invalid_baseline
+                )
+                .is_err()
+            );
+        }
+        for (source, unsupported_code) in [
+            (IntradayVolumeSource::Tonghuashun, "600000.HK"),
+            (IntradayVolumeSource::Xueqiu, "920002.BJ"),
+            (IntradayVolumeSource::Sse, "000001.SZ"),
+            (IntradayVolumeSource::Szse, "600000.SH"),
+        ] {
+            assert!(volume_ratio_request(source, unsupported_code).is_err());
+            assert!(
+                parse_volume_ratio_from_source(&json!({}), source, unsupported_code, 2400.0)
+                    .is_err()
+            );
+        }
         for source in [
             IntradayVolumeSource::Tonghuashun,
             IntradayVolumeSource::Xueqiu,

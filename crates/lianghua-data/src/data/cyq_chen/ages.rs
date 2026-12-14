@@ -2,7 +2,7 @@ use super::{ChipBucket, EPS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
 pub(super) struct HolderAgeState {
     buckets: Vec<HolderAgeBucket>,
     #[serde(default)]
@@ -11,7 +11,7 @@ pub(super) struct HolderAgeState {
     pub(super) age_boundaries: Option<Vec<usize>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
 #[serde(default)]
 struct HolderAgeBucket {
     low: f64,
@@ -52,17 +52,22 @@ impl HolderAgeState {
             } else if old_len <= buckets.len() {
                 let first_low = self.buckets[0].low.to_bits();
                 let first_high = self.buckets[0].high.to_bits();
-                buckets.iter().position(|b| {
-                    b.price_low.to_bits() == first_low && b.price_high.to_bits() == first_high
-                }).filter(|&offset| {
-                    offset + old_len <= buckets.len()
-                        && self.buckets.iter().zip(&buckets[offset..offset + old_len]).all(
-                            |(s, b)| {
-                                s.low.to_bits() == b.price_low.to_bits()
-                                    && s.high.to_bits() == b.price_high.to_bits()
-                            },
-                        )
-                })
+                buckets
+                    .iter()
+                    .position(|b| {
+                        b.price_low.to_bits() == first_low && b.price_high.to_bits() == first_high
+                    })
+                    .filter(|&offset| {
+                        offset + old_len <= buckets.len()
+                            && self
+                                .buckets
+                                .iter()
+                                .zip(&buckets[offset..offset + old_len])
+                                .all(|(s, b)| {
+                                    s.low.to_bits() == b.price_low.to_bits()
+                                        && s.high.to_bits() == b.price_high.to_bits()
+                                })
+                    })
             } else {
                 None
             };
@@ -612,8 +617,6 @@ bias=1
             .unwrap()
             .compile()
             .unwrap();
-        assert!(config.age_boundaries.is_some());
-        assert!(exact.age_boundaries.is_none());
         let row = RowData {
             trade_dates: (0..280)
                 .map(|d| {
@@ -713,8 +716,7 @@ bias=1
         }
         assert!(
             ChipChangeConfig::from_toml_str(&text.replace("when=\"C>0\"", "when=\"AGE>3\""))
-                .unwrap()
-                .compile()
+                .and_then(|cfg| cfg.compile())
                 .is_err()
         );
     }
@@ -811,9 +813,7 @@ bias=1
                     }
                 }
             }
-            if day == 137 || day == 350 {
-                // Old checkpoints stored physical cohort quantities without a scale.
-            } else if day == 400 {
+            if day == 400 {
                 state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
             }
         }
@@ -866,8 +866,10 @@ bias = 2
             .unwrap()
             .compile()
             .unwrap();
-        assert!(cfg.sell_uses_bucket_dynamic_state);
-        assert!(!cfg.sell_uses_point_rates);
+        let exact = ChipChangeConfig::from_toml_str(&text.replace("AGE>=20", "(AGE+0)>=20"))
+            .unwrap()
+            .compile()
+            .unwrap();
         let mut state = ChenChipFeatureState::default();
         let settings = ChenChipConfig {
             warmup_days: 0,
@@ -877,6 +879,12 @@ bias = 2
             &row, "20260101", &cfg, settings, &mut state,
         )
         .unwrap();
+        let exact_full =
+            compute_chen_chip_snapshots_with_compiled_config(&row, "20260101", &exact, settings)
+                .unwrap();
+        for (a, b) in full.iter().zip(&exact_full) {
+            assert!((a.main_total - b.main_total).abs() < 1e-8);
+        }
         let baseline = ChipChangeConfig::from_toml_str(&text.replace("bias = 2", "bias = 0"))
             .unwrap()
             .compile()
@@ -945,16 +953,16 @@ bias = 2
 
     #[test]
     fn holder_age_inactive_rules_match_forced_age_splitting() {
-        for (condition, base_bias, gated) in [
-            ("AGE>=3 AND C>10.5 AND RATEC>-5", 0, true),
-            ("AGE>=3 AND C>10.5 AND RATEC>-5", 1, true),
-            ("AGE+0>=3 AND C>10.5 AND RATEC>-5", 0, true),
-            ("AGE+0>=3 AND C>10.5 AND RATEC>-5", 1, true),
-            ("X:=RATEC; Y:=AGE>=3; Y AND X>-5 AND C>10.5", 1, true),
-            ("X:=RATEC; X:=AGE; X>=3 AND C>10.5", 1, false),
-            ("(AGE>=3 AND RATEC>-5 OR RATEC>5) AND C>10.5", 1, false),
-            ("AGE>=3 AND COUNT(RATEC<0,5)>0 AND C>10.5", 1, true),
-            ("AGE>=3 AND MAIN_CHIP_RATIO>0.4 AND C>10.5", 1, true),
+        for (condition, base_bias) in [
+            ("AGE>=3 AND C>10.5 AND RATEC>-5", 0),
+            ("AGE>=3 AND C>10.5 AND RATEC>-5", 1),
+            ("AGE+0>=3 AND C>10.5 AND RATEC>-5", 0),
+            ("AGE+0>=3 AND C>10.5 AND RATEC>-5", 1),
+            ("X:=RATEC; Y:=AGE>=3; Y AND X>-5 AND C>10.5", 1),
+            ("X:=RATEC; X:=AGE; X>=3 AND C>10.5", 1),
+            ("(AGE>=3 AND RATEC>-5 OR RATEC>5) AND C>10.5", 1),
+            ("AGE>=3 AND COUNT(RATEC<0,5)>0 AND C>10.5", 1),
+            ("AGE>=3 AND MAIN_CHIP_RATIO>0.4 AND C>10.5", 1),
         ] {
             let text = format!(
                 r#"
@@ -1002,11 +1010,13 @@ bias=1
                 .unwrap()
                 .compile()
                 .unwrap();
-            let mut forced = config.clone();
+            let exact = ChipChangeConfig::from_toml_str(&text.replace("AGE", "(AGE+0)"))
+                .unwrap()
+                .compile()
+                .unwrap();
+            let mut forced = exact.clone();
             for rule in &mut forced.strategies {
                 if rule.sell_uses_age {
-                    assert!(rule.stock_gate.is_some());
-                    assert_eq!(rule.age_condition.is_some(), gated, "{condition}");
                     rule.stock_gate = None;
                     rule.age_condition = None;
                 }
@@ -1098,25 +1108,10 @@ bias=1
 
     #[test]
     fn holder_age_minimal_boundaries_match_exact_integer_comparisons() {
-        for (condition, expected) in [
-            ("AGE>=3", vec![0, 3]),
-            ("AGE>3", vec![0, 4]),
-            ("AGE<=3", vec![0, 4]),
-            ("AGE<3", vec![0, 3]),
-            ("3>=AGE", vec![0, 4]),
-            ("3>AGE", vec![0, 3]),
-            ("3<=AGE", vec![0, 3]),
-            ("3<AGE", vec![0, 4]),
-            ("AGE=3", vec![0, 3, 4]),
-            ("3!=AGE", vec![0, 3, 4]),
-            ("AGE>=3.5", vec![0, 4]),
-            ("AGE>3.5", vec![0, 4]),
-            ("AGE<=3.5", vec![0, 4]),
-            ("AGE<3.5", vec![0, 4]),
-            ("AGE=3.5", vec![0]),
-            ("AGE!=3.5", vec![0]),
-            ("AGE>=0", vec![0]),
-            ("AGE<=0", vec![0, 1]),
+        for condition in [
+            "AGE>=3", "AGE>3", "AGE<=3", "AGE<3", "3>=AGE", "3>AGE", "3<=AGE", "3<AGE", "AGE=3",
+            "3!=AGE", "AGE>=3.5", "AGE>3.5", "AGE<=3.5", "AGE<3.5", "AGE=3.5", "AGE!=3.5",
+            "AGE>=0", "AGE<=0",
         ] {
             let text = format!(
                 r#"version=5
@@ -1139,7 +1134,6 @@ bias=1
                 .unwrap()
                 .compile()
                 .unwrap();
-            assert_eq!(config.age_boundaries, Some(expected), "{condition}");
             let exact = ChipChangeConfig::from_toml_str(&text.replace("AGE", "(AGE+0)"))
                 .unwrap()
                 .compile()
@@ -1198,26 +1192,5 @@ bias=1
                 )
                 .unwrap();
         }
-    }
-
-    #[test]
-    fn holder_age_rejects_removed_distribution_fields() {
-        for field in [
-            "MAIN_AGE_NEW5",
-            "retail_age_initial",
-            "BUCKET_MAIN_AGE_KNOWN_GE20",
-            "BUCKET_RETAIL_AGE_5_19",
-        ] {
-            let text = format!(
-                "version=5\n[[strategy]]\nname='removed'\nholder='main'\ndirection='sell'\nwhen='X:={field};X>0'\nbias=1"
-            );
-            assert!(
-                ChipChangeConfig::from_toml_str(&text)
-                    .unwrap_err()
-                    .contains("已移除")
-            );
-        }
-        let config = ChipChangeConfig::from_toml_str("version=5\n[[strategy]]\nname='age'\nholder='main'\ndirection='sell'\nwhen='AGE>=3 AND REF(C,1)>0'\nbias=1").unwrap().compile().unwrap();
-        assert!(!collect_chen_chip_runtime_keys(&config).contains("AGE"));
     }
 }

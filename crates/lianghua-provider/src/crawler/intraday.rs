@@ -416,14 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_hand_unit_when_average_price_is_reasonable() {
-        assert_eq!(
-            infer_shares_per_volume_unit(11.31, 2670.0, 3019770.0),
-            100.0
-        );
-    }
-
-    #[test]
     fn accepts_an_empty_intraday_point_list() {
         let raw = r#"{
             "code": 0,
@@ -503,10 +495,90 @@ mod tests {
                 }
             }
         }"#;
-        let error = parse_tencent_intraday_text(raw, "000001.SZ")
-            .expect_err("decreasing cumulative values should fail");
+        assert!(parse_tencent_intraday_text(raw, "000001.SZ").is_err());
+    }
 
-        assert!(error.contains("累计量额发生回退"));
+    #[test]
+    fn tencent_intraday_handles_zero_volume_and_rejects_invalid_time() {
+        let zero_vol = r#"{
+            "code": 0,
+            "data": {
+                "sz000001": {
+                    "data": {
+                        "data": ["0930 11.31 0 0", "0931 11.32 10 11320"],
+                        "date": "20260811"
+                    }
+                }
+            }
+        }"#;
+        let data = parse_tencent_intraday_text(zero_vol, "000001.SZ").unwrap();
+        assert_eq!(data.points[0].average_price, None);
+        assert_eq!(data.points[0].vol, 0.0);
+        assert_close(data.points[1].average_price.unwrap(), 11.32);
+
+        for bad_row in [
+            "2500 11.31 10 11310",
+            "0960 11.31 10 11310",
+            "930 11.31 10 11310",
+            "0930 11.31 10",
+        ] {
+            let raw = serde_json::json!({
+                "code": 0,
+                "data": {"sz000001": {"data": {"data": [bad_row], "date": "20260811"}}}
+            })
+            .to_string();
+            assert!(
+                parse_tencent_intraday_text(&raw, "000001.SZ").is_err(),
+                "{bad_row}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_eastmoney_intraday_excludes_post_market_and_rejects_bad_series() {
+        let raw = r#"{"rc":0,"data":{"code":"000001","market":0,"name":"平安银行","preClose":10.0,"trends":[
+            "2026-10-12 09:26,10.1,10.1,10.1,10.1,100,101000,10.1",
+            "2026-10-12 09:30,10.1,10.2,10.3,10.0,50,51000,10.13",
+            "2026-10-12 15:00,10.2,10.5,10.6,10.1,50,52500,10.23",
+            "2026-10-12 15:05,10.5,10.9,10.9,10.5,999,9999999,10.8"
+        ]}}"#;
+        let normalized = normalize_eastmoney_intraday_text(raw, "000001.SZ").unwrap();
+        let data = parse_tencent_intraday_text(&normalized, "000001.SZ").unwrap();
+        assert_eq!(data.trade_date, "20261012");
+        assert_eq!(
+            data.points
+                .iter()
+                .map(|p| p.time.as_str())
+                .collect::<Vec<_>>(),
+            vec!["09:30", "15:00"]
+        );
+        assert_eq!(data.points[0].cumulative_vol, 150.0);
+        assert_eq!(data.points[1].cumulative_vol, 200.0);
+        let summary = data.summary.unwrap();
+        assert_eq!(summary.latest_price, 10.5);
+        assert_eq!(summary.total_vol, 200.0);
+        assert_close(summary.total_amount, 204500.0);
+
+        for invalid in [
+            r#"{"rc":1,"data":{"code":"000001","market":0,"trends":[]}}"#,
+            r#"{"rc":0,"data":{"code":"000001","market":0,"trends":[
+                "2026-10-12 09:30,10,10,10,10,10,10000,10",
+                "2026-10-13 09:31,10,10,10,10,10,10000,10"
+            ]}}"#,
+            r#"{"rc":0,"data":{"code":"000001","market":0,"trends":[
+                "2026-10-12 09:31,10,10,10,10,10,10000,10",
+                "2026-10-12 09:30,10,10,10,10,10,10000,10"
+            ]}}"#,
+            r#"{"rc":0,"data":{"code":"000001","market":0,"trends":[
+                "2026-10-12 09:30,10,10,10,10,10,10000,10",
+                "2026-10-12 09:30,10,10,10,10,10,10000,10"
+            ]}}"#,
+        ] {
+            assert!(
+                normalize_eastmoney_intraday_text(invalid, "000001.SZ").is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

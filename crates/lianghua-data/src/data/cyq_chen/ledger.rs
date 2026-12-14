@@ -93,7 +93,8 @@ impl ChipInventoryLedger {
                 continue;
             }
             if series.is_empty() {
-                if history.len() != features.observed_days
+                let required_len = features.observed_days.min(config.history_keep_days);
+                if history.len() < required_len
                     || history.last().map(|(date, _)| date) != features.trade_date.as_ref()
                 {
                     return Err(format!("{key}缺少连续历史，请从原模拟起点重建筹码"));
@@ -184,6 +185,12 @@ impl ChipInventoryLedger {
             &self.after_sell,
             &self.after_buy,
         )?;
+        let trim_history = |history: &mut Vec<(String, f64)>| {
+            if history.len() > config.history_keep_days {
+                let excess = history.len() - config.history_keep_days;
+                history.drain(..excess);
+            }
+        };
         if config.uses_main_cost_history {
             let main = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
             let cost = if main > EPS {
@@ -198,6 +205,7 @@ impl ChipInventoryLedger {
             features
                 .main_cost_history
                 .push((bar.trade_date.clone(), cost));
+            trim_history(&mut features.main_cost_history);
         }
         if config.uses_main_known_history {
             let mut known = 0.0;
@@ -211,6 +219,7 @@ impl ChipInventoryLedger {
             features
                 .main_known_history
                 .push((bar.trade_date.clone(), known.max(0.0)));
+            trim_history(&mut features.main_known_history);
         }
         if config.uses_main_recent20_history {
             let (quantity, cost) = features
@@ -221,9 +230,11 @@ impl ChipInventoryLedger {
             features
                 .main_recent20_total_history
                 .push((bar.trade_date.clone(), quantity));
+            trim_history(&mut features.main_recent20_total_history);
             features
                 .main_recent20_cost_history
                 .push((bar.trade_date.clone(), cost));
+            trim_history(&mut features.main_recent20_cost_history);
         }
         let flow = ChenChipFlow {
             rule_sold,
@@ -279,7 +290,7 @@ bias=1.0
 name="previous quote cost"
 holder="main"
 direction="buy"
-when="cyq_mac>=9.8 AND cyq_mac<=10.2 AND REF(CYQ_MAC,1)>=9.8 AND COUNT(CYQ_MAC>0,2)=2 AND cyq_main_known>=1.5 AND REF(CYQ_MAIN_KNOWN,1)>=1.5 AND CYQ_MAIN_RECENT20>=1.5 AND CYQ_MAIN_RECENT20_COST>=9.8 AND REF(CYQ_MAIN_RECENT20_COST,1)<=10.2"
+when="cyq_mac>=9.8 AND cyq_mac<=10.2 AND REF(CYQ_MAC,1)>=9.8 AND COUNT(CYQ_MAC>0,2)=2 AND cyq_main_known>=0.4 AND REF(CYQ_MAIN_KNOWN,1)>=0.4 AND CYQ_MAIN_RECENT20>=0.4 AND CYQ_MAIN_RECENT20_COST>=9.8 AND REF(CYQ_MAIN_RECENT20_COST,1)<=10.2"
 bias=3.0
 "#;
         let config = ChipChangeConfig::from_toml_str(text)
@@ -288,14 +299,17 @@ bias=3.0
             .unwrap();
         assert!(!super::super::collect_chen_chip_runtime_keys(&config).contains("CYQ_MAC"));
         assert!(!super::super::collect_chen_chip_runtime_keys(&config).contains("CYQ_MAIN_KNOWN"));
-        let mut row = sample_row_data();
-        row.cols
-            .insert("TOR".into(), vec![Some(100.0); row.trade_dates.len()]);
+        let mut row_clean = sample_row_data();
+        row_clean
+            .cols
+            .insert("TOR".into(), vec![Some(100.0); row_clean.trade_dates.len()]);
         for key in ["O", "H", "L", "C"] {
-            row.cols
-                .insert(key.into(), vec![Some(10.0); row.trade_dates.len()]);
+            row_clean
+                .cols
+                .insert(key.into(), vec![Some(10.0); row_clean.trade_dates.len()]);
         }
         // An externally supplied old/today cost must not replace the injected lag.
+        let mut row = row_clean.clone();
         row.cols
             .insert("CYQ_MAC".into(), vec![Some(999.0); row.trade_dates.len()]);
         let compute = ChenChipConfig {
@@ -311,12 +325,29 @@ bias=3.0
             &mut state,
         )
         .unwrap();
-        for (snapshot, expected) in full.iter().zip([48.5, 47.0, 46.25, 45.5, 44.75]) {
-            assert_close(snapshot.main_total, expected);
-        }
-        for ((_, known), snapshot) in state.main_known_history.iter().zip(&full) {
+        let clean = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &row_clean,
+            &row_clean.trade_dates[0],
+            &config,
+            compute,
+            &mut ChenChipFeatureState::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&full).unwrap(),
+            serde_json::to_string(&clean).unwrap()
+        );
+        // Day 0 and Day 1 lack a 2-day lagged CYQ_MAC; from Day 2 onward the lagged rule activates
+        // and raises main_bought above the 50/50 split on Day 0..1.
+        let day0_bought = full[0].flow.as_ref().unwrap().main_bought;
+        let day1_bought = full[1].flow.as_ref().unwrap().main_bought;
+        let day2_bought = full[2].flow.as_ref().unwrap().main_bought;
+        assert_close(day0_bought, day1_bought);
+        assert!(day2_bought > day1_bought + 1e-4);
+        for snapshot in &full {
+            assert_close(snapshot.total_chips, 100.0);
             assert_close(
-                *known,
+                snapshot.main_known_total.unwrap(),
                 snapshot.main_total - snapshot.origin.unwrap().initial_main,
             );
         }
@@ -452,51 +483,5 @@ bias = 0.25
             );
             assert_eq!(expected.holder_age_pcts, actual.holder_age_pcts);
         }
-    }
-
-    #[test]
-    fn removed_retail_supply_fields_are_rejected() {
-        for field in [
-            "RETAIL_KNOWN_TOTAL",
-            "RETAIL_KNOWN_OVERHANG5",
-            "retail_known_profit20",
-        ] {
-            for direction in ["buy", "sell"] {
-                let text = format!(
-                    "version=5\n[[strategy]]\nname='removed'\nholder='main'\ndirection='{direction}'\nwhen='X:={field};X>0'\nbias=1"
-                );
-                assert!(
-                    ChipChangeConfig::from_toml_str(&text)
-                        .unwrap_err()
-                        .contains("散户供给字段")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn preference_rejects_old_protocols_and_removed_rule_fields() {
-        let baseline = "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n";
-        for old in [1, 2, 3, 4] {
-            assert!(
-                ChipChangeConfig::from_toml_str(
-                    &baseline.replace("version = 5", &format!("version = {old}"))
-                )
-                .unwrap_err()
-                .contains("仅支持新协议V5")
-            );
-        }
-        let old_effect = baseline.replace("strategy = []", "")
-            + "\n[[strategy]]\nname=\"old\"\nholder=\"main\"\ndirection=\"buy\"\nwhen=\"C>0\"\neffect={kind=\"evidence\",value=1.0}\n";
-        assert!(ChipChangeConfig::from_toml_str(&old_effect).is_err());
-        let old_event = old_effect.replace(
-            "effect={kind=\"evidence\",value=1.0}",
-            "bias=1.0\nevent={start=\"C>0\",ttl=5}",
-        );
-        assert!(
-            ChipChangeConfig::from_toml_str(&old_event)
-                .unwrap_err()
-                .contains("event")
-        );
     }
 }

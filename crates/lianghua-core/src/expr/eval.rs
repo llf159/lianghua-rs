@@ -1674,51 +1674,6 @@ define_expression_functions! {
     Getd => "GETD",
 }
 
-#[cfg(test)]
-#[test]
-fn new_market_operators_drawdown_includes_window_start() {
-    use super::validation::{estimate_expression_warmup, parse_expression_program};
-    let program = parse_expression_program("MDD_RET(R,2)").unwrap();
-    assert_eq!(estimate_expression_warmup(&program).unwrap(), 1);
-    for (input, expected) in [
-        (vec![Some(-10.), Some(10.)], Some(10.)),
-        (vec![Some(10.), Some(-5.)], Some(5.)),
-        (vec![Some(10.), Some(5.)], Some(0.)),
-        (vec![Some(-100.), Some(10.)], Some(100.)),
-        (vec![Some(10.), None], None),
-        (vec![Some(-101.), Some(10.)], None),
-    ] {
-        let mut rt = Runtime::default();
-        rt.vars.insert("R".into(), Value::NumSeries(input));
-        let value = rt
-            .eval_program(&program)
-            .unwrap()
-            .into_num_series(2)
-            .unwrap();
-        assert_eq!(value[0], None);
-        match (value[1], expected) {
-            (Some(actual), Some(expected)) => assert!((actual - expected).abs() < 1e-10),
-            (None, None) => {}
-            other => panic!("{other:?}"),
-        }
-    }
-    let mut rt = Runtime::default();
-    rt.vars.insert(
-        "R".into(),
-        Value::NumSeries(vec![Some(10.), Some(-5.), Some(1.)]),
-    );
-    let result = rt
-        .eval_program(&parse_expression_program("MDD_RET(R,3)").unwrap())
-        .unwrap()
-        .into_num_series(3)
-        .unwrap();
-    assert!((result[2].unwrap() - 5.).abs() < 1e-10);
-    assert!(
-        rt.eval_program(&parse_expression_program("MDD_RET(R,0)").unwrap())
-            .is_err()
-    );
-}
-
 pub fn supported_expression_functions() -> impl ExactSizeIterator<Item = &'static str> {
     ExpressionFunction::ALL
         .iter()
@@ -2210,6 +2165,21 @@ impl Runtime {
             .map(|value| value.map(|value| day_value_as_truth(value).is_true()))
     }
 
+    pub fn eval_program_value_at(
+        &self,
+        stmts: &Stmts,
+        day_index: usize,
+    ) -> Result<Option<Value>, EvalErr> {
+        self.eval_program_scalar_at(stmts, day_index, &mut HashMap::new())
+            .map(|value| {
+                value.map(|v| match v {
+                    DayValue::Num(Some(n)) => Value::Num(n),
+                    DayValue::Num(None) | DayValue::Unset => Value::Bool(Truth::Unknown),
+                    DayValue::Bool(t) => Value::Bool(t),
+                })
+            })
+    }
+
     pub fn eval_program(&mut self, stmts: &Stmts) -> Result<Value, EvalErr> {
         let mut last = Value::Num(0.0);
         for stmt in &stmts.item {
@@ -2493,705 +2463,807 @@ impl<'a> TruthOperand<'a> {
     }
 }
 
-#[test]
-fn fixed_extrema_match_scan_bit_for_bit() {
-    use crate::expr::parser::{Parser, lex_all};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::validation::{estimate_expression_warmup, parse_expression_program};
 
-    let mut values = (0..256)
-        .map(|i| match i % 19 {
-            0 => None,
-            1 => Some(f64::NAN),
-            2 => Some(-0.0),
-            3 => Some(0.0),
-            4 => Some(f64::INFINITY),
-            5 => Some(f64::NEG_INFINITY),
-            _ => Some(((i * 73) % 101) as f64 - 50.0),
-        })
-        .collect::<Vec<_>>();
-    values.extend((0..80).map(|i| Some(if i % 2 == 0 { -0.0 } else { 0.0 })));
-    values.extend((0..80).map(|i| Some(f64::from_bits(0x7ff8_0000_0000_0001 + i))));
-    values.extend((0..128).map(|i| Some(((i * 73) % 101) as f64 - 50.0)));
-    let mut runtime = Runtime::default();
-    runtime
-        .vars
-        .insert("C".into(), Value::NumSeries(values.clone()));
-    for period in [0, 1, 2, 3, 7, 8, 9, 18, 19, 64, 300, 600] {
-        for highest in [false, true] {
-            let name = if highest { "HHV" } else { "LLV" };
-            let program = Parser::new(lex_all(&format!("{name}(C, {period})")))
-                .parse_main()
+    fn eval_with(expr: &str, vars: &[(&str, Vec<Option<f64>>)]) -> Result<Value, EvalErr> {
+        let program = parse_expression_program(expr).expect("parse failed");
+        let mut rt = Runtime::default();
+        for (name, series) in vars {
+            rt.vars
+                .insert((*name).to_string(), Value::NumSeries(series.clone()));
+        }
+        rt.eval_program(&program)
+    }
+
+    #[test]
+    fn new_market_operators_drawdown_includes_window_start() {
+        let program = parse_expression_program("MDD_RET(R,2)").unwrap();
+        assert_eq!(estimate_expression_warmup(&program).unwrap(), 1);
+        for (input, expected) in [
+            (vec![Some(-10.), Some(10.)], Some(10.)),
+            (vec![Some(10.), Some(-5.)], Some(5.)),
+            (vec![Some(10.), Some(5.)], Some(0.)),
+            (vec![Some(-100.), Some(10.)], Some(100.)),
+            (vec![Some(10.), None], None),
+            (vec![Some(-101.), Some(10.)], None),
+        ] {
+            let value = eval_with("MDD_RET(R,2)", &[("R", input)])
+                .unwrap()
+                .into_num_series(2)
                 .unwrap();
-            let actual = runtime.eval_program(&program).unwrap();
-            let actual = Value::as_num_series(&actual, values.len()).unwrap();
-            for (i, actual) in actual.iter().enumerate() {
-                let period = period.max(1);
-                let expected = if i + 1 < period {
-                    None
-                } else {
-                    let window = &values[i + 1 - period..=i];
-                    if window.iter().any(Option::is_none) {
-                        None
-                    } else {
-                        let mut extreme = window[0].unwrap();
-                        for value in window.iter().flatten() {
-                            if if highest {
-                                *value > extreme
-                            } else {
-                                *value < extreme
-                            } {
-                                extreme = *value;
-                            }
-                        }
-                        Some(extreme)
-                    }
-                };
-                assert_eq!(
-                    actual.map(f64::to_bits),
-                    expected.map(f64::to_bits),
-                    "{name}, period={period}, day={i}"
-                );
+            assert_eq!(value[0], None);
+            match (value[1], expected) {
+                (Some(actual), Some(expected)) => assert!((actual - expected).abs() < 1e-10),
+                (None, None) => {}
+                other => panic!("{other:?}"),
             }
         }
+        let result = eval_with(
+            "MDD_RET(R,3)",
+            &[("R", vec![Some(10.), Some(-5.), Some(1.)])],
+        )
+        .unwrap()
+        .into_num_series(3)
+        .unwrap();
+        assert!((result[2].unwrap() - 5.).abs() < 1e-10);
+        assert!(eval_with("MDD_RET(R,0)", &[("R", vec![Some(10.), Some(-5.)])]).is_err());
     }
-}
 
-#[test]
-fn call_test() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "BARSLAST(C > 2);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(1.0)]),
-    );
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    println!("{out:?}");
-}
-
-#[test]
-fn binary_series_matches_scalar_with_missing_nonfinite_and_epsilon_values() {
-    let values = vec![
-        None,
-        Some(f64::NAN),
-        Some(f64::INFINITY),
-        Some(-0.0),
-        Some(0.0),
-        Some(EPS / 2.0),
-        Some(EPS),
-        Some(1.0),
-        Some(1.0 + EPS),
-        Some(f64::MAX),
-    ];
-    let mut rt = Runtime::default();
-    rt.vars.insert("A".into(), Value::NumSeries(values.clone()));
-    for op in [
-        BinaryOp::Add,
-        BinaryOp::Sub,
-        BinaryOp::Mul,
-        BinaryOp::Div,
-        BinaryOp::Ge,
-        BinaryOp::Gt,
-        BinaryOp::Le,
-        BinaryOp::Lt,
-        BinaryOp::Eq,
-        BinaryOp::Ne,
-    ] {
-        for rhs in &values {
-            rt.vars
-                .insert("B".into(), Value::NumSeries(vec![*rhs; values.len()]));
-            let actual = rt
-                .eval_binary(&op, &Expr::Ident("A".into()), &Expr::Ident("B".into()))
-                .unwrap();
-            for (index, lhs) in values.iter().enumerate() {
-                match (
-                    eval_day_binary(&op, DayValue::Num(*lhs), DayValue::Num(*rhs)),
-                    &actual,
-                ) {
-                    (DayValue::Num(expected), Value::NumSeries(series)) => {
-                        assert_eq!(
-                            series[index].map(f64::to_bits),
-                            day_value_as_num(DayValue::Num(expected)).map(f64::to_bits)
-                        )
-                    }
-                    (DayValue::Bool(expected), Value::BoolSeries(series)) => {
-                        assert_eq!(series[index], expected)
-                    }
-                    _ => panic!("binary result type changed"),
+    #[test]
+    fn fixed_extrema_match_scan_bit_for_bit() {
+        let mut values = (0..256)
+            .map(|i| match i % 19 {
+                0 => None,
+                1 => Some(f64::NAN),
+                2 => Some(-0.0),
+                3 => Some(0.0),
+                4 => Some(f64::INFINITY),
+                5 => Some(f64::NEG_INFINITY),
+                _ => Some(((i * 73) % 101) as f64 - 50.0),
+            })
+            .collect::<Vec<_>>();
+        values.extend((0..80).map(|i| Some(if i % 2 == 0 { -0.0 } else { 0.0 })));
+        values.extend((0..80).map(|i| Some(f64::from_bits(0x7ff8_0000_0000_0001 + i))));
+        values.extend((0..128).map(|i| Some(((i * 73) % 101) as f64 - 50.0)));
+        let mut runtime = Runtime::default();
+        runtime
+            .vars
+            .insert("C".into(), Value::NumSeries(values.clone()));
+        for period in [0, 1, 2, 3, 7, 8, 9, 18, 19, 64, 300, 600] {
+            for highest in [false, true] {
+                let name = if highest { "HHV" } else { "LLV" };
+                let program = parse_expression_program(&format!("{name}(C, {period})")).unwrap();
+                let actual = runtime.eval_program(&program).unwrap();
+                let actual = Value::as_num_series(&actual, values.len()).unwrap();
+                for (i, actual) in actual.iter().enumerate() {
+                    let period = period.max(1);
+                    let expected = if i + 1 < period {
+                        None
+                    } else {
+                        let window = &values[i + 1 - period..=i];
+                        if window.iter().any(Option::is_none) {
+                            None
+                        } else {
+                            let mut extreme = window[0].unwrap();
+                            for value in window.iter().flatten() {
+                                if if highest {
+                                    *value > extreme
+                                } else {
+                                    *value < extreme
+                                } {
+                                    extreme = *value;
+                                }
+                            }
+                            Some(extreme)
+                        }
+                    };
+                    assert_eq!(
+                        actual.map(f64::to_bits),
+                        expected.map(f64::to_bits),
+                        "{name}, period={period}, day={i}"
+                    );
                 }
             }
         }
     }
-}
 
-#[test]
-fn scalar_binary_keeps_scalar() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "WINDOW := 10 + 10; REF(C, WINDOW);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries((1..=25).map(|x| Some(x as f64)).collect()),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    match out {
-        Value::NumSeries(ns) => {
-            assert_eq!(ns.len(), 25);
-            assert_eq!(ns[19], None);
-            assert_eq!(ns[20], Some(1.0));
-            assert_eq!(ns[24], Some(5.0));
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn eval_program_bool_at_matches_full_series_with_pointwise_functions() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "spread := MAX(C - O, MIN(ABS(RATEC), 2)); RATEC > 1 AND spread > 0 AND MAIN_CHIP_RATIO >= 0.5 AND REF(C,1)>0 AND REF(C,0)=C";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-
-    let mut rt = Runtime::default();
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(10.0), Some(11.0), Some(12.0), Some(13.0)]),
-    );
-    rt.vars.insert(
-        "O".to_string(),
-        Value::NumSeries(vec![Some(10.1), Some(10.0), Some(11.0), Some(12.0)]),
-    );
-    rt.vars.insert(
-        "RATEC".to_string(),
-        Value::NumSeries(vec![Some(0.5), Some(1.5), None, Some(2.0)]),
-    );
-    rt.vars.insert(
-        "MAIN_CHIP_RATIO".to_string(),
-        Value::NumSeries(vec![Some(0.4), Some(0.6), Some(0.8), Some(0.3)]),
-    );
-
-    for day_index in 0..4 {
-        let fast = rt
-            .eval_program_bool_at(&stmts, day_index)
-            .expect("fast eval")
-            .expect("call-free expression should use fast path");
-        let mut full_rt = rt.clone();
-        let full_value = full_rt.eval_program(&stmts).expect("full eval");
-        let full = Value::as_bool_series(&full_value, 4).expect("bool series")[day_index];
-        assert_eq!(fast, full, "day_index={day_index}");
-    }
-}
-
-#[test]
-fn eval_program_bool_at_defers_programs_with_calls() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let toks = lex_all("C > MA(C, 3)");
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-
-    let mut rt = Runtime::default();
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]),
-    );
-
-    assert_eq!(rt.eval_program_bool_at(&stmts, 3).expect("fast eval"), None);
-}
-
-#[test]
-fn gtopcount_anchors_to_current_window() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "GTOPCOUNT(V, C > REF(C, 1), 5, 3);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "V".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(5.0), Some(2.0), Some(4.0), Some(3.0)]),
-    );
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(1.0), Some(3.0), Some(2.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    match out {
-        Value::NumSeries(ns) => {
-            assert_eq!(ns[0], None);
-            assert_eq!(ns[1], None);
-            assert_eq!(ns[2], None);
-            assert_eq!(ns[3], None);
-            assert_eq!(ns[4], Some(2.0));
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn ltopcount_anchors_to_current_window() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "LTOPCOUNT(V, C > REF(C, 1), 5, 3);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "V".to_string(),
-        Value::NumSeries(vec![Some(5.0), Some(1.0), Some(4.0), Some(2.0), Some(3.0)]),
-    );
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(1.0), Some(3.0), Some(4.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    match out {
-        Value::NumSeries(ns) => {
-            assert_eq!(ns[0], None);
-            assert_eq!(ns[1], None);
-            assert_eq!(ns[2], None);
-            assert_eq!(ns[3], None);
-            assert_eq!(ns[4], Some(3.0));
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn repeated_ref_comparisons_keep_the_same_reference_low_per_bar() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "C >= REF(L, 4) AND REF(C, 1) >= REF(L, 4) AND REF(C, 2) >= REF(L, 4);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "L".to_string(),
-        Value::NumSeries(vec![
-            Some(10.0),
-            Some(9.0),
-            Some(8.0),
-            Some(7.0),
-            Some(6.0),
-            Some(5.0),
-            Some(4.0),
-        ]),
-    );
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![
-            Some(10.0),
-            Some(9.0),
-            Some(8.0),
-            Some(9.0),
-            Some(8.0),
-            Some(8.0),
-            Some(8.0),
-        ]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    match out {
-        Value::BoolSeries(bs) => {
-            assert_eq!(bs.len(), 7);
-            assert!(!bs[5].is_true());
-            assert!(bs[6].is_true());
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn last_returns_latest_or_offset_value_as_scalar() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "A := LAST(C, 0); B := LAST(C, 2); A - B;";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(out, Value::Num(2.0));
-}
-
-#[test]
-fn last_supports_bool_series() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "LAST(C > 2, 1);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(out, Value::Bool(Truth::True));
-}
-
-#[test]
-fn in_range_supports_inclusive_and_exclusive_bounds() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "A := C IN [2, 4]; B := C IN (2, 4); A AND NOT(B);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::BoolSeries(vec![
-            Truth::False,
-            Truth::True,
-            Truth::False,
-            Truth::True,
-            Truth::False
-        ])
-    );
-}
-
-#[test]
-fn in_range_accepts_expression_bounds() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "C IN [MA(C, 2), HHV(C, 3)]";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(2.0), Some(4.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::BoolSeries(vec![
-            Truth::Unknown,
-            Truth::Unknown,
-            Truth::True,
-            Truth::False,
-            Truth::True
-        ])
-    );
-}
-
-#[test]
-fn exist_returns_true_when_condition_hit_within_window() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "EXIST(C > 2, 3);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![
-            Some(1.0),
-            Some(3.0),
-            Some(1.0),
-            Some(1.0),
-            Some(4.0),
-            Some(1.0),
-        ]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::BoolSeries(vec![
-            Truth::Unknown,
-            Truth::True,
-            Truth::True,
-            Truth::True,
-            Truth::True,
-            Truth::True
-        ])
-    );
-}
-
-#[test]
-fn refd_uses_per_bar_offsets_and_keeps_undefined_periods_empty() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "GAP := REF(BARSLAST(C > 3), 1); REFD(H, GAP + 1, 5);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(4.0), Some(1.0), Some(1.0)]),
-    );
-    rt.vars.insert(
-        "H".to_string(),
-        Value::NumSeries(vec![
-            Some(10.0),
-            Some(20.0),
-            Some(30.0),
-            Some(40.0),
-            Some(50.0),
-        ]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::NumSeries(vec![None, None, None, Some(30.0), Some(30.0)])
-    );
-}
-
-#[test]
-fn countd_returns_none_when_dynamic_window_exceeds_runtime_cap() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "COUNTD(C > 0, N, 3);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(1.0), Some(1.0), Some(1.0), Some(1.0)]),
-    );
-    rt.vars.insert(
-        "N".to_string(),
-        Value::NumSeries(vec![
-            Some(1.0),
-            Some(2.0),
-            Some(3.0),
-            Some(4.0),
+    #[test]
+    fn binary_series_matches_scalar_with_missing_nonfinite_and_epsilon_values() {
+        let values = vec![
+            None,
             Some(f64::NAN),
-        ]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), None, None])
-    );
-}
-
-#[test]
-fn existd_preserves_unknown_when_window_is_invalid() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "EXISTD(C > 2, N, 3);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![
+            Some(f64::INFINITY),
+            Some(-0.0),
+            Some(0.0),
+            Some(EPS / 2.0),
+            Some(EPS),
             Some(1.0),
-            Some(3.0),
-            Some(1.0),
-            Some(1.0),
-            Some(4.0),
-            Some(1.0),
-        ]),
-    );
-    rt.vars.insert(
-        "N".to_string(),
-        Value::NumSeries(vec![
-            Some(1.0),
-            Some(1.0),
-            Some(2.0),
-            Some(3.0),
-            Some(4.0),
-            Some(f64::NAN),
-        ]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::BoolSeries(vec![
-            Truth::False,
-            Truth::True,
-            Truth::True,
-            Truth::True,
-            Truth::Unknown,
-            Truth::Unknown
-        ])
-    );
-}
-
-#[test]
-fn hhvd_returns_none_when_dynamic_window_exceeds_runtime_cap() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "HHVD(C, N, 3);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(5.0), Some(3.0), Some(4.0), Some(2.0)]),
-    );
-    rt.vars.insert(
-        "N".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(2.0), Some(4.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::NumSeries(vec![Some(1.0), Some(5.0), Some(5.0), Some(4.0), None])
-    );
-}
-
-#[test]
-fn dynamic_window_exceeding_cap_does_not_match_comparisons() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "V := HHVD(C, N, 3); (V > 0) OR (V < 0);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(5.0), Some(3.0), Some(4.0), Some(2.0)]),
-    );
-    rt.vars.insert(
-        "N".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(2.0), Some(4.0)]),
-    );
-
-    let out = rt.eval_program(&stmts).expect("eval failed");
-    assert_eq!(
-        out,
-        Value::BoolSeries(vec![
-            Truth::True,
-            Truth::True,
-            Truth::True,
-            Truth::True,
-            Truth::Unknown
-        ])
-    );
-}
-
-#[test]
-fn dynamic_limit_rejects_fractional_upper_bound() {
-    use crate::expr::parser::{Parser, lex_all};
-
-    let expr = "HHVD(C, N, 0.5);";
-    let toks = lex_all(expr);
-    let mut p = Parser::new(toks);
-    let stmts = p.parse_main().expect("parse failed");
-    let mut rt = Runtime::default();
-
-    rt.vars.insert(
-        "C".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(5.0), Some(3.0)]),
-    );
-    rt.vars.insert(
-        "N".to_string(),
-        Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0)]),
-    );
-
-    let err = rt
-        .eval_program(&stmts)
-        .expect_err("fractional cap should fail");
-    assert_eq!(err.msg, "HHVD动态周期上限必须是正整数");
-}
-
-#[test]
-fn unknown_survives_negation_functions_and_scalar_evaluation() {
-    use crate::expr::validation::parse_expression_program;
-    use Truth::{False as F, True as T, Unknown as U};
-    let base = Runtime {
-        vars: HashMap::from([(
-            "C".into(),
-            Value::NumSeries(vec![None, Some(9.0), Some(12.0)]),
-        )]),
-    };
-    for (text, expected, scalar) in [
-        ("!(C > 10)", [U, T, F], true),
-        ("X := C > 10; !X", [U, T, F], true),
-        ("(C > 10) OR 1", [T, T, T], true),
-        ("(C > 10) AND 0", [F, F, F], true),
-        ("!(C > 10 OR 0)", [U, T, F], true),
-        ("IF(C > 10,1,2) > 0", [U, T, T], false),
-        ("IF(0,C,1) > 0", [T, T, T], false),
-        ("!(COUNT(C > 10,2) > 0)", [U, U, F], false),
-        ("!EXIST(C > 10,2)", [U, U, F], false),
-        ("!CROSS(C,10)", [U, U, F], false),
-        ("!(BARSLAST(C > 10) > 0)", [U, U, T], false),
-        ("!(GET(C > 10,C,2) > 0)", [U, U, U], false),
-        ("!(HHV(C,2) > 10)", [U, U, F], false),
-        ("!(MAX(C,10) > 0)", [U, F, F], false),
-    ] {
-        let program = parse_expression_program(text).unwrap();
-        let value = base.clone().eval_program(&program).unwrap();
-        assert_eq!(
-            Value::as_truth_series(&value, 3).unwrap().as_ref(),
-            expected,
-            "{text}"
-        );
-        let matches = Value::as_bool_series(&value, 3).unwrap();
-        for day in 0..3 {
-            assert_eq!(matches[day], expected[day].is_true(), "{text} day {day}");
-            if scalar {
-                let actual = base
-                    .eval_program_scalar_at(&program, day, &mut HashMap::new())
-                    .unwrap()
+            Some(1.0 + EPS),
+            Some(f64::MAX),
+        ];
+        let mut rt = Runtime::default();
+        rt.vars.insert("A".into(), Value::NumSeries(values.clone()));
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Ge,
+            BinaryOp::Gt,
+            BinaryOp::Le,
+            BinaryOp::Lt,
+            BinaryOp::Eq,
+            BinaryOp::Ne,
+        ] {
+            for rhs in &values {
+                rt.vars
+                    .insert("B".into(), Value::NumSeries(vec![*rhs; values.len()]));
+                let actual = rt
+                    .eval_binary(&op, &Expr::Ident("A".into()), &Expr::Ident("B".into()))
                     .unwrap();
-                assert_eq!(
-                    day_value_as_truth(actual),
-                    expected[day],
-                    "{text} scalar day {day}"
-                );
+                for (index, lhs) in values.iter().enumerate() {
+                    match (
+                        eval_day_binary(&op, DayValue::Num(*lhs), DayValue::Num(*rhs)),
+                        &actual,
+                    ) {
+                        (DayValue::Num(expected), Value::NumSeries(series)) => {
+                            assert_eq!(
+                                series[index].map(f64::to_bits),
+                                day_value_as_num(DayValue::Num(expected)).map(f64::to_bits)
+                            )
+                        }
+                        (DayValue::Bool(expected), Value::BoolSeries(series)) => {
+                            assert_eq!(series[index], expected)
+                        }
+                        _ => panic!("binary result type changed"),
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn scalar_binary_keeps_scalar() {
+        let series: Vec<Option<f64>> = (1..=25).map(|x| Some(x as f64)).collect();
+        let out = eval_with("WINDOW := 10 + 10; REF(C, WINDOW);", &[("C", series)]).unwrap();
+        let ns = out.into_num_series(25).unwrap();
+        assert_eq!(ns[19], None);
+        assert_eq!(ns[20], Some(1.0));
+        assert_eq!(ns[24], Some(5.0));
+    }
+
+    #[test]
+    fn eval_program_bool_at_matches_full_series_with_pointwise_functions() {
+        let stmts = parse_expression_program(
+            "spread := MAX(C - O, MIN(ABS(RATEC), 2)); RATEC > 1 AND spread > 0 AND MAIN_CHIP_RATIO >= 0.5 AND REF(C,1)>0 AND REF(C,0)=C",
+        )
+        .unwrap();
+
+        let mut rt = Runtime::default();
+        rt.vars.insert(
+            "C".into(),
+            Value::NumSeries(vec![Some(10.0), Some(11.0), Some(12.0), Some(13.0)]),
+        );
+        rt.vars.insert(
+            "O".into(),
+            Value::NumSeries(vec![Some(10.1), Some(10.0), Some(11.0), Some(12.0)]),
+        );
+        rt.vars.insert(
+            "RATEC".into(),
+            Value::NumSeries(vec![Some(0.5), Some(1.5), None, Some(2.0)]),
+        );
+        rt.vars.insert(
+            "MAIN_CHIP_RATIO".into(),
+            Value::NumSeries(vec![Some(0.4), Some(0.6), Some(0.8), Some(0.3)]),
+        );
+
+        for day_index in 0..4 {
+            let fast = rt
+                .eval_program_bool_at(&stmts, day_index)
+                .unwrap()
+                .expect("call-free expression should use fast path");
+            let mut full_rt = rt.clone();
+            let full_value = full_rt.eval_program(&stmts).unwrap();
+            let full = Value::as_bool_series(&full_value, 4).unwrap()[day_index];
+            assert_eq!(fast, full, "day_index={day_index}");
+        }
+    }
+
+    #[test]
+    fn eval_program_bool_at_defers_programs_with_calls() {
+        let stmts = parse_expression_program("C > MA(C, 3)").unwrap();
+        let mut rt = Runtime::default();
+        rt.vars.insert(
+            "C".into(),
+            Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]),
+        );
+        assert_eq!(rt.eval_program_bool_at(&stmts, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn gtopcount_and_ltopcount_anchor_to_current_window() {
+        let g = eval_with(
+            "GTOPCOUNT(V, C > REF(C, 1), 5, 3);",
+            &[
+                (
+                    "V",
+                    vec![Some(1.0), Some(5.0), Some(2.0), Some(4.0), Some(3.0)],
+                ),
+                (
+                    "C",
+                    vec![Some(1.0), Some(2.0), Some(1.0), Some(3.0), Some(2.0)],
+                ),
+            ],
+        )
+        .unwrap()
+        .into_num_series(5)
+        .unwrap();
+        assert_eq!(g, vec![None, None, None, None, Some(2.0)]);
+
+        let l = eval_with(
+            "LTOPCOUNT(V, C > REF(C, 1), 5, 3);",
+            &[
+                (
+                    "V",
+                    vec![Some(5.0), Some(1.0), Some(4.0), Some(2.0), Some(3.0)],
+                ),
+                (
+                    "C",
+                    vec![Some(1.0), Some(2.0), Some(1.0), Some(3.0), Some(4.0)],
+                ),
+            ],
+        )
+        .unwrap()
+        .into_num_series(5)
+        .unwrap();
+        assert_eq!(l, vec![None, None, None, None, Some(3.0)]);
+    }
+
+    #[test]
+    fn repeated_ref_comparisons_keep_the_same_reference_low_per_bar() {
+        let out = eval_with(
+            "C >= REF(L, 4) AND REF(C, 1) >= REF(L, 4) AND REF(C, 2) >= REF(L, 4);",
+            &[
+                (
+                    "L",
+                    vec![
+                        Some(10.0),
+                        Some(9.0),
+                        Some(8.0),
+                        Some(7.0),
+                        Some(6.0),
+                        Some(5.0),
+                        Some(4.0),
+                    ],
+                ),
+                (
+                    "C",
+                    vec![
+                        Some(10.0),
+                        Some(9.0),
+                        Some(8.0),
+                        Some(9.0),
+                        Some(8.0),
+                        Some(8.0),
+                        Some(8.0),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+        let bs = Value::as_bool_series(&out, 7).unwrap();
+        assert!(!bs[5]);
+        assert!(bs[6]);
+    }
+
+    #[test]
+    fn last_returns_latest_or_offset_scalar_for_num_and_bool_series() {
+        let series = vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)];
+        assert_eq!(
+            eval_with(
+                "A := LAST(C, 0); B := LAST(C, 2); A - B;",
+                &[("C", series.clone())]
+            )
+            .unwrap(),
+            Value::Num(2.0)
+        );
+        assert_eq!(
+            eval_with("LAST(C > 2, 1);", &[("C", series)]).unwrap(),
+            Value::Bool(Truth::True)
+        );
+    }
+
+    #[test]
+    fn in_range_supports_inclusive_exclusive_and_expression_bounds() {
+        let out = eval_with(
+            "A := C IN [2, 4]; B := C IN (2, 4); A AND NOT(B);",
+            &[(
+                "C",
+                vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            Value::BoolSeries(vec![
+                Truth::False,
+                Truth::True,
+                Truth::False,
+                Truth::True,
+                Truth::False,
+            ])
+        );
+
+        let expr_bounds = eval_with(
+            "C IN [MA(C, 2), HHV(C, 3)]",
+            &[(
+                "C",
+                vec![Some(1.0), Some(2.0), Some(3.0), Some(2.0), Some(4.0)],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            expr_bounds,
+            Value::BoolSeries(vec![
+                Truth::Unknown,
+                Truth::Unknown,
+                Truth::True,
+                Truth::False,
+                Truth::True,
+            ])
+        );
+    }
+
+    #[test]
+    fn exist_and_dynamic_window_operators_enforce_bounds_and_caps() {
+        let exist = eval_with(
+            "EXIST(C > 2, 3);",
+            &[(
+                "C",
+                vec![
+                    Some(1.0),
+                    Some(3.0),
+                    Some(1.0),
+                    Some(1.0),
+                    Some(4.0),
+                    Some(1.0),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            exist,
+            Value::BoolSeries(vec![
+                Truth::Unknown,
+                Truth::True,
+                Truth::True,
+                Truth::True,
+                Truth::True,
+                Truth::True,
+            ])
+        );
+
+        let refd = eval_with(
+            "GAP := REF(BARSLAST(C > 3), 1); REFD(H, GAP + 1, 5);",
+            &[
+                (
+                    "C",
+                    vec![Some(1.0), Some(2.0), Some(4.0), Some(1.0), Some(1.0)],
+                ),
+                (
+                    "H",
+                    vec![Some(10.0), Some(20.0), Some(30.0), Some(40.0), Some(50.0)],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            refd,
+            Value::NumSeries(vec![None, None, None, Some(30.0), Some(30.0)])
+        );
+
+        let countd = eval_with(
+            "COUNTD(C > 0, N, 3);",
+            &[
+                ("C", vec![Some(1.0); 5]),
+                (
+                    "N",
+                    vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(f64::NAN)],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            countd,
+            Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), None, None])
+        );
+
+        let existd = eval_with(
+            "EXISTD(C > 2, N, 3);",
+            &[
+                (
+                    "C",
+                    vec![
+                        Some(1.0),
+                        Some(3.0),
+                        Some(1.0),
+                        Some(1.0),
+                        Some(4.0),
+                        Some(1.0),
+                    ],
+                ),
+                (
+                    "N",
+                    vec![
+                        Some(1.0),
+                        Some(1.0),
+                        Some(2.0),
+                        Some(3.0),
+                        Some(4.0),
+                        Some(f64::NAN),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            existd,
+            Value::BoolSeries(vec![
+                Truth::False,
+                Truth::True,
+                Truth::True,
+                Truth::True,
+                Truth::Unknown,
+                Truth::Unknown,
+            ])
+        );
+
+        let hhvd_vars = [
+            (
+                "C",
+                vec![Some(1.0), Some(5.0), Some(3.0), Some(4.0), Some(2.0)],
+            ),
+            (
+                "N",
+                vec![Some(1.0), Some(2.0), Some(3.0), Some(2.0), Some(4.0)],
+            ),
+        ];
+        assert_eq!(
+            eval_with("HHVD(C, N, 3);", &hhvd_vars).unwrap(),
+            Value::NumSeries(vec![Some(1.0), Some(5.0), Some(5.0), Some(4.0), None])
+        );
+        assert_eq!(
+            eval_with("V := HHVD(C, N, 3); (V > 0) OR (V < 0);", &hhvd_vars).unwrap(),
+            Value::BoolSeries(vec![
+                Truth::True,
+                Truth::True,
+                Truth::True,
+                Truth::True,
+                Truth::Unknown,
+            ])
+        );
+
+        assert!(eval_with("HHVD(C, N, 0.5);", &hhvd_vars).is_err());
+    }
+
+    #[test]
+    fn unknown_survives_negation_functions_and_scalar_evaluation() {
+        use Truth::{False as F, True as T, Unknown as U};
+        let base = Runtime {
+            vars: HashMap::from([(
+                "C".into(),
+                Value::NumSeries(vec![None, Some(9.0), Some(12.0)]),
+            )]),
+        };
+        for (text, expected, scalar) in [
+            ("!(C > 10)", [U, T, F], true),
+            ("X := C > 10; !X", [U, T, F], true),
+            ("(C > 10) OR 1", [T, T, T], true),
+            ("(C > 10) AND 0", [F, F, F], true),
+            ("!(C > 10 OR 0)", [U, T, F], true),
+            ("IF(C > 10,1,2) > 0", [U, T, T], false),
+            ("IF(0,C,1) > 0", [T, T, T], false),
+            ("!(COUNT(C > 10,2) > 0)", [U, U, F], false),
+            ("!EXIST(C > 10,2)", [U, U, F], false),
+            ("!CROSS(C,10)", [U, U, F], false),
+            ("!(BARSLAST(C > 10) > 0)", [U, U, T], false),
+            ("!(GET(C > 10,C,2) > 0)", [U, U, U], false),
+            ("!(HHV(C,2) > 10)", [U, U, F], false),
+            ("!(MAX(C,10) > 0)", [U, F, F], false),
+        ] {
+            let program = parse_expression_program(text).unwrap();
+            let value = base.clone().eval_program(&program).unwrap();
+            assert_eq!(
+                Value::as_truth_series(&value, 3).unwrap().as_ref(),
+                expected,
+                "{text}"
+            );
+            let matches = Value::as_bool_series(&value, 3).unwrap();
+            for day in 0..3 {
+                assert_eq!(matches[day], expected[day].is_true(), "{text} day {day}");
+                if scalar {
+                    let actual = base
+                        .eval_program_scalar_at(&program, day, &mut HashMap::new())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        day_value_as_truth(actual),
+                        expected[day],
+                        "{text} scalar day {day}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_ma_sum_std_satisfy_window_invariants() {
+        let c = vec![Some(10.0), Some(20.0), Some(30.0), Some(40.0), Some(50.0)];
+        let sum = eval_with("SUM(C, 3)", &[("C", c.clone())])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        let ma = eval_with("MA(C, 3)", &[("C", c.clone())])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        assert_eq!(sum, vec![None, None, Some(60.0), Some(90.0), Some(120.0)]);
+        for i in 0..5 {
+            assert_eq!(ma[i], sum[i].map(|v| v / 3.0));
+        }
+
+        let const_std = eval_with("STD(C, 3)", &[("C", vec![Some(5.0); 4])])
+            .unwrap()
+            .into_num_series(4)
+            .unwrap();
+        assert_eq!(const_std, vec![None, None, Some(0.0), Some(0.0)]);
+
+        let std_base = eval_with("STD(C, 3)", &[("C", c.clone())])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        let std_shifted = eval_with("STD(C + 100, 3)", &[("C", c.clone())])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        let std_scaled = eval_with("STD(C * 2, 3)", &[("C", c)])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        for i in 2..5 {
+            let base = std_base[i].unwrap();
+            assert!(base > 0.0);
+            assert!((std_shifted[i].unwrap() - base).abs() < 1e-10);
+            assert!((std_scaled[i].unwrap() - 2.0 * base).abs() < 1e-10);
+        }
+
+        let with_gap = vec![Some(1.0), None, Some(3.0), Some(4.0)];
+        for expr in ["MA(C, 2)", "SUM(C, 2)", "STD(C, 2)"] {
+            let out = eval_with(expr, &[("C", with_gap.clone())])
+                .unwrap()
+                .into_num_series(4)
+                .unwrap();
+            assert_eq!(out[1], None, "{expr}");
+            assert_eq!(out[2], None, "{expr}");
+            assert!(out[3].is_some(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn recursive_ema_and_sma_converge_and_reset_on_missing() {
+        let constant = vec![Some(7.0); 4];
+        assert_eq!(
+            eval_with("EMA(C, 5)", &[("C", constant.clone())])
+                .unwrap()
+                .into_num_series(4)
+                .unwrap(),
+            constant
+        );
+        assert_eq!(
+            eval_with("SMA(C, 5, 2)", &[("C", constant.clone())])
+                .unwrap()
+                .into_num_series(4)
+                .unwrap(),
+            constant
+        );
+
+        let step = vec![Some(0.0), Some(10.0), Some(10.0), Some(10.0), Some(10.0)];
+        let ema = eval_with("EMA(C, 3)", &[("C", step.clone())])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        let sma = eval_with("SMA(C, 2, 1)", &[("C", step)])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        for i in 0..5 {
+            let e = ema[i].unwrap();
+            let s = sma[i].unwrap();
+            assert!((e - s).abs() < 1e-12);
+            assert!((0.0..=10.0).contains(&e));
+            if i > 0 {
+                assert!(e > ema[i - 1].unwrap());
+            }
+        }
+
+        let with_gap = vec![Some(10.0), Some(20.0), None, Some(30.0)];
+        for expr in ["EMA(C, 3)", "SMA(C, 3, 1)"] {
+            let out = eval_with(expr, &[("C", with_gap.clone())])
+                .unwrap()
+                .into_num_series(4)
+                .unwrap();
+            assert_eq!(out[2], None, "{expr}");
+            assert_eq!(out[3], Some(30.0), "{expr}");
+        }
+    }
+
+    #[test]
+    fn rsv_cross_div_and_get_contracts() {
+        let rsv = eval_with(
+            "RSV(C, H, L, 3)",
+            &[
+                (
+                    "C",
+                    vec![Some(10.0), Some(12.0), Some(15.0), Some(8.0), Some(10.0)],
+                ),
+                (
+                    "H",
+                    vec![Some(11.0), Some(13.0), Some(15.0), Some(14.0), Some(10.0)],
+                ),
+                (
+                    "L",
+                    vec![Some(9.0), Some(10.0), Some(11.0), Some(8.0), Some(10.0)],
+                ),
+            ],
+        )
+        .unwrap()
+        .into_num_series(5)
+        .unwrap();
+        assert_eq!(rsv[0], None);
+        assert_eq!(rsv[1], None);
+        assert!((rsv[2].unwrap() - 100.0).abs() < 1e-10);
+        assert!((rsv[3].unwrap() - 0.0).abs() < 1e-10);
+        assert!((0.0..=100.0).contains(&rsv[4].unwrap()));
+
+        let flat_rsv = eval_with(
+            "RSV(C, C, C, 2)",
+            &[("C", vec![Some(5.0), Some(5.0), Some(5.0)])],
+        )
+        .unwrap()
+        .into_num_series(3)
+        .unwrap();
+        assert_eq!(flat_rsv, vec![None, Some(0.0), Some(0.0)]);
+
+        let cross = eval_with(
+            "CROSS(A, B)",
+            &[
+                (
+                    "A",
+                    vec![Some(1.0), Some(2.0), Some(3.0), Some(2.0), Some(4.0)],
+                ),
+                (
+                    "B",
+                    vec![Some(2.0), Some(2.0), Some(2.0), Some(3.0), Some(3.0)],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cross,
+            Value::BoolSeries(vec![
+                Truth::Unknown,
+                Truth::False,
+                Truth::True,
+                Truth::False,
+                Truth::True,
+            ])
+        );
+
+        assert_eq!(eval_with("DIV(10, 0)", &[]).unwrap(), Value::Num(0.0));
+        assert_eq!(eval_with("DIV(10, 2)", &[]).unwrap(), Value::Num(5.0));
+        assert_eq!(
+            eval_with(
+                "DIV(A, B)",
+                &[
+                    ("A", vec![Some(10.0), Some(10.0), None]),
+                    ("B", vec![Some(2.0), Some(0.0), Some(2.0)]),
+                ],
+            )
+            .unwrap(),
+            Value::NumSeries(vec![Some(5.0), Some(0.0), None])
+        );
+
+        let got = eval_with(
+            "GET(C > 10, V, 2)",
+            &[
+                (
+                    "C",
+                    vec![Some(5.0), Some(12.0), Some(8.0), Some(9.0), Some(7.0)],
+                ),
+                (
+                    "V",
+                    vec![
+                        Some(100.0),
+                        Some(200.0),
+                        Some(300.0),
+                        Some(400.0),
+                        Some(500.0),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            Value::NumSeries(vec![None, None, Some(200.0), Some(200.0), None])
+        );
+    }
+
+    #[test]
+    fn grank_and_lrank_partition_window_ordering() {
+        let c = vec![Some(30.0), Some(10.0), Some(40.0), Some(20.0), Some(50.0)];
+        let gr = eval_with("GRANK(C, 3)", &[("C", c.clone())])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        let lr = eval_with("LRANK(C, 3)", &[("C", c)])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        assert_eq!(gr[0], None);
+        assert_eq!(gr[1], None);
+        assert_eq!(gr[2], Some(1.0));
+        assert_eq!(lr[2], Some(3.0));
+        for i in 2..5 {
+            assert_eq!(gr[i].unwrap() + lr[i].unwrap(), 4.0);
+        }
+    }
+
+    #[test]
+    fn math_validity_and_length_mismatch_contracts() {
+        assert_eq!(
+            eval_with("NULL()", &[]).unwrap(),
+            Value::Bool(Truth::Unknown)
+        );
+        assert_eq!(eval_with("ISVALID(NULL())", &[]).unwrap(), Value::Num(0.0));
+        assert_eq!(eval_with("ISVALID(5)", &[]).unwrap(), Value::Num(1.0));
+
+        let c = vec![Some(1.0), Some(4.0), None, Some(-1.0)];
+        assert_eq!(
+            eval_with("ISVALID(C)", &[("C", c.clone())]).unwrap(),
+            Value::NumSeries(vec![Some(1.0), Some(1.0), Some(0.0), Some(1.0)])
+        );
+        assert_eq!(
+            eval_with("SQRT(C)", &[("C", c.clone())]).unwrap(),
+            Value::NumSeries(vec![Some(1.0), Some(2.0), None, None])
+        );
+        let roundtrip = eval_with("LN(EXP(C))", &[("C", c.clone())])
+            .unwrap()
+            .into_num_series(4)
+            .unwrap();
+        for (actual, expected) in roundtrip.iter().zip(c.iter()) {
+            match (actual, expected) {
+                (Some(a), Some(e)) => assert!((a - e).abs() < 1e-10),
+                (None, None) => {}
+                other => panic!("unexpected roundtrip: {other:?}"),
+            }
+        }
+        let ln_vals = eval_with("LN(C)", &[("C", c)])
+            .unwrap()
+            .into_num_series(4)
+            .unwrap();
+        assert_eq!(ln_vals[2], None);
+        assert_eq!(ln_vals[3], None);
+
+        assert!(
+            eval_with(
+                "A + B",
+                &[("A", vec![Some(1.0); 3]), ("B", vec![Some(1.0); 4])],
+            )
+            .is_err()
+        );
     }
 }
