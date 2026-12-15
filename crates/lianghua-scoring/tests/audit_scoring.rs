@@ -72,7 +72,7 @@ fn scoring_complex_rules_match_independent_calculation() {
         Value::NumSeries(vec![
             Some(1.0),
             Some(2.0),
-            None, // Unknown collapses to false and must reset streak to 0
+            None, // Unknown collapses to false; 1-day gap still continues streak
             Some(3.0),
             Some(4.0),
             Some(5.0),
@@ -106,7 +106,8 @@ fn scoring_complex_rules_match_independent_calculation() {
     assert!(!rt.vars.contains_key("M3"));
     assert!(!rt.vars.contains_key("VR"));
 
-    // Rule 1: start_index = 2, streak resets on None at i=2, then builds 1,2,3 on i=3,4,5 and 1 on i=7
+    // Rule 1: start_index = 2, i=0,1 hit (streak 1,2), None at i=2 is a 1-day gap (<=3),
+    // so i=3,4,5 continue as 3,4,5; i=6 is another 1-day gap, so i=7 continues as 6.
     let rows1 = evaluate_cached_rule_triggers(&rules[1], "000001.SZ", &dates, 2, &mut rt).unwrap();
     assert_eq!(
         rows1
@@ -114,10 +115,10 @@ fn scoring_complex_rules_match_independent_calculation() {
             .map(|r| (r.trade_date.as_str(), r.streak))
             .collect::<Vec<_>>(),
         vec![
-            ("20260104", 1),
-            ("20260105", 2),
-            ("20260106", 3),
-            ("20260108", 1)
+            ("20260104", 3),
+            ("20260105", 4),
+            ("20260106", 5),
+            ("20260108", 6)
         ]
     );
 }

@@ -122,7 +122,7 @@ pub fn scoring_compute_resume_key(
 ) -> Result<String, String> {
     let mut hash = DefaultHasher::new();
     (
-        "trigger-compute-v3-pure-rules",
+        "trigger-compute-v4-gap3-streak",
         adj_type,
         start_date,
         end_date,

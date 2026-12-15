@@ -153,15 +153,24 @@ pub fn evaluate_cached_rule_triggers(
     let mut hit_indices = Vec::new();
     let mut streaks = Vec::new();
     let mut current_streak: i32 = 0;
+    let mut missed_days: usize = 0;
     for (idx, &is_hit) in hits.iter().enumerate() {
         if is_hit {
-            current_streak += 1;
+            if current_streak > 0 && missed_days <= 3 {
+                current_streak += 1;
+            } else {
+                current_streak = 1;
+            }
+            missed_days = 0;
             if idx >= start_index {
                 hit_indices.push(idx);
                 streaks.push(current_streak);
             }
-        } else {
-            current_streak = 0;
+        } else if current_streak > 0 {
+            missed_days += 1;
+            if missed_days > 3 {
+                current_streak = 0;
+            }
         }
     }
 
@@ -239,21 +248,27 @@ mod tests {
         rt.vars.insert(
             "C".into(),
             Value::NumSeries(vec![
-                Some(9.0),
-                Some(10.0),
-                Some(12.0),
-                Some(8.0),
-                Some(11.0),
+                Some(9.0),  // 0: miss
+                Some(10.0), // 1: hit -> streak 1
+                Some(12.0), // 2: hit -> streak 2
+                Some(8.0),  // 3: miss (gap 1)
+                Some(11.0), // 4: hit -> streak 3 (within 3-day gap)
+                Some(8.0),  // 5: miss (gap 1)
+                Some(8.0),  // 6: miss (gap 2)
+                Some(8.0),  // 7: miss (gap 3)
+                Some(11.0), // 8: hit -> streak 4 (exact 3-day gap)
+                Some(8.0),  // 9: miss (gap 1)
+                Some(8.0),  // 10: miss (gap 2)
+                Some(8.0),  // 11: miss (gap 3)
+                Some(8.0),  // 12: miss (gap 4 -> reset)
+                Some(11.0), // 13: hit -> streak 1
             ]),
         );
-        let dates: Vec<String> = ["20260101", "20260102", "20260103", "20260104", "20260105"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let dates: Vec<String> = (1..=14).map(|d| format!("202601{d:02}")).collect();
 
         let rows =
             evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 0, &mut rt).unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].trade_date, "20260102");
         assert_eq!(rows[0].streak, 1);
         assert_eq!(rows[1].trade_date, "20260103");
@@ -261,7 +276,11 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&rows[1].fields_json).unwrap();
         assert_eq!(parsed, json!({ "pass": true, "level": 2.0 }));
         assert_eq!(rows[2].trade_date, "20260105");
-        assert_eq!(rows[2].streak, 1);
+        assert_eq!(rows[2].streak, 3);
+        assert_eq!(rows[3].trade_date, "20260109");
+        assert_eq!(rows[3].streak, 4);
+        assert_eq!(rows[4].trade_date, "20260114");
+        assert_eq!(rows[4].streak, 1);
     }
 
     #[test]
@@ -271,25 +290,25 @@ mod tests {
         rt.vars.insert(
             "C".into(),
             Value::NumSeries(vec![
-                Some(10.0),
-                Some(11.0),
-                Some(12.0),
-                Some(9.0),
-                Some(13.0),
+                Some(10.0), // 0: hit (1)
+                Some(9.0),  // 1: miss (gap 1)
+                Some(12.0), // 2: hit (2) <- start_index
+                Some(9.0),  // 3: miss (gap 1)
+                Some(9.0),  // 4: miss (gap 2)
+                Some(9.0),  // 5: miss (gap 3)
+                Some(9.0),  // 6: miss (gap 4 -> reset)
+                Some(13.0), // 7: hit (1)
             ]),
         );
-        let dates: Vec<String> = ["20260101", "20260102", "20260103", "20260104", "20260105"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let dates: Vec<String> = (1..=8).map(|d| format!("2026010{d}")).collect();
 
         let rows =
             evaluate_cached_rule_triggers(&rules[0], "000001.SZ", &dates, 2, &mut rt).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].trade_date, "20260103");
-        assert_eq!(rows[0].streak, 3);
+        assert_eq!(rows[0].streak, 2);
         assert_eq!(rows[0].fields_json, "{}");
-        assert_eq!(rows[1].trade_date, "20260105");
+        assert_eq!(rows[1].trade_date, "20260108");
         assert_eq!(rows[1].streak, 1);
     }
 
