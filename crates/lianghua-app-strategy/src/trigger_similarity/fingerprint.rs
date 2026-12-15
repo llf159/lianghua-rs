@@ -58,52 +58,176 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-pub(super) fn kernel_responses(values: &[Option<f64>]) -> Vec<f64> {
-    let weights = (|len: usize| -> Arc<TemporalKernelWeights> {
-        TEMPORAL_KERNEL_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            Arc::clone(cache.entry(len).or_insert_with(|| {
-                let uniform = vec![1.0; len];
-                let short_exp = (0..len)
-                    .map(|index| {
-                        let age = len - 1 - index;
-                        if age < (10) {
-                            0.5_f64.powf(age as f64 / (5.0))
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let medium_exp = (0..len)
-                    .map(|index| {
-                        let age = len - 1 - index;
-                        if age < (30) {
-                            0.5_f64.powf(age as f64 / (10.0))
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let recent_linear = (1..=len).map(|value| value as f64).collect::<Vec<_>>();
-                let mut turning = vec![0.0; len];
-                if len >= 3 {
-                    turning[len - 3] = 1.0;
-                    turning[len - 2] = -2.0;
-                    turning[len - 1] = 1.0;
-                } else if len >= 2 {
-                    turning[len - 2] = -1.0;
-                    turning[len - 1] = 1.0;
-                }
-                Arc::new(TemporalKernelWeights {
-                    uniform,
-                    short_exp,
-                    medium_exp,
-                    recent_linear,
-                    turning,
+pub(super) fn get_temporal_kernel_weights(len: usize) -> Arc<TemporalKernelWeights> {
+    TEMPORAL_KERNEL_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        Arc::clone(cache.entry(len).or_insert_with(|| {
+            let uniform = vec![1.0; len];
+            let short_exp = (0..len)
+                .map(|index| {
+                    let age = len - 1 - index;
+                    if age < 10 {
+                        0.5_f64.powf(age as f64 / 5.0)
+                    } else {
+                        0.0
+                    }
                 })
-            }))
-        })
-    })(values.len());
+                .collect::<Vec<_>>();
+            let medium_exp = (0..len)
+                .map(|index| {
+                    let age = len - 1 - index;
+                    if age < 30 {
+                        0.5_f64.powf(age as f64 / 10.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let recent_linear = (1..=len).map(|value| value as f64).collect::<Vec<_>>();
+            let mut turning = vec![0.0; len];
+            if len >= 3 {
+                turning[len - 3] = 1.0;
+                turning[len - 2] = -2.0;
+                turning[len - 1] = 1.0;
+            } else if len >= 2 {
+                turning[len - 2] = -1.0;
+                turning[len - 1] = 1.0;
+            }
+            Arc::new(TemporalKernelWeights {
+                uniform,
+                short_exp,
+                medium_exp,
+                recent_linear,
+                turning,
+            })
+        }))
+    })
+}
+
+/// 将 `values`（以非有限值 `NaN` 表示缺失）的时序签名直接追加到 `out`，
+/// 避免中间 `Vec` 分配与多次遍历。若有效点数不足或标准化方差为零返回 `false`（不修改 `out`）。
+pub(super) fn append_temporal_signature_f64(
+    values: &[f64],
+    segments: usize,
+    standardize: bool,
+    weights: &TemporalKernelWeights,
+    out: &mut Vec<f64>,
+) -> bool {
+    let len = values.len();
+    let mut finite_count = 0usize;
+    let mut sum = 0.0;
+    for &v in values {
+        if v.is_finite() {
+            finite_count += 1;
+            sum += v;
+        }
+    }
+    if finite_count < 2 {
+        return false;
+    }
+    let (mean, inv_std) = if standardize {
+        let mean = sum / finite_count as f64;
+        let mut var_sum = 0.0;
+        for &v in values {
+            if v.is_finite() {
+                let d = v - mean;
+                var_sum += d * d;
+            }
+        }
+        let std = (var_sum / finite_count as f64).sqrt();
+        if std <= EPS {
+            return false;
+        }
+        (mean, 1.0 / std)
+    } else {
+        (0.0, 1.0)
+    };
+
+    out.reserve(segments + KERNEL_NAMES.len() + 1);
+    for segment in 0..segments {
+        let start = segment * len / segments;
+        let end = (segment + 1) * len / segments;
+        let mut seg_sum = 0.0;
+        let mut seg_count = 0usize;
+        for &v in &values[start..end] {
+            if v.is_finite() {
+                let x = if standardize { (v - mean) * inv_std } else { v };
+                seg_sum += x;
+                seg_count += 1;
+            }
+        }
+        out.push(if seg_count == 0 {
+            0.0
+        } else {
+            seg_sum / seg_count as f64
+        });
+    }
+
+    let mut stage_levels = [0.0; 3];
+    for (stage, slot) in stage_levels.iter_mut().enumerate() {
+        let start = stage * len / 3;
+        let end = (stage + 1) * len / 3;
+        let mut s_sum = 0.0;
+        let mut s_count = 0usize;
+        for &v in &values[start..end] {
+            if v.is_finite() {
+                let x = if standardize { (v - mean) * inv_std } else { v };
+                s_sum += x;
+                s_count += 1;
+            }
+        }
+        *slot = if s_count == 0 {
+            0.0
+        } else {
+            s_sum / s_count as f64
+        };
+    }
+
+    let mut u_num = 0.0;
+    let mut u_den = 0.0;
+    let mut se_num = 0.0;
+    let mut se_den = 0.0;
+    let mut me_num = 0.0;
+    let mut me_den = 0.0;
+    let mut rl_num = 0.0;
+    let mut rl_den = 0.0;
+    let mut tu_num = 0.0;
+    let mut tu_den = 0.0;
+    for (i, &v) in values.iter().enumerate() {
+        if v.is_finite() {
+            let x = if standardize { (v - mean) * inv_std } else { v };
+            let wu = weights.uniform[i];
+            u_num += x * wu;
+            u_den += wu.abs();
+            let wse = weights.short_exp[i];
+            se_num += x * wse;
+            se_den += wse.abs();
+            let wme = weights.medium_exp[i];
+            me_num += x * wme;
+            me_den += wme.abs();
+            let wrl = weights.recent_linear[i];
+            rl_num += x * wrl;
+            rl_den += wrl.abs();
+            let wtu = weights.turning[i];
+            tu_num += x * wtu;
+            tu_den += wtu.abs();
+        }
+    }
+    let proj = |num: f64, den: f64| if den <= EPS { 0.0 } else { num / den };
+    out.push(proj(u_num, u_den));
+    out.push(proj(se_num, se_den));
+    out.push(proj(me_num, me_den));
+    out.push(proj(rl_num, rl_den));
+    out.push(stage_levels[1] - stage_levels[0]);
+    out.push(stage_levels[2] - stage_levels[1]);
+    out.push(stage_levels[2] - stage_levels[0]);
+    out.push(proj(tu_num, tu_den));
+    out.push(1.0);
+    true
+}
+
+pub(super) fn kernel_responses(values: &[Option<f64>]) -> Vec<f64> {
+    let weights = get_temporal_kernel_weights(values.len());
     let stage_levels = pool_series(values, 3);
     let front_to_middle = stage_levels[1] - stage_levels[0];
     let middle_to_back = stage_levels[2] - stage_levels[1];
@@ -168,16 +292,21 @@ pub(super) fn build_trigger_fingerprint(
     window_dates: &[String],
     segments: usize,
 ) -> TriggerFingerprint {
-    let date_index = window_dates
-        .iter()
-        .enumerate()
-        .map(|(i, date)| (date.as_str(), i))
-        .collect::<HashMap<_, _>>();
+    let dates_sorted = window_dates.windows(2).all(|pair| pair[0] < pair[1]);
     let mut by_rule = std::collections::BTreeMap::<usize, Vec<RuleTriggerHit>>::new();
-    let mut total_count = vec![Some(0.0); window_dates.len()];
-    let mut first_count = vec![Some(0.0); window_dates.len()];
+    let mut total_count_series = vec![0.0_f64; window_dates.len()];
+    let mut first_count_series = vec![0.0_f64; window_dates.len()];
     for event in events {
-        if let Some(index) = date_index.get(event.trade_date.as_str()).copied() {
+        let found = if dates_sorted {
+            window_dates
+                .binary_search_by(|date| date.as_str().cmp(event.trade_date.as_str()))
+                .ok()
+        } else {
+            window_dates
+                .iter()
+                .position(|date| date.as_str() == event.trade_date.as_str())
+        };
+        if let Some(index) = found {
             let hit = RuleTriggerHit {
                 day_index: index,
                 streak: event.streak.max(1),
@@ -191,29 +320,36 @@ pub(super) fn build_trigger_fingerprint(
     }
     for hits in by_rule.values_mut() {
         hits.sort_unstable_by_key(|hit| hit.day_index);
-        let mut merged = Vec::<RuleTriggerHit>::with_capacity(hits.len());
-        for hit in hits.drain(..) {
-            if let Some(previous) = merged.last_mut()
-                && previous.day_index == hit.day_index
-            {
-                previous.streak = previous.streak.max(hit.streak);
+        let mut write = 0usize;
+        for read in 0..hits.len() {
+            let hit = hits[read];
+            if write > 0 && hits[write - 1].day_index == hit.day_index {
+                hits[write - 1].streak = hits[write - 1].streak.max(hit.streak);
             } else {
-                merged.push(hit);
+                hits[write] = hit;
+                write += 1;
             }
         }
-        *hits = merged;
+        hits.truncate(write);
         for hit in hits.iter() {
-            total_count[hit.day_index] = Some(total_count[hit.day_index].unwrap_or(0.0) + 1.0);
+            total_count_series[hit.day_index] += 1.0;
             if hit.streak <= 1 {
-                first_count[hit.day_index] = Some(first_count[hit.day_index].unwrap_or(0.0) + 1.0);
+                first_count_series[hit.day_index] += 1.0;
             }
         }
     }
     let signature_len = segments + KERNEL_NAMES.len() + 1;
-    let total_count = temporal_signature(&total_count, segments, false)
-        .unwrap_or_else(|| vec![0.0; signature_len]);
-    let first_count = temporal_signature(&first_count, segments, false)
-        .unwrap_or_else(|| vec![0.0; signature_len]);
+    let weights = get_temporal_kernel_weights(window_dates.len());
+    let mut total_count = Vec::with_capacity(signature_len);
+    if !append_temporal_signature_f64(&total_count_series, segments, false, &weights, &mut total_count)
+    {
+        total_count.resize(signature_len, 0.0);
+    }
+    let mut first_count = Vec::with_capacity(signature_len);
+    if !append_temporal_signature_f64(&first_count_series, segments, false, &weights, &mut first_count)
+    {
+        first_count.resize(signature_len, 0.0);
+    }
     TriggerFingerprint {
         by_rule,
         total_count_norm: vector_norm(&total_count),

@@ -271,7 +271,7 @@ fn compute_validated_cyq_snapshot(bars: &[CyqBar], index: usize, config: CyqConf
             config.factor,
         );
 
-        if (bar.high - bar.low).abs() < EPS {
+        if (bar.high - bar.low).abs() < EPS || low_index > high_index {
             chips[avg_index] += (config.factor as f64 - 1.0) * turnover_rate / 2.0;
             continue;
         }

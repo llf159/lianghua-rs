@@ -7,7 +7,13 @@ use std::{
     time::SystemTime,
 };
 
-use duckdb::params_from_iter;
+use duckdb::{
+    arrow::{
+        array::{Array, Float64Array, StringArray},
+        record_batch::RecordBatch,
+    },
+    params, params_from_iter,
+};
 
 use crate::{
     data::{
@@ -234,13 +240,186 @@ pub fn incremental_ind_history_need(inds_cache: &[IndsCache], warmup_need: usize
     warmup_need
 }
 
+pub fn select_required_field_indices(inds_cache: &[IndsCache]) -> Vec<usize> {
+    let mut required_keys = HashSet::<&str>::new();
+    for ind in inds_cache {
+        for ident in &ind.input_identifiers {
+            required_keys.insert(ident.as_str());
+        }
+    }
+    if required_keys.contains("TOR_R") {
+        required_keys.insert("TOR");
+    }
+    STOCK_DATA_RUNTIME_FIELDS
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, field)| required_keys.contains(field.runtime_key).then_some(idx))
+        .collect()
+}
+
+fn build_history_select_exprs(
+    dr: &DataReader,
+    field_indices: &[usize],
+    table_prefix: &str,
+) -> Vec<String> {
+    let runtime_to_db = dr
+        .cols_table
+        .iter()
+        .map(|(db_col, key)| (key.as_str(), db_col.as_str()))
+        .collect::<HashMap<_, _>>();
+    field_indices
+        .iter()
+        .map(|&idx| {
+            let field = &STOCK_DATA_RUNTIME_FIELDS[idx];
+            match runtime_to_db.get(field.runtime_key) {
+                Some(db_col) => format!(
+                    "TRY_CAST({table_prefix}\"{db_col}\" AS DOUBLE) AS \"{}\"",
+                    field.runtime_key
+                ),
+                None => format!("CAST(NULL AS DOUBLE) AS \"{}\"", field.runtime_key),
+            }
+        })
+        .collect()
+}
+
+fn stream_history_stmt<F>(
+    stmt: &mut duckdb::Statement<'_>,
+    field_indices: &[usize],
+    end_dates: &HashMap<String, String>,
+    warmup_need: usize,
+    mut on_stock: F,
+) -> Result<(), String>
+where
+    F: FnMut(String, RowData) -> Result<(), String>,
+{
+    let field_count = field_indices.len();
+    let mut current_code = String::new();
+    let mut current_end_date: Option<&str> = None;
+    let mut current_dates: Vec<String> = Vec::new();
+    let mut current_cols: Vec<Vec<Option<f64>>> = Vec::new();
+
+    let flush_current = |code: &mut String,
+                         end_date: &mut Option<&str>,
+                         dates: &mut Vec<String>,
+                         cols: &mut Vec<Vec<Option<f64>>>,
+                         on_stock: &mut F|
+     -> Result<(), String> {
+        if end_date.is_none() || dates.is_empty() {
+            code.clear();
+            *end_date = None;
+            dates.clear();
+            cols.clear();
+            return Ok(());
+        }
+        let moved_code = std::mem::take(code);
+        *end_date = None;
+        let mut moved_dates = std::mem::take(dates);
+        let mut moved_cols = std::mem::take(cols);
+        if warmup_need < i64::MAX as usize && moved_dates.len() > warmup_need {
+            let drop_len = moved_dates.len() - warmup_need;
+            moved_dates.drain(..drop_len);
+            for col_vec in &mut moved_cols {
+                col_vec.drain(..drop_len);
+            }
+        }
+        let col_map = field_indices
+            .iter()
+            .zip(moved_cols)
+            .map(|(&idx, values)| {
+                (
+                    STOCK_DATA_RUNTIME_FIELDS[idx].runtime_key.to_string(),
+                    values,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let row_data = RowData {
+            trade_dates: moved_dates,
+            cols: col_map,
+        };
+        row_data.validate()?;
+        on_stock(moved_code, row_data)
+    };
+
+    while let Some(array) = stmt
+        .step()
+        .map_err(|e| format!("读取批量warmup历史数据块失败: {e}"))?
+    {
+        let batch = RecordBatch::from(&array);
+        let codes = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("批量warmup查询ts_code不是字符串")?;
+        let dates = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or("批量warmup查询trade_date不是字符串")?;
+        let numeric = (0..field_count)
+            .map(|idx| {
+                batch
+                    .column(idx + 2)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or("批量warmup查询数值列不是DOUBLE")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for row_idx in 0..batch.num_rows() {
+            if codes.is_null(row_idx) || dates.is_null(row_idx) {
+                return Err("批量warmup查询的ts_code或trade_date为空".to_string());
+            }
+            let code = codes.value(row_idx);
+            if code != current_code {
+                flush_current(
+                    &mut current_code,
+                    &mut current_end_date,
+                    &mut current_dates,
+                    &mut current_cols,
+                    &mut on_stock,
+                )?;
+                current_code.push_str(code);
+                current_end_date = end_dates
+                    .get(code)
+                    .map(|d| d.trim())
+                    .filter(|d| !d.is_empty());
+                if current_end_date.is_some() {
+                    current_cols = (0..field_count).map(|_| Vec::new()).collect();
+                }
+            }
+            let Some(end_date) = current_end_date else {
+                continue;
+            };
+            let date = dates.value(row_idx);
+            if date > end_date {
+                continue;
+            }
+            current_dates.push(date.to_string());
+            for (col_vec, column) in current_cols.iter_mut().zip(&numeric) {
+                col_vec.push((!column.is_null(row_idx)).then(|| column.value(row_idx)));
+            }
+        }
+    }
+
+    flush_current(
+        &mut current_code,
+        &mut current_end_date,
+        &mut current_dates,
+        &mut current_cols,
+        &mut on_stock,
+    )?;
+
+    Ok(())
+}
+
 pub fn load_many_tail_rows_with_warmup_need(
     dr: &DataReader,
     adj_type: &str,
     end_dates: &HashMap<String, String>,
     warmup_need: usize,
+    inds_cache: &[IndsCache],
 ) -> Result<HashMap<String, RowData>, String> {
-    if warmup_need == 0 || end_dates.is_empty() {
+    if warmup_need == 0 || end_dates.is_empty() || inds_cache.is_empty() {
         return Ok(HashMap::new());
     }
 
@@ -260,60 +439,39 @@ pub fn load_many_tail_rows_with_warmup_need(
         return Ok(HashMap::new());
     }
 
-    let runtime_to_db = dr
-        .cols_table
-        .iter()
-        .map(|(db_col, key)| (key.as_str(), db_col.as_str()))
-        .collect::<HashMap<_, _>>();
-    let input_selects = STOCK_DATA_RUNTIME_FIELDS
-        .iter()
-        .map(|field| match runtime_to_db.get(field.runtime_key) {
-            Some(db_col) => {
-                format!(
-                    "TRY_CAST(stock_data.\"{db_col}\" AS DOUBLE) AS \"{}\"",
-                    field.runtime_key
-                )
-            }
-            None => format!("CAST(NULL AS DOUBLE) AS \"{}\"", field.runtime_key),
-        })
-        .collect::<Vec<_>>();
-    let output_selects = STOCK_DATA_RUNTIME_FIELDS
-        .iter()
-        .map(|field| format!("ranked.\"{}\"", field.runtime_key))
-        .collect::<Vec<_>>();
+    let field_indices = select_required_field_indices(inds_cache);
+    let input_selects = build_history_select_exprs(dr, &field_indices, "stock_data.");
+    let extra_select = if input_selects.is_empty() {
+        String::new()
+    } else {
+        format!(",\n                {}", input_selects.join(",\n                "))
+    };
     let values_sql = std::iter::repeat_n("(?, ?)", requests.len())
         .collect::<Vec<_>>()
         .join(", ");
+    let qualify_sql = if warmup_need < i64::MAX as usize {
+        format!(
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY stock_data.ts_code ORDER BY stock_data.trade_date DESC) <= {warmup_need}"
+        )
+    } else {
+        String::new()
+    };
     let sql = format!(
         r#"
         WITH requested(ts_code, end_date) AS (
             VALUES {values_sql}
-        ),
-        ranked AS (
-            SELECT
-                stock_data.ts_code,
-                stock_data.trade_date,
-                {},
-                ROW_NUMBER() OVER (
-                    PARTITION BY stock_data.ts_code
-                    ORDER BY stock_data.trade_date DESC
-                ) AS row_num
-            FROM stock_data
-            INNER JOIN requested
-                ON requested.ts_code = stock_data.ts_code
-            WHERE stock_data.adj_type = ?
-              AND stock_data.trade_date <= requested.end_date
         )
         SELECT
-            ranked.ts_code,
-            ranked.trade_date,
-            {}
-        FROM ranked
-        WHERE row_num <= {warmup_need}
-        ORDER BY ranked.ts_code ASC, ranked.trade_date ASC
+            stock_data.ts_code,
+            stock_data.trade_date{extra_select}
+        FROM stock_data
+        INNER JOIN requested
+            ON requested.ts_code = stock_data.ts_code
+        WHERE stock_data.adj_type = ?
+          AND stock_data.trade_date <= requested.end_date
+        {qualify_sql}
+        ORDER BY stock_data.ts_code ASC, stock_data.trade_date ASC
         "#,
-        input_selects.join(",\n                "),
-        output_selects.join(",\n            "),
     );
 
     let mut params = Vec::with_capacity(requests.len() * 2 + 1);
@@ -327,73 +485,104 @@ pub fn load_many_tail_rows_with_warmup_need(
         .conn
         .prepare(&sql)
         .map_err(|e| format!("预编译批量warmup历史查询失败: {e}"))?;
-    let mut rows = stmt
-        .query(params_from_iter(params.iter()))
+    stmt.execute(params_from_iter(params.iter()))
         .map_err(|e| format!("执行批量warmup历史查询失败: {e}"))?;
 
-    let mut trade_dates_by_stock = HashMap::<String, Vec<String>>::new();
-    let mut cols_by_stock = HashMap::<String, HashMap<String, Vec<Option<f64>>>>::new();
-
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| format!("读取批量warmup历史查询结果失败: {e}"))?
-    {
-        let ts_code: String = row.get(0).map_err(|e| format!("读取ts_code失败: {e}"))?;
-        let trade_date: String = row.get(1).map_err(|e| format!("读取trade_date失败: {e}"))?;
-        trade_dates_by_stock
-            .entry(ts_code.clone())
-            .or_default()
-            .push(trade_date);
-
-        let cols = cols_by_stock.entry(ts_code).or_insert_with(|| {
-            STOCK_DATA_RUNTIME_FIELDS
-                .iter()
-                .map(|field| (field.runtime_key.to_string(), Vec::new()))
-                .collect::<HashMap<_, _>>()
-        });
-        for (idx, field) in STOCK_DATA_RUNTIME_FIELDS.iter().enumerate() {
-            let value: Option<f64> = row
-                .get(idx + 2)
-                .map_err(|e| format!("读取{}失败: {e}", field.runtime_key))?;
-            cols.get_mut(field.runtime_key)
-                .expect("indicator input key should exist")
-                .push(value);
-        }
-    }
-
-    let mut out = HashMap::with_capacity(trade_dates_by_stock.len());
-    for (ts_code, trade_dates) in trade_dates_by_stock {
-        let cols = cols_by_stock
-            .remove(&ts_code)
-            .ok_or_else(|| format!("批量warmup缺少列数据: {ts_code}"))?;
-        let row_data = RowData { trade_dates, cols };
-        row_data.validate()?;
-        out.insert(ts_code, row_data);
-    }
+    let mut out = HashMap::with_capacity(requests.len());
+    stream_history_stmt(
+        &mut stmt,
+        &field_indices,
+        end_dates,
+        warmup_need,
+        |ts_code, row_data| {
+            out.insert(ts_code, row_data);
+            Ok(())
+        },
+    )?;
 
     Ok(out)
 }
 
-fn pro_bar_rows_to_row_data(rows: &[ProBarRow]) -> Result<RowData, String> {
+/// Stream full-market history in a single DuckDB scan ordered by (ts_code, trade_date),
+/// invoking `on_stock` for each stock present in `end_dates`.
+pub fn stream_tail_rows_with_warmup_need<F>(
+    dr: &DataReader,
+    adj_type: &str,
+    end_dates: &HashMap<String, String>,
+    warmup_need: usize,
+    inds_cache: &[IndsCache],
+    on_stock: F,
+) -> Result<(), String>
+where
+    F: FnMut(String, RowData) -> Result<(), String>,
+{
+    if warmup_need == 0 || end_dates.is_empty() || inds_cache.is_empty() {
+        return Ok(());
+    }
+    let Some(max_end_date) = end_dates
+        .values()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .max()
+    else {
+        return Ok(());
+    };
+
+    let field_indices = select_required_field_indices(inds_cache);
+    let input_selects = build_history_select_exprs(dr, &field_indices, "");
+    let extra_select = if input_selects.is_empty() {
+        String::new()
+    } else {
+        format!(",\n            {}", input_selects.join(",\n            "))
+    };
+    let sql = format!(
+        r#"
+        SELECT
+            ts_code,
+            trade_date{extra_select}
+        FROM stock_data
+        WHERE adj_type = ?
+          AND trade_date <= ?
+        ORDER BY ts_code ASC, trade_date ASC
+        "#,
+    );
+
+    let mut stmt = dr
+        .conn
+        .prepare(&sql)
+        .map_err(|e| format!("预编译全市场warmup流式历史查询失败: {e}"))?;
+    stmt.execute(params![adj_type, max_end_date])
+        .map_err(|e| format!("执行全市场warmup流式历史查询失败: {e}"))?;
+
+    stream_history_stmt(&mut stmt, &field_indices, end_dates, warmup_need, on_stock)
+}
+
+fn pro_bar_rows_to_row_data_for_fields(
+    rows: &[ProBarRow],
+    field_indices: &[usize],
+) -> Result<RowData, String> {
     let mut trade_dates = Vec::with_capacity(rows.len());
-    let mut cols = STOCK_DATA_RUNTIME_FIELDS
-        .iter()
-        .map(|field| {
-            (
-                field.runtime_key.to_string(),
-                Vec::with_capacity(rows.len()),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    let mut col_vecs = (0..field_indices.len())
+        .map(|_| Vec::with_capacity(rows.len()))
+        .collect::<Vec<_>>();
 
     for row in rows {
         trade_dates.push(row.trade_date.clone());
-        for field in STOCK_DATA_RUNTIME_FIELDS {
-            cols.get_mut(field.runtime_key)
-                .expect("indicator input key should exist")
-                .push((field.value_from_row)(row));
+        for (col_vec, &idx) in col_vecs.iter_mut().zip(field_indices) {
+            col_vec.push((STOCK_DATA_RUNTIME_FIELDS[idx].value_from_row)(row));
         }
     }
+
+    let cols = field_indices
+        .iter()
+        .zip(col_vecs)
+        .map(|(&idx, values)| {
+            (
+                STOCK_DATA_RUNTIME_FIELDS[idx].runtime_key.to_string(),
+                values,
+            )
+        })
+        .collect::<HashMap<_, _>>();
 
     let row_data = RowData { trade_dates, cols };
     row_data.validate()?;
@@ -411,17 +600,30 @@ pub fn calc_increment_inds_from_history(
     if new_rows.is_empty() {
         return Err("增量指标计算失败: new_rows为空".to_string());
     }
+    if inds_cache.is_empty() {
+        return Ok(HashMap::new());
+    }
 
+    let field_indices = select_required_field_indices(inds_cache);
     let mut combined =
         (|history: Option<RowData>, rows: &[ProBarRow]| -> Result<RowData, String> {
-            let current = pro_bar_rows_to_row_data(rows)?;
+            let current = pro_bar_rows_to_row_data_for_fields(rows, &field_indices)?;
 
             let Some(mut history) = history else {
                 return Ok(current);
             };
 
-            for field in STOCK_DATA_RUNTIME_FIELDS {
-                let key = field.runtime_key;
+            let required_keys = field_indices
+                .iter()
+                .map(|&idx| STOCK_DATA_RUNTIME_FIELDS[idx].runtime_key)
+                .collect::<HashSet<_>>();
+            if history.cols.len() > required_keys.len() {
+                history
+                    .cols
+                    .retain(|key, _| required_keys.contains(key.as_str()));
+            }
+            for &idx in &field_indices {
+                let key = STOCK_DATA_RUNTIME_FIELDS[idx].runtime_key;
                 let src = current
                     .cols
                     .get(key)
@@ -574,8 +776,15 @@ pub fn calc_inds_for_rows_with_cache(
     if rows.is_empty() {
         return Err("指标计算失败: rows为空".to_string());
     }
+    if inds_cache.is_empty() {
+        return Ok(HashMap::new());
+    }
 
-    calc_inds_with_cache(inds_cache, pro_bar_rows_to_row_data(rows)?)
+    let field_indices = select_required_field_indices(inds_cache);
+    calc_inds_with_cache(
+        inds_cache,
+        pro_bar_rows_to_row_data_for_fields(rows, &field_indices)?,
+    )
 }
 
 pub fn calc_one_stock_inds(
@@ -590,7 +799,8 @@ pub fn calc_one_stock_inds(
     if inds_cache.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut data = pro_bar_rows_to_row_data(rows)?;
+    let field_indices = select_required_field_indices(&inds_cache);
+    let mut data = pro_bar_rows_to_row_data_for_fields(rows, &field_indices)?;
     if inds_cache
         .iter()
         .any(|ind| ind.input_identifiers.contains("TOR_R"))
@@ -706,6 +916,7 @@ mod tests {
                     "qfq",
                     &end_dates,
                     super::incremental_ind_history_need(&cache, 169),
+                    &cache,
                 )
                 .unwrap();
                 assert_eq!(history[&row.ts_code].trade_dates.len(), i);
@@ -918,5 +1129,74 @@ mod tests {
         let lossy = super::calc_inds_with_cache_lossy(&cache, &row_data);
         assert!(!lossy.contains_key("BAD"));
         assert_eq!(lossy.get("GOOD"), Some(&vec![Some(3.0), Some(5.0)]));
+    }
+
+    #[test]
+    fn stream_tail_rows_matches_batch_loader_and_prunes_columns() {
+        let defs = IndsData::parse_from_text(
+            r#"
+            version = 1
+            [[ind]]
+            name = "M2"
+            expr = "MA(C, 2)"
+            prec = 2
+            "#,
+        )
+        .unwrap();
+        let cache = compile_indicator_defs(defs).unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE, change DOUBLE, pct_chg DOUBLE, vol DOUBLE, amount DOUBLE)",
+        )
+        .unwrap();
+        for (code, dates) in [
+            ("000001.SZ", &["20260101", "20260102", "20260103", "20260104"][..]),
+            ("000002.SZ", &["20260101", "20260102", "20260103"][..]),
+            ("000003.SZ", &["20260101", "20260102"][..]),
+        ] {
+            for (idx, date) in dates.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO stock_data (ts_code, trade_date, adj_type, open, close) VALUES (?, ?, 'qfq', ?, ?)",
+                    duckdb::params![code, date, 10.0 + idx as f64, 20.0 + idx as f64],
+                )
+                .unwrap();
+            }
+        }
+        let reader =
+            crate::data::DataReader::new_with_optional_tor_r("", Some(conn), false).unwrap();
+        let end_dates = HashMap::from([
+            ("000001.SZ".to_string(), "20260103".to_string()),
+            ("000002.SZ".to_string(), "20260102".to_string()),
+        ]);
+
+        for warmup in [2usize, i64::MAX as usize] {
+            let expected = super::load_many_tail_rows_with_warmup_need(
+                &reader, "qfq", &end_dates, warmup, &cache,
+            )
+            .unwrap();
+            let mut streamed = HashMap::new();
+            super::stream_tail_rows_with_warmup_need(
+                &reader,
+                "qfq",
+                &end_dates,
+                warmup,
+                &cache,
+                |code, row_data| {
+                    streamed.insert(code, row_data);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(streamed.len(), 2);
+            assert!(!streamed.contains_key("000003.SZ"));
+            for (code, exp) in &expected {
+                let got = &streamed[code];
+                assert_eq!(got.trade_dates, exp.trade_dates);
+                assert_eq!(got.cols, exp.cols);
+                assert_eq!(got.cols.len(), 1);
+                assert!(got.cols.contains_key("C"));
+            }
+        }
     }
 }

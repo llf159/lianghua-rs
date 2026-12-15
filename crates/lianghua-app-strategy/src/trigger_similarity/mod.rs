@@ -148,6 +148,17 @@ impl RuleCatalog {
         self.ids.insert(name, id);
         id
     }
+
+    fn intern_str(&mut self, name: &str) -> usize {
+        if let Some(&id) = self.ids.get(name) {
+            return id;
+        }
+        let id = self.names.len();
+        let owned = name.to_string();
+        self.names.push(owned.clone());
+        self.ids.insert(owned, id);
+        id
+    }
 }
 
 #[derive(Debug, Clone)]

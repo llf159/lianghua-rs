@@ -437,6 +437,12 @@ impl PreparedTrackExpression {
                         range: range.start + start..range.start + index + 1,
                     }
                 }
+                Value::BoolSeries(series) => {
+                    if index >= series.len() {
+                        return Ok(None);
+                    }
+                    Value::BoolSeries(series[start..index + 1].to_vec())
+                }
                 other => other.clone(),
             };
             if let Some(slot) = rt.vars.get_mut(name) {

@@ -21,6 +21,7 @@ import StrategySyntaxGuideModal from './components/StrategySyntaxGuideModal'
 import AlgorithmGuideModal from './components/AlgorithmGuideModal'
 import CloudSyncSettingsModal from './components/CloudSyncSettingsModal'
 import {
+  CHART_DEFAULT_VISIBLE_BARS_DEFAULT,
   CHART_DEFAULT_VISIBLE_BARS_MAX,
   CHART_VISIBLE_BARS_MIN,
   DETAILS_NAV_LONG_PRESS_INTERVAL_SECONDS_MAX,
@@ -752,7 +753,7 @@ export default function SettingsPage() {
             <div className="settings-modal-head">
               <div>
                 <h3 className="settings-subtitle-head">主图默认范围</h3>
-                <p className="settings-section-note">主图默认覆盖 90 个交易日，并按范围自动选择 K 线周期。</p>
+                <p className="settings-section-note">主图默认覆盖 {CHART_DEFAULT_VISIBLE_BARS_DEFAULT} 个交易日，并按范围自动选择 K 线周期。</p>
               </div>
               <button className="settings-secondary-btn" type="button" onClick={closeActiveModal}>
                 关闭

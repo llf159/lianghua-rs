@@ -10,6 +10,8 @@ use crate::download::runner::INDEX_TS_CODES;
 use duckdb::AccessMode;
 use duckdb::Config;
 use duckdb::Connection;
+use duckdb::arrow::array::{Array, Float64Array, Int32Array, StringArray};
+use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::params;
 use duckdb::params_from_iter;
 use lianghua_app_shared::normalize_trade_date;
@@ -481,6 +483,489 @@ pub(super) fn load_future_rows(
                 high,
                 low,
             });
+    }
+    Ok(out)
+}
+
+pub(super) struct StockMarketSeries {
+    pub(super) trade_dates: Vec<String>,
+    pub(super) open: Vec<f64>,
+    pub(super) high: Vec<f64>,
+    pub(super) low: Vec<f64>,
+    pub(super) close: Vec<f64>,
+    pub(super) pct_chg: Vec<f64>,
+    pub(super) vol: Vec<f64>,
+    pub(super) amount: Vec<f64>,
+    pub(super) turnover: Vec<f64>,
+    pub(super) net_flow: Vec<f64>,
+    pub(super) indicators: Vec<Vec<f64>>,
+}
+
+impl StockMarketSeries {
+    fn new(indicator_count: usize) -> Self {
+        Self {
+            trade_dates: Vec::new(),
+            open: Vec::new(),
+            high: Vec::new(),
+            low: Vec::new(),
+            close: Vec::new(),
+            pct_chg: Vec::new(),
+            vol: Vec::new(),
+            amount: Vec::new(),
+            turnover: Vec::new(),
+            net_flow: Vec::new(),
+            indicators: (0..indicator_count).map(|_| Vec::new()).collect(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.trade_dates.len()
+    }
+}
+
+pub(super) struct StockChipSeries {
+    pub(super) trade_dates: Vec<String>,
+    pub(super) q: Vec<f64>,
+    pub(super) g: Vec<f64>,
+    pub(super) u: Vec<f64>,
+}
+
+impl StockChipSeries {
+    fn new() -> Self {
+        Self {
+            trade_dates: Vec::new(),
+            q: Vec::new(),
+            g: Vec::new(),
+            u: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct StockBatchRange<'a> {
+    pub(super) ts_code: &'a str,
+    pub(super) min_start_date: &'a str,
+    pub(super) max_end_date: &'a str,
+    pub(super) market_max_date: &'a str,
+}
+
+#[inline]
+fn arrow_f64_or_nan(arr: &Float64Array, row: usize) -> f64 {
+    if arr.is_null(row) {
+        f64::NAN
+    } else {
+        arr.value(row)
+    }
+}
+
+pub(super) fn has_chip_snapshot_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name = 'trigger_chip_db' AND table_name = 'cyq_chen_snapshot'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(false)
+}
+
+pub(super) fn prepare_stock_batch_table(
+    conn: &Connection,
+    ranges: &[StockBatchRange<'_>],
+) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE OR REPLACE TEMP TABLE sim_stock_batch(\
+            ts_code VARCHAR, \
+            min_start_date VARCHAR, \
+            max_end_date VARCHAR, \
+            market_max_date VARCHAR\
+         )",
+    )
+    .map_err(|e| format!("创建相似榜股票批次临时表失败: {e}"))?;
+    let mut appender = conn
+        .appender("sim_stock_batch")
+        .map_err(|e| format!("打开相似榜股票批次写入器失败: {e}"))?;
+    for range in ranges {
+        appender
+            .append_row(params![
+                range.ts_code,
+                range.min_start_date,
+                range.max_end_date,
+                range.market_max_date
+            ])
+            .map_err(|e| format!("写入相似榜股票批次失败: {e}"))?;
+    }
+    appender
+        .flush()
+        .map_err(|e| format!("刷新相似榜股票批次失败: {e}"))?;
+    Ok(())
+}
+
+pub(super) fn load_market_series_arrow(
+    conn: &Connection,
+    schema: &MarketSchema,
+    uniform_date_range: Option<(&str, &str)>,
+) -> Result<HashMap<String, StockMarketSeries>, String> {
+    let indicator_sql = schema
+        .indicator_columns
+        .iter()
+        .map(|name| format!(", TRY_CAST(s.{} AS DOUBLE)", quote_ident(name)))
+        .collect::<String>();
+    let base_select = format!(
+        "SELECT s.ts_code, s.trade_date, {}, {}, {}, {}, {}, {}, {}, {}, {} {}",
+        column_expr(schema, "open", "s"),
+        column_expr(schema, "high", "s"),
+        column_expr(schema, "low", "s"),
+        column_expr(schema, "close", "s"),
+        column_expr(schema, "pct_chg", "s"),
+        column_expr(schema, "vol", "s"),
+        column_expr(schema, "amount", "s"),
+        column_expr(schema, "tor", "s"),
+        column_expr(schema, "net_mf_v", "s"),
+        indicator_sql,
+    );
+    let sql = if uniform_date_range.is_some() {
+        format!(
+            "{base_select} \
+             FROM trigger_market_db.stock_data s \
+             WHERE s.adj_type = 'qfq' AND s.trade_date >= ? AND s.trade_date <= ? \
+             ORDER BY s.ts_code, s.trade_date"
+        )
+    } else {
+        format!(
+            "{base_select} \
+             FROM sim_stock_batch b \
+             JOIN trigger_market_db.stock_data s \
+               ON s.ts_code = b.ts_code \
+              AND s.trade_date >= b.min_start_date \
+              AND s.trade_date <= b.market_max_date \
+              AND s.adj_type = 'qfq' \
+             ORDER BY s.ts_code, s.trade_date"
+        )
+    };
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("预编译批量行情指标查询失败: {e}"))?;
+    if let Some((start_date, end_date)) = uniform_date_range {
+        stmt.execute(params![start_date, end_date])
+            .map_err(|e| format!("执行全市场行情指标查询失败: {e}"))?;
+    } else {
+        stmt.execute([])
+            .map_err(|e| format!("执行批量行情指标查询失败: {e}"))?;
+    }
+
+    let indicator_count = schema.indicator_columns.len();
+    let mut out = HashMap::<String, StockMarketSeries>::new();
+    let mut current: Option<(String, StockMarketSeries)> = None;
+
+    while let Some(array) = stmt
+        .step()
+        .map_err(|e| format!("读取批量行情指标数据块失败: {e}"))?
+    {
+        let batch = RecordBatch::from(&array);
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            continue;
+        }
+        let code_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "行情股票代码列不是字符串".to_string())?;
+        let date_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "行情日期列不是字符串".to_string())?;
+        let open_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 open 列不是 DOUBLE".to_string())?;
+        let high_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 high 列不是 DOUBLE".to_string())?;
+        let low_col = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 low 列不是 DOUBLE".to_string())?;
+        let close_col = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 close 列不是 DOUBLE".to_string())?;
+        let pct_col = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 pct_chg 列不是 DOUBLE".to_string())?;
+        let vol_col = batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 vol 列不是 DOUBLE".to_string())?;
+        let amt_col = batch
+            .column(8)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 amount 列不是 DOUBLE".to_string())?;
+        let tor_col = batch
+            .column(9)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 tor 列不是 DOUBLE".to_string())?;
+        let nf_col = batch
+            .column(10)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "行情 net_mf_v 列不是 DOUBLE".to_string())?;
+        let mut ind_cols = Vec::with_capacity(indicator_count);
+        for k in 0..indicator_count {
+            ind_cols.push(
+                batch
+                    .column(11 + k)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| format!("行情指标列 {} 不是 DOUBLE", k))?,
+            );
+        }
+
+        for row in 0..num_rows {
+            if code_col.is_null(row) || date_col.is_null(row) {
+                continue;
+            }
+            let code = code_col.value(row);
+            let switch = current
+                .as_ref()
+                .is_none_or(|(cur_code, _)| cur_code.as_str() != code);
+            if switch {
+                if let Some((prev_code, prev_series)) = current.take() {
+                    out.insert(prev_code, prev_series);
+                }
+                let series = out
+                    .remove(code)
+                    .unwrap_or_else(|| StockMarketSeries::new(indicator_count));
+                current = Some((code.to_string(), series));
+            }
+            let series = &mut current.as_mut().unwrap().1;
+            series.trade_dates.push(date_col.value(row).to_string());
+            series.open.push(arrow_f64_or_nan(open_col, row));
+            series.high.push(arrow_f64_or_nan(high_col, row));
+            series.low.push(arrow_f64_or_nan(low_col, row));
+            series.close.push(arrow_f64_or_nan(close_col, row));
+            series.pct_chg.push(arrow_f64_or_nan(pct_col, row));
+            series.vol.push(arrow_f64_or_nan(vol_col, row));
+            series.amount.push(arrow_f64_or_nan(amt_col, row));
+            series.turnover.push(arrow_f64_or_nan(tor_col, row));
+            series.net_flow.push(arrow_f64_or_nan(nf_col, row));
+            for (k, col) in ind_cols.iter().enumerate() {
+                series.indicators[k].push(arrow_f64_or_nan(col, row));
+            }
+        }
+    }
+    if let Some((prev_code, prev_series)) = current {
+        out.insert(prev_code, prev_series);
+    }
+    Ok(out)
+}
+
+pub(super) fn load_chip_series_arrow(
+    conn: &Connection,
+    has_chip_table: bool,
+    uniform_date_range: Option<(&str, &str)>,
+) -> Result<HashMap<String, StockChipSeries>, String> {
+    if !has_chip_table {
+        return Ok(HashMap::new());
+    }
+    let sql = if uniform_date_range.is_some() {
+        "SELECT c.ts_code, c.trade_date, \
+                TRY_CAST(c.main_known_total AS DOUBLE), \
+                TRY_CAST(c.main_cost_gap AS DOUBLE), \
+                TRY_CAST(c.upper_cost_burden AS DOUBLE) \
+         FROM trigger_chip_db.cyq_chen_snapshot c \
+         WHERE c.trade_date >= ? AND c.trade_date <= ? \
+         ORDER BY c.ts_code, c.trade_date"
+    } else {
+        "SELECT c.ts_code, c.trade_date, \
+                TRY_CAST(c.main_known_total AS DOUBLE), \
+                TRY_CAST(c.main_cost_gap AS DOUBLE), \
+                TRY_CAST(c.upper_cost_burden AS DOUBLE) \
+         FROM sim_stock_batch b \
+         JOIN trigger_chip_db.cyq_chen_snapshot c \
+           ON c.ts_code = b.ts_code \
+          AND c.trade_date >= b.min_start_date \
+          AND c.trade_date <= b.max_end_date \
+         ORDER BY c.ts_code, c.trade_date"
+    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("预编译批量筹码三维窗口查询失败: {e}"))?;
+    if let Some((start_date, end_date)) = uniform_date_range {
+        stmt.execute(params![start_date, end_date])
+            .map_err(|e| format!("执行全市场筹码三维窗口查询失败: {e}"))?;
+    } else {
+        stmt.execute([])
+            .map_err(|e| format!("执行批量筹码三维窗口查询失败: {e}"))?;
+    }
+
+    let mut out = HashMap::<String, StockChipSeries>::new();
+    let mut current: Option<(String, StockChipSeries)> = None;
+    while let Some(array) = stmt
+        .step()
+        .map_err(|e| format!("读取批量筹码三维窗口数据块失败: {e}"))?
+    {
+        let batch = RecordBatch::from(&array);
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            continue;
+        }
+        let code_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "筹码股票代码列不是字符串".to_string())?;
+        let date_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "筹码日期列不是字符串".to_string())?;
+        let q_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "筹码 CYQ_Q 列不是 DOUBLE".to_string())?;
+        let g_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "筹码 CYQ_G 列不是 DOUBLE".to_string())?;
+        let u_col = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| "筹码 CYQ_U 列不是 DOUBLE".to_string())?;
+
+        for row in 0..num_rows {
+            if code_col.is_null(row) || date_col.is_null(row) {
+                continue;
+            }
+            let code = code_col.value(row);
+            let switch = current
+                .as_ref()
+                .is_none_or(|(cur_code, _)| cur_code.as_str() != code);
+            if switch {
+                if let Some((prev_code, prev_series)) = current.take() {
+                    out.insert(prev_code, prev_series);
+                }
+                let series = out.remove(code).unwrap_or_else(StockChipSeries::new);
+                current = Some((code.to_string(), series));
+            }
+            let series = &mut current.as_mut().unwrap().1;
+            series.trade_dates.push(date_col.value(row).to_string());
+            series.q.push(arrow_f64_or_nan(q_col, row));
+            series.g.push(arrow_f64_or_nan(g_col, row));
+            series.u.push(arrow_f64_or_nan(u_col, row));
+        }
+    }
+    if let Some((prev_code, prev_series)) = current {
+        out.insert(prev_code, prev_series);
+    }
+    Ok(out)
+}
+
+pub(super) fn load_rule_series_arrow(
+    conn: &Connection,
+    rule_catalog: &mut RuleCatalog,
+    uniform_date_range: Option<(&str, &str)>,
+) -> Result<HashMap<String, Vec<RuleEvent>>, String> {
+    let sql = if uniform_date_range.is_some() {
+        "SELECT d.ts_code, d.rule_name, d.trade_date, CAST(COALESCE(d.streak, 1) AS INTEGER) \
+         FROM strategy_triggers d \
+         WHERE d.trade_date >= ? AND d.trade_date <= ? \
+         ORDER BY d.ts_code, d.trade_date, d.rule_name"
+    } else {
+        "SELECT d.ts_code, d.rule_name, d.trade_date, CAST(COALESCE(d.streak, 1) AS INTEGER) \
+         FROM sim_stock_batch b \
+         JOIN strategy_triggers d \
+           ON d.ts_code = b.ts_code \
+          AND d.trade_date >= b.min_start_date \
+          AND d.trade_date <= b.max_end_date \
+         ORDER BY d.ts_code, d.trade_date, d.rule_name"
+    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("预编译批量策略触发窗口查询失败: {e}"))?;
+    if let Some((start_date, end_date)) = uniform_date_range {
+        stmt.execute(params![start_date, end_date])
+            .map_err(|e| format!("执行全市场策略触发窗口查询失败: {e}"))?;
+    } else {
+        stmt.execute([])
+            .map_err(|e| format!("执行批量策略触发窗口查询失败: {e}"))?;
+    }
+
+    let mut out = HashMap::<String, Vec<RuleEvent>>::new();
+    let mut current: Option<(String, Vec<RuleEvent>)> = None;
+    while let Some(array) = stmt
+        .step()
+        .map_err(|e| format!("读取批量策略触发窗口数据块失败: {e}"))?
+    {
+        let batch = RecordBatch::from(&array);
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            continue;
+        }
+        let code_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "触发股票代码列不是字符串".to_string())?;
+        let rule_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "触发规则名列不是字符串".to_string())?;
+        let date_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| "触发日期列不是字符串".to_string())?;
+        let streak_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| "触发连触天数列不是 INTEGER".to_string())?;
+
+        for row in 0..num_rows {
+            if code_col.is_null(row) || rule_col.is_null(row) || date_col.is_null(row) {
+                continue;
+            }
+            let code = code_col.value(row);
+            let switch = current
+                .as_ref()
+                .is_none_or(|(cur_code, _)| cur_code.as_str() != code);
+            if switch {
+                if let Some((prev_code, prev_events)) = current.take() {
+                    out.insert(prev_code, prev_events);
+                }
+                let events = out.remove(code).unwrap_or_default();
+                current = Some((code.to_string(), events));
+            }
+            let rule_id = rule_catalog.intern_str(rule_col.value(row));
+            let streak = if streak_col.is_null(row) {
+                1
+            } else {
+                streak_col.value(row).max(1)
+            };
+            current.as_mut().unwrap().1.push(RuleEvent {
+                rule_id,
+                trade_date: date_col.value(row).to_string(),
+                streak,
+            });
+        }
+    }
+    if let Some((prev_code, prev_events)) = current {
+        out.insert(prev_code, prev_events);
     }
     Ok(out)
 }

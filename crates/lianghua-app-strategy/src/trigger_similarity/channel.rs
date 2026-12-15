@@ -1,8 +1,11 @@
-use crate::trigger_similarity::fingerprint::temporal_signature;
+use crate::trigger_similarity::fingerprint::{
+    TemporalKernelWeights, append_temporal_signature_f64, get_temporal_kernel_weights,
+    temporal_signature,
+};
 use crate::trigger_similarity::{
     CHIP_SIMILARITY_WEIGHT, ChannelFingerprint, ChipObservation, EPS, INDICATOR_SIMILARITY_WEIGHT,
-    MARKET_SIMILARITY_WEIGHT, MarketEnvironment, MarketObservation, PRICE_VOLUME_SIMILARITY_WEIGHT,
-    TRIGGER_SIMILARITY_WEIGHT,
+    KERNEL_NAMES, MARKET_SIMILARITY_WEIGHT, MarketEnvironment, MarketObservation,
+    PRICE_VOLUME_SIMILARITY_WEIGHT, TRIGGER_SIMILARITY_WEIGHT,
 };
 
 use std::collections::HashMap;
@@ -149,15 +152,9 @@ pub(super) fn build_indicator_channels(
         .collect()
 }
 
-pub(super) fn build_indicator_fingerprint(
-    rows: &[MarketObservation],
-    columns: &[String],
-    segments: usize,
-) -> ChannelFingerprint {
-    let mut fingerprint =
-        build_channel_fingerprint(build_indicator_channels(rows, columns.len(), segments));
+pub(super) fn indicator_channel_groups(columns: &[String]) -> Vec<u8> {
     // 已知指标按经济含义归组，自定义字段作为一组；不让字段数量改变组间权重。
-    fingerprint.channel_groups = columns
+    columns
         .iter()
         .map(|name| {
             let name = name.to_ascii_lowercase();
@@ -176,8 +173,347 @@ pub(super) fn build_indicator_fingerprint(
                 _ => 6,
             }
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn build_indicator_fingerprint(
+    rows: &[MarketObservation],
+    columns: &[String],
+    segments: usize,
+) -> ChannelFingerprint {
+    let mut fingerprint =
+        build_channel_fingerprint(build_indicator_channels(rows, columns.len(), segments));
+    fingerprint.channel_groups = indicator_channel_groups(columns);
     fingerprint
+}
+
+struct ChannelBuilder {
+    channel_offsets: Vec<usize>,
+    normalized_values: Vec<f64>,
+    channel_states: Vec<u8>,
+    dimension: usize,
+    has_vectors: bool,
+    all_channels_nonzero: bool,
+}
+
+impl ChannelBuilder {
+    fn with_capacity(channel_count: usize, value_capacity: usize) -> Self {
+        let mut channel_offsets = Vec::with_capacity(channel_count + 1);
+        channel_offsets.push(0);
+        Self {
+            channel_offsets,
+            normalized_values: Vec::with_capacity(value_capacity),
+            channel_states: Vec::with_capacity(channel_count),
+            dimension: 0,
+            has_vectors: false,
+            all_channels_nonzero: channel_count > 0,
+        }
+    }
+
+    fn push_temporal_f64(
+        &mut self,
+        values: &[f64],
+        segments: usize,
+        standardize: bool,
+        weights: &TemporalKernelWeights,
+    ) {
+        let start = self.normalized_values.len();
+        if !append_temporal_signature_f64(
+            values,
+            segments,
+            standardize,
+            weights,
+            &mut self.normalized_values,
+        ) {
+            self.channel_states.push(0);
+            self.all_channels_nonzero = false;
+            self.channel_offsets.push(start);
+            return;
+        }
+        let slice = &mut self.normalized_values[start..];
+        self.has_vectors = true;
+        self.dimension += slice.len();
+        let norm = vector_norm(slice);
+        if norm <= EPS {
+            self.channel_states.push(1);
+            self.all_channels_nonzero = false;
+            slice.fill(0.0);
+        } else {
+            self.channel_states.push(2);
+            let inv_norm = 1.0 / norm;
+            for v in slice.iter_mut() {
+                *v *= inv_norm;
+            }
+        }
+        self.channel_offsets.push(self.normalized_values.len());
+    }
+
+    fn push_raw_slice(&mut self, values: &[f64]) {
+        let start = self.normalized_values.len();
+        self.has_vectors = true;
+        self.dimension += values.len();
+        let norm = vector_norm(values);
+        if norm <= EPS {
+            self.channel_states.push(1);
+            self.all_channels_nonzero = false;
+            self.normalized_values
+                .extend(std::iter::repeat_n(0.0, values.len()));
+        } else {
+            self.channel_states.push(2);
+            let inv_norm = 1.0 / norm;
+            self.normalized_values
+                .extend(values.iter().map(|&v| v * inv_norm));
+        }
+        let _ = start;
+        self.channel_offsets.push(self.normalized_values.len());
+    }
+
+    fn finish(self, channel_groups: Vec<u8>, state_values: Vec<Option<[f64; 2]>>) -> ChannelFingerprint {
+        let state_dim = state_values.iter().flatten().count() * 2;
+        let has_state = state_values.iter().any(Option::is_some);
+        ChannelFingerprint {
+            channel_groups,
+            channel_offsets: self.channel_offsets,
+            normalized_values: self.normalized_values,
+            state_values,
+            channel_states: self.channel_states,
+            dimension: self.dimension + state_dim,
+            has_vectors: self.has_vectors || has_state,
+            all_channels_nonzero: self.all_channels_nonzero,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_price_volume_fingerprint_soa(
+    open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    pct_chg: &[f64],
+    vol: &[f64],
+    amount: &[f64],
+    turnover: &[f64],
+    net_flow: &[f64],
+    segments: usize,
+    market_categories: [f64; 5],
+    weights: &TemporalKernelWeights,
+    scratch: &mut Vec<f64>,
+) -> ChannelFingerprint {
+    let len = close.len();
+    let sig_len = segments + KERNEL_NAMES.len() + 1;
+    let mut builder = ChannelBuilder::with_capacity(14, 13 * sig_len + 5);
+    scratch.resize(len, f64::NAN);
+
+    // 0: ln(close), standardize=true
+    for i in 0..len {
+        let c = close[i];
+        scratch[i] = if c > 0.0 { c.ln() } else { f64::NAN };
+    }
+    builder.push_temporal_f64(scratch, segments, true, weights);
+
+    // 1: pct_chg
+    builder.push_temporal_f64(pct_chg, segments, false, weights);
+
+    // 2: (close / open - 1) * 100
+    for i in 0..len {
+        let o = open[i];
+        let c = close[i];
+        scratch[i] = if o.is_finite() && c.is_finite() && o.abs() > EPS {
+            (c / o - 1.0) * 100.0
+        } else {
+            f64::NAN
+        };
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 3: (high / low - 1) * 100
+    for i in 0..len {
+        let l = low[i];
+        let h = high[i];
+        scratch[i] = if l.is_finite() && h.is_finite() && l.abs() > EPS {
+            (h / l - 1.0) * 100.0
+        } else {
+            f64::NAN
+        };
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 4: (close - low) / (high - low)
+    for i in 0..len {
+        let l = low[i];
+        let h = high[i];
+        let c = close[i];
+        scratch[i] = if l.is_finite() && h.is_finite() && c.is_finite() && (h - l).abs() > EPS {
+            (c - l) / (h - l)
+        } else {
+            f64::NAN
+        };
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 5: ln(1 + vol), standardize=true
+    for i in 0..len {
+        let v = vol[i];
+        scratch[i] = if v >= 0.0 { (1.0 + v).ln() } else { f64::NAN };
+    }
+    builder.push_temporal_f64(scratch, segments, true, weights);
+
+    // 6: ln(1 + amount), standardize=true
+    for i in 0..len {
+        let a = amount[i];
+        scratch[i] = if a >= 0.0 { (1.0 + a).ln() } else { f64::NAN };
+    }
+    builder.push_temporal_f64(scratch, segments, true, weights);
+
+    // 7: turnover
+    builder.push_temporal_f64(turnover, segments, false, weights);
+
+    // 8: net_flow / vol
+    for i in 0..len {
+        let f = net_flow[i];
+        let v = vol[i];
+        scratch[i] = if f.is_finite() && v.is_finite() && v.abs() > EPS {
+            f / v
+        } else {
+            f64::NAN
+        };
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 9: gap (open / prev_close - 1) * 100, 首日 prev_close 为 None
+    let mut prev_close = f64::NAN;
+    for i in 0..len {
+        let o = open[i];
+        scratch[i] = if prev_close.is_finite()
+            && o.is_finite()
+            && prev_close.abs() > EPS
+            && o.abs() > EPS
+        {
+            (o / prev_close - 1.0) * 100.0
+        } else {
+            f64::NAN
+        };
+        prev_close = if close[i].is_finite() {
+            close[i]
+        } else {
+            f64::NAN
+        };
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 10: upper shadow
+    for i in 0..len {
+        let o = open[i];
+        let c = close[i];
+        let l = low[i];
+        let h = high[i];
+        let body_top = o.max(c);
+        scratch[i] = if o.is_finite()
+            && c.is_finite()
+            && l.is_finite()
+            && h.is_finite()
+            && (h - l).abs() > EPS
+            && h >= body_top
+        {
+            (h - body_top) / (h - l)
+        } else {
+            f64::NAN
+        };
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 11: lower shadow
+    for i in 0..len {
+        let o = open[i];
+        let c = close[i];
+        let l = low[i];
+        let h = high[i];
+        let body_bot = o.min(c);
+        scratch[i] = if o.is_finite()
+            && c.is_finite()
+            && l.is_finite()
+            && h.is_finite()
+            && (h - l).abs() > EPS
+            && l <= body_bot
+        {
+            (body_bot - l) / (h - l)
+        } else {
+            f64::NAN
+        };
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 12: normalized_market_cap
+    for i in 0..len {
+        let a = amount[i];
+        let t = turnover[i];
+        scratch[i] = crate::data::extras::estimate_market_cap(
+            a.is_finite().then_some(a),
+            t.is_finite().then_some(t),
+        )
+        .map(|value| (value.log10() / 5.0).clamp(0.0, 1.0))
+        .unwrap_or(f64::NAN);
+    }
+    builder.push_temporal_f64(scratch, segments, false, weights);
+
+    // 13: market categories
+    builder.push_raw_slice(&market_categories);
+    builder.finish(vec![0; 14], Vec::new())
+}
+
+pub(super) fn build_chip_fingerprint_soa(
+    q: &[f64],
+    g: &[f64],
+    u: &[f64],
+    segments: usize,
+) -> ChannelFingerprint {
+    if q.is_empty() {
+        return build_channel_fingerprint(Vec::new());
+    }
+    let weights = get_temporal_kernel_weights(q.len());
+    let sig_len = segments + KERNEL_NAMES.len() + 1;
+    let mut builder = ChannelBuilder::with_capacity(3, 3 * sig_len);
+    let scales = [(15.0, 10.0), (0.0, 15.0), (50.0, 30.0)];
+    let mut state_values = Vec::with_capacity(3);
+    for (series, (center, scale)) in [q, g, u].into_iter().zip(scales) {
+        builder.push_temporal_f64(series, segments, true, &weights);
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        let mut latest = f64::NAN;
+        for &v in series {
+            if v.is_finite() {
+                sum += v;
+                count += 1;
+                latest = v;
+            }
+        }
+        let state = if count == 0 {
+            None
+        } else {
+            let mean = sum / count as f64;
+            Some([(latest - center) / scale, (mean - center) / scale])
+        };
+        state_values.push(state);
+    }
+    builder.finish(vec![0; 3], state_values)
+}
+
+pub(super) fn build_indicator_fingerprint_soa(
+    indicators: &[Vec<f64>],
+    start: usize,
+    end: usize,
+    channel_groups: &[u8],
+    segments: usize,
+    weights: &TemporalKernelWeights,
+) -> ChannelFingerprint {
+    let count = indicators.len();
+    let sig_len = segments + KERNEL_NAMES.len() + 1;
+    let mut builder = ChannelBuilder::with_capacity(count, count * sig_len);
+    for series in indicators {
+        builder.push_temporal_f64(&series[start..end], segments, false, weights);
+    }
+    builder.finish(channel_groups.to_vec(), Vec::new())
 }
 
 pub(super) fn build_environment_fingerprint_map(

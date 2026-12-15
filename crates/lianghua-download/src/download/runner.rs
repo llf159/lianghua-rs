@@ -12,7 +12,7 @@ use std::{
 
 use chrono::{Datelike, Local, NaiveDate, Timelike, Weekday};
 use duckdb::Connection;
-use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
 pub use lianghua_model::{DownloadProgress, DownloadProgressCallback};
 
@@ -39,7 +39,7 @@ use crate::{
         ind_calc::{
             IndsCache, cache_ind_build, calc_increment_inds_from_history,
             incremental_ind_history_need, load_many_tail_rows_with_warmup_need,
-            warmup_ind_estimate,
+            stream_tail_rows_with_warmup_need, warmup_ind_estimate,
         },
         repair_turnover_rates,
     },
@@ -2010,6 +2010,7 @@ fn download_index_ranges(
                     "ind",
                     &history_end_dates,
                     warmup_need,
+                    &inds_cache,
                 )?;
 
                 for item in prepared_items {
@@ -2623,118 +2624,252 @@ fn download_pending_all_market_after_basic_data(
                 return Ok(Vec::new());
             }
 
-            let mut stock_rows = passed_rows_by_stock
-                .iter()
-                .map(|(ts_code, rows)| (ts_code.clone(), rows.clone()))
-                .collect::<Vec<_>>();
-            stock_rows.sort_by(|a, b| a.0.cmp(&b.0));
+            if inds_cache.is_empty() {
+                let mut out = Vec::with_capacity(passed_rows_by_stock.len());
+                for (ts_code, rows) in passed_rows_by_stock {
+                    let start_date = rows
+                        .first()
+                        .map(|row| row.trade_date.clone())
+                        .ok_or_else(|| format!("缺少通过校验的增量行: ts_code={ts_code}"))?;
+                    let end_date = rows
+                        .last()
+                        .map(|row| row.trade_date.clone())
+                        .ok_or_else(|| format!("缺少通过校验的增量行: ts_code={ts_code}"))?;
+                    out.push(PreparedStockDownload {
+                        ts_code: ts_code.clone(),
+                        start_date,
+                        end_date,
+                        adj_type,
+                        rows: rows.clone(),
+                        indicators: HashMap::new(),
+                    });
+                }
+                out.sort_by(|a, b| a.ts_code.cmp(&b.ts_code));
+                return Ok(out);
+            }
+
+            let total_stocks = passed_rows_by_stock.len();
             let finished_stocks = std::sync::atomic::AtomicUsize::new(0);
+            let uses_tor_r = inds_cache
+                .iter()
+                .any(|ind| ind.input_identifiers.contains("TOR_R"));
+            let stream_dr = DataReader::new_with_optional_tor_r(source_dir, None, uses_tor_r)?;
+            let all_codes = passed_rows_by_stock.keys().cloned().collect::<Vec<_>>();
+            let reports = if uses_tor_r {
+                stream_dr.load_tor_r_reports(&all_codes)
+            } else {
+                HashMap::new()
+            };
+            let target_end_dates = passed_rows_by_stock
+                .keys()
+                .filter_map(|ts_code| {
+                    history_end_dates
+                        .get(ts_code)
+                        .map(|end_date| (ts_code.clone(), end_date.clone()))
+                })
+                .collect::<HashMap<_, _>>();
+            let adj_type_str = match adj_type {
+                AdjType::Qfq => "qfq",
+                AdjType::Hfq => "hfq",
+                AdjType::Raw => "raw",
+                AdjType::Ind => "ind",
+            };
 
-            let reader_template = std::sync::Mutex::new(DataReader::new_with_optional_tor_r(
-                source_dir,
-                None,
-                inds_cache
-                    .iter()
-                    .any(|ind| ind.input_identifiers.contains("TOR_R")),
-            )?);
-            let chunk_results = pool.install(|| {
-                stock_rows
-                    .par_chunks(if warmup_need == i64::MAX as usize {
-                        64
-                    } else {
-                        256
-                    })
-                    .map_init(
-                        || {
-                            reader_template
-                                .lock()
-                                .map_err(|_| "行情读取模板连接锁异常".to_string())?
-                                .try_clone()
-                        },
-                        |dr, chunk| -> Result<Vec<PreparedStockDownload>, String> {
-                            let dr = dr.as_ref().map_err(Clone::clone)?;
-                            let reports = dr.load_tor_r_reports(
-                                &chunk
-                                    .iter()
-                                    .map(|(code, _)| code.clone())
-                                    .collect::<Vec<_>>(),
-                            );
-                            let chunk_end_dates = chunk
-                                .iter()
-                                .filter_map(|(ts_code, _)| {
-                                    history_end_dates
-                                        .get(ts_code)
-                                        .map(|end_date| (ts_code.clone(), end_date.clone()))
-                                })
-                                .collect::<HashMap<_, _>>();
-                            let mut history_rows_by_stock = load_many_tail_rows_with_warmup_need(
-                                &dr,
-                                (|adj_type: AdjType| -> &'static str {
-                                    match adj_type {
-                                        AdjType::Qfq => "qfq",
-                                        AdjType::Hfq => "hfq",
-                                        AdjType::Raw => "raw",
-                                        AdjType::Ind => "ind",
+            let worker_count = pool.current_num_threads().max(1);
+            let mut worker_readers = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                worker_readers.push(stream_dr.try_clone()?);
+            }
+
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(String, Option<crate::data::RowData>)>>(
+                worker_count.max(4),
+            );
+            let rx = std::sync::Mutex::new(Some(rx));
+            let first_error = std::sync::Mutex::new(None::<String>);
+            let abort = std::sync::atomic::AtomicBool::new(false);
+            let worker_outputs = std::sync::Mutex::new(Vec::<PreparedStockDownload>::with_capacity(
+                total_stocks,
+            ));
+            let mut producer_result = Ok(());
+
+            pool.scope(|s| {
+                for worker_dr in worker_readers {
+                    let rx = &rx;
+                    let first_error = &first_error;
+                    let abort = &abort;
+                    let worker_outputs = &worker_outputs;
+                    let reports = &reports;
+                    let finished_stocks = &finished_stocks;
+                    s.spawn(move |_| {
+                        let mut local_out = Vec::new();
+                        loop {
+                            if abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let next_batch = {
+                                let Ok(guard) = rx.lock() else {
+                                    break;
+                                };
+                                match guard.as_ref() {
+                                    Some(receiver) => receiver.recv().ok(),
+                                    None => None,
+                                }
+                            };
+                            let Some(batch) = next_batch else {
+                                break;
+                            };
+                            let batch_len = batch.len();
+                            let last_code = batch.last().map(|(ts_code, _)| ts_code.clone());
+                            for (ts_code, history) in batch {
+                                if let Err(err) = lianghua_model::task::checkpoint() {
+                                    abort.store(true, Ordering::Relaxed);
+                                    if let Ok(mut err_guard) = first_error.lock() {
+                                        if err_guard.is_none() {
+                                            *err_guard = Some(err);
+                                        }
                                     }
-                                })(adj_type),
-                                &chunk_end_dates,
-                                warmup_need,
-                            )?;
-                            let mut chunk_out = Vec::with_capacity(chunk.len());
-
-                            for (ts_code, rows) in chunk {
-                                lianghua_model::task::checkpoint()?;
-                                let indicators = calc_increment_inds_from_history(
-                                    &dr,
-                                    ts_code,
-                                    &reports,
+                                    if let Ok(mut rx_guard) = rx.lock() {
+                                        rx_guard.take();
+                                    }
+                                    return;
+                                }
+                                let Some(rows) = passed_rows_by_stock.get(&ts_code) else {
+                                    continue;
+                                };
+                                let indicators = match calc_increment_inds_from_history(
+                                    &worker_dr,
+                                    &ts_code,
+                                    reports,
                                     inds_cache,
-                                    history_rows_by_stock.remove(ts_code),
+                                    history,
                                     rows.as_slice(),
-                                )?;
-                                let start_date =
-                                    rows.first().map(|row| row.trade_date.clone()).ok_or_else(
-                                        || format!("缺少通过校验的增量行: ts_code={ts_code}"),
-                                    )?;
-                                let end_date =
-                                    rows.last().map(|row| row.trade_date.clone()).ok_or_else(
-                                        || format!("缺少通过校验的增量行: ts_code={ts_code}"),
-                                    )?;
-
-                                chunk_out.push(PreparedStockDownload {
-                                    ts_code: ts_code.clone(),
-                                    start_date,
-                                    end_date,
+                                ) {
+                                    Ok(indicators) => indicators,
+                                    Err(err) => {
+                                        abort.store(true, Ordering::Relaxed);
+                                        if let Ok(mut err_guard) = first_error.lock() {
+                                            if err_guard.is_none() {
+                                                *err_guard = Some(err);
+                                            }
+                                        }
+                                        if let Ok(mut rx_guard) = rx.lock() {
+                                            rx_guard.take();
+                                        }
+                                        return;
+                                    }
+                                };
+                                let (Some(first_row), Some(last_row)) = (rows.first(), rows.last())
+                                else {
+                                    abort.store(true, Ordering::Relaxed);
+                                    if let Ok(mut err_guard) = first_error.lock() {
+                                        if err_guard.is_none() {
+                                            *err_guard =
+                                                Some(format!("缺少通过校验的增量行: ts_code={ts_code}"));
+                                        }
+                                    }
+                                    if let Ok(mut rx_guard) = rx.lock() {
+                                        rx_guard.take();
+                                    }
+                                    return;
+                                };
+                                local_out.push(PreparedStockDownload {
+                                    ts_code,
+                                    start_date: first_row.trade_date.clone(),
+                                    end_date: last_row.trade_date.clone(),
                                     adj_type,
                                     rows: rows.clone(),
                                     indicators,
                                 });
                             }
-
-                            let finished = finished_stocks
-                                .fetch_add(chunk.len(), Ordering::Relaxed)
-                                + chunk.len();
+                            let finished =
+                                finished_stocks.fetch_add(batch_len, Ordering::Relaxed) + batch_len;
                             emit_progress(
                                 progress_cb,
                                 "calc_incremental_indicators",
                                 finished,
-                                stock_rows.len(),
-                                chunk.last().map(|(ts_code, _)| ts_code.clone()),
+                                total_stocks,
+                                last_code,
                                 format!(
-                                    "增量指标已计算 {finished} / {} 只股票，行情尚待提交。",
-                                    stock_rows.len()
+                                    "增量指标已计算 {finished} / {total_stocks} 只股票，行情尚待提交。"
                                 ),
                             );
-                            Ok(chunk_out)
+                        }
+                        if !local_out.is_empty() {
+                            if let Ok(mut out_guard) = worker_outputs.lock() {
+                                out_guard.extend(local_out);
+                            }
+                        }
+                    });
+                }
+
+                let stream_dr = stream_dr;
+                let mut seen_stocks = HashSet::with_capacity(total_stocks);
+                let mut pending_batch = Vec::with_capacity(64);
+                producer_result = (|| -> Result<(), String> {
+                    stream_tail_rows_with_warmup_need(
+                        &stream_dr,
+                        adj_type_str,
+                        &target_end_dates,
+                        warmup_need,
+                        inds_cache,
+                        |ts_code, row_data| {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err("stopped".to_string());
+                            }
+                            lianghua_model::task::checkpoint()?;
+                            seen_stocks.insert(ts_code.clone());
+                            pending_batch.push((ts_code, Some(row_data)));
+                            if pending_batch.len() >= 64 {
+                                let batch =
+                                    std::mem::replace(&mut pending_batch, Vec::with_capacity(64));
+                                if tx.send(batch).is_err() {
+                                    return Err("stopped".to_string());
+                                }
+                            }
+                            Ok(())
                         },
-                    )
-                    .collect::<Vec<_>>()
+                    )?;
+
+                    for ts_code in passed_rows_by_stock.keys() {
+                        if seen_stocks.contains(ts_code) {
+                            continue;
+                        }
+                        if abort.load(Ordering::Relaxed) {
+                            return Err("stopped".to_string());
+                        }
+                        lianghua_model::task::checkpoint()?;
+                        pending_batch.push((ts_code.clone(), None));
+                        if pending_batch.len() >= 64 {
+                            let batch =
+                                std::mem::replace(&mut pending_batch, Vec::with_capacity(64));
+                            if tx.send(batch).is_err() {
+                                return Err("stopped".to_string());
+                            }
+                        }
+                    }
+
+                    if !pending_batch.is_empty() && tx.send(pending_batch).is_err() {
+                        return Err("stopped".to_string());
+                    }
+                    Ok(())
+                })();
+                if producer_result.is_err() {
+                    abort.store(true, Ordering::Relaxed);
+                }
+                drop(tx);
             });
 
-            let mut out = Vec::with_capacity(stock_rows.len());
-            for chunk_result in chunk_results {
-                out.extend(chunk_result?);
+            if let Some(err) = first_error
+                .into_inner()
+                .map_err(|_| "增量指标计算错误状态锁异常".to_string())?
+            {
+                return Err(err);
             }
+            producer_result?;
+
+            let mut out = worker_outputs
+                .into_inner()
+                .map_err(|_| "增量指标结果汇总锁异常".to_string())?;
             out.sort_by(|a, b| a.ts_code.cmp(&b.ts_code));
 
             Ok(out)

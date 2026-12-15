@@ -4,7 +4,7 @@ use crate::trigger_similarity::channel::{
 };
 use crate::trigger_similarity::fingerprint::build_trigger_fingerprint;
 use crate::trigger_similarity::load::{
-    load_chip_rows, load_future_rows, load_market_rows, load_rule_rows,
+    StockMarketSeries, load_chip_rows, load_future_rows, load_market_rows, load_rule_rows,
 };
 use crate::trigger_similarity::{
     Anchor, BenchmarkObservation, BoardMvDayBenchmark, ChannelFingerprint, EPS, EventFingerprint,
@@ -103,6 +103,93 @@ pub(super) fn build_outcome(
     Some(Outcome {
         start_trade_date: first.trade_date.clone(),
         end_trade_date: last.trade_date.clone(),
+        return_pct,
+        excess_return_pct,
+        board_mv_excess_return_pct,
+        mfe_pct,
+        peak_close_return_pct,
+        mae_pct,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_outcome_from_series(
+    ts_code: &str,
+    series: &StockMarketSeries,
+    anchor_last_idx: usize,
+    future_start: usize,
+    horizon: usize,
+    target_trade_date: &str,
+    benchmark_rows: &HashMap<String, BenchmarkObservation>,
+    board_mv_benchmarks: Option<&HashMap<String, BoardMvDayBenchmark>>,
+) -> Option<Outcome> {
+    if horizon == 0 {
+        return None;
+    }
+    let future_end = future_start.checked_add(horizon)?;
+    if future_end > series.len() {
+        return None;
+    }
+    let last_idx = future_end - 1;
+    if series.trade_dates[last_idx].as_str() > target_trade_date {
+        return None;
+    }
+    for i in future_start..future_end {
+        if !series.open[i].is_finite()
+            || !series.close[i].is_finite()
+            || !series.high[i].is_finite()
+            || !series.low[i].is_finite()
+        {
+            return None;
+        }
+    }
+    let entry = series.open[future_start];
+    if entry.abs() <= EPS {
+        return None;
+    }
+    let return_pct = (series.close[last_idx] / entry - 1.0) * 100.0;
+    let mut mfe_pct = f64::NEG_INFINITY;
+    let mut peak_close_return_pct = f64::NEG_INFINITY;
+    let mut mae_pct = f64::INFINITY;
+    for i in future_start..future_end {
+        mfe_pct = mfe_pct.max((series.high[i] / entry - 1.0) * 100.0);
+        peak_close_return_pct = peak_close_return_pct.max((series.close[i] / entry - 1.0) * 100.0);
+        mae_pct = mae_pct.min((series.low[i] / entry - 1.0) * 100.0);
+    }
+    let first_date = &series.trade_dates[future_start];
+    let last_date = &series.trade_dates[last_idx];
+    let excess_return_pct = match (benchmark_rows.get(first_date), benchmark_rows.get(last_date)) {
+        (Some(start), Some(end)) if start.open.abs() > EPS => {
+            Some(return_pct - (end.close / start.open - 1.0) * 100.0)
+        }
+        _ => None,
+    };
+    let board_mv_excess_return_pct = board_mv_benchmarks.and_then(|map| {
+        let bench = map.get(&series.trade_dates[anchor_last_idx])?;
+        let board_idx = usize::from(is_wide_board_code(ts_code));
+        let amt = series.amount[anchor_last_idx];
+        let tor = series.turnover[anchor_last_idx];
+        let float_mv = (amt.is_finite() && tor.is_finite() && amt > 0.0 && tor > 0.0)
+            .then_some(amt / tor);
+        let cell_mean = float_mv
+            .zip(bench.q33)
+            .zip(bench.q66)
+            .and_then(|((mv, q33), q66)| {
+                let mv_bin = if mv <= q33 {
+                    0
+                } else if mv <= q66 {
+                    1
+                } else {
+                    2
+                };
+                bench.cell_means[board_idx][mv_bin]
+            })
+            .or(bench.market_mean);
+        cell_mean.map(|mean| return_pct - mean)
+    });
+    Some(Outcome {
+        start_trade_date: first_date.clone(),
+        end_trade_date: last_date.clone(),
         return_pct,
         excess_return_pct,
         board_mv_excess_return_pct,

@@ -1,5 +1,5 @@
 use crate::trigger_similarity::ranking::samples::{
-    assign_ranks, build_ranking_samples_for_chunk, load_history_anchors,
+    assign_ranks, build_ranking_samples_for_stock_batch, load_history_anchors,
 };
 use crate::trigger_similarity::ranking::store::{
     config_key, ensure_ranking_tables, load_active_config_record, load_data_signature,
@@ -16,6 +16,7 @@ use crate::trigger_similarity::channel::PackedChannelMatrix;
 use crate::trigger_similarity::channel::build_environment_fingerprint_map;
 use crate::trigger_similarity::channel::cached_channel_similarity;
 use crate::trigger_similarity::channel::final_similarity;
+use crate::trigger_similarity::channel::indicator_channel_groups;
 use crate::trigger_similarity::channel::share_environment_fingerprints;
 use crate::trigger_similarity::fingerprint::combine_trigger_similarity;
 use crate::trigger_similarity::fingerprint::load_rule_idf_weights;
@@ -24,6 +25,7 @@ use crate::trigger_similarity::fingerprint::trigger_aggregate_similarity;
 use crate::trigger_similarity::fingerprint::trigger_rule_weight_sum;
 use crate::trigger_similarity::fingerprint::weighted_rule_set_similarity_from_masses;
 use crate::trigger_similarity::fingerprint::weighted_rule_timing_similarity_with_masses;
+use crate::trigger_similarity::load::has_chip_snapshot_table;
 use crate::trigger_similarity::load::load_all_trade_dates;
 use crate::trigger_similarity::load::load_market_environment;
 use crate::trigger_similarity::load::load_market_schema;
@@ -297,26 +299,28 @@ fn compute_strategy_trigger_similarity_ranking(
             rule_catalog.intern(name.map_err(|e| e.to_string())?);
         }
     }
+    let has_chip_table = has_chip_snapshot_table(&conn);
+    let indicator_groups = indicator_channel_groups(&schema.indicator_columns);
     let mut candidates = Vec::with_capacity(candidate_anchor_count);
-    let mut candidate_anchor_iter = candidate_anchors.into_iter();
     set_ranking_progress(
         "candidate-fingerprints",
-        "正在计算历史样本指纹",
+        "正在读取已缓存历史指纹",
         0,
         candidate_anchor_count,
     );
+    let mut missing_anchors = Vec::new();
     let mut candidate_completed = 0;
-    loop {
-        lianghua_model::task::checkpoint()?;
-        let mut chunk = candidate_anchor_iter
-            .by_ref()
-            .take(ANCHOR_CHUNK_SIZE)
-            .collect::<Vec<_>>();
-        if chunk.is_empty() {
-            break;
-        }
-        let chunk_len = chunk.len();
-        if let Some(cache) = &fingerprint_cache {
+    if let Some(cache) = &fingerprint_cache {
+        let mut candidate_anchor_iter = candidate_anchors.into_iter();
+        loop {
+            lianghua_model::task::checkpoint()?;
+            let mut chunk = candidate_anchor_iter
+                .by_ref()
+                .take(ANCHOR_CHUNK_SIZE)
+                .collect::<Vec<_>>();
+            if chunk.is_empty() {
+                break;
+            }
             let reused = cache.load(
                 &mut chunk,
                 &environment_fingerprints,
@@ -324,39 +328,90 @@ fn compute_strategy_trigger_similarity_ranking(
                 &resolved_trade_date,
             )?;
             reused_fingerprints += reused.len();
+            candidate_completed += reused.len();
             candidates.extend(reused);
-        }
-
-        let chunk_samples = build_ranking_samples_for_chunk(
-            &conn,
-            chunk,
-            &schema,
-            &all_trade_dates,
-            &environment_fingerprints,
-            &benchmark_rows,
-            Some(&board_mv_benchmarks),
-            pool_segments,
-            outcome_trade_days,
-            &resolved_trade_date,
-            true,
-            Some((
+            missing_anchors.extend(chunk);
+            set_ranking_progress(
                 "candidate-fingerprints",
-                candidate_completed,
+                "正在读取已缓存历史指纹",
+                candidate_completed.min(candidate_anchor_count),
                 candidate_anchor_count,
-            )),
-            &mut rule_catalog,
-        )?;
-        if let Some(cache) = &mut fingerprint_cache {
-            cache.store(&chunk_samples, &rule_catalog)?;
+            );
         }
-        candidates.extend(chunk_samples);
-        candidate_completed += chunk_len;
+    } else {
+        missing_anchors = candidate_anchors;
+    }
+
+    if !missing_anchors.is_empty() {
+        missing_anchors.sort_unstable_by(|a, b| {
+            a.ts_code
+                .cmp(&b.ts_code)
+                .then_with(|| a.start_trade_date.cmp(&b.start_trade_date))
+                .then_with(|| a.end_trade_date.cmp(&b.end_trade_date))
+        });
         set_ranking_progress(
             "candidate-fingerprints",
             "正在计算历史样本指纹",
             candidate_completed.min(candidate_anchor_count),
             candidate_anchor_count,
         );
+        let mut iter = missing_anchors.into_iter().peekable();
+        while iter.peek().is_some() {
+            lianghua_model::task::checkpoint()?;
+            let mut batch = Vec::new();
+            let mut stocks_in_batch = 0usize;
+            while let Some(next) = iter.peek() {
+                if stocks_in_batch >= 256
+                    && batch
+                        .last()
+                        .is_some_and(|prev: &Anchor| prev.ts_code != next.ts_code)
+                {
+                    break;
+                }
+                let anchor = iter.next().unwrap();
+                if batch
+                    .last()
+                    .is_none_or(|prev: &Anchor| prev.ts_code != anchor.ts_code)
+                {
+                    stocks_in_batch += 1;
+                }
+                batch.push(anchor);
+            }
+            let batch_len = batch.len();
+            let batch_samples = build_ranking_samples_for_stock_batch(
+                &conn,
+                batch,
+                &schema,
+                &indicator_groups,
+                has_chip_table,
+                &all_trade_dates,
+                &environment_fingerprints,
+                &benchmark_rows,
+                Some(&board_mv_benchmarks),
+                pool_segments,
+                outcome_trade_days,
+                &resolved_trade_date,
+                true,
+                None,
+                Some((
+                    "candidate-fingerprints",
+                    candidate_completed,
+                    candidate_anchor_count,
+                )),
+                &mut rule_catalog,
+            )?;
+            if let Some(cache) = &mut fingerprint_cache {
+                cache.store(&batch_samples, &rule_catalog)?;
+            }
+            candidates.extend(batch_samples);
+            candidate_completed += batch_len;
+            set_ranking_progress(
+                "candidate-fingerprints",
+                "正在计算历史样本指纹",
+                candidate_completed.min(candidate_anchor_count),
+                candidate_anchor_count,
+            );
+        }
     }
     candidates.sort_unstable_by_key(|sample| sample.anchor.id);
     log::info!(
@@ -399,48 +454,39 @@ fn compute_strategy_trigger_similarity_ranking(
         target_anchors.retain(|anchor| codes.contains(&anchor.ts_code));
     }
     let target_anchor_count = target_anchors.len();
-    let mut targets = Vec::with_capacity(target_anchor_count);
-    let mut target_anchor_iter = target_anchors.into_iter();
     set_ranking_progress(
         "target-fingerprints",
         "正在计算当日股票指纹",
         0,
         target_anchor_count,
     );
-    let mut target_completed = 0;
-    loop {
-        lianghua_model::task::checkpoint()?;
-        let chunk = target_anchor_iter
-            .by_ref()
-            .take(ANCHOR_CHUNK_SIZE)
-            .collect::<Vec<_>>();
-        if chunk.is_empty() {
-            break;
-        }
-        let chunk_len = chunk.len();
-        targets.extend(build_ranking_samples_for_chunk(
-            &conn,
-            chunk,
-            &schema,
-            &all_trade_dates,
-            &environment_fingerprints,
-            &benchmark_rows,
-            None,
-            pool_segments,
-            outcome_trade_days,
-            &resolved_trade_date,
-            false,
-            Some(("target-fingerprints", target_completed, target_anchor_count)),
-            &mut rule_catalog,
-        )?);
-        target_completed += chunk_len;
-        set_ranking_progress(
-            "target-fingerprints",
-            "正在计算当日股票指纹",
-            target_completed.min(target_anchor_count),
-            target_anchor_count,
-        );
-    }
+    let uniform_target_range = sample_codes
+        .is_none()
+        .then_some((target_start_date.as_str(), resolved_trade_date.as_str()));
+    let targets = build_ranking_samples_for_stock_batch(
+        &conn,
+        target_anchors,
+        &schema,
+        &indicator_groups,
+        has_chip_table,
+        &all_trade_dates,
+        &environment_fingerprints,
+        &benchmark_rows,
+        None,
+        pool_segments,
+        outcome_trade_days,
+        &resolved_trade_date,
+        false,
+        uniform_target_range,
+        Some(("target-fingerprints", 0, target_anchor_count)),
+        &mut rule_catalog,
+    )?;
+    set_ranking_progress(
+        "target-fingerprints",
+        "正在计算当日股票指纹",
+        target_anchor_count,
+        target_anchor_count,
+    );
     timings.push(StrategyTriggerRankingTiming {
         label: "当日全市场指纹".to_string(),
         elapsed_ms: elapsed_ms(phase),

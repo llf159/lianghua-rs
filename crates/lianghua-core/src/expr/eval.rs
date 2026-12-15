@@ -383,6 +383,17 @@ impl Runtime {
         }
 
         let v = self.eval_expr(&args[0])?;
+        if matches!(v, Value::Num(_) | Value::Bool(_)) {
+            let scalar = match v {
+                Value::Num(n) => Some(n),
+                Value::Bool(b) => b.as_num(),
+                _ => unreachable!(),
+            };
+            return Ok(scalar
+                .filter(|n| n.is_finite())
+                .map(|n| Value::Num(n.abs()))
+                .unwrap_or(Value::Bool(Truth::Unknown)));
+        }
         let len = Value::len_of(&v);
         let vs = Value::as_num_series(&v, len)?;
         let mut out = Vec::with_capacity(len);
@@ -489,6 +500,26 @@ impl Runtime {
 
         let a = self.eval_expr(&args[0])?;
         let b = self.eval_expr(&args[1])?;
+        if matches!(a, Value::Num(_) | Value::Bool(_))
+            && matches!(b, Value::Num(_) | Value::Bool(_))
+        {
+            let l = match a {
+                Value::Num(n) => Some(n),
+                Value::Bool(t) => t.as_num(),
+                _ => unreachable!(),
+            }
+            .filter(|n| n.is_finite());
+            let r = match b {
+                Value::Num(n) => Some(n),
+                Value::Bool(t) => t.as_num(),
+                _ => unreachable!(),
+            }
+            .filter(|n| n.is_finite());
+            return Ok(match (l, r) {
+                (Some(x), Some(y)) => Value::Num(x.max(y)),
+                _ => Value::Bool(Truth::Unknown),
+            });
+        }
         let len = usize::max(Value::len_of(&a), Value::len_of(&b));
         let a_series = Value::as_num_series(&a, len)?;
         let b_series = Value::as_num_series(&b, len)?;
@@ -541,6 +572,26 @@ impl Runtime {
 
         let a = self.eval_expr(&args[0])?;
         let b = self.eval_expr(&args[1])?;
+        if matches!(a, Value::Num(_) | Value::Bool(_))
+            && matches!(b, Value::Num(_) | Value::Bool(_))
+        {
+            let l = match a {
+                Value::Num(n) => Some(n),
+                Value::Bool(t) => t.as_num(),
+                _ => unreachable!(),
+            }
+            .filter(|n| n.is_finite());
+            let r = match b {
+                Value::Num(n) => Some(n),
+                Value::Bool(t) => t.as_num(),
+                _ => unreachable!(),
+            }
+            .filter(|n| n.is_finite());
+            return Ok(match (l, r) {
+                (Some(x), Some(y)) => Value::Num(x.min(y)),
+                _ => Value::Bool(Truth::Unknown),
+            });
+        }
         let len = usize::max(Value::len_of(&a), Value::len_of(&b));
         let as_ = Value::as_num_series(&a, len)?;
         let bs_ = Value::as_num_series(&b, len)?;
@@ -575,13 +626,28 @@ impl Runtime {
         if matches!(a, Value::Num(_) | Value::Bool(_))
             && matches!(b, Value::Num(_) | Value::Bool(_))
         {
-            let l = Value::as_num(&a)?;
-            let r = Value::as_num(&b)?;
-            return if r.abs() < EPS {
-                Ok(Value::Num(0.0))
-            } else {
-                Ok(Value::Num(l / r))
-            };
+            let l = match a {
+                Value::Num(n) => Some(n),
+                Value::Bool(t) => t.as_num(),
+                _ => unreachable!(),
+            }
+            .filter(|n| n.is_finite());
+            let r = match b {
+                Value::Num(n) => Some(n),
+                Value::Bool(t) => t.as_num(),
+                _ => unreachable!(),
+            }
+            .filter(|n| n.is_finite());
+            return Ok(match (l, r) {
+                (Some(l), Some(r)) => {
+                    if r.abs() < EPS {
+                        Value::Num(0.0)
+                    } else {
+                        Value::Num(l / r)
+                    }
+                }
+                _ => Value::Bool(Truth::Unknown),
+            });
         }
 
         let len = usize::max(Value::len_of(&a), Value::len_of(&b));
@@ -963,7 +1029,7 @@ impl Runtime {
                 (Some(a), Some(b), Some(pa), Some(pb))
                     if [a, b, pa, pb].iter().all(|n| n.is_finite()) =>
                 {
-                    (a > b && pa <= pb).into()
+                    (a > b + EPS && (pa < pb - EPS || (pa - pb).abs() <= EPS)).into()
                 }
                 _ => Truth::Unknown,
             };
