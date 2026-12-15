@@ -4,7 +4,7 @@ use super::{
 };
 use crate::expr::{
     eval::Value,
-    panel::{PanelRuntime, PanelSource, PanelValue, is_cross_section_function},
+    panel::{PanelRuntime, PanelSource, PanelValue, StockMatrix, is_cross_section_function},
     parser::{Expr, Stmt, Stmts},
     validation::{
         estimate_expression_warmup, expression_input_identifiers, parse_expression_program,
@@ -534,7 +534,7 @@ impl Source {
             .map(|key| {
                 (
                     (*key).clone(),
-                    vec![vec![f64::NAN; self.dates.len()]; self.stocks.len()],
+                    StockMatrix::filled(self.stocks.len(), self.dates.len(), f64::NAN),
                 )
             })
             .collect::<HashMap<_, _>>();
@@ -555,7 +555,7 @@ impl Source {
                 for (key, matrix) in &mut columns {
                     if let Some(values) = row.cols.get(key) {
                         for (date, value) in row.trade_dates.iter().zip(values) {
-                            matrix[stock][self.day_lookup[date]] =
+                            matrix[(stock, self.day_lookup[date])] =
                                 value.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
                         }
                     }
@@ -597,20 +597,20 @@ impl PanelSource for Source {
             }
             if let Some(value) = self.cached_inputs.get(name) {
                 return Ok(match value {
-                    PanelValue::Market(series) => PanelValue::Stocks(Arc::new(
-                        self.presence
-                            .iter()
-                            .map(|present| {
-                                present
-                                    .iter()
-                                    .zip(series.iter())
-                                    .map(
-                                        |(&present, &value)| if present { value } else { f64::NAN },
-                                    )
-                                    .collect()
-                            })
-                            .collect(),
-                    )),
+                    PanelValue::Market(series) => {
+                        let mut matrix =
+                            StockMatrix::filled(self.stocks.len(), self.dates.len(), f64::NAN);
+                        for (stock, present) in self.presence.iter().enumerate() {
+                            for (day, (&present, &value)) in
+                                present.iter().zip(series.iter()).enumerate()
+                            {
+                                if present {
+                                    matrix[(stock, day)] = value;
+                                }
+                            }
+                        }
+                        PanelValue::Stocks(Arc::new(matrix))
+                    }
                     _ => value.clone(),
                 });
             }
@@ -641,7 +641,7 @@ impl PanelSource for Source {
             .cloned()
             .collect();
         let all_days = (0..self.dates.len()).collect::<Vec<_>>();
-        let mut out = vec![vec![f64::NAN; self.dates.len()]; self.stocks.len()];
+        let mut out = StockMatrix::filled(self.stocks.len(), self.dates.len(), f64::NAN);
         let lookup = self
             .stocks
             .iter()
@@ -661,7 +661,7 @@ impl PanelSource for Source {
                     && let Some(column) = row.cols.remove(name)
                 {
                     for (&day, value) in days.iter().zip(column) {
-                        out[stock][day] = value.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
+                        out[(stock, day)] = value.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
                     }
                     return Ok(());
                 }
@@ -724,7 +724,7 @@ impl PanelSource for Source {
                 .map_err(|e| e.msg)?;
             for (day, value) in values.into_iter().enumerate() {
                 if self.presence[stock][day] {
-                    out[stock][day] = value.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
+                    out[(stock, day)] = value.filter(|v| v.is_finite()).unwrap_or(f64::NAN);
                 }
             }
             Ok(())
@@ -1288,11 +1288,7 @@ fn refresh_inner(
             match &mut value {
                 PanelValue::Scalar(v) => round(v),
                 PanelValue::Market(v) => Arc::make_mut(v).iter_mut().for_each(round),
-                PanelValue::Stocks(v) => {
-                    for row in Arc::make_mut(v) {
-                        row.iter_mut().for_each(round);
-                    }
-                }
+                PanelValue::Stocks(v) => Arc::make_mut(v).data.iter_mut().for_each(round),
             }
             if let Some(cb) = progress {
                 cb(index, count, &format!("保存{}", def.name));

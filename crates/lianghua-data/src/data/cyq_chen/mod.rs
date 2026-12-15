@@ -305,7 +305,17 @@ pub struct ChenChipFlow {
 
 /// Surviving pre-simulation inventory, in shares out of 100, independent of holder labels.
 /// Missing on legacy checkpoints whose provenance cannot be reconstructed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    bincode_next::Encode,
+    bincode_next::Decode,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ChenChipOrigin {
     pub initial_main: f64,

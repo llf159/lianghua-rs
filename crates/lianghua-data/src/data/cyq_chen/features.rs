@@ -5,7 +5,9 @@ use std::collections::{HashMap, VecDeque};
 pub const CYQ_CHEN_FEATURE_VERSION: u32 = 3;
 pub const CYQ_CHEN_AGE_SUMMARY_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
+#[derive(
+    Debug, Clone, Default, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode,
+)]
 pub struct ChenChipFeatureState {
     pub version: u32,
     pub trade_date: Option<String>,

@@ -444,7 +444,10 @@ pub fn load_many_tail_rows_with_warmup_need(
     let extra_select = if input_selects.is_empty() {
         String::new()
     } else {
-        format!(",\n                {}", input_selects.join(",\n                "))
+        format!(
+            ",\n                {}",
+            input_selects.join(",\n                ")
+        )
     };
     let values_sql = std::iter::repeat_n("(?, ?)", requests.len())
         .collect::<Vec<_>>()
@@ -1150,7 +1153,10 @@ mod tests {
         )
         .unwrap();
         for (code, dates) in [
-            ("000001.SZ", &["20260101", "20260102", "20260103", "20260104"][..]),
+            (
+                "000001.SZ",
+                &["20260101", "20260102", "20260103", "20260104"][..],
+            ),
             ("000002.SZ", &["20260101", "20260102", "20260103"][..]),
             ("000003.SZ", &["20260101", "20260102"][..]),
         ] {

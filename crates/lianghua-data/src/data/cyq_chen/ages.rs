@@ -2,7 +2,9 @@ use super::{ChipBucket, EPS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]
+#[derive(
+    Debug, Clone, Default, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode,
+)]
 pub(super) struct HolderAgeState {
     buckets: Vec<HolderAgeBucket>,
     #[serde(default)]

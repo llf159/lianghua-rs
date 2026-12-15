@@ -459,10 +459,11 @@ pub(super) fn write_cyq_chen_meta(
     tx: &duckdb::Transaction<'_>,
     config: ChenChipConfig,
     strategy_hash: &str,
+    strategy_text: Option<&str>,
 ) -> Result<(), String> {
     tx.execute(&format!("DELETE FROM {CYQ_CHEN_META_TABLE}"), [])
         .map_err(|e| format!("清空cyq_chen_meta失败:{e}"))?;
-    for (key, value) in [
+    let mut entries = vec![
         ("schema_version", CYQ_CHEN_SCHEMA_VERSION.to_string()),
         ("warmup_days", config.warmup_days.to_string()),
         (
@@ -474,7 +475,11 @@ pub(super) fn write_cyq_chen_meta(
             "feature_version",
             crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION.to_string(),
         ),
-    ] {
+    ];
+    if let Some(text) = strategy_text {
+        entries.push(("strategy_text", text.to_string()));
+    }
+    for (key, value) in entries {
         tx.execute(
             &format!("INSERT INTO {CYQ_CHEN_META_TABLE} (key, value) VALUES (?, ?)"),
             params![key, value],
@@ -482,6 +487,14 @@ pub(super) fn write_cyq_chen_meta(
         .map_err(|e| format!("写入cyq_chen_meta失败:{e}"))?;
     }
     Ok(())
+}
+
+pub fn query_cyq_chen_meta_strategy_text(source_dir: &str) -> Result<Option<String>, String> {
+    let db_path = cyq_chen_db_path(source_dir);
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    query_cyq_chen_meta_value(&db_path, "strategy_text")
 }
 
 pub(super) fn query_latest_cyq_chen_metadata_on_conn(
@@ -851,7 +864,7 @@ mod tests {
         )
         .unwrap();
         let tx = conn.transaction().unwrap();
-        super::write_cyq_chen_meta(&tx, super::ChenChipConfig::default(), "test").unwrap();
+        super::write_cyq_chen_meta(&tx, super::ChenChipConfig::default(), "test", None).unwrap();
         tx.commit().unwrap();
         drop(conn);
         let keys = [

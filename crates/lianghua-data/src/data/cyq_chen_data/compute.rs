@@ -1219,6 +1219,7 @@ pub(super) fn finalize_cyq_chen_rebuild_db(
     db_path: &str,
     config: ChenChipConfig,
     strategy_hash: String,
+    strategy_text: Option<&str>,
     write_stage: Option<Arc<Mutex<&'static str>>>,
 ) -> Result<(usize, usize), String> {
     let set_stage = |message| {
@@ -1256,7 +1257,7 @@ pub(super) fn finalize_cyq_chen_rebuild_db(
     let tx = conn
         .transaction()
         .map_err(|e| format!("创建筹码元数据事务失败:{e}"))?;
-    write_cyq_chen_meta(&tx, config, &strategy_hash)?;
+    write_cyq_chen_meta(&tx, config, &strategy_hash, strategy_text)?;
     tx.commit().map_err(|e| format!("提交筹码元数据失败:{e}"))?;
     set_stage("正在建立筹码查询索引");
     let started = Instant::now();
@@ -1308,7 +1309,7 @@ pub(super) fn write_cyq_chen_batches_from_channel(
     write_stage: Option<Arc<Mutex<&'static str>>>,
 ) -> Result<(usize, usize), String> {
     write_cyq_chen_wave_batches_from_channel(db_path, rx, config, written_stocks)?;
-    finalize_cyq_chen_rebuild_db(db_path, config, strategy_hash, write_stage)
+    finalize_cyq_chen_rebuild_db(db_path, config, strategy_hash, None, write_stage)
 }
 
 fn write_cyq_chen_batch_groups(

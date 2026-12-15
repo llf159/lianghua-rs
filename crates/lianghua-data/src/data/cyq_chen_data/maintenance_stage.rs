@@ -1,6 +1,6 @@
+use super::compute::append_prepared_cyq_chen_batch_rows;
 #[cfg(test)]
 use super::compute::prepare_cyq_chen_batch_rows;
-use super::compute::append_prepared_cyq_chen_batch_rows;
 use super::store::{
     init_cyq_chen_db, path_with_suffix, remove_cyq_chen_db_artifacts, write_cyq_chen_meta,
 };
@@ -307,7 +307,9 @@ pub(super) fn stage_cyq_chen_maintenance_batches_from_channel(
                         .map_err(|e| format!("保存检查点索引失败:{e}"))?;
                     cp_offset = cp_offset
                         .checked_add(write_cp_str(&mut cp_writer, &ts_code)?)
-                        .and_then(|v| v.checked_add(write_cp_str(&mut cp_writer, &trade_date).ok()?))
+                        .and_then(|v| {
+                            v.checked_add(write_cp_str(&mut cp_writer, &trade_date).ok()?)
+                        })
                         .and_then(|v| v.checked_add(write_cp_str(&mut cp_writer, &bins_json).ok()?))
                         .ok_or_else(|| "检查点暂存文件偏移溢出".to_string())?;
                     match feature_state {
@@ -386,6 +388,7 @@ pub(super) fn publish_cyq_chen_maintenance_stage(
     start_date: &str,
     end_date: &str,
     strategy_hash: String,
+    strategy_text: Option<&str>,
     repair_ts_codes: Option<&[String]>,
 ) -> Result<(usize, usize), String> {
     let cp_path = path_with_suffix(stage_path, ".cp");
@@ -497,7 +500,8 @@ pub(super) fn publish_cyq_chen_maintenance_stage(
                             let len = feat_len as usize;
                             (Some(read_cp_bytes(&mut reader, len)?), len as u64)
                         };
-                        pos += 16 + code_len as u64 + date_len as u64 + bins_len as u64 + feat_bytes;
+                        pos +=
+                            16 + code_len as u64 + date_len as u64 + bins_len as u64 + feat_bytes;
                         if valid_codes.remove(&ts_code) {
                             appender
                                 .append_row(params![
@@ -521,7 +525,7 @@ pub(super) fn publish_cyq_chen_maintenance_stage(
             ))
             .map_err(|e| format!("发布维护结果失败, {table}: {e}"))?;
         }
-        write_cyq_chen_meta(&tx, config, &strategy_hash)?;
+        write_cyq_chen_meta(&tx, config, &strategy_hash, strategy_text)?;
         tx.commit().map_err(|e| format!("提交维护结果失败:{e}"))?;
         Ok((snapshot_rows as usize, bin_rows as usize))
     })();
@@ -554,6 +558,9 @@ pub(super) fn write_cyq_chen_maintenance_batches_from_channel(
     repair_ts_codes: Option<&[String]>,
 ) -> Result<(usize, usize), String> {
     let cp_offset = stage_cyq_chen_maintenance_batches_from_channel(stage_path, rx, config)?;
+    let strategy_text = stage_path
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("chip_change_rule.toml")).ok());
     publish_cyq_chen_maintenance_stage(
         conn,
         stage_path,
@@ -562,6 +569,7 @@ pub(super) fn write_cyq_chen_maintenance_batches_from_channel(
         start_date,
         end_date,
         strategy_hash,
+        strategy_text.as_deref(),
         repair_ts_codes,
     )
 }

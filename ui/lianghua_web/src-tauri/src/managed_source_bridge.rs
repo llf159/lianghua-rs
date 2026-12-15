@@ -675,6 +675,7 @@ fn build_managed_strategy_backup_item(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn snapshot_rank_compute_strategy(
     data_root: &Path,
     source_dir: &str,

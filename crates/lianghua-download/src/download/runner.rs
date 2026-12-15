@@ -2681,15 +2681,14 @@ fn download_pending_all_market_after_basic_data(
                 worker_readers.push(stream_dr.try_clone()?);
             }
 
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(String, Option<crate::data::RowData>)>>(
-                worker_count.max(4),
-            );
+            let (tx, rx) = std::sync::mpsc::sync_channel::<
+                Vec<(String, Option<crate::data::RowData>)>,
+            >(worker_count.max(4));
             let rx = std::sync::Mutex::new(Some(rx));
             let first_error = std::sync::Mutex::new(None::<String>);
             let abort = std::sync::atomic::AtomicBool::new(false);
-            let worker_outputs = std::sync::Mutex::new(Vec::<PreparedStockDownload>::with_capacity(
-                total_stocks,
-            ));
+            let worker_outputs =
+                std::sync::Mutex::new(Vec::<PreparedStockDownload>::with_capacity(total_stocks));
             let mut producer_result = Ok(());
 
             pool.scope(|s| {

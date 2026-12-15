@@ -13,8 +13,8 @@ pub use maintain::{
     repair_cyq_chen_stocks_if_db_exists,
 };
 pub use store::{
-    init_cyq_chen_db, query_cyq_chen_rebuild_errors, query_cyq_chen_rebuild_status,
-    query_cyq_chen_strategy_maintenance_status,
+    init_cyq_chen_db, query_cyq_chen_meta_strategy_text, query_cyq_chen_rebuild_errors,
+    query_cyq_chen_rebuild_status, query_cyq_chen_strategy_maintenance_status,
 };
 
 use crate::data::cyq_chen::ChenChipBin;
@@ -180,8 +180,9 @@ pub(super) fn decode_cyq_chen_checkpoint(
     let bins: Vec<ChenChipBin> =
         if let Some(b64) = bins_raw.strip_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX) {
             let bytes = decompress_b64_bytes(b64)?;
-            let (decoded, _) = bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
-                .map_err(|e| format!("新筹码分桶检查点二进制解码失败: {e}"))?;
+            let (decoded, _) =
+                bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
+                    .map_err(|e| format!("新筹码分桶检查点二进制解码失败: {e}"))?;
             decoded
         } else {
             serde_json::from_str(bins_raw).map_err(|e| format!("新筹码分桶检查点损坏: {e}"))?
@@ -191,8 +192,9 @@ pub(super) fn decode_cyq_chen_checkpoint(
     let state: crate::data::cyq_chen::ChenChipFeatureState =
         if let Some(b64) = feature_raw.strip_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX) {
             let bytes = decompress_b64_bytes(b64)?;
-            let (decoded, _) = bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
-                .map_err(|e| format!("筹码特征检查点二进制解码失败: {e}"))?;
+            let (decoded, _) =
+                bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
+                    .map_err(|e| format!("筹码特征检查点二进制解码失败: {e}"))?;
             decoded
         } else {
             serde_json::from_str(feature_raw).map_err(|e| format!("筹码特征检查点损坏: {e}"))?

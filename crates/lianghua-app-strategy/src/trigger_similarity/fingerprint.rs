@@ -341,13 +341,23 @@ pub(super) fn build_trigger_fingerprint(
     let signature_len = segments + KERNEL_NAMES.len() + 1;
     let weights = get_temporal_kernel_weights(window_dates.len());
     let mut total_count = Vec::with_capacity(signature_len);
-    if !append_temporal_signature_f64(&total_count_series, segments, false, &weights, &mut total_count)
-    {
+    if !append_temporal_signature_f64(
+        &total_count_series,
+        segments,
+        false,
+        &weights,
+        &mut total_count,
+    ) {
         total_count.resize(signature_len, 0.0);
     }
     let mut first_count = Vec::with_capacity(signature_len);
-    if !append_temporal_signature_f64(&first_count_series, segments, false, &weights, &mut first_count)
-    {
+    if !append_temporal_signature_f64(
+        &first_count_series,
+        segments,
+        false,
+        &weights,
+        &mut first_count,
+    ) {
         first_count.resize(signature_len, 0.0);
     }
     TriggerFingerprint {

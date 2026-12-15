@@ -293,6 +293,13 @@ fn copy_file_to_destination(
     })
 }
 
+const CYQ_PUBLISHED_SNAPSHOT_ID: &str = "cyq-published";
+
+fn load_cyq_published_strategy_text(source_path: &str) -> Result<String, String> {
+    lianghua_data::data::cyq_chen_data::query_cyq_chen_meta_strategy_text(source_path)?
+        .ok_or_else(|| "当前筹码库元数据中没有记录筹码策略快照".to_string())
+}
+
 fn build_strategy_page_data(source_path: &str) -> Result<CyqChenStrategyPageData, String> {
     let path = chip_change_rule_path(source_path);
     let exists = path.exists();
@@ -317,60 +324,88 @@ fn build_strategy_page_data(source_path: &str) -> Result<CyqChenStrategyPageData
         exists,
         strategies: config.strategy,
         backups: (|source_path: &str| -> Result<Vec<CyqChenStrategyBackupItem>, String> {
+            let mut backups = Vec::new();
             let backup_dir = chip_change_backup_dir(source_path);
-            if !backup_dir.exists() {
-                return Ok(Vec::new());
+            if backup_dir.exists() {
+                for entry in fs::read_dir(&backup_dir).map_err(|e| {
+                    format!(
+                        "读取筹码策略备份目录失败: path={}, err={e}",
+                        backup_dir.display()
+                    )
+                })? {
+                    let entry = entry.map_err(|e| format!("读取筹码策略备份项失败: {e}"))?;
+                    let path = entry.path();
+                    let metadata = entry.metadata().map_err(|e| {
+                        format!(
+                            "读取筹码策略备份元信息失败: path={}, err={e}",
+                            path.display()
+                        )
+                    })?;
+                    if !metadata.is_file() {
+                        continue;
+                    }
+                    let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+                        continue;
+                    };
+                    if !file_name.ends_with(".toml") {
+                        continue;
+                    }
+                    let modified_at = metadata.modified().ok().map(|time| {
+                        chrono::DateTime::<Local>::from(time)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    });
+                    let meta = (|source_path: &str,
+                                 backup_id: &str|
+                     -> Option<CyqChenStrategyBackupMeta> {
+                        let meta_path =
+                            chip_change_backup_meta_path(source_path, backup_id).ok()?;
+                        let raw = fs::read_to_string(meta_path).ok()?;
+                        serde_json::from_str(&raw).ok()
+                    })(source_path, file_name);
+                    backups.push(CyqChenStrategyBackupItem {
+                        backup_id: file_name.to_string(),
+                        file_name: file_name.to_string(),
+                        file_path: path.display().to_string(),
+                        created_at: meta.as_ref().map(|item| item.created_at.clone()),
+                        modified_at,
+                        size_bytes: metadata.len(),
+                        source_kind: meta
+                            .as_ref()
+                            .map(|item| item.source_kind.clone())
+                            .unwrap_or_else(|| "backup".to_string()),
+                        source_file_name: meta
+                            .as_ref()
+                            .and_then(|item| item.source_file_name.clone()),
+                        description: meta.and_then(|item| item.description),
+                    });
+                }
             }
 
-            let mut backups = Vec::new();
-            for entry in fs::read_dir(&backup_dir).map_err(|e| {
-                format!(
-                    "读取筹码策略备份目录失败: path={}, err={e}",
-                    backup_dir.display()
-                )
-            })? {
-                let entry = entry.map_err(|e| format!("读取筹码策略备份项失败: {e}"))?;
-                let path = entry.path();
-                let metadata = entry.metadata().map_err(|e| {
-                    format!(
-                        "读取筹码策略备份元信息失败: path={}, err={e}",
-                        path.display()
-                    )
-                })?;
-                if !metadata.is_file() {
-                    continue;
-                }
-                let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
-                    continue;
-                };
-                if !file_name.ends_with(".toml") {
-                    continue;
-                }
-                let modified_at = metadata.modified().ok().map(|time| {
-                    chrono::DateTime::<Local>::from(time)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string()
-                });
-                let meta = (|source_path: &str,
-                             backup_id: &str|
-                 -> Option<CyqChenStrategyBackupMeta> {
-                    let meta_path = chip_change_backup_meta_path(source_path, backup_id).ok()?;
-                    let raw = fs::read_to_string(meta_path).ok()?;
-                    serde_json::from_str(&raw).ok()
-                })(source_path, file_name);
+            if let Ok(Some(published_text)) =
+                lianghua_data::data::cyq_chen_data::query_cyq_chen_meta_strategy_text(source_path)
+            {
+                let db_path = lianghua_data::data::cyq_chen_db_path(source_path);
+                let modified_at = fs::metadata(&db_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(|time| {
+                        chrono::DateTime::<Local>::from(time)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    });
                 backups.push(CyqChenStrategyBackupItem {
-                    backup_id: file_name.to_string(),
-                    file_name: file_name.to_string(),
-                    file_path: path.display().to_string(),
-                    created_at: meta.as_ref().map(|item| item.created_at.clone()),
+                    backup_id: CYQ_PUBLISHED_SNAPSHOT_ID.to_string(),
+                    file_name: CYQ_PUBLISHED_SNAPSHOT_ID.to_string(),
+                    file_path: db_path.display().to_string(),
+                    created_at: None,
                     modified_at,
-                    size_bytes: metadata.len(),
-                    source_kind: meta
-                        .as_ref()
-                        .map(|item| item.source_kind.clone())
-                        .unwrap_or_else(|| "backup".to_string()),
-                    source_file_name: meta.as_ref().and_then(|item| item.source_file_name.clone()),
-                    description: meta.and_then(|item| item.description),
+                    size_bytes: published_text.len() as u64,
+                    source_kind: "cyq_compute".to_string(),
+                    source_file_name: Some("chip_change_rule.toml".to_string()),
+                    description: Some(
+                        "当前筹码库 cyq_chen.db 元数据记录的实际策略快照".to_string(),
+                    ),
                 });
             }
 
@@ -660,6 +695,9 @@ pub fn delete_cyq_chen_strategy_backup(
     if source_path.is_empty() {
         return Err("数据目录为空，请先确认当前数据源".to_string());
     }
+    if backup_id.trim() == CYQ_PUBLISHED_SNAPSHOT_ID {
+        return Err("筹码库元数据快照随 cyq_chen.db 维护，不支持单独删除".to_string());
+    }
     let backup_path = chip_change_backup_path(source_path, backup_id)?;
     if !backup_path.exists() {
         return Err(format!("筹码策略备份不存在: {}", backup_path.display()));
@@ -703,6 +741,22 @@ pub fn export_cyq_chen_strategy_backup_file(
     if source_path.is_empty() {
         return Err("数据目录为空，请先确认当前数据源".to_string());
     }
+    if backup_id.trim() == CYQ_PUBLISHED_SNAPSHOT_ID {
+        let text = load_cyq_published_strategy_text(source_path)?;
+        let destination = destination_file.trim();
+        if destination.is_empty() {
+            return Err("导出目标路径为空".to_string());
+        }
+        let dest_path = Path::new(destination);
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
+        }
+        fs::write(dest_path, &text)
+            .map_err(|e| format!("导出筹码库策略快照失败: path={destination}, err={e}"))?;
+        return Ok(CyqChenStrategyFileExportResult {
+            exported_path: dest_path.display().to_string(),
+        });
+    }
     let backup_path = chip_change_backup_path(source_path, backup_id)?;
     copy_file_to_destination(&backup_path, destination_file)
 }
@@ -715,21 +769,29 @@ pub fn get_cyq_chen_strategy_backup_diff(
     if source_path.is_empty() {
         return Err("数据目录为空，请先确认当前数据源".to_string());
     }
-    let backup_id = validate_chip_change_backup_id(backup_id)?.to_string();
-    let backup_path = chip_change_backup_path(source_path, &backup_id)?;
     let active_path = chip_change_rule_path(source_path);
-    if !backup_path.exists() {
-        return Err(format!("筹码策略备份不存在: {}", backup_path.display()));
-    }
     if !active_path.exists() {
         return Err(format!("当前筹码策略文件不存在: {}", active_path.display()));
     }
-    let backup_text = fs::read_to_string(&backup_path).map_err(|e| {
-        format!(
-            "读取筹码策略备份失败: path={}, err={e}",
-            backup_path.display()
+    let (backup_id, backup_text) = if backup_id.trim() == CYQ_PUBLISHED_SNAPSHOT_ID {
+        (
+            CYQ_PUBLISHED_SNAPSHOT_ID.to_string(),
+            load_cyq_published_strategy_text(source_path)?,
         )
-    })?;
+    } else {
+        let backup_id = validate_chip_change_backup_id(backup_id)?.to_string();
+        let backup_path = chip_change_backup_path(source_path, &backup_id)?;
+        if !backup_path.exists() {
+            return Err(format!("筹码策略备份不存在: {}", backup_path.display()));
+        }
+        let text = fs::read_to_string(&backup_path).map_err(|e| {
+            format!(
+                "读取筹码策略备份失败: path={}, err={e}",
+                backup_path.display()
+            )
+        })?;
+        (backup_id, text)
+    };
     let active_text = fs::read_to_string(&active_path).map_err(|e| {
         format!(
             "读取当前筹码策略失败: path={}, err={e}",
@@ -914,16 +976,20 @@ pub fn activate_cyq_chen_strategy_backup(
     if source_path.is_empty() {
         return Err("数据目录为空，请先确认当前数据源".to_string());
     }
-    let backup_path = chip_change_backup_path(source_path, backup_id)?;
-    if !backup_path.exists() {
-        return Err(format!("筹码策略备份不存在: {backup_id}"));
-    }
-    let text = fs::read_to_string(&backup_path).map_err(|e| {
-        format!(
-            "读取筹码策略备份失败: path={}, err={e}",
-            backup_path.display()
-        )
-    })?;
+    let text = if backup_id.trim() == CYQ_PUBLISHED_SNAPSHOT_ID {
+        load_cyq_published_strategy_text(source_path)?
+    } else {
+        let backup_path = chip_change_backup_path(source_path, backup_id)?;
+        if !backup_path.exists() {
+            return Err(format!("筹码策略备份不存在: {backup_id}"));
+        }
+        fs::read_to_string(&backup_path).map_err(|e| {
+            format!(
+                "读取筹码策略备份失败: path={}, err={e}",
+                backup_path.display()
+            )
+        })?
+    };
     ChipChangeConfig::from_toml_str(&text)?;
     let active_path = chip_change_rule_path(source_path);
     fs::write(&active_path, text).map_err(|e| {

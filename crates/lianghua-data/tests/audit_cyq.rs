@@ -108,12 +108,8 @@ bias = 1.0
         assert!((snap.retail_total - bin_retail).abs() < 1e-8);
         assert!((snap.total_profit_ratio + snap.total_trapped_ratio - 1.0).abs() < 1e-8);
         if snap.main_total > 1e-8 {
-            let expected_mac = snap
-                .bins
-                .iter()
-                .map(|b| b.price * b.main_chip)
-                .sum::<f64>()
-                / snap.main_total;
+            let expected_mac =
+                snap.bins.iter().map(|b| b.price * b.main_chip).sum::<f64>() / snap.main_total;
             assert!((snap.main_avg_cost - expected_mac).abs() < 1e-6);
             assert!((snap.main_profit_ratio + snap.main_trapped_ratio - 1.0).abs() < 1e-8);
         }

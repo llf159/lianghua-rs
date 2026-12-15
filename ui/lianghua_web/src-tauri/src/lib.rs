@@ -84,7 +84,6 @@ use {
         activate_cyq_chen_strategy_backup as core_activate_cyq_chen_strategy_backup,
         auto_backup_cyq_chen_strategy_file_on_entry as core_auto_backup_cyq_chen_strategy_file_on_entry,
         backup_cyq_chen_strategy_file as core_backup_cyq_chen_strategy_file,
-        backup_cyq_chen_strategy_file_with_meta as core_backup_cyq_chen_strategy_file_with_meta,
         check_cyq_chen_strategy_file_draft as core_check_cyq_chen_strategy_file_draft,
         create_empty_cyq_chen_strategy_backup as core_create_empty_cyq_chen_strategy_backup,
         delete_cyq_chen_strategy_backup as core_delete_cyq_chen_strategy_backup,
@@ -262,8 +261,7 @@ use managed_source_bridge::{
     export_managed_source_file, export_managed_strategy_backup_file,
     export_managed_strategy_bundle, get_managed_strategy_assets_status,
     get_managed_strategy_backup_diff, import_managed_source_zip, import_managed_strategy_backup,
-    preview_managed_source_dataset, snapshot_rank_compute_strategy,
-    update_managed_strategy_backup_description,
+    preview_managed_source_dataset, update_managed_strategy_backup_description,
 };
 
 #[cfg(target_os = "android")]
@@ -1216,14 +1214,7 @@ async fn run_ranking_score_calculation(
                     &source_path,
                     strategy_path.as_deref(),
                 );
-                let snapshot_strategy_path = snapshot_rank_compute_strategy(
-                    &warehouse::warehouse_root(&app)?,
-                    "source",
-                    &strategy_file_path,
-                    Some(&start_date),
-                    Some(&end_date),
-                )?;
-                let snapshot_strategy_path = snapshot_strategy_path.display().to_string();
+                let strategy_file_path_str = strategy_file_path.display().to_string();
 
                 let progress_app = app.clone();
                 let progress_download_id = download_id.clone();
@@ -1251,7 +1242,7 @@ async fn run_ranking_score_calculation(
 
                 core_run_ranking_score_calculation(
                     &source_path,
-                    Some(snapshot_strategy_path.as_str()),
+                    Some(strategy_file_path_str.as_str()),
                     &start_date,
                     &end_date,
                     download_id.as_ref().map(|_| {
@@ -1497,13 +1488,6 @@ async fn run_cyq_chen_compute(
                         );
                     }
                 };
-
-            core_backup_cyq_chen_strategy_file_with_meta(
-                &source_path,
-                "auto_entry",
-                "自动备份：运行新筹码计算",
-            )
-            .map_err(|error| format!("创建新筹码计算策略快照失败: {error}"))?;
 
             let result = core_run_cyq_chen_compute(
                 &source_path,

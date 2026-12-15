@@ -268,7 +268,11 @@ impl ChannelBuilder {
         self.channel_offsets.push(self.normalized_values.len());
     }
 
-    fn finish(self, channel_groups: Vec<u8>, state_values: Vec<Option<[f64; 2]>>) -> ChannelFingerprint {
+    fn finish(
+        self,
+        channel_groups: Vec<u8>,
+        state_values: Vec<Option<[f64; 2]>>,
+    ) -> ChannelFingerprint {
         let state_dim = state_values.iter().flatten().count() * 2;
         let has_state = state_values.iter().any(Option::is_some);
         ChannelFingerprint {
@@ -385,15 +389,12 @@ pub(super) fn build_price_volume_fingerprint_soa(
     let mut prev_close = f64::NAN;
     for i in 0..len {
         let o = open[i];
-        scratch[i] = if prev_close.is_finite()
-            && o.is_finite()
-            && prev_close.abs() > EPS
-            && o.abs() > EPS
-        {
-            (o / prev_close - 1.0) * 100.0
-        } else {
-            f64::NAN
-        };
+        scratch[i] =
+            if prev_close.is_finite() && o.is_finite() && prev_close.abs() > EPS && o.abs() > EPS {
+                (o / prev_close - 1.0) * 100.0
+            } else {
+                f64::NAN
+            };
         prev_close = if close[i].is_finite() {
             close[i]
         } else {

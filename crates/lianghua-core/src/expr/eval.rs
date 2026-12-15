@@ -975,6 +975,153 @@ impl Runtime {
         Ok(Value::NumSeries(out))
     }
 
+    fn eval_window_int_arg(
+        &mut self,
+        fn_name: &str,
+        expr: &Expr,
+        min_val: usize,
+    ) -> Result<usize, EvalErr> {
+        let raw = Value::as_num(&self.eval_expr(expr)?)?;
+        if !raw.is_finite()
+            || raw < min_val as f64
+            || raw.fract().abs() > EPS
+            || raw > usize::MAX as f64
+        {
+            return Err(EvalErr {
+                msg: format!("{fn_name}窗口/步长参数应为不小于{min_val}的整数"),
+            });
+        }
+        Ok(raw.round() as usize)
+    }
+
+    fn impl_delta(&mut self, args: &[Expr], divide_by_n: bool) -> Result<Value, EvalErr> {
+        let fn_name = if divide_by_n { "DERIV" } else { "DELTA" };
+        if args.len() != 2 {
+            return Err(EvalErr {
+                msg: format!("{fn_name}需要两个参数"),
+            });
+        }
+        let v = self.eval_expr(&args[0])?;
+        let len = Value::len_of(&v);
+        let num_series = Value::as_num_series(&v, len)?;
+        let n = self.eval_window_int_arg(fn_name, &args[1], 1)?;
+        let denom = if divide_by_n { n as f64 } else { 1.0 };
+        let mut out = vec![None; len];
+        for i in n..len {
+            if let (Some(cur), Some(prev)) = (
+                num_series[i].filter(|x| x.is_finite()),
+                num_series[i - n].filter(|x| x.is_finite()),
+            ) {
+                let res = (cur - prev) / denom;
+                if res.is_finite() {
+                    out[i] = Some(res);
+                }
+            }
+        }
+        Ok(Value::NumSeries(out))
+    }
+
+    fn impl_deriv2(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
+        if args.len() != 2 {
+            return Err(EvalErr {
+                msg: "DERIV2需要两个参数".to_string(),
+            });
+        }
+        let v = self.eval_expr(&args[0])?;
+        let len = Value::len_of(&v);
+        let num_series = Value::as_num_series(&v, len)?;
+        let n = self.eval_window_int_arg("DERIV2", &args[1], 1)?;
+        let n2 = n.saturating_mul(2);
+        let denom = (n as f64) * (n as f64);
+        let mut out = vec![None; len];
+        for i in n2..len {
+            if let (Some(a), Some(b), Some(c)) = (
+                num_series[i].filter(|x| x.is_finite()),
+                num_series[i - n].filter(|x| x.is_finite()),
+                num_series[i - n2].filter(|x| x.is_finite()),
+            ) {
+                let res = (a - 2.0 * b + c) / denom;
+                if res.is_finite() {
+                    out[i] = Some(res);
+                }
+            }
+        }
+        Ok(Value::NumSeries(out))
+    }
+
+    fn impl_slope(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
+        if args.len() != 2 {
+            return Err(EvalErr {
+                msg: "SLOPE需要两个参数".to_string(),
+            });
+        }
+        let v = self.eval_expr(&args[0])?;
+        let len = Value::len_of(&v);
+        let num_series = Value::as_num_series(&v, len)?;
+        let n = self.eval_window_int_arg("SLOPE", &args[1], 2)?;
+        let nf = n as f64;
+        let mean_x = (nf - 1.0) * 0.5;
+        let denom = nf * (nf * nf - 1.0) / 12.0;
+        let mut out = vec![None; len];
+        for i in (n - 1)..len {
+            let start = i + 1 - n;
+            let mut sum_xy = 0.0;
+            let mut valid = true;
+            for k in 0..n {
+                match num_series[start + k].filter(|x| x.is_finite()) {
+                    Some(y) => {
+                        sum_xy += (k as f64 - mean_x) * y;
+                    }
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                let res = sum_xy / denom;
+                if res.is_finite() {
+                    out[i] = Some(res);
+                }
+            }
+        }
+        Ok(Value::NumSeries(out))
+    }
+
+    fn impl_integral(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
+        if args.len() != 2 {
+            return Err(EvalErr {
+                msg: "INTEGRAL需要两个参数".to_string(),
+            });
+        }
+        let v = self.eval_expr(&args[0])?;
+        let len = Value::len_of(&v);
+        let num_series = Value::as_num_series(&v, len)?;
+        let n = self.eval_window_int_arg("INTEGRAL", &args[1], 2)?;
+        let mut out = vec![None; len];
+        for i in (n - 1)..len {
+            let start = i + 1 - n;
+            let mut area = 0.0;
+            let mut valid = true;
+            for k in 0..n {
+                match num_series[start + k].filter(|x| x.is_finite()) {
+                    Some(y) => {
+                        let w = if k == 0 || k + 1 == n { 0.5 } else { 1.0 };
+                        area += w * y;
+                    }
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && area.is_finite() {
+                out[i] = Some(area);
+            }
+        }
+        Ok(Value::NumSeries(out))
+    }
+
     fn impl_if(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
         if args.len() != 3 {
             return Err(EvalErr {
@@ -1738,6 +1885,11 @@ define_expression_functions! {
     Lrankd => "LRANKD",
     Get => "GET",
     Getd => "GETD",
+    Delta => "DELTA",
+    Deriv => "DERIV",
+    Deriv2 => "DERIV2",
+    Slope => "SLOPE",
+    Integral => "INTEGRAL",
 }
 
 pub fn supported_expression_functions() -> impl ExactSizeIterator<Item = &'static str> {
@@ -1878,6 +2030,11 @@ impl Runtime {
             ExpressionFunction::Sum => self.impl_sum(args),
             ExpressionFunction::Sumd => self.impl_window_sumd(args, false),
             ExpressionFunction::Std => self.impl_std(args),
+            ExpressionFunction::Delta => self.impl_delta(args, false),
+            ExpressionFunction::Deriv => self.impl_delta(args, true),
+            ExpressionFunction::Deriv2 => self.impl_deriv2(args),
+            ExpressionFunction::Slope => self.impl_slope(args),
+            ExpressionFunction::Integral => self.impl_integral(args),
             ExpressionFunction::MddRet => {
                 if args.len() != 2 {
                     return Err(EvalErr {
@@ -3331,5 +3488,91 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn discrete_calculus_functions_work() {
+        // y = t^2: [0, 1, 4, 9, 16, 25]
+        let x: Vec<Option<f64>> = (0..6).map(|t| Some((t * t) as f64)).collect();
+
+        // DELTA(X, 2): [None, None, 4, 8, 12, 16]
+        let delta = eval_with("DELTA(X, 2)", &[("X", x.clone())])
+            .unwrap()
+            .into_num_series(6)
+            .unwrap();
+        assert_eq!(
+            delta,
+            vec![None, None, Some(4.0), Some(8.0), Some(12.0), Some(16.0)]
+        );
+
+        // DERIV(X, 2): [None, None, 2, 4, 6, 8]
+        let deriv = eval_with("DERIV(X, 2)", &[("X", x.clone())])
+            .unwrap()
+            .into_num_series(6)
+            .unwrap();
+        assert_eq!(
+            deriv,
+            vec![None, None, Some(2.0), Some(4.0), Some(6.0), Some(8.0)]
+        );
+
+        // DERIV2(X, 1) on t^2 is constant 2.0 from index 2 onward
+        let deriv2 = eval_with("DERIV2(X, 1)", &[("X", x.clone())])
+            .unwrap()
+            .into_num_series(6)
+            .unwrap();
+        assert_eq!(
+            deriv2,
+            vec![None, None, Some(2.0), Some(2.0), Some(2.0), Some(2.0)]
+        );
+
+        // DERIV2(X, 2) on t^2 is constant 2.0 from index 4 onward
+        let deriv2_step2 = eval_with("DERIV2(X, 2)", &[("X", x.clone())])
+            .unwrap()
+            .into_num_series(6)
+            .unwrap();
+        assert_eq!(
+            deriv2_step2,
+            vec![None, None, None, None, Some(2.0), Some(2.0)]
+        );
+
+        // SLOPE on linear series y = 3*t + 1 is exact 3.0
+        let lin: Vec<Option<f64>> = (0..5).map(|t| Some(3.0 * t as f64 + 1.0)).collect();
+        let slope = eval_with("SLOPE(X, 4)", &[("X", lin)])
+            .unwrap()
+            .into_num_series(5)
+            .unwrap();
+        assert_eq!(slope[0..3], [None, None, None]);
+        assert!((slope[3].unwrap() - 3.0).abs() < 1e-10);
+        assert!((slope[4].unwrap() - 3.0).abs() < 1e-10);
+
+        // INTEGRAL(X, 3) trapezoidal rule on [0, 1, 4, 9]:
+        // i=2: 0.5*0 + 1 + 0.5*4 = 3.0; i=3: 0.5*1 + 4 + 0.5*9 = 9.0
+        let integ = eval_with("INTEGRAL(X, 3)", &[("X", x)])
+            .unwrap()
+            .into_num_series(6)
+            .unwrap();
+        assert_eq!(integ[0..2], [None, None]);
+        assert!((integ[2].unwrap() - 3.0).abs() < 1e-10);
+        assert!((integ[3].unwrap() - 9.0).abs() < 1e-10);
+
+        // Validation & warmup contracts
+        let opts = crate::expr::validation::ExpressionValidationOptions {
+            check_warmup: true,
+            ..Default::default()
+        };
+        let (_, s_delta) =
+            crate::expr::validation::validate_expression_str("DELTA(C, 5)", &opts).unwrap();
+        assert_eq!(s_delta.warmup, 5);
+        let (_, s_deriv2) =
+            crate::expr::validation::validate_expression_str("DERIV2(C, 5)", &opts).unwrap();
+        assert_eq!(s_deriv2.warmup, 10);
+        let (_, s_slope) =
+            crate::expr::validation::validate_expression_str("SLOPE(C, 5)", &opts).unwrap();
+        assert_eq!(s_slope.warmup, 4);
+        let (_, s_int) =
+            crate::expr::validation::validate_expression_str("INTEGRAL(C, 5)", &opts).unwrap();
+        assert_eq!(s_int.warmup, 4);
+        assert!(crate::expr::validation::validate_expression_str("SLOPE(C, 1)", &opts).is_err());
+        assert!(crate::expr::validation::validate_expression_str("INTEGRAL(C, 1)", &opts).is_err());
     }
 }

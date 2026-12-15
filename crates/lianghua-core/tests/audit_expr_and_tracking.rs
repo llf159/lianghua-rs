@@ -4,7 +4,7 @@ use std::sync::Arc;
 use lianghua_core::expr::{
     eval::{Runtime, Truth, Value},
     optimize::CompiledExpression,
-    panel::{PanelRuntime, PanelSource, PanelValue},
+    panel::{PanelRuntime, PanelSource, PanelValue, StockMatrix},
     parser::Expr,
     validation::parse_expression_program,
 };
@@ -379,7 +379,8 @@ fn expr_fixed_and_dynamic_window_functions_match_hand_calculation() {
     assert_series_close(&mdd, &[None, None, Some(20.0)], 1e-12, "MDD_RET");
 
     // CompiledExpression & eval_program_bool_at equivalence
-    let prog = parse_expression_program("A:=MA(C,3); B:=MA(C,3); (C > A) AND (B > REF(C,1))").unwrap();
+    let prog =
+        parse_expression_program("A:=MA(C,3); B:=MA(C,3); (C > A) AND (B > REF(C,1))").unwrap();
     let compiled = CompiledExpression::compile(&prog, true, &HashSet::new());
     let mut rt_a = rt.clone();
     let mut rt_b = rt.clone();
@@ -569,11 +570,11 @@ fn panel_cross_section_grouped_count_and_sample_std() {
     let mut prt = PanelRuntime::new(SimpleSource(3, 1));
     prt.vars.insert(
         "X".into(),
-        PanelValue::Stocks(Arc::new(vec![vec![2.0], vec![4.0], vec![6.0]])),
+        PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[&[2.0], &[4.0], &[6.0]]))),
     );
     prt.vars.insert(
         "G".into(),
-        PanelValue::Stocks(Arc::new(vec![vec![1.0], vec![1.0], vec![2.0]])),
+        PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[&[1.0], &[1.0], &[2.0]]))),
     );
     // CS_STD uses sample std (N-1): for [2, 4, 6], mean=4, sum_sq=8, var=8/2=4, std=2.0
     let cs_std = prt

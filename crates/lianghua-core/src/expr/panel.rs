@@ -1,6 +1,56 @@
 //! A second evaluation axis: ordinary functions still operate along time;
 //! CS_* functions operate across stocks on each date.
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::{Index, IndexMut},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug)]
+pub struct StockMatrix {
+    pub dates: usize,
+    pub data: Vec<f64>,
+}
+
+impl StockMatrix {
+    pub fn filled(stocks: usize, dates: usize, value: f64) -> Self {
+        Self {
+            dates,
+            data: vec![
+                value;
+                stocks
+                    .checked_mul(dates)
+                    .expect("stock matrix size overflow")
+            ],
+        }
+    }
+
+    pub fn from_rows(rows: &[&[f64]]) -> Self {
+        let dates = rows.first().map_or(0, |row| row.len());
+        let mut data = Vec::with_capacity(rows.len() * dates);
+        for row in rows {
+            assert_eq!(row.len(), dates, "stock matrix rows must have equal length");
+            data.extend_from_slice(row);
+        }
+        Self { dates, data }
+    }
+}
+
+impl Index<(usize, usize)> for StockMatrix {
+    type Output = f64;
+
+    #[inline]
+    fn index(&self, (stock, day): (usize, usize)) -> &Self::Output {
+        &self.data[stock * self.dates + day]
+    }
+}
+
+impl IndexMut<(usize, usize)> for StockMatrix {
+    #[inline]
+    fn index_mut(&mut self, (stock, day): (usize, usize)) -> &mut Self::Output {
+        &mut self.data[stock * self.dates + day]
+    }
+}
 
 use super::{
     eval::{Runtime, Value},
@@ -12,7 +62,7 @@ use super::{
 pub enum PanelValue {
     Scalar(f64),
     Market(Arc<Vec<f64>>),
-    Stocks(Arc<Vec<Vec<f64>>>),
+    Stocks(Arc<StockMatrix>),
 }
 
 impl PanelValue {
@@ -20,7 +70,7 @@ impl PanelValue {
         let value = match self {
             Self::Scalar(value) => *value,
             Self::Market(values) => values[day],
-            Self::Stocks(values) => values[stock][day],
+            Self::Stocks(values) => values[(stock, day)],
         };
         value.is_finite().then_some(value)
     }
@@ -225,9 +275,9 @@ impl<S: PanelSource> PanelRuntime<S> {
         let (n, d) = (self.source.stock_count(), self.source.date_count());
         let mut market = vec![f64::NAN; d];
         let mut stocks = if individual {
-            vec![vec![f64::NAN; d]; n]
+            StockMatrix::filled(n, d, f64::NAN)
         } else {
-            Vec::new()
+            StockMatrix::filled(0, d, f64::NAN)
         };
         for day in 0..d {
             if name == "CS_COUNT" && !grouped && (0..n).any(|stock| self.source.present(stock, day))
@@ -291,7 +341,7 @@ impl<S: PanelSource> PanelRuntime<S> {
                 let ranks = cross_section_ranks(&group_values);
                 for (members, rank) in members_by_group.iter().zip(ranks) {
                     for member in members.iter() {
-                        stocks[member.0][day] = rank / members_by_group.len() as f64;
+                        stocks[(member.0, day)] = rank / members_by_group.len() as f64;
                     }
                 }
                 continue;
@@ -363,14 +413,14 @@ impl<S: PanelSource> PanelRuntime<S> {
                         let x = members.iter().map(|v| v.1).collect::<Vec<_>>();
                         let ranks = cross_section_ranks(&x);
                         for (member, rank) in members.iter().zip(ranks) {
-                            stocks[member.0][day] = rank / members.len() as f64;
+                            stocks[(member.0, day)] = rank / members.len() as f64;
                         }
                         None
                     }
                     "CS_ZSCORE" => {
                         if let Some(sd) = variance.map(f64::sqrt).filter(|v| *v > 0.) {
                             for member in members {
-                                stocks[member.0][day] = (member.1 - mean) / sd;
+                                stocks[(member.0, day)] = (member.1 - mean) / sd;
                             }
                         }
                         None
@@ -381,7 +431,7 @@ impl<S: PanelSource> PanelRuntime<S> {
                 if let Some(value) = value {
                     if individual {
                         for member in members {
-                            stocks[member.0][day] = value;
+                            stocks[(member.0, day)] = value;
                         }
                     } else {
                         market[day] = value;
@@ -454,7 +504,10 @@ mod tests {
         });
         rt.vars.insert(
             "X".into(),
-            PanelValue::Stocks(Arc::new(vec![vec![1., f64::NAN], vec![3., 2.]])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[1., f64::NAN],
+                &[3., 2.],
+            ]))),
         );
 
         let rank = rt
@@ -489,25 +542,25 @@ mod tests {
         });
         rt.vars.insert(
             "X".into(),
-            PanelValue::Stocks(Arc::new(vec![
-                vec![1., 2.],
-                vec![1., 2.],
-                vec![1., 2.],
-                vec![2., 2.],
-                vec![3., 2.],
-                vec![99., 99.],
-            ])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[1., 2.],
+                &[1., 2.],
+                &[1., 2.],
+                &[2., 2.],
+                &[3., 2.],
+                &[99., 99.],
+            ]))),
         );
         rt.vars.insert(
             "G".into(),
-            PanelValue::Stocks(Arc::new(vec![
-                vec![1.; 2],
-                vec![1.; 2],
-                vec![1.; 2],
-                vec![2.; 2],
-                vec![3.; 2],
-                vec![f64::NAN; 2],
-            ])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[1.; 2],
+                &[1.; 2],
+                &[1.; 2],
+                &[2.; 2],
+                &[3.; 2],
+                &[f64::NAN; 2],
+            ]))),
         );
         let result = rt
             .eval_program(&parse_expression_program("CS_GROUP_RANK(X,1,G)").unwrap())
@@ -526,7 +579,7 @@ mod tests {
         let PanelValue::Stocks(values) = rt.vars.get_mut("X").unwrap() else {
             unreachable!()
         };
-        Arc::make_mut(values)[0][0] = 2.;
+        Arc::make_mut(values)[(0, 0)] = 2.;
         assert!(
             rt.eval_program(&parse_expression_program("CS_GROUP_RANK(X,1,G)").unwrap())
                 .is_err()
@@ -543,12 +596,12 @@ mod tests {
         });
         rt.vars.insert(
             "X".into(),
-            PanelValue::Stocks(Arc::new(vec![
-                vec![10., 5., 10.],
-                vec![20., 5., 20.],
-                vec![30., 5., 30.],
-                vec![40., 5., 40.],
-            ])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[10., 5., 10.],
+                &[20., 5., 20.],
+                &[30., 5., 30.],
+                &[40., 5., 40.],
+            ]))),
         );
 
         let sum = rt
@@ -626,23 +679,48 @@ mod tests {
         });
         rt.vars.insert(
             "X".into(),
-            PanelValue::Stocks(Arc::new(vec![vec![1.], vec![2.], vec![3.], vec![4.]])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[1.],
+                &[2.],
+                &[3.],
+                &[4.],
+            ]))),
         );
         rt.vars.insert(
             "NEG_X".into(),
-            PanelValue::Stocks(Arc::new(vec![vec![-1.], vec![-2.], vec![-3.], vec![-4.]])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[-1.],
+                &[-2.],
+                &[-3.],
+                &[-4.],
+            ]))),
         );
         rt.vars.insert(
             "MONO".into(),
-            PanelValue::Stocks(Arc::new(vec![vec![1.], vec![4.], vec![9.], vec![100.]])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[1.],
+                &[4.],
+                &[9.],
+                &[100.],
+            ]))),
         );
         rt.vars.insert(
             "W_EQ".into(),
-            PanelValue::Stocks(Arc::new(vec![vec![2.], vec![2.], vec![2.], vec![2.]])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[2.],
+                &[2.],
+                &[2.],
+                &[2.],
+            ]))),
         );
         rt.vars.insert(
             "W_LAST".into(),
-            PanelValue::Stocks(Arc::new(vec![vec![0.], vec![0.], vec![0.], vec![5.]])),
+            PanelValue::Stocks(Arc::new(StockMatrix::from_rows(&[
+                &[0.],
+                &[0.],
+                &[0.],
+                &[5.],
+            ]))),
         );
 
         let corr_id = rt

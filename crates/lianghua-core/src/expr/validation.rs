@@ -366,6 +366,37 @@ fn validate_expr(
                     )?;
                     Ok(StaticValue::Series)
                 }
+                ExpressionFunction::Delta
+                | ExpressionFunction::Deriv
+                | ExpressionFunction::Deriv2 => {
+                    if arg_values.len() != 2 {
+                        return Err(format!("{canonical}需要2个参数"));
+                    }
+                    require_positive_int_arg(
+                        canonical,
+                        2,
+                        arg_values[1],
+                        &format!("{canonical}步长必须是正整数常量"),
+                    )?;
+                    Ok(StaticValue::Series)
+                }
+                ExpressionFunction::Slope | ExpressionFunction::Integral => {
+                    if arg_values.len() != 2 {
+                        return Err(format!("{canonical}需要2个参数"));
+                    }
+                    require_positive_int_arg(
+                        canonical,
+                        2,
+                        arg_values[1],
+                        &format!("{canonical}窗口长度必须是大于等于2的整数常量"),
+                    )?;
+                    if let StaticValue::ConstNum(n) = arg_values[1]
+                        && n < 2.0 - EPS
+                    {
+                        return Err(format!("{canonical}窗口长度必须大于等于2"));
+                    }
+                    Ok(StaticValue::Series)
+                }
                 ExpressionFunction::If => {
                     if arg_values.len() != 3 {
                         return Err("IF需要3个参数".to_string());

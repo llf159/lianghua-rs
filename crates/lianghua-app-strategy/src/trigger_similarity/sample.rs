@@ -158,7 +158,10 @@ pub(super) fn build_outcome_from_series(
     }
     let first_date = &series.trade_dates[future_start];
     let last_date = &series.trade_dates[last_idx];
-    let excess_return_pct = match (benchmark_rows.get(first_date), benchmark_rows.get(last_date)) {
+    let excess_return_pct = match (
+        benchmark_rows.get(first_date),
+        benchmark_rows.get(last_date),
+    ) {
         (Some(start), Some(end)) if start.open.abs() > EPS => {
             Some(return_pct - (end.close / start.open - 1.0) * 100.0)
         }
@@ -169,8 +172,8 @@ pub(super) fn build_outcome_from_series(
         let board_idx = usize::from(is_wide_board_code(ts_code));
         let amt = series.amount[anchor_last_idx];
         let tor = series.turnover[anchor_last_idx];
-        let float_mv = (amt.is_finite() && tor.is_finite() && amt > 0.0 && tor > 0.0)
-            .then_some(amt / tor);
+        let float_mv =
+            (amt.is_finite() && tor.is_finite() && amt > 0.0 && tor > 0.0).then_some(amt / tor);
         let cell_mean = float_mv
             .zip(bench.q33)
             .zip(bench.q66)

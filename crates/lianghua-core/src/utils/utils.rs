@@ -167,7 +167,10 @@ pub fn impl_expr_warmup(
                 return Ok(0);
             };
             match function {
-                ExpressionFunction::Ref | ExpressionFunction::Last => {
+                ExpressionFunction::Ref
+                | ExpressionFunction::Last
+                | ExpressionFunction::Delta
+                | ExpressionFunction::Deriv => {
                     let mut it = args.into_iter();
                     let src = it
                         .next()
@@ -197,11 +200,37 @@ pub fn impl_expr_warmup(
 
                     max_need = src_need + win_need;
                 }
+                ExpressionFunction::Deriv2 => {
+                    let mut it = args.into_iter();
+                    let src = it
+                        .next()
+                        .ok_or_else(|| format!("{name}缺少第1个参数: src"))?;
+                    let win = it
+                        .next()
+                        .ok_or_else(|| format!("{name}缺少第2个参数: win"))?;
+
+                    let src_need = impl_expr_warmup(src, locals, consts)?;
+                    let win_need = match win {
+                        Expr::Number(v) => v as usize,
+                        Expr::Ident(name) => consts.get(&name).copied().unwrap_or(0),
+                        Expr::Binary { op, lhs, rhs } => {
+                            match eval_binary_for_warmup(&op, &*lhs, &*rhs, consts)? {
+                                Some(v) => v as usize,
+                                None => return Err("DERIV2参数warmup解析错误".to_string()),
+                            }
+                        }
+                        _ => return Err("DERIV2参数warmup解析错误".to_string()),
+                    };
+
+                    max_need = src_need + win_need.saturating_mul(2);
+                }
                 ExpressionFunction::Hhv
                 | ExpressionFunction::Llv
                 | ExpressionFunction::Ma
                 | ExpressionFunction::Sum
                 | ExpressionFunction::Std
+                | ExpressionFunction::Slope
+                | ExpressionFunction::Integral
                 | ExpressionFunction::MddRet
                 | ExpressionFunction::Count
                 | ExpressionFunction::Exist

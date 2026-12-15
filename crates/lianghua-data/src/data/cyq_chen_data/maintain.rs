@@ -1,6 +1,7 @@
 use super::maintenance_stage::{
     prepare_maintenance_stage, publish_cyq_chen_maintenance_stage,
-    stage_cyq_chen_maintenance_batches_from_channel, write_cyq_chen_maintenance_batches_from_channel,
+    stage_cyq_chen_maintenance_batches_from_channel,
+    write_cyq_chen_maintenance_batches_from_channel,
 };
 use crate::data::cyq_chen_data::compute::{
     compute_prepared_cyq_chen_incremental_stock_group_batch,
@@ -604,6 +605,8 @@ pub fn maintain_cyq_chen_incremental_if_db_exists(
     let publish_conn =
         Connection::open(&cyq_chen_db).map_err(|e| format!("发布阶段打开新筹码库失败:{e}"))?;
     let _ = publish_conn.execute_batch("SET threads = 2;");
+    let strategy_text =
+        std::fs::read_to_string(crate::data::chip_change_rule_path(source_dir)).ok();
     let (snapshot_rows, bin_rows) = publish_cyq_chen_maintenance_stage(
         publish_conn,
         &stage_path,
@@ -612,6 +615,7 @@ pub fn maintain_cyq_chen_incremental_if_db_exists(
         &start_date,
         &end_date,
         strategy_hash,
+        strategy_text.as_deref(),
         None,
     )?;
     Ok(Some(CyqChenRebuildSummary {
@@ -1352,10 +1356,13 @@ pub fn rebuild_cyq_chen_all_with_progress(
                 }
             });
         }
+        let strategy_text =
+            std::fs::read_to_string(crate::data::chip_change_rule_path(source_dir)).ok();
         let result = finalize_cyq_chen_rebuild_db(
             &rebuild_db_str,
             config,
             strategy_hash,
+            strategy_text.as_deref(),
             Some(writer_stage),
         );
         let _ = stop_tx.send(());
@@ -1491,13 +1498,12 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        let (decoded_bins_1, _) =
-            crate::data::cyq_chen_data::decode_cyq_chen_checkpoint(
-                &trade_date_1,
-                &raw_bins_1,
-                raw_feat_1.as_deref(),
-            )
-            .unwrap();
+        let (decoded_bins_1, _) = crate::data::cyq_chen_data::decode_cyq_chen_checkpoint(
+            &trade_date_1,
+            &raw_bins_1,
+            raw_feat_1.as_deref(),
+        )
+        .unwrap();
         let mut bins: serde_json::Value = serde_json::to_value(&decoded_bins_1).unwrap();
         bins[0].as_object_mut().unwrap().remove("price").unwrap();
         let damaged = serde_json::to_string(&bins).unwrap();
@@ -1519,13 +1525,12 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        let (_, decoded_state_2) =
-            crate::data::cyq_chen_data::decode_cyq_chen_checkpoint(
-                &trade_date_2,
-                &raw_bins_2,
-                raw_feat_2.as_deref(),
-            )
-            .unwrap();
+        let (_, decoded_state_2) = crate::data::cyq_chen_data::decode_cyq_chen_checkpoint(
+            &trade_date_2,
+            &raw_bins_2,
+            raw_feat_2.as_deref(),
+        )
+        .unwrap();
         let mut state: serde_json::Value = serde_json::to_value(&decoded_state_2).unwrap();
         state["buckets"][0]["initial"] = serde_json::json!(999.0);
         conn.execute(

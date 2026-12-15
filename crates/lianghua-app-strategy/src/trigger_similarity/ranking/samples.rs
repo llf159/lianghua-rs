@@ -13,14 +13,14 @@ use crate::trigger_similarity::fingerprint::{
 #[cfg(test)]
 use crate::trigger_similarity::load::has_chip_snapshot_table;
 use crate::trigger_similarity::load::{
-    load_chip_series_arrow, load_market_series_arrow, load_rule_series_arrow,
-    prepare_stock_batch_table, StockBatchRange,
+    StockBatchRange, load_chip_series_arrow, load_market_series_arrow, load_rule_series_arrow,
+    prepare_stock_batch_table,
 };
 use crate::trigger_similarity::sample::{
-    build_outcome_from_series, summarize_outcomes, window_dates_for_anchor, OutcomeSummarySample,
+    OutcomeSummarySample, build_outcome_from_series, summarize_outcomes, window_dates_for_anchor,
 };
-use duckdb::params;
 use duckdb::Connection;
+use duckdb::params;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -518,10 +518,10 @@ mod tests {
     use crate::trigger_similarity::load::load_all_trade_dates;
     use crate::trigger_similarity::load::load_market_schema;
     use crate::trigger_similarity::load::open_result_conn;
+    use crate::trigger_similarity::ranking::StrategyTriggerRankingRow;
     use crate::trigger_similarity::ranking::samples::assign_ranks;
     use crate::trigger_similarity::ranking::samples::build_ranking_samples_for_chunk;
     use crate::trigger_similarity::ranking::samples::load_history_anchors;
-    use crate::trigger_similarity::ranking::StrategyTriggerRankingRow;
     use std::collections::HashMap;
 
     fn empty_row(code: &str, signal: Option<f64>) -> StrategyTriggerRankingRow {
