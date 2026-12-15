@@ -1,28 +1,33 @@
 use crate::trigger_similarity::*;
 
 use super::*;
+#[cfg(test)]
+use crate::trigger_similarity::channel::indicator_channel_groups;
 use crate::trigger_similarity::channel::{
     build_channel_fingerprint, build_chip_fingerprint_soa, build_indicator_fingerprint_soa,
-    build_price_volume_fingerprint_soa, indicator_channel_groups, market_category_features,
+    build_price_volume_fingerprint_soa, market_category_features,
 };
 use crate::trigger_similarity::fingerprint::{
     build_trigger_fingerprint, get_temporal_kernel_weights,
 };
+#[cfg(test)]
+use crate::trigger_similarity::load::has_chip_snapshot_table;
 use crate::trigger_similarity::load::{
-    StockBatchRange, has_chip_snapshot_table, load_chip_series_arrow, load_market_series_arrow,
-    load_rule_series_arrow, prepare_stock_batch_table,
+    load_chip_series_arrow, load_market_series_arrow, load_rule_series_arrow,
+    prepare_stock_batch_table, StockBatchRange,
 };
 use crate::trigger_similarity::sample::{
-    OutcomeSummarySample, build_outcome_from_series, summarize_outcomes, window_dates_for_anchor,
+    build_outcome_from_series, summarize_outcomes, window_dates_for_anchor, OutcomeSummarySample,
 };
-use duckdb::Connection;
 use duckdb::params;
+use duckdb::Connection;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
     conn: &Connection,
@@ -104,16 +109,18 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
         }
         let ranges = stock_bounds
             .into_iter()
-            .map(|(ts_code, (min_start_date, max_end_date))| StockBatchRange {
-                ts_code,
-                min_start_date,
-                max_end_date,
-                market_max_date: if include_outcome {
-                    target_trade_date
-                } else {
-                    max_end_date
+            .map(
+                |(ts_code, (min_start_date, max_end_date))| StockBatchRange {
+                    ts_code,
+                    min_start_date,
+                    max_end_date,
+                    market_max_date: if include_outcome {
+                        target_trade_date
+                    } else {
+                        max_end_date
+                    },
                 },
-            })
+            )
             .collect::<Vec<_>>();
         prepare_stock_batch_table(conn, &ranges)?;
     }
@@ -511,10 +518,10 @@ mod tests {
     use crate::trigger_similarity::load::load_all_trade_dates;
     use crate::trigger_similarity::load::load_market_schema;
     use crate::trigger_similarity::load::open_result_conn;
-    use crate::trigger_similarity::ranking::StrategyTriggerRankingRow;
     use crate::trigger_similarity::ranking::samples::assign_ranks;
     use crate::trigger_similarity::ranking::samples::build_ranking_samples_for_chunk;
     use crate::trigger_similarity::ranking::samples::load_history_anchors;
+    use crate::trigger_similarity::ranking::StrategyTriggerRankingRow;
     use std::collections::HashMap;
 
     fn empty_row(code: &str, signal: Option<f64>) -> StrategyTriggerRankingRow {
@@ -932,30 +939,31 @@ mod tests {
         assert_eq!(new_samples.len(), 2);
         assert_eq!(old_samples.len(), 2);
 
-        let assert_channel_eq = |a: &crate::trigger_similarity::ChannelFingerprint,
-                                 b: &crate::trigger_similarity::ChannelFingerprint| {
-            assert_eq!(a.channel_offsets, b.channel_offsets);
-            assert_eq!(a.channel_groups, b.channel_groups);
-            assert_eq!(a.channel_states, b.channel_states);
-            assert_eq!(a.dimension, b.dimension);
-            assert_eq!(a.has_vectors, b.has_vectors);
-            assert_eq!(a.all_channels_nonzero, b.all_channels_nonzero);
-            assert_eq!(a.normalized_values.len(), b.normalized_values.len());
-            for (x, y) in a.normalized_values.iter().zip(&b.normalized_values) {
-                assert!((x - y).abs() < 1e-12, "value diff: {x} vs {y}");
-            }
-            assert_eq!(a.state_values.len(), b.state_values.len());
-            for (x, y) in a.state_values.iter().zip(&b.state_values) {
-                match (x, y) {
-                    (Some(u), Some(v)) => {
-                        assert!((u[0] - v[0]).abs() < 1e-12);
-                        assert!((u[1] - v[1]).abs() < 1e-12);
-                    }
-                    (None, None) => {}
-                    _ => panic!("state mismatch: {x:?} vs {y:?}"),
+        let assert_channel_eq =
+            |a: &crate::trigger_similarity::ChannelFingerprint,
+             b: &crate::trigger_similarity::ChannelFingerprint| {
+                assert_eq!(a.channel_offsets, b.channel_offsets);
+                assert_eq!(a.channel_groups, b.channel_groups);
+                assert_eq!(a.channel_states, b.channel_states);
+                assert_eq!(a.dimension, b.dimension);
+                assert_eq!(a.has_vectors, b.has_vectors);
+                assert_eq!(a.all_channels_nonzero, b.all_channels_nonzero);
+                assert_eq!(a.normalized_values.len(), b.normalized_values.len());
+                for (x, y) in a.normalized_values.iter().zip(&b.normalized_values) {
+                    assert!((x - y).abs() < 1e-12, "value diff: {x} vs {y}");
                 }
-            }
-        };
+                assert_eq!(a.state_values.len(), b.state_values.len());
+                for (x, y) in a.state_values.iter().zip(&b.state_values) {
+                    match (x, y) {
+                        (Some(u), Some(v)) => {
+                            assert!((u[0] - v[0]).abs() < 1e-12);
+                            assert!((u[1] - v[1]).abs() < 1e-12);
+                        }
+                        (None, None) => {}
+                        _ => panic!("state mismatch: {x:?} vs {y:?}"),
+                    }
+                }
+            };
 
         for (n, o) in new_samples.iter().zip(&old_samples) {
             assert_eq!(n.anchor.id, o.anchor.id);

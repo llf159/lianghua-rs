@@ -278,8 +278,8 @@ pub(super) fn build_snapshot_with_bins(
         if price <= profit_limit {
             profit_chips += total_chip;
             main_profit_chips += bucket.main_chip;
-        } else if close_valid {
-            upper_burden += total_chip * price / bar.close;
+        } else if close_valid && price <= bar.close * 1.30 + EPS {
+            upper_burden += total_chip;
         }
         if !has_peak
             || total_chip > best_peak_chip + EPS

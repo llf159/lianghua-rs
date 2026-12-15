@@ -407,7 +407,7 @@ pub fn compute_factor_scan(
         ("progress", "progress (当前推进分)"),
         ("CYQ_Q", "CYQ_Q (主力已知库存)"),
         ("CYQ_G", "CYQ_G (成本浮盈)"),
-        ("CYQ_U", "CYQ_U (上方套牢负担)"),
+        ("CYQ_U", "CYQ_U (近端+30%套牢)"),
         ("MKT_ALL_DD20", "MKT_ALL_DD20 (市场20日回撤)"),
         ("MKT_ALL_RET20", "MKT_ALL_RET20 (市场20日收益)"),
         ("MKT_D10", "MKT_D10 (市场10日效率)"),

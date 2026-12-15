@@ -2872,8 +2872,9 @@ function DetailChartPanel({
             ? selectedCyqSnapshot.upper_cost_burden
             : null;
 
+        const upperBurdenCeiling = selectedClose > 0 ? selectedClose * 1.3 : null;
         let threeDimOverlay: ReactNode = null;
-        if (mainAvgCost !== null && selectedClose > 0) {
+        if (mainAvgCost !== null && selectedClose > 0 && upperBurdenCeiling !== null) {
           const upperPrice = Math.max(selectedClose, mainAvgCost);
           const lowerPrice = Math.min(selectedClose, mainAvgCost);
           const yUpper = clampNumber(
@@ -2886,21 +2887,32 @@ function DetailChartPanel({
             CHART_MARGIN.top,
             plotBottom,
           );
+          const yCloseClamped = clampNumber(
+            yAt(selectedClose),
+            CHART_MARGIN.top,
+            plotBottom,
+          );
+          const yUCeiling = clampNumber(
+            yAt(upperBurdenCeiling),
+            CHART_MARGIN.top,
+            plotBottom,
+          );
           const isMainProfit =
             mainCostGap !== null ? mainCostGap >= 0 : selectedClose >= mainAvgCost;
           const klineWidth = Math.max(klinePlotRight - CHART_MARGIN.left, 0);
           const yCloseLine = yAt(selectedClose);
           const yCostLine = yAt(mainAvgCost);
+          const yUCeilingLine = yAt(upperBurdenCeiling);
 
           cyqBackgroundSvgContent = (
             <g key={`${panel.key}-cyq-3d-bg`}>
-              {yUpper > CHART_MARGIN.top ? (
+              {yCloseClamped > yUCeiling ? (
                 <rect
                   className="details-chart-cyq-zone-u"
                   x={CHART_MARGIN.left}
-                  y={CHART_MARGIN.top}
+                  y={yUCeiling}
                   width={klineWidth}
-                  height={yUpper - CHART_MARGIN.top}
+                  height={yCloseClamped - yUCeiling}
                 />
               ) : null}
               {yLower > yUpper ? (
@@ -2923,6 +2935,15 @@ function DetailChartPanel({
                   y={yLower}
                   width={klineWidth}
                   height={plotBottom - yLower}
+                />
+              ) : null}
+              {yUCeilingLine >= CHART_MARGIN.top && yUCeilingLine <= plotBottom ? (
+                <line
+                  className="details-chart-cyq-zone-line is-u-ceiling"
+                  x1={CHART_MARGIN.left}
+                  y1={yUCeilingLine}
+                  x2={klinePlotRight}
+                  y2={yUCeilingLine}
                 />
               ) : null}
               {yCloseLine >= CHART_MARGIN.top && yCloseLine <= plotBottom ? (
@@ -2954,7 +2975,7 @@ function DetailChartPanel({
             82,
           );
           let uTop = clampNumber(
-            Math.min(toTopPct((CHART_MARGIN.top + yUpper) / 2), midTop - minGap),
+            Math.min(toTopPct((yUCeiling + yCloseClamped) / 2), midTop - minGap),
             7,
             82 - minGap,
           );
@@ -2981,7 +3002,7 @@ function DetailChartPanel({
                 className="details-chart-cyq-zone-badge is-u"
                 style={{ left: `${badgeLeftPct}%`, top: `${uTop}%` }}
               >
-                上方负担 U{" "}
+                近端+30% U{" "}
                 <strong>
                   {upperCostBurden !== null
                     ? `${upperCostBurden.toFixed(1)}%`
@@ -3046,6 +3067,12 @@ function DetailChartPanel({
           selectedClose <= currentDomain.max
             ? yAt(selectedClose)
             : null;
+        const uCeilingYInCyq =
+          upperBurdenCeiling !== null &&
+          upperBurdenCeiling >= currentDomain.min &&
+          upperBurdenCeiling <= currentDomain.max
+            ? yAt(upperBurdenCeiling)
+            : null;
 
         let upperChip = 0;
         let lowerChip = 0;
@@ -3104,6 +3131,9 @@ function DetailChartPanel({
                 const safeBarWidth = Math.max(barWidth, 1);
                 const representativePrice =
                   (bin.price_low + bin.price_high) / 2;
+                const isFarUpper =
+                  upperBurdenCeiling !== null &&
+                  representativePrice > upperBurdenCeiling;
                 const fill = getCyqHolderColor(
                   cyqHolderView,
                   representativePrice,
@@ -3140,7 +3170,7 @@ function DetailChartPanel({
                           width={retailWidth}
                           height={barHeight}
                           fill={holderColors.retail}
-                          opacity={0.78}
+                          opacity={isFarUpper ? 0.34 : 0.78}
                           rx={1}
                         />
                       ) : null}
@@ -3152,7 +3182,7 @@ function DetailChartPanel({
                           width={Math.max(mainWidth, 0.8)}
                           height={barHeight}
                           fill={holderColors.main}
-                          opacity={0.84}
+                          opacity={isFarUpper ? 0.4 : 0.84}
                           rx={1}
                         />
                       ) : null}
@@ -3184,7 +3214,15 @@ function DetailChartPanel({
                     width={safeBarWidth}
                     height={barHeight}
                     fill={fill}
-                    opacity={isPeak ? 0.96 : 0.82}
+                    opacity={
+                      isFarUpper
+                        ? isPeak
+                          ? 0.56
+                          : 0.38
+                        : isPeak
+                          ? 0.96
+                          : 0.82
+                    }
                     rx={1}
                   >
                     <title>
@@ -3200,6 +3238,15 @@ function DetailChartPanel({
                   y1={closeYInCyq}
                   x2={chipPanelRight}
                   y2={closeYInCyq}
+                />
+              ) : null}
+              {uCeilingYInCyq !== null ? (
+                <line
+                  className="details-chart-cyq-u-ceiling-line"
+                  x1={chipPanelLeft}
+                  y1={uCeilingYInCyq}
+                  x2={chipPanelRight}
+                  y2={uCeilingYInCyq}
                 />
               ) : null}
               {peakY !== null ? (

@@ -745,11 +745,11 @@ export default function StrategyTriggersPage() {
         },
         {
           key: "cyqU",
-          label: "上方成本负担",
+          label: "近端套牢",
           width: 112,
           sortable: true,
           numeric: true,
-          title: "上方套牢成本负担 CYQ_U (%)",
+          title: "现价上方+30%内近端套牢份额 CYQ_U (%)",
         },
         {
           key: "totalMvYi",

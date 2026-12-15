@@ -1674,6 +1674,10 @@
   stroke-dasharray: 3 3;
 }
 
+.details-chart-cyq-zone-line.is-u-ceiling {
+  stroke: rgba(43, 108, 176, 0.55);
+}
+
 .details-chart-cyq-zone-line.is-close {
   stroke: rgba(51, 65, 85, 0.42);
 }
@@ -1727,6 +1731,12 @@
 .details-chart-cyq-close-line {
   stroke: rgba(51, 65, 85, 0.48);
   stroke-width: 1;
+}
+
+.details-chart-cyq-u-ceiling-line {
+  stroke: rgba(43, 108, 176, 0.58);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
 }
 
 .details-chart-cyq-peak-line {

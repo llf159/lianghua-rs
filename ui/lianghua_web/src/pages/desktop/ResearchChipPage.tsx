@@ -1399,7 +1399,7 @@ export default function ResearchChipPage() {
                               </strong>
                             </div>
                             <div className="rw-battle-metric">
-                              <span className="rw-muted">上方压力 U</span>
+                              <span className="rw-muted">近端+30% U</span>
                               <strong className="rw-mono">
                                 {fmtPlain(selectedSnapshot.upperCostBurden, 1)}
                               </strong>
