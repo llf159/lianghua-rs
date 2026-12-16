@@ -1645,8 +1645,17 @@
   stroke-linecap: round;
 }
 
+.details-chart-cyq-ratio-line {
+  stroke: #2563eb;
+  stroke-width: 1.5;
+  fill: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  opacity: 0.88;
+}
+
 .details-chart-cyq-head-tag.is-main-known {
-  color: #b56524;
+  color: #2563eb;
 }
 
 .details-chart-cyq-head-tag.is-main-cost {
@@ -1957,6 +1966,16 @@
   text-align: right;
   transform: translateY(-50%);
   padding-right: 6px;
+}
+
+.details-chart-y-label.is-cyq-ratio {
+  width: auto;
+  padding: 1px 4px;
+  color: #2563eb;
+  font-size: 11px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.82);
+  transform: translate(-100%, -50%);
 }
 
 .details-chart-x-label {

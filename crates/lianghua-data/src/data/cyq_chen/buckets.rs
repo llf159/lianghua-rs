@@ -79,6 +79,90 @@ pub(super) fn apply_weighted_sell(
     Ok(remaining)
 }
 
+pub(super) fn apply_weighted_sell_groups(
+    groups: &mut [[f64; 2]],
+    active: &mut Vec<SellEntry>,
+    amount: f64,
+) -> Result<f64, String> {
+    if amount <= EPS || active.is_empty() {
+        return Ok(amount.max(0.0));
+    }
+
+    let mut remaining = amount;
+    let mut first_pass = true;
+
+    while remaining > EPS && !active.is_empty() {
+        let mut total_weight = 0.0;
+        for entry in active.iter() {
+            total_weight += entry.weight;
+        }
+        if !total_weight.is_finite() {
+            return Err("卖出倾向权重出现非有限数值".to_string());
+        }
+        if total_weight <= EPS {
+            break;
+        }
+
+        let scale = remaining / total_weight;
+        if first_pass {
+            // Fast path for the common case where no group is capped: single scan, zero compaction.
+            let mut any_capped = false;
+            for entry in active.iter() {
+                let holder = usize::from(entry.holder == ChipHolder::Retail);
+                let available = groups[entry.bucket_index][holder];
+                if entry.weight * scale >= available - EPS {
+                    any_capped = true;
+                    break;
+                }
+            }
+            if !any_capped {
+                for entry in active.iter() {
+                    let holder = usize::from(entry.holder == ChipHolder::Retail);
+                    let sell_amount = entry.weight * scale;
+                    groups[entry.bucket_index][holder] -= sell_amount;
+                }
+                return Ok(0.0);
+            }
+            first_pass = false;
+        }
+
+        let mut write_idx = 0usize;
+        let mut removed = 0.0;
+
+        for read_idx in 0..active.len() {
+            let entry = active[read_idx].clone();
+            if !entry.weight.is_finite() || entry.weight <= EPS {
+                continue;
+            }
+            let holder = usize::from(entry.holder == ChipHolder::Retail);
+            let available = groups[entry.bucket_index][holder];
+            if available <= EPS {
+                continue;
+            }
+
+            let target = entry.weight * scale;
+            let sell_amount = target.min(available);
+            if sell_amount > 0.0 {
+                groups[entry.bucket_index][holder] = (available - sell_amount).max(0.0);
+                removed += sell_amount;
+            }
+
+            if available - sell_amount > EPS {
+                active[write_idx] = entry;
+                write_idx += 1;
+            }
+        }
+        active.truncate(write_idx);
+
+        if removed <= 0.0 {
+            break;
+        }
+        remaining = (remaining - removed).max(0.0);
+    }
+
+    Ok(remaining)
+}
+
 pub(super) fn find_bucket_containing_price(buckets: &[ChipBucket], price: f64) -> Option<usize> {
     buckets
         .iter()
@@ -459,6 +543,7 @@ mod tests {
                     rateh: None,
                     ratel: None,
                     ratec: None,
+                    sell_bias: None,
                 })
                 .collect::<Vec<_>>();
             let entries = holder_chip_entries(&buckets, super::ChipHolder::Main);
@@ -529,6 +614,7 @@ mod tests {
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             },
             ChipBucket {
                 price_low: 10.0,
@@ -541,6 +627,7 @@ mod tests {
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             },
         ];
 
@@ -550,7 +637,7 @@ mod tests {
             &mut base_runtime,
             &chip_config,
             &main_ratio_history,
-            &mut std::collections::HashMap::new(),
+            &mut crate::data::cyq_chen::simulate::SellScratch::default(),
             0,
             1.0,
             true,

@@ -163,25 +163,39 @@ impl HolderAgeState {
         let state = &self.buckets[index];
         groups.clear();
         if let Some(boundaries) = &self.age_boundaries {
+            let group_count = boundaries.len();
             groups.extend(boundaries.iter().map(|age| (Some(*age), [0.0; 2])));
-            groups.last_mut().unwrap().1 = state.mature;
-            // Lots are ordered oldest first, so the group cursor only moves backwards.
-            let mut group = boundaries.len() - 1;
-            for (born, q) in &state.cohorts {
-                while boundaries[group] > day - born {
-                    group -= 1;
+            if !state.cohorts.is_empty() {
+                // Accumulate unscaled cohort masses in linear slices, then apply scale once per group.
+                let mut group = group_count - 1;
+                let (head, tail) = state.cohorts.as_slices();
+                for &(born, q) in head.iter().chain(tail) {
+                    let age = day - born;
+                    while boundaries[group] > age {
+                        group -= 1;
+                    }
+                    groups[group].1[0] += q[0];
+                    groups[group].1[1] += q[1];
                 }
-                for holder in 0..2 {
-                    groups[group].1[holder] += q[holder] * state.scale[holder];
+                let s0 = state.scale[0];
+                let s1 = state.scale[1];
+                for (_, mass) in groups.iter_mut() {
+                    mass[0] *= s0;
+                    mass[1] *= s1;
                 }
             }
+            let last = groups.last_mut().unwrap();
+            last.1[0] += state.mature[0];
+            last.1[1] += state.mature[1];
         } else {
-            groups.extend(state.cohorts.iter().map(|(born, q)| {
-                (
-                    Some(day - born),
-                    [q[0] * state.scale[0], q[1] * state.scale[1]],
-                )
-            }));
+            let s0 = state.scale[0];
+            let s1 = state.scale[1];
+            let (head, tail) = state.cohorts.as_slices();
+            groups.extend(
+                head.iter()
+                    .chain(tail)
+                    .map(|&(born, q)| (Some(day - born), [q[0] * s0, q[1] * s1])),
+            );
         }
         groups.push((None, state.initial));
     }
@@ -191,7 +205,7 @@ impl HolderAgeState {
         buckets: &mut [ChipBucket],
         day: usize,
         offsets: &[usize],
-        remaining: &[ChipBucket],
+        remaining: &[[f64; 2]],
         quantities: &mut [[f64; 2]],
     ) -> Result<(), String> {
         for (index, bucket) in buckets.iter_mut().enumerate() {
@@ -200,62 +214,116 @@ impl HolderAgeState {
                 continue;
             }
             let survival = &mut quantities[offsets[index]..offsets[index + 1]];
-            if groups.iter().zip(survival.iter()).all(|(after, before)| {
-                after.main_chip == before[0] && after.retail_chip == before[1]
-            }) {
+            if groups
+                .iter()
+                .zip(survival.iter())
+                .all(|(after, before)| after[0] == before[0] && after[1] == before[1])
+            {
                 continue;
             }
             if groups.len() == 1 {
                 // This is a whole bucket, or only its initial unknown class exists.
                 // update(false) can apply the lazy uniform scale without a rewrite.
-                bucket.apply_trade(
-                    super::ChipHolder::Main,
-                    groups[0].main_chip - bucket.main_chip,
-                )?;
-                bucket.apply_trade(
-                    super::ChipHolder::Retail,
-                    groups[0].retail_chip - bucket.retail_chip,
-                )?;
+                bucket.apply_trade(super::ChipHolder::Main, groups[0][0] - bucket.main_chip)?;
+                bucket.apply_trade(super::ChipHolder::Retail, groups[0][1] - bucket.retail_chip)?;
                 continue;
             }
-            // Reuse the pre-sale masses as survival ratios; no second aggregation.
-            for (q, after) in survival.iter_mut().zip(groups) {
-                for (holder, current) in
-                    [after.main_chip, after.retail_chip].into_iter().enumerate()
-                {
-                    q[holder] = if q[holder] > 0.0 {
-                        (current / q[holder]).clamp(0.0, 1.0)
+            // Reuse the pre-sale masses as survival ratios; track per-holder uniformity over non-empty cohort groups.
+            let cohort_groups_len = groups.len() - 1;
+            let mut uniform_ratio = [None::<f64>; 2];
+            let mut is_uniform = [true; 2];
+            for (g_idx, (q, after)) in survival.iter_mut().zip(groups).enumerate() {
+                for (holder, current) in after.iter().copied().enumerate() {
+                    let before_q = q[holder];
+                    let ratio = if before_q > 0.0 {
+                        (current / before_q).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
+                    q[holder] = ratio;
+                    if g_idx < cohort_groups_len && before_q > 0.0 {
+                        match uniform_ratio[holder] {
+                            None => uniform_ratio[holder] = Some(ratio),
+                            Some(prev) if prev != ratio => is_uniform[holder] = false,
+                            _ => {}
+                        }
+                    }
                 }
             }
             let state = &mut self.buckets[index];
-            let mut total = [0.0; 2];
-            let mut group = self.age_boundaries.as_ref().map_or(0, |b| b.len() - 1);
-            for (lot, (born, quantity)) in state.cohorts.iter_mut().enumerate() {
-                if let Some(boundaries) = &self.age_boundaries {
-                    while boundaries[group] > day - *born {
-                        group -= 1;
-                    }
-                } else {
-                    group = lot;
-                }
+            let mut needs_scan = [false; 2];
+            if !state.cohorts.is_empty() {
                 for holder in 0..2 {
-                    quantity[holder] *= survival[group][holder];
-                    total[holder] += quantity[holder];
+                    if is_uniform[holder] {
+                        if let Some(ratio) = uniform_ratio[holder] {
+                            if ratio > 0.0 {
+                                state.scale[holder] *= ratio;
+                                if state.scale[holder] < 1e-100 || state.scale[holder] > 1e100 {
+                                    let scale = state.scale[holder];
+                                    let mut total = 0.0;
+                                    for (_, mass) in &mut state.cohorts {
+                                        mass[holder] *= scale;
+                                        total += mass[holder];
+                                    }
+                                    state.cohort_total.as_mut().unwrap()[holder] = total;
+                                    state.scale[holder] = 1.0;
+                                }
+                            } else {
+                                needs_scan[holder] = true;
+                            }
+                        }
+                    } else {
+                        needs_scan[holder] = true;
+                    }
+                }
+                if needs_scan[0] || needs_scan[1] {
+                    let mut total = state.cohort_total.unwrap();
+                    if needs_scan[0] {
+                        total[0] = 0.0;
+                    }
+                    if needs_scan[1] {
+                        total[1] = 0.0;
+                    }
+                    let mut group = self.age_boundaries.as_ref().map_or(0, |b| b.len() - 1);
+                    let (head, tail) = state.cohorts.as_mut_slices();
+                    let mut lot = 0usize;
+                    for (born, quantity) in head.iter_mut().chain(tail.iter_mut()) {
+                        if let Some(boundaries) = &self.age_boundaries {
+                            let age = day - *born;
+                            while boundaries[group] > age {
+                                group -= 1;
+                            }
+                        } else {
+                            group = lot;
+                        }
+                        if needs_scan[0] {
+                            quantity[0] *= survival[group][0];
+                            total[0] += quantity[0];
+                        }
+                        if needs_scan[1] {
+                            quantity[1] *= survival[group][1];
+                            total[1] += quantity[1];
+                        }
+                        lot += 1;
+                    }
+                    state.cohort_total = Some(total);
                 }
             }
-            state.cohort_total = Some(total);
             if let Some(boundaries) = &self.age_boundaries {
-                for holder in 0..2 {
-                    state.mature[holder] *= survival[boundaries.len() - 1][holder];
-                }
+                let last_g = boundaries.len() - 1;
+                state.mature[0] *= survival[last_g][0];
+                state.mature[1] *= survival[last_g][1];
             }
             let initial = groups.last().unwrap();
-            state.initial = [initial.main_chip, initial.retail_chip];
-            bucket.main_chip = groups.iter().map(|b| b.main_chip).sum();
-            bucket.retail_chip = groups.iter().map(|b| b.retail_chip).sum();
+            state.initial = *initial;
+            let mut sum_m = 0.0;
+            let mut sum_r = 0.0;
+            for b in groups {
+                sum_m += b[0];
+                sum_r += b[1];
+            }
+            bucket.main_chip = sum_m;
+            bucket.retail_chip = sum_r;
             if let Some(origin) = &mut bucket.origin {
                 origin.initial_main = state.initial[0];
                 origin.initial_retail = state.initial[1];
@@ -398,9 +466,58 @@ impl HolderAgeState {
                     state.scale[holder] = 1.0;
                 }
             }
+            if bucket.main_chip == 0.0 && bucket.retail_chip == 0.0 {
+                state.cohorts.clear();
+            }
         }
     }
 
+    /// Compute only the 4 totals needed by `fill_snapshot` ([new 0..=4, known 20+, initial, total])
+    /// by scanning at most the newest 20 cohorts from the tail and deriving 20+ via `cohort_total`.
+    pub(super) fn snapshot_holder_totals(&self, day: usize) -> [[f64; 4]; 2] {
+        let mut out = [[0.0; 4]; 2];
+        for state in &self.buckets {
+            let mut raw_new5 = [0.0; 2];
+            let mut raw_mid = [0.0; 2];
+            if !state.cohorts.is_empty() {
+                let (head, tail) = state.cohorts.as_slices();
+                for &(born, q) in tail.iter().rev().chain(head.iter().rev()) {
+                    let age = day - born;
+                    if age <= 4 {
+                        raw_new5[0] += q[0];
+                        raw_new5[1] += q[1];
+                    } else if age <= 19 {
+                        raw_mid[0] += q[0];
+                        raw_mid[1] += q[1];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let cohort_total = state.cohort_total.unwrap_or_else(|| {
+                state.cohorts.iter().fold([0.0; 2], |mut acc, (_, q)| {
+                    acc[0] += q[0];
+                    acc[1] += q[1];
+                    acc
+                })
+            });
+            for h in 0..2 {
+                let s = state.scale[h];
+                let new5 = raw_new5[h] * s;
+                let cohort_all = cohort_total[h] * s;
+                let ge20 =
+                    ((cohort_total[h] - raw_new5[h] - raw_mid[h]).max(0.0) * s) + state.mature[h];
+                let init = state.initial[h];
+                out[h][0] += new5;
+                out[h][1] += ge20;
+                out[h][2] += init;
+                out[h][3] += cohort_all + state.mature[h] + init;
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub(super) fn masses(&self, day: usize, bucket_index: Option<usize>) -> [[f64; 6]; 2] {
         let mut mass = [[0.0; 6]; 2];
         for state in bucket_index.map_or(self.buckets.as_slice(), |index| {
@@ -546,6 +663,7 @@ bias={}
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             }];
             let mut state = HolderAgeState {
                 exact_ages: true,
@@ -565,7 +683,7 @@ bias={}
                 &mut runtime,
                 &config,
                 &[],
-                &mut HashMap::new(),
+                &mut super::super::simulate::SellScratch::default(),
                 0,
                 amount,
                 false,
@@ -737,6 +855,7 @@ bias=1
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             })
             .collect::<Vec<_>>();
         let mut state = HolderAgeState::default();

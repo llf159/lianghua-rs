@@ -355,7 +355,8 @@ export type DetailCyqSnapshot = {
 
 export type DetailCyqCostPoint = {
   trade_date: string
-  main_avg_cost: number
+  main_avg_cost?: number | null
+  main_known_total?: number | null
 }
 
 export type StockDetailCyqData = {

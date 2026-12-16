@@ -2,7 +2,7 @@
 //! Every rule sees the pre-trade inventory; only yesterday's inventory is sold.
 use super::buckets::{normalize_buckets, sanitize_buckets};
 use super::simulate::{
-    SellBiasHistory, apply_buy_for_day, apply_sell_for_day, holder_chip_totals,
+    SellScratch, apply_buy_for_day, apply_sell_for_day, holder_chip_totals,
     set_num_series_arc_with_alias, set_num_with_alias, write_main_ratio_for_day,
 };
 use super::{
@@ -16,6 +16,7 @@ pub(super) struct ChipInventoryLedger {
     before: Vec<f64>,
     after_sell: Vec<f64>,
     after_buy: Vec<f64>,
+    sell_scratch: SellScratch,
     main_cost_series: Arc<Vec<Option<f64>>>,
     main_known_series: Arc<Vec<Option<f64>>>,
     main_recent20_total_series: Arc<Vec<Option<f64>>>,
@@ -31,7 +32,6 @@ impl ChipInventoryLedger {
         buy_runtime: &mut Runtime,
         config: &CompiledChipChangeConfig,
         main_ratio_history: &mut [Arc<Vec<Option<f64>>>],
-        sell_bias_cache: &mut HashMap<(u64, u64), SellBiasHistory>,
         index: usize,
         point_rates: bool,
         features: &mut ChenChipFeatureState,
@@ -142,7 +142,7 @@ impl ChipInventoryLedger {
             sell_runtime,
             config,
             main_ratio_history,
-            sell_bias_cache,
+            &mut self.sell_scratch,
             index,
             bar.model_turnover_rate,
             point_rates,
@@ -176,6 +176,42 @@ impl ChipInventoryLedger {
         self.after_buy
             .extend(buckets.iter().map(ChipBucket::total_chip));
         let main_after_buy = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
+        // 清理当日无新买入且单桶单方 < 0.005% 的极少量残余筹码，避免古老死桶长期参与逐桶卖方求值与检查点存储。
+        let surviving_total = buckets
+            .iter()
+            .enumerate()
+            .map(|(index, bucket)| {
+                let bought_today = self.after_buy[index] > self.after_sell[index] + EPS;
+                (if bought_today || bucket.main_chip >= 0.005 {
+                    bucket.main_chip
+                } else {
+                    0.0
+                }) + (if bought_today || bucket.retail_chip >= 0.005 {
+                    bucket.retail_chip
+                } else {
+                    0.0
+                })
+            })
+            .sum::<f64>();
+        if surviving_total > 50.0 {
+            for (index, bucket) in buckets.iter_mut().enumerate() {
+                if self.after_buy[index] > self.after_sell[index] + EPS {
+                    continue;
+                }
+                if bucket.main_chip > 0.0 && bucket.main_chip < 0.005 {
+                    bucket.main_chip = 0.0;
+                    if let Some(origin) = &mut bucket.origin {
+                        origin.initial_main = 0.0;
+                    }
+                }
+                if bucket.retail_chip > 0.0 && bucket.retail_chip < 0.005 {
+                    bucket.retail_chip = 0.0;
+                    if let Some(origin) = &mut bucket.origin {
+                        origin.initial_retail = 0.0;
+                    }
+                }
+            }
+        }
         normalize_buckets(buckets)?;
         ages.normalize(buckets);
         features.observe(

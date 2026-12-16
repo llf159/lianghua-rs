@@ -188,6 +188,7 @@ pub(super) fn build_initial_buckets(
             rateh: None,
             ratel: None,
             ratec: None,
+            sell_bias: None,
         });
     }
 
@@ -315,6 +316,7 @@ pub(super) fn expand_buckets_for_bar(
                 rateh,
                 ratel,
                 ratec,
+                sell_bias: None,
             });
             if track_main_ratio_history {
                 new_histories.push(Arc::new(vec![None; series_len]));
@@ -349,6 +351,7 @@ pub(super) fn expand_buckets_for_bar(
                 rateh,
                 ratel,
                 ratec,
+                sell_bias: None,
             });
             if track_main_ratio_history {
                 new_histories.push(Arc::new(vec![None; series_len]));

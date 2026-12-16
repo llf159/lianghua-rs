@@ -313,7 +313,8 @@ pub struct DetailCyqSnapshot {
 #[derive(Debug, Serialize, Clone)]
 pub struct DetailCyqCostPoint {
     pub trade_date: String,
-    pub main_avg_cost: f64,
+    pub main_avg_cost: Option<f64>,
+    pub main_known_total: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -1696,13 +1697,20 @@ pub fn get_stock_detail_cyq(
                 let cost_series = snapshots
                     .iter()
                     .filter_map(|snapshot| {
-                        snapshot
+                        let main_avg_cost = snapshot
                             .main_avg_cost
-                            .filter(|cost| cost.is_finite() && *cost > 0.0)
-                            .map(|main_avg_cost| DetailCyqCostPoint {
-                                trade_date: snapshot.trade_date.clone(),
-                                main_avg_cost,
-                            })
+                            .filter(|cost| cost.is_finite() && *cost > 0.0);
+                        let main_known_total = snapshot
+                            .main_known_total
+                            .filter(|ratio| ratio.is_finite() && *ratio >= 0.0);
+                        if main_avg_cost.is_none() && main_known_total.is_none() {
+                            return None;
+                        }
+                        Some(DetailCyqCostPoint {
+                            trade_date: snapshot.trade_date.clone(),
+                            main_avg_cost,
+                            main_known_total,
+                        })
                     })
                     .collect();
 

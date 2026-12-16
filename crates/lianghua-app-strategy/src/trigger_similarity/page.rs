@@ -182,16 +182,49 @@ pub fn get_strategy_trigger_similarity_page(
           all_trade_dates: &[String],
           window_trade_days: usize|
          -> Result<(Vec<Anchor>, usize), String> {
-            if target_rule_names.is_empty() {
-                return Ok((Vec::new(), 0));
-            }
-            let target_rule_literals = target_rule_names
-                .iter()
-                .map(|name| sql_string_literal(name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                r#"
+            let sql = if target_rule_names.is_empty() {
+                format!(
+                    r#"
+        WITH candidates AS (
+            SELECT DISTINCT ts_code, trade_date
+            FROM trigger_market_db.stock_data
+            WHERE adj_type = 'qfq' AND trade_date >= {earliest_date} AND trade_date <= {cutoff_date}
+        ),
+        counted AS (
+            SELECT *, COUNT(*) OVER () AS candidate_total
+            FROM candidates
+        ),
+        recent_history AS MATERIALIZED (
+            SELECT * FROM counted
+            ORDER BY trade_date DESC, hash(ts_code, trade_date)
+            LIMIT {recent_limit}
+        ),
+        diverse_history AS (
+            SELECT c.* FROM counted c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM recent_history t
+                WHERE t.ts_code = c.ts_code AND t.trade_date = c.trade_date
+            )
+            ORDER BY hash(c.ts_code, c.trade_date)
+            LIMIT {diversity_limit}
+        )
+        SELECT ts_code, trade_date, candidate_total FROM recent_history
+        UNION ALL
+        SELECT ts_code, trade_date, candidate_total FROM diverse_history
+        "#,
+                    cutoff_date = sql_string_literal(cutoff_date),
+                    earliest_date = sql_string_literal(earliest_date),
+                    recent_limit = RECENT_CANDIDATE_ANCHORS,
+                    diversity_limit = HISTORY_DIVERSITY_ANCHORS,
+                )
+            } else {
+                let target_rule_literals = target_rule_names
+                    .iter()
+                    .map(|name| sql_string_literal(name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    r#"
         WITH candidates AS (
             SELECT DISTINCT ts_code, trade_date
             FROM strategy_triggers
@@ -220,11 +253,12 @@ pub fn get_strategy_trigger_similarity_page(
         UNION ALL
         SELECT ts_code, trade_date, candidate_total FROM diverse_history
         "#,
-                cutoff_date = sql_string_literal(cutoff_date),
-                earliest_date = sql_string_literal(earliest_date),
-                recent_limit = RECENT_CANDIDATE_ANCHORS,
-                diversity_limit = HISTORY_DIVERSITY_ANCHORS,
-            );
+                    cutoff_date = sql_string_literal(cutoff_date),
+                    earliest_date = sql_string_literal(earliest_date),
+                    recent_limit = RECENT_CANDIDATE_ANCHORS,
+                    diversity_limit = HISTORY_DIVERSITY_ANCHORS,
+                )
+            };
             let mut stmt = conn
                 .prepare(&sql)
                 .map_err(|e| format!("预编译历史事件锚点查询失败: {e}"))?;
@@ -319,13 +353,19 @@ pub fn get_strategy_trigger_similarity_page(
                 }
                 let candidate_rule_weight =
                     trigger_rule_weight_sum(&sample.fingerprint.trigger, &rule_weights);
-                let trigger_similarity = trigger_fingerprint_similarity_with_masses(
-                    &target_sample.fingerprint.trigger,
-                    &sample.fingerprint.trigger,
-                    &rule_weights,
-                    target_rule_weight,
-                    candidate_rule_weight,
-                );
+                let both_empty_trigger = target_sample.fingerprint.trigger.by_rule.is_empty()
+                    && sample.fingerprint.trigger.by_rule.is_empty();
+                let trigger_similarity = if both_empty_trigger {
+                    0.0
+                } else {
+                    trigger_fingerprint_similarity_with_masses(
+                        &target_sample.fingerprint.trigger,
+                        &sample.fingerprint.trigger,
+                        &rule_weights,
+                        target_rule_weight,
+                        candidate_rule_weight,
+                    )
+                };
                 let chip_similarity = cached_channel_similarity(
                     &target_sample.fingerprint.chip,
                     &sample.fingerprint.chip,
@@ -343,7 +383,7 @@ pub fn get_strategy_trigger_similarity_page(
                     .copied()
                     .flatten();
                 let similarity_score = final_similarity(
-                    trigger_similarity,
+                    (!both_empty_trigger).then_some(trigger_similarity),
                     chip_similarity,
                     price_volume_similarity,
                     indicator_similarity,

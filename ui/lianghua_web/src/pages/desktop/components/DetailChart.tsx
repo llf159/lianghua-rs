@@ -2328,10 +2328,17 @@ function DetailChartPanel({
       overlayPoints: [],
     };
     let extremaOverlayPoints: ChartExtremaOverlayPoint[] = [];
+    let cyqRatioAxisLabels: Array<{
+      key: string;
+      value: string;
+      topPercent: number;
+    }> = [];
 
     if (kind === "candles") {
       const alignedMainCosts: Array<number | null> = [];
+      const alignedMainKnownRatios: Array<number | null> = [];
       const extraCostExtrema: number[] = [];
+      let maxVisibleMainRatio = 0;
       if (showCyqPanel && cyqCostSeries.length > 0) {
         let costCursor = 0;
         for (const row of items) {
@@ -2343,16 +2350,28 @@ function DetailChartPanel({
             costCursor += 1;
           }
           const candidate = cyqCostSeries[costCursor];
+          const isMatched = candidate && candidate.trade_date <= tradeDate;
           const cost =
-            candidate &&
-            candidate.trade_date <= tradeDate &&
+            isMatched &&
+            typeof candidate.main_avg_cost === "number" &&
             Number.isFinite(candidate.main_avg_cost) &&
             candidate.main_avg_cost > 0
               ? candidate.main_avg_cost
               : null;
+          const ratio =
+            isMatched &&
+            typeof candidate.main_known_total === "number" &&
+            Number.isFinite(candidate.main_known_total) &&
+            candidate.main_known_total >= 0
+              ? candidate.main_known_total
+              : null;
           alignedMainCosts.push(cost);
+          alignedMainKnownRatios.push(ratio);
           if (cost !== null) {
             extraCostExtrema.push(cost);
+          }
+          if (ratio !== null && ratio > maxVisibleMainRatio) {
+            maxVisibleMainRatio = ratio;
           }
         }
       }
@@ -2434,8 +2453,53 @@ function DetailChartPanel({
             );
             continuesCost = true;
           });
-          overlayNodes =
-            costCommands.length > 0
+
+          const ratioCommands: string[] = [];
+          const hasVisibleRatio = alignedMainKnownRatios.some(
+            (ratio) => ratio !== null,
+          );
+          if (hasVisibleRatio) {
+            const ratioDomainMax =
+              maxVisibleMainRatio <= 45
+                ? Math.max(20, Math.ceil((maxVisibleMainRatio * 1.15) / 5) * 5)
+                : Math.ceil((maxVisibleMainRatio * 1.1) / 10) * 10;
+            const yAtRatio = (ratio: number) =>
+              CHART_MARGIN.top +
+              ((ratioDomainMax - Math.min(Math.max(ratio, 0), ratioDomainMax)) /
+                ratioDomainMax) *
+                plotHeight;
+            let continuesRatio = false;
+            alignedMainKnownRatios.forEach((ratio, itemIndex) => {
+              if (ratio === null) {
+                continuesRatio = false;
+                return;
+              }
+              ratioCommands.push(
+                `${continuesRatio ? "L" : "M"} ${xAt(itemIndex).toFixed(2)} ${yAtRatio(ratio).toFixed(2)}`,
+              );
+              continuesRatio = true;
+            });
+            cyqRatioAxisLabels = [0, 0.5, 1].map((fraction) => {
+              const value = ratioDomainMax * fraction;
+              return {
+                key: `${panel.key}-cyq-ratio-y-${value}`,
+                value: `${Math.round(value)}%`,
+                topPercent: (yAtRatio(value) / CHART_VIEWBOX_HEIGHT) * 100,
+              };
+            });
+          }
+
+          overlayNodes = [
+            ...(ratioCommands.length > 0
+              ? [
+                  <path
+                    key="cyq-main-ratio-line"
+                    className="details-chart-line-path details-chart-cyq-ratio-line"
+                    d={ratioCommands.join(" ")}
+                  />,
+                ]
+              : []),
+            ...(costCommands.length > 0
               ? [
                   <path
                     key="cyq-main-cost-line"
@@ -2443,7 +2507,8 @@ function DetailChartPanel({
                     d={costCommands.join(" ")}
                   />,
                 ]
-              : [];
+              : []),
+          ];
         } else {
           overlayNodes = candleOverlaySeries.map((series, index) =>
             renderChartSeriesLine(items, series, index, xAt, yAt, "main"),
@@ -2694,6 +2759,18 @@ function DetailChartPanel({
                   className="details-chart-y-label"
                   key={label.key}
                   style={{ top: `${label.topPercent}%` }}
+                >
+                  {label.value}
+                </span>
+              ))}
+              {cyqRatioAxisLabels.map((label) => (
+                <span
+                  className="details-chart-y-label is-cyq-ratio"
+                  key={label.key}
+                  style={{
+                    top: `${label.topPercent}%`,
+                    left: `${(klinePlotRight / CHART_VIEWBOX_WIDTH) * 100}%`,
+                  }}
                 >
                   {label.value}
                 </span>
@@ -4032,18 +4109,29 @@ function DetailChart({
     if (detailCyqData?.cost_series && detailCyqData.cost_series.length > 0) {
       return detailCyqData.cost_series;
     }
-    return detailCyqSnapshots.flatMap((snapshot) =>
-      typeof snapshot.main_avg_cost === "number" &&
-      Number.isFinite(snapshot.main_avg_cost) &&
-      snapshot.main_avg_cost > 0
+    return detailCyqSnapshots.flatMap((snapshot) => {
+      const mainAvgCost =
+        typeof snapshot.main_avg_cost === "number" &&
+        Number.isFinite(snapshot.main_avg_cost) &&
+        snapshot.main_avg_cost > 0
+          ? snapshot.main_avg_cost
+          : null;
+      const mainKnownTotal =
+        typeof snapshot.main_known_total === "number" &&
+        Number.isFinite(snapshot.main_known_total) &&
+        snapshot.main_known_total >= 0
+          ? snapshot.main_known_total
+          : null;
+      return mainAvgCost !== null || mainKnownTotal !== null
         ? [
             {
               trade_date: snapshot.trade_date,
-              main_avg_cost: snapshot.main_avg_cost,
+              main_avg_cost: mainAvgCost,
+              main_known_total: mainKnownTotal,
             },
           ]
-        : [],
-    );
+        : [];
+    });
   }, [detailCyqData?.cost_series, detailCyqSnapshots]);
   const cyqScaleMaxChips = useMemo(() => {
     const mixedMaxima = detailCyqSnapshots.map((snapshot) =>

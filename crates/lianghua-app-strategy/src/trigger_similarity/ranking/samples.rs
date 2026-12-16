@@ -192,14 +192,8 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
                     &events[r_start..r_end]
                 })
                 .unwrap_or(&[]);
-            if rules.is_empty() {
-                return None;
-            }
             let window_dates = window_dates_for_anchor(&anchor, all_trade_dates);
             let trigger = build_trigger_fingerprint(rules, window_dates, pool_segments);
-            if trigger.by_rule.is_empty() {
-                return None;
-            }
             let chip = if let Some(chip_series) = chip_by_stock.get(&anchor.ts_code) {
                 let c_start = chip_series
                     .trade_dates
@@ -252,23 +246,30 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
                         0
                     }
                 });
+            let market = environment_fingerprints
+                .get(&anchor.end_trade_date)
+                .cloned()
+                .unwrap_or_else(|| -> Arc<ChannelFingerprint> {
+                    static EMPTY: OnceLock<Arc<ChannelFingerprint>> = OnceLock::new();
+                    Arc::clone(
+                        EMPTY.get_or_init(|| Arc::new(build_channel_fingerprint(Vec::new()))),
+                    )
+                });
+            if trigger.by_rule.is_empty()
+                && !chip.has_vectors
+                && !price_volume.has_vectors
+                && !indicators.has_vectors
+                && !market.has_vectors
+            {
+                return None;
+            }
             Some(RankingSample {
                 fingerprint: RankingFingerprint {
                     trigger,
                     chip,
                     price_volume,
                     indicators,
-                    market: environment_fingerprints
-                        .get(&anchor.end_trade_date)
-                        .cloned()
-                        .unwrap_or_else(|| -> Arc<ChannelFingerprint> {
-                            static EMPTY: OnceLock<Arc<ChannelFingerprint>> = OnceLock::new();
-                            Arc::clone(
-                                EMPTY.get_or_init(|| {
-                                    Arc::new(build_channel_fingerprint(Vec::new()))
-                                }),
-                            )
-                        }),
+                    market,
                 },
                 trigger_count: rules.len(),
                 outcome,
@@ -282,7 +283,7 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
         .collect())
 }
 
-// 入池只依赖当时已知的行情交易日和窗口内触发，不查看未来收益。
+// 入池只依赖当时已知的行情交易日，不查看未来收益，允许无策略触发的历史样本进入候选池。
 // 采用“近期优先 + 老历史保底”分层抽样（上限 80,000）：近 500 个交易日与更早历史各占 40,000 配额，
 // 若单侧不足 40,000 则由另一侧自动补足，保持确定性哈希排序以复用历史指纹缓存。
 pub(in crate::trigger_similarity) fn load_history_anchors(
@@ -296,27 +297,14 @@ pub(in crate::trigger_similarity) fn load_history_anchors(
         .binary_search(&cutoff_date.to_string())
         .unwrap_or_else(|idx| idx.saturating_sub(1));
     let recent_split_date = all_trade_dates[cutoff_pos.saturating_sub(500)].as_str();
-    // 窗口内是否有触发只需检查最近一次触发，避免区间 EXISTS 展开同股历史配对。
     let mut stmt = conn
         .prepare(
             r#"
-        WITH calendar AS (
-            SELECT trade_date, row_number() OVER (ORDER BY trade_date) AS day_index
-            FROM (SELECT DISTINCT trade_date FROM trigger_market_db.stock_data WHERE adj_type = 'qfq')
-        ), triggers AS (
-            SELECT DISTINCT r.ts_code, c.day_index
-            FROM strategy_triggers r JOIN calendar c USING(trade_date)
-            WHERE r.trade_date <= ?
-        ), scored AS (
-            SELECT DISTINCT s.ts_code, s.trade_date, c.day_index
-            FROM trigger_market_db.stock_data s JOIN calendar c USING(trade_date)
-            WHERE s.adj_type = 'qfq' AND s.trade_date BETWEEN ? AND ?
-        ), eligible AS (
-            SELECT s.ts_code, s.trade_date,
-                   CASE WHEN s.trade_date >= ? THEN 0 ELSE 1 END AS stratum
-            FROM scored s ASOF JOIN triggers r
-                ON s.ts_code = r.ts_code AND s.day_index >= r.day_index
-            WHERE r.day_index >= s.day_index - ? + 1
+        WITH eligible AS (
+            SELECT DISTINCT ts_code, trade_date,
+                   CASE WHEN trade_date >= ? THEN 0 ELSE 1 END AS stratum
+            FROM trigger_market_db.stock_data
+            WHERE adj_type = 'qfq' AND trade_date BETWEEN ? AND ?
         ), ranked AS (
             SELECT ts_code, trade_date, stratum,
                    row_number() OVER (PARTITION BY stratum ORDER BY hash(ts_code, trade_date), ts_code, trade_date) AS rn,
@@ -332,13 +320,7 @@ pub(in crate::trigger_similarity) fn load_history_anchors(
         )
         .map_err(|e| format!("预编译历史样本抽样失败: {e}"))?;
     let mut rows = stmt
-        .query(params![
-            cutoff_date,
-            earliest_date,
-            cutoff_date,
-            recent_split_date,
-            window_trade_days as i64
-        ])
+        .query(params![recent_split_date, earliest_date, cutoff_date])
         .map_err(|e| format!("读取历史样本失败: {e}"))?;
     let mut anchors = Vec::new();
     let mut universe_count = 0;
@@ -675,7 +657,7 @@ mod tests {
         let dates: Vec<String> = vec!["20240101".into(), "20240102".into(), "20240103".into()];
         let (anchors, count) =
             load_history_anchors(&conn, &dates[1], &dates[2], &dates, 2).unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 9);
         let mut keys = anchors
             .iter()
             .map(|row| (row.ts_code.as_str(), row.end_trade_date.as_str()))
@@ -685,8 +667,13 @@ mod tests {
             keys,
             vec![
                 ("A", "20240102"),
+                ("A", "20240103"),
                 ("B", "20240102"),
                 ("B", "20240103"),
+                ("C", "20240102"),
+                ("C", "20240103"),
+                ("D", "20240102"),
+                ("D", "20240103"),
                 ("E", "20240103")
             ]
         );

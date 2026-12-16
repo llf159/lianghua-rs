@@ -150,7 +150,11 @@ pub struct CompiledChipChangeConfig {
     buy_rate_fields: [bool; 4],
     age_boundaries: Option<Vec<usize>>,
     sell_uses_age: bool,
+    sell_has_static_age: bool,
+    sell_uses_stock_totals: bool,
+    sell_uses_bucket_cost: bool,
     sell_uses_point_rates: bool,
+    flat_sell_plan: Option<config::FlatSellPlan>,
     uses_main_cost_history: bool,
     uses_main_known_history: bool,
     uses_main_recent20_history: bool,
@@ -173,9 +177,13 @@ pub struct CompiledChipChangeStrategy {
     bucket_cached_exprs: Vec<CompiledChipCachedExpr>,
     stock_gate: Option<Stmts>,
     age_condition: Option<CompiledChipAgeCondition>,
+    static_age_mask: Option<u64>,
     assigned_names: Vec<String>,
     sell_uses_bucket_state: bool,
     sell_uses_dynamic_state: bool,
+    sell_uses_stock_dynamic_only: bool,
+    sell_uses_static_age: bool,
+    sell_uses_bucket_dynamic: bool,
     sell_uses_age: bool,
 }
 
@@ -400,7 +408,7 @@ pub(super) struct ChenChipBar {
     model_turnover_rate: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct ChipBucket {
     origin: Option<ChenChipOrigin>,
     price_low: f64,
@@ -411,6 +419,7 @@ pub(super) struct ChipBucket {
     rateh: Option<Arc<Vec<Option<f64>>>>,
     ratel: Option<Arc<Vec<Option<f64>>>>,
     ratec: Option<Arc<Vec<Option<f64>>>>,
+    sell_bias: Option<Box<simulate::SellBiasHistory>>,
 }
 
 #[derive(Debug, Clone)]
@@ -624,7 +633,6 @@ pub(super) fn replay_chen_chip_snapshots(
 
     let mut ledger = ledger::ChipInventoryLedger::default();
     let mut frozen_bounds = std::collections::HashSet::new();
-    let mut sell_bias_cache = std::collections::HashMap::new();
     for day_index in process_start_index..len {
         lianghua_model::task::checkpoint()?;
         let Some(bar) = bars[day_index].as_ref() else {
@@ -651,7 +659,6 @@ pub(super) fn replay_chen_chip_snapshots(
             &mut buy_runtime,
             chip_config,
             &mut main_ratio_history,
-            &mut sell_bias_cache,
             day_index,
             point_rates,
             feature_state,
@@ -851,6 +858,7 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             });
         }
 
@@ -901,7 +909,6 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
     let mut snapshots = Vec::with_capacity(len.saturating_sub(output_start_index));
 
     let mut ledger = ledger::ChipInventoryLedger::default();
-    let mut sell_bias_cache = std::collections::HashMap::new();
     for day_index in output_start_index..len {
         lianghua_model::task::checkpoint()?;
         let Some(bar) = bars[day_index].as_ref() else {
@@ -928,7 +935,6 @@ pub fn compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_f
             &mut buy_runtime,
             chip_config,
             &mut main_ratio_history,
-            &mut sell_bias_cache,
             day_index,
             point_rates,
             feature_state,

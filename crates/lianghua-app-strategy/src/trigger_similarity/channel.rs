@@ -878,15 +878,16 @@ pub(super) fn cached_channel_similarity(
 }
 
 pub(super) fn final_similarity(
-    trigger: f64,
+    trigger: Option<f64>,
     chip: Option<f64>,
     price: Option<f64>,
     indicator: Option<f64>,
     market: Option<f64>,
 ) -> f64 {
-    let mut total = trigger * TRIGGER_SIMILARITY_WEIGHT;
-    let mut weight = TRIGGER_SIMILARITY_WEIGHT;
+    let mut total = 0.0;
+    let mut weight = 0.0;
     for (score, w) in [
+        (trigger, TRIGGER_SIMILARITY_WEIGHT),
         (chip, CHIP_SIMILARITY_WEIGHT),
         (price, PRICE_VOLUME_SIMILARITY_WEIGHT),
         (indicator, INDICATOR_SIMILARITY_WEIGHT),
@@ -897,7 +898,7 @@ pub(super) fn final_similarity(
             weight += w;
         }
     }
-    total / weight
+    if weight <= EPS { 0.0 } else { total / weight }
 }
 
 pub(super) struct PackedChannelMatrix {
@@ -1548,7 +1549,8 @@ mod tests {
         assert!((weight_sum - 1.0).abs() < 1e-12);
         let expected = 100.0 * TRIGGER_SIMILARITY_WEIGHT
             / (TRIGGER_SIMILARITY_WEIGHT + PRICE_VOLUME_SIMILARITY_WEIGHT);
-        assert!((final_similarity(100.0, None, Some(0.0), None, None) - expected).abs() < 1e-9);
+        assert!((final_similarity(Some(100.0), None, Some(0.0), None, None) - expected).abs() < 1e-9);
+        assert!((final_similarity(None, Some(80.0), Some(60.0), None, None) - 70.0).abs() < 1e-9);
     }
 
     #[test]

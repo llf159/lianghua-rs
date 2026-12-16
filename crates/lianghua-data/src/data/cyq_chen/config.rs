@@ -17,6 +17,62 @@ use crate::expr::validation::parse_expression_program;
 use crate::expr::validation::validate_expression_functions;
 use std::collections::HashMap;
 use std::collections::HashSet;
+pub(super) const BUCKET_COST_RUNTIME_KEY: &str = "__CYQ_BUCKET_COST";
+
+#[derive(Debug, Clone)]
+pub(super) enum FlatOp {
+    Num(f64),
+    Var(u16),
+    Rate(u8),
+    Cost,
+    Age,
+    LoadLocal(u8),
+    StoreLocal(u8),
+    Pop,
+    Neg,
+    Not,
+    Abs,
+    Min,
+    Max,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FlatProg {
+    pub(super) ops: Vec<FlatOp>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum FlatSellRuleKind {
+    Static(FlatProg),
+    StaticAgeMask { gate: Option<FlatProg>, mask: u64 },
+    StaticAgeEval(FlatProg),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FlatSellRule {
+    pub(super) holder: super::ChipHolder,
+    pub(super) value: f64,
+    pub(super) kind: FlatSellRuleKind,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FlatSellPlan {
+    pub(super) var_names: Vec<String>,
+    pub(super) rules: Vec<FlatSellRule>,
+}
+
 pub(crate) const INVENTORY_RUNTIME_KEYS: &[&str] = &[
     "MAIN_CHIP_RATIO",
     "MAIN_CHIP_TOTAL",
@@ -67,6 +123,11 @@ impl ChipChangeConfig {
             let n = index + 1;
             let when_ast = parse_strategy_expression(&strategy.when, n, &strategy.name)?;
             let direction = strategy.direction;
+            let working_ast = if direction == ChipDirection::Sell {
+                rewrite_sell_rate_window_calls(&when_ast)
+            } else {
+                when_ast.clone()
+            };
             let point_state_refs = age_refs.as_slice();
             let mut age_locals = HashMap::new();
             for stmt in &when_ast.item {
@@ -90,7 +151,7 @@ impl ChipChangeConfig {
                     let dynamic_runtime_keys = [
                         INVENTORY_RUNTIME_KEYS,
                         if direction == ChipDirection::Sell {
-                            &["RATEO", "RATEH", "RATEL", "RATEC"][..]
+                            &["RATEO", "RATEH", "RATEL", "RATEC", BUCKET_COST_RUNTIME_KEY][..]
                         } else {
                             &[][..]
                         },
@@ -142,7 +203,7 @@ impl ChipChangeConfig {
                     }
 
                     (prune_unused_assignments(optimized_items), cached_exprs)
-                })(&when_ast, direction, index);
+                })(&working_ast, direction, index);
             let sell_uses_bucket_state = direction == ChipDirection::Sell
                 && program_depends_on_runtime_keys(
                     &when_ast,
@@ -331,7 +392,7 @@ impl ChipChangeConfig {
                         let bucket_keys = INVENTORY_RUNTIME_KEYS
                             .iter()
                             .copied()
-                            .chain(["RATEO", "RATEH", "RATEL", "RATEC"])
+                            .chain(["RATEO", "RATEH", "RATEL", "RATEC", BUCKET_COST_RUNTIME_KEY])
                             .chain(bucket_cached_exprs.iter().map(|expr| expr.key.as_str()))
                             .collect::<Vec<_>>();
                         // Stock-only gates were already checked once for the whole day.
@@ -372,9 +433,13 @@ impl ChipChangeConfig {
                 bucket_cached_exprs,
                 stock_gate,
                 age_condition,
+                static_age_mask: None,
                 assigned_names,
                 sell_uses_bucket_state,
                 sell_uses_dynamic_state,
+                sell_uses_stock_dynamic_only: false,
+                sell_uses_static_age: false,
+                sell_uses_bucket_dynamic: false,
                 sell_uses_age,
             });
         }
@@ -415,9 +480,22 @@ impl ChipChangeConfig {
                     .iter()
                     .any(|key| crate::data::expr_program_uses_runtime_key(&strategy.when_ast, key))
         });
-        let sell_uses_bucket_dynamic_state = strategies
-            .iter()
-            .any(|strategy| strategy.sell_uses_dynamic_state);
+        let sell_uses_stock_totals = strategies.iter().any(|strategy| {
+            strategy.direction == ChipDirection::Sell
+                && program_depends_on_runtime_keys(
+                    &strategy.when_ast,
+                    &["MAIN_CHIP_TOTAL", "RETAIL_CHIP_TOTAL"],
+                )
+        });
+        let sell_uses_bucket_cost = strategies.iter().any(|strategy| {
+            strategy.direction == ChipDirection::Sell
+                && (program_depends_on_runtime_keys(
+                    &strategy.optimized_when_ast,
+                    &[BUCKET_COST_RUNTIME_KEY],
+                ) || strategy.bucket_cached_exprs.iter().any(|cached| {
+                    program_depends_on_runtime_keys(&cached.program, &[BUCKET_COST_RUNTIME_KEY])
+                }))
+        });
         let sell_uses_point_rates = !sell_uses_main_ratio_history
             && strategies
                 .iter()
@@ -504,6 +582,85 @@ impl ChipChangeConfig {
             boundaries.sort_unstable();
             boundaries.dedup();
         }
+        for strategy in &mut strategies {
+            if strategy.direction != ChipDirection::Sell {
+                continue;
+            }
+            let uses_rate = program_depends_on_runtime_keys(
+                &strategy.when_ast,
+                &["RATEO", "RATEH", "RATEL", "RATEC"],
+            );
+            let uses_main_ratio = ["MAIN_CHIP_RATIO", "main_chip_ratio"]
+                .iter()
+                .any(|key| crate::data::expr_program_uses_runtime_key(&strategy.when_ast, key));
+            let uses_inventory =
+                program_depends_on_runtime_keys(&strategy.when_ast, INVENTORY_RUNTIME_KEYS);
+            strategy.sell_uses_stock_dynamic_only = strategy.sell_uses_dynamic_state
+                && !strategy.sell_uses_age
+                && !uses_rate
+                && !uses_main_ratio;
+            strategy.sell_uses_static_age =
+                strategy.sell_uses_age && !uses_inventory && age_boundaries.is_some();
+            strategy.sell_uses_bucket_dynamic = strategy.sell_uses_dynamic_state
+                && !strategy.sell_uses_stock_dynamic_only
+                && !strategy.sell_uses_static_age;
+            if strategy.sell_uses_age
+                && let Some(boundaries) = &age_boundaries
+                && boundaries.len() < 64
+            {
+                let age_program = strategy
+                    .age_condition
+                    .as_ref()
+                    .map_or(&strategy.optimized_when_ast, |cond| &cond.when);
+                let external_keys = collect_runtime_keys_from_expr_programs(
+                    &[age_program],
+                    RuntimeKeyCollectOptions {
+                        always_keys: &[],
+                        injected_keys: &["AGE", "age"],
+                        aliases: &[],
+                    },
+                );
+                if external_keys.is_empty() {
+                    let mut rt = crate::expr::eval::Runtime::default();
+                    let mut mask = 0u64;
+                    let mut ok = true;
+                    for group_index in 0..=boundaries.len() {
+                        let value = if let Some(&age) = boundaries.get(group_index) {
+                            crate::expr::eval::Value::Num(age as f64)
+                        } else {
+                            crate::expr::eval::Value::Bool(crate::expr::eval::Truth::Unknown)
+                        };
+                        rt.vars.insert("AGE".to_string(), value.clone());
+                        rt.vars.insert("age".to_string(), value);
+                        match rt.eval_program_bool_at(age_program, 0) {
+                            Ok(Some(true)) => mask |= 1u64 << group_index,
+                            Ok(Some(false)) => {}
+                            Ok(None) => match rt.eval_program(age_program) {
+                                Ok(v) if crate::expr::eval::Value::as_bool(&v).unwrap_or(false) => {
+                                    mask |= 1u64 << group_index;
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        strategy.static_age_mask = Some(mask);
+                    }
+                }
+            }
+        }
+        let sell_has_static_age = strategies.iter().any(|rule| rule.sell_uses_static_age);
+        let sell_uses_bucket_dynamic_state = strategies
+            .iter()
+            .any(|strategy| strategy.sell_uses_bucket_dynamic);
         let uses_main_cost_history = strategies
             .iter()
             .any(|strategy| program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAC"]));
@@ -557,15 +714,24 @@ impl ChipChangeConfig {
                     .saturating_add(32)
             }
         };
+        let flat_sell_plan = if !sell_uses_bucket_dynamic_state && !sell_uses_main_ratio_history {
+            compile_flat_sell_plan(&strategies)
+        } else {
+            None
+        };
         Ok(CompiledChipChangeConfig {
             version: self.version,
             sell_fallback: self.sell_fallback,
             sell_uses_age: strategies.iter().any(|rule| rule.sell_uses_age),
+            sell_has_static_age,
+            sell_uses_stock_totals,
+            sell_uses_bucket_cost,
             strategies,
             sell_rate_fields,
             buy_rate_fields,
             age_boundaries,
             sell_uses_point_rates,
+            flat_sell_plan,
             sell_uses_main_ratio_history,
             sell_uses_bucket_dynamic_state,
             uses_main_cost_history,
@@ -846,6 +1012,430 @@ fn expr_supports_point_evaluation(expr: &Expr) -> bool {
     }
 }
 
+/// For positive constant bucket cost, LLV/HHV/REF on RATE{O,H,L,C} is monotonically linear in
+/// the underlying price series, so lifting the window to stock-level price avoids per-bucket scans.
+fn rewrite_sell_rate_window_calls(program: &Stmts) -> Stmts {
+    fn rewrite_expr(expr: &Expr, shadowed: &HashSet<String>) -> Expr {
+        match expr {
+            Expr::Call { name, args } => {
+                let rewritten_args = args
+                    .iter()
+                    .map(|arg| rewrite_expr(arg, shadowed))
+                    .collect::<Vec<_>>();
+                let upper = name.to_ascii_uppercase();
+                if matches!(upper.as_str(), "LLV" | "HHV" | "REF")
+                    && rewritten_args.len() == 2
+                    && let Expr::Ident(ident) = &rewritten_args[0]
+                    && !shadowed.contains(ident)
+                {
+                    let price_key = match ident.to_ascii_uppercase().as_str() {
+                        "RATEO" => Some("O"),
+                        "RATEH" => Some("H"),
+                        "RATEL" => Some("L"),
+                        "RATEC" => Some("C"),
+                        _ => None,
+                    };
+                    if let Some(price_key) = price_key {
+                        let lifted_call = Expr::Call {
+                            name: name.clone(),
+                            args: vec![
+                                Expr::Ident(price_key.to_string()),
+                                rewritten_args[1].clone(),
+                            ],
+                        };
+                        let cost_ident = Expr::Ident(BUCKET_COST_RUNTIME_KEY.to_string());
+                        return Expr::Binary {
+                            op: crate::expr::parser::BinaryOp::Mul,
+                            lhs: Box::new(Expr::Binary {
+                                op: crate::expr::parser::BinaryOp::Div,
+                                lhs: Box::new(Expr::Binary {
+                                    op: crate::expr::parser::BinaryOp::Sub,
+                                    lhs: Box::new(lifted_call),
+                                    rhs: Box::new(cost_ident.clone()),
+                                }),
+                                rhs: Box::new(cost_ident),
+                            }),
+                            rhs: Box::new(Expr::Number(100.0)),
+                        };
+                    }
+                }
+                Expr::Call {
+                    name: name.clone(),
+                    args: rewritten_args,
+                }
+            }
+            Expr::Unary { op, rhs } => Expr::Unary {
+                op: op.clone(),
+                rhs: Box::new(rewrite_expr(rhs, shadowed)),
+            },
+            Expr::Binary { op, lhs, rhs } => Expr::Binary {
+                op: op.clone(),
+                lhs: Box::new(rewrite_expr(lhs, shadowed)),
+                rhs: Box::new(rewrite_expr(rhs, shadowed)),
+            },
+            Expr::Number(_) | Expr::Ident(_) => expr.clone(),
+        }
+    }
+
+    let mut shadowed = HashSet::new();
+    let mut items = Vec::with_capacity(program.item.len());
+    for stmt in &program.item {
+        match stmt {
+            Stmt::Assign { name, value } => {
+                items.push(Stmt::Assign {
+                    name: name.clone(),
+                    value: rewrite_expr(value, &shadowed),
+                });
+                shadowed.insert(name.clone());
+            }
+            Stmt::Expr(expr) => {
+                items.push(Stmt::Expr(rewrite_expr(expr, &shadowed)));
+            }
+        }
+    }
+    Stmts { item: items }
+}
+
+fn compile_flat_sell_plan(strategies: &[CompiledChipChangeStrategy]) -> Option<FlatSellPlan> {
+    let mut var_names: Vec<String> = Vec::new();
+    let mut var_index: HashMap<String, u16> = HashMap::new();
+    let mut rules = Vec::new();
+
+    for strategy in strategies
+        .iter()
+        .filter(|s| s.direction == ChipDirection::Sell && !s.sell_uses_stock_dynamic_only)
+    {
+        if !strategy.sell_uses_dynamic_state {
+            let prog = compile_flat_prog(
+                &strategy.bucket_cached_exprs,
+                &strategy.optimized_when_ast,
+                &mut var_names,
+                &mut var_index,
+            )?;
+            rules.push(FlatSellRule {
+                holder: strategy.holder,
+                value: strategy.value,
+                kind: FlatSellRuleKind::Static(prog),
+            });
+        } else if strategy.sell_uses_static_age {
+            if let Some(mask) = strategy.static_age_mask {
+                let gate = if let Some(cond) = &strategy.age_condition {
+                    Some(compile_flat_prog(
+                        &strategy.bucket_cached_exprs,
+                        &cond.gate,
+                        &mut var_names,
+                        &mut var_index,
+                    )?)
+                } else if let Some(stock_gate) = &strategy.stock_gate {
+                    Some(compile_flat_prog(
+                        &[],
+                        stock_gate,
+                        &mut var_names,
+                        &mut var_index,
+                    )?)
+                } else {
+                    None
+                };
+                rules.push(FlatSellRule {
+                    holder: strategy.holder,
+                    value: strategy.value,
+                    kind: FlatSellRuleKind::StaticAgeMask { gate, mask },
+                });
+            } else {
+                let prog = compile_flat_prog(
+                    &strategy.bucket_cached_exprs,
+                    &strategy.optimized_when_ast,
+                    &mut var_names,
+                    &mut var_index,
+                )?;
+                rules.push(FlatSellRule {
+                    holder: strategy.holder,
+                    value: strategy.value,
+                    kind: FlatSellRuleKind::StaticAgeEval(prog),
+                });
+            }
+        } else {
+            return None;
+        }
+    }
+
+    Some(FlatSellPlan { var_names, rules })
+}
+
+fn compile_flat_prog(
+    bucket_cached: &[CompiledChipCachedExpr],
+    program: &Stmts,
+    var_names: &mut Vec<String>,
+    var_index: &mut HashMap<String, u16>,
+) -> Option<FlatProg> {
+    let mut ops = Vec::new();
+    let mut locals: HashMap<String, u8> = HashMap::new();
+    let mut depth = 0usize;
+    let mut max_stack = 0usize;
+
+    fn push_op(
+        ops: &mut Vec<FlatOp>,
+        op: FlatOp,
+        delta: isize,
+        depth: &mut usize,
+        max_stack: &mut usize,
+    ) {
+        ops.push(op);
+        *depth = (*depth as isize + delta) as usize;
+        *max_stack = (*max_stack).max(*depth);
+    }
+
+    fn emit_expr(
+        expr: &Expr,
+        locals: &HashMap<String, u8>,
+        var_names: &mut Vec<String>,
+        var_index: &mut HashMap<String, u16>,
+        ops: &mut Vec<FlatOp>,
+        depth: &mut usize,
+        max_stack: &mut usize,
+    ) -> Option<()> {
+        match expr {
+            Expr::Number(n) => {
+                ops.push(FlatOp::Num(*n));
+                *depth += 1;
+                *max_stack = (*max_stack).max(*depth);
+            }
+            Expr::Ident(name) => {
+                if let Some(&slot) = locals.get(name) {
+                    ops.push(FlatOp::LoadLocal(slot));
+                } else if name == BUCKET_COST_RUNTIME_KEY {
+                    ops.push(FlatOp::Cost);
+                } else if name.eq_ignore_ascii_case("AGE") {
+                    ops.push(FlatOp::Age);
+                } else if let Some(rate_idx) = match name.to_ascii_uppercase().as_str() {
+                    "RATEO" => Some(0),
+                    "RATEH" => Some(1),
+                    "RATEL" => Some(2),
+                    "RATEC" => Some(3),
+                    _ => None,
+                } {
+                    ops.push(FlatOp::Rate(rate_idx));
+                } else {
+                    let idx = if let Some(&idx) = var_index.get(name) {
+                        idx
+                    } else {
+                        let idx = u16::try_from(var_names.len()).ok()?;
+                        var_names.push(name.clone());
+                        var_index.insert(name.clone(), idx);
+                        idx
+                    };
+                    ops.push(FlatOp::Var(idx));
+                }
+                *depth += 1;
+                *max_stack = (*max_stack).max(*depth);
+            }
+            Expr::Unary { op, rhs } => {
+                emit_expr(rhs, locals, var_names, var_index, ops, depth, max_stack)?;
+                ops.push(match op {
+                    crate::expr::parser::UnaryOp::Neg => FlatOp::Neg,
+                    crate::expr::parser::UnaryOp::Not => FlatOp::Not,
+                });
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                emit_expr(lhs, locals, var_names, var_index, ops, depth, max_stack)?;
+                emit_expr(rhs, locals, var_names, var_index, ops, depth, max_stack)?;
+                ops.push(match op {
+                    crate::expr::parser::BinaryOp::Add => FlatOp::Add,
+                    crate::expr::parser::BinaryOp::Sub => FlatOp::Sub,
+                    crate::expr::parser::BinaryOp::Mul => FlatOp::Mul,
+                    crate::expr::parser::BinaryOp::Div => FlatOp::Div,
+                    crate::expr::parser::BinaryOp::Eq => FlatOp::Eq,
+                    crate::expr::parser::BinaryOp::Ne => FlatOp::Ne,
+                    crate::expr::parser::BinaryOp::Lt => FlatOp::Lt,
+                    crate::expr::parser::BinaryOp::Le => FlatOp::Le,
+                    crate::expr::parser::BinaryOp::Gt => FlatOp::Gt,
+                    crate::expr::parser::BinaryOp::Ge => FlatOp::Ge,
+                    crate::expr::parser::BinaryOp::And => FlatOp::And,
+                    crate::expr::parser::BinaryOp::Or => FlatOp::Or,
+                });
+                *depth -= 1;
+            }
+            Expr::Call { name, args } => {
+                let upper = name.to_ascii_uppercase();
+                match (upper.as_str(), args.as_slice()) {
+                    ("ABS", [a]) => {
+                        emit_expr(a, locals, var_names, var_index, ops, depth, max_stack)?;
+                        ops.push(FlatOp::Abs);
+                    }
+                    ("MIN", [a, b]) => {
+                        emit_expr(a, locals, var_names, var_index, ops, depth, max_stack)?;
+                        emit_expr(b, locals, var_names, var_index, ops, depth, max_stack)?;
+                        ops.push(FlatOp::Min);
+                        *depth -= 1;
+                    }
+                    ("MAX", [a, b]) => {
+                        emit_expr(a, locals, var_names, var_index, ops, depth, max_stack)?;
+                        emit_expr(b, locals, var_names, var_index, ops, depth, max_stack)?;
+                        ops.push(FlatOp::Max);
+                        *depth -= 1;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
+
+    for cached in bucket_cached {
+        for (i, stmt) in cached.program.item.iter().enumerate() {
+            let is_last = i + 1 == cached.program.item.len();
+            match stmt {
+                Stmt::Assign { name, value } => {
+                    emit_expr(
+                        value,
+                        &locals,
+                        var_names,
+                        var_index,
+                        &mut ops,
+                        &mut depth,
+                        &mut max_stack,
+                    )?;
+                    let slot = if let Some(&s) = locals.get(name) {
+                        s
+                    } else {
+                        let s = u8::try_from(locals.len()).ok()?;
+                        locals.insert(name.clone(), s);
+                        s
+                    };
+                    if is_last {
+                        let cache_slot = if let Some(&s) = locals.get(&cached.key) {
+                            s
+                        } else {
+                            let s = u8::try_from(locals.len()).ok()?;
+                            locals.insert(cached.key.clone(), s);
+                            s
+                        };
+                        push_op(
+                            &mut ops,
+                            FlatOp::StoreLocal(slot),
+                            -1,
+                            &mut depth,
+                            &mut max_stack,
+                        );
+                        push_op(
+                            &mut ops,
+                            FlatOp::LoadLocal(slot),
+                            1,
+                            &mut depth,
+                            &mut max_stack,
+                        );
+                        push_op(
+                            &mut ops,
+                            FlatOp::StoreLocal(cache_slot),
+                            -1,
+                            &mut depth,
+                            &mut max_stack,
+                        );
+                    } else {
+                        push_op(
+                            &mut ops,
+                            FlatOp::StoreLocal(slot),
+                            -1,
+                            &mut depth,
+                            &mut max_stack,
+                        );
+                    }
+                }
+                Stmt::Expr(expr) => {
+                    emit_expr(
+                        expr,
+                        &locals,
+                        var_names,
+                        var_index,
+                        &mut ops,
+                        &mut depth,
+                        &mut max_stack,
+                    )?;
+                    if is_last {
+                        let cache_slot = if let Some(&s) = locals.get(&cached.key) {
+                            s
+                        } else {
+                            let s = u8::try_from(locals.len()).ok()?;
+                            locals.insert(cached.key.clone(), s);
+                            s
+                        };
+                        push_op(
+                            &mut ops,
+                            FlatOp::StoreLocal(cache_slot),
+                            -1,
+                            &mut depth,
+                            &mut max_stack,
+                        );
+                    } else {
+                        push_op(&mut ops, FlatOp::Pop, -1, &mut depth, &mut max_stack);
+                    }
+                }
+            }
+        }
+    }
+
+    if program.item.is_empty() {
+        return None;
+    }
+    for (i, stmt) in program.item.iter().enumerate() {
+        let is_last = i + 1 == program.item.len();
+        match stmt {
+            Stmt::Assign { name, value } => {
+                emit_expr(
+                    value,
+                    &locals,
+                    var_names,
+                    var_index,
+                    &mut ops,
+                    &mut depth,
+                    &mut max_stack,
+                )?;
+                let slot = if let Some(&s) = locals.get(name) {
+                    s
+                } else {
+                    let s = u8::try_from(locals.len()).ok()?;
+                    locals.insert(name.clone(), s);
+                    s
+                };
+                push_op(
+                    &mut ops,
+                    FlatOp::StoreLocal(slot),
+                    -1,
+                    &mut depth,
+                    &mut max_stack,
+                );
+                if is_last {
+                    push_op(
+                        &mut ops,
+                        FlatOp::LoadLocal(slot),
+                        1,
+                        &mut depth,
+                        &mut max_stack,
+                    );
+                }
+            }
+            Stmt::Expr(expr) => {
+                emit_expr(
+                    expr,
+                    &locals,
+                    var_names,
+                    var_index,
+                    &mut ops,
+                    &mut depth,
+                    &mut max_stack,
+                )?;
+                if !is_last {
+                    push_op(&mut ops, FlatOp::Pop, -1, &mut depth, &mut max_stack);
+                }
+            }
+        }
+    }
+    if depth != 1 || max_stack > 64 || locals.len() > 32 {
+        return None;
+    }
+    Some(FlatProg { ops })
+}
+
 pub(super) fn validate_compute_config(config: ChenChipConfig) -> Result<(), String> {
     if !config.bucket_pct.is_finite() || config.bucket_pct <= 0.0 {
         return Err("bucket_pct必须是有限正数".to_string());
@@ -1002,6 +1592,8 @@ bias = 0.7
             let mut unoptimized = config.clone();
             unoptimized.sell_uses_point_rates = false;
             unoptimized.sell_uses_bucket_dynamic_state = true;
+            unoptimized.sell_has_static_age = false;
+            unoptimized.flat_sell_plan = None;
             unoptimized.sell_rate_fields = [true; 4];
             for strategy in &mut unoptimized.strategies {
                 strategy.optimized_when_ast = strategy.when_ast.clone();
@@ -1011,8 +1603,12 @@ bias = 0.7
                 strategy.bucket_cached_exprs.clear();
                 strategy.stock_gate = None;
                 strategy.age_condition = None;
+                strategy.static_age_mask = None;
                 if strategy.direction == ChipDirection::Sell {
                     strategy.sell_uses_dynamic_state = true;
+                    strategy.sell_uses_stock_dynamic_only = false;
+                    strategy.sell_uses_static_age = false;
+                    strategy.sell_uses_bucket_dynamic = true;
                 }
             }
 

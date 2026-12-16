@@ -375,43 +375,86 @@ impl ChenChipFeatureState {
         let mut masses = [0.0; 6];
         let mut weighted = 0.0;
         let mut unknown = 0.0;
+        let observed = self.observed_days;
+        let inv_close = if snapshot.close > EPS {
+            1.0 / snapshot.close
+        } else {
+            0.0
+        };
         for bucket in &self.buckets {
-            let depth = if bucket.loss_run > 0 {
-                (((bucket.low + bucket.high) / 2.0) / snapshot.close - 1.0).max(0.0)
-            } else {
-                0.0
-            };
-            for &(born, quantity) in &bucket.cohorts {
-                let age = self.observed_days - born;
-                let q = quantity * bucket.scale;
-                masses[match age {
-                    0..=4 => 0,
-                    5..=19 => 1,
-                    20..=59 => 2,
-                    _ => 3,
-                }] += q;
-                if bucket.loss_run > 0 {
-                    weighted += q * depth * (age + 1).min(bucket.loss_run).min(120) as f64 / 120.0;
-                }
+            if bucket.cohorts.is_empty() && bucket.mature == 0.0 && bucket.initial == 0.0 {
+                continue;
             }
-            masses[4] += bucket.mature;
-            masses[5] += bucket.initial;
-            weighted += bucket.mature * depth * bucket.loss_run as f64 / 120.0;
-            weighted += bucket.initial * depth * bucket.loss_run as f64 / 120.0;
-            if bucket.loss_run > 0 && !bucket.recovered && bucket.loss_run < 120 {
-                unknown += bucket.initial;
+            let scale = bucket.scale;
+            let loss_run = bucket.loss_run;
+            if loss_run == 0 {
+                if !bucket.cohorts.is_empty() {
+                    let mut raw = [0.0; 4];
+                    let (head, tail) = bucket.cohorts.as_slices();
+                    for &(born, quantity) in head.iter().chain(tail) {
+                        let age = observed - born;
+                        let slot = if age <= 4 {
+                            0
+                        } else if age <= 19 {
+                            1
+                        } else if age <= 59 {
+                            2
+                        } else {
+                            3
+                        };
+                        raw[slot] += quantity;
+                    }
+                    masses[0] += raw[0] * scale;
+                    masses[1] += raw[1] * scale;
+                    masses[2] += raw[2] * scale;
+                    masses[3] += raw[3] * scale;
+                }
+                masses[4] += bucket.mature;
+                masses[5] += bucket.initial;
+            } else {
+                let depth = ((((bucket.low + bucket.high) * 0.5) * inv_close) - 1.0).max(0.0);
+                let depth_div_120 = depth / 120.0;
+                if !bucket.cohorts.is_empty() {
+                    let mut raw = [0.0; 4];
+                    let mut raw_weighted = 0.0;
+                    let (head, tail) = bucket.cohorts.as_slices();
+                    for &(born, quantity) in head.iter().chain(tail) {
+                        let age = observed - born;
+                        let slot = if age <= 4 {
+                            0
+                        } else if age <= 19 {
+                            1
+                        } else if age <= 59 {
+                            2
+                        } else {
+                            3
+                        };
+                        raw[slot] += quantity;
+                        raw_weighted += quantity * (age + 1).min(loss_run) as f64;
+                    }
+                    masses[0] += raw[0] * scale;
+                    masses[1] += raw[1] * scale;
+                    masses[2] += raw[2] * scale;
+                    masses[3] += raw[3] * scale;
+                    weighted += raw_weighted * scale * depth_div_120;
+                }
+                masses[4] += bucket.mature;
+                masses[5] += bucket.initial;
+                weighted += (bucket.mature + bucket.initial) * depth_div_120 * loss_run as f64;
+                if !bucket.recovered && loss_run < 120 {
+                    unknown += bucket.initial;
+                }
             }
         }
         snapshot.holder_age_pcts = self.holder_ages.as_ref().map(|ages| {
-            ages.masses(self.observed_days, None).map(|mass| {
-                let total = mass.iter().sum::<f64>();
-                [
-                    (total > EPS && self.observed_days >= 5).then(|| 100.0 * mass[0] / total),
-                    (total > EPS && self.observed_days >= 21)
-                        .then(|| 100.0 * mass[2..5].iter().sum::<f64>() / total),
-                    (total > EPS).then(|| 100.0 * mass[5] / total),
-                ]
-            })
+            ages.snapshot_holder_totals(self.observed_days)
+                .map(|[new5, ge20, init, total]| {
+                    [
+                        (total > EPS && self.observed_days >= 5).then(|| 100.0 * new5 / total),
+                        (total > EPS && self.observed_days >= 21).then(|| 100.0 * ge20 / total),
+                        (total > EPS).then(|| 100.0 * init / total),
+                    ]
+                })
         });
         snapshot.age_summary =
             (self.version == CYQ_CHEN_FEATURE_VERSION && self.observed_days > 0 && mass > EPS)
@@ -470,6 +513,7 @@ mod tests {
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             })
             .collect::<Vec<_>>();
         let mut state = ChenChipFeatureState::default();
@@ -602,6 +646,7 @@ mod tests {
             rateh: None,
             ratel: None,
             ratec: None,
+            sell_bias: None,
         }];
         let mut state = ChenChipFeatureState::default();
         let mut bar = ChenChipBar {
@@ -700,6 +745,7 @@ mod tests {
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             },
             ChipBucket {
                 price_low: 19.0,
@@ -712,6 +758,7 @@ mod tests {
                 rateh: None,
                 ratel: None,
                 ratec: None,
+                sell_bias: None,
             },
         ];
         let bar = ChenChipBar {

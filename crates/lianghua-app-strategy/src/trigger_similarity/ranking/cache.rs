@@ -258,8 +258,8 @@ fn decode_cached_sample(bytes: &[u8]) -> Option<CachedSample> {
 
 // 缓存独立于云端单日快照；不保存参考日相关的市场匹配和 IDF。
 pub(super) struct FingerprintCache {
-    conn: Connection,
-    bulk: crate::data::bulk_write::BulkWriteSettings,
+    db_path: std::path::PathBuf,
+    conn: Option<(Connection, crate::data::bulk_write::BulkWriteSettings)>,
 }
 
 fn chip_snapshot_table_attached(conn: &Connection) -> bool {
@@ -426,8 +426,9 @@ impl FingerprintCache {
         target_date: &str,
         anchors: &[Anchor],
     ) -> Result<Self, String> {
-        let mut conn = Connection::open(Path::new(source).join("strategy_similarity_cache.db"))
-            .map_err(|e| format!("打开历史指纹缓存失败: {e}"))?;
+        let db_path = Path::new(source).join("strategy_similarity_cache.db");
+        let mut conn =
+            Connection::open(&db_path).map_err(|e| format!("打开历史指纹缓存失败: {e}"))?;
         let bulk = crate::data::bulk_write::BulkWriteSettings::apply(&conn)?;
         // 兼容旧版 VARCHAR JSON 缓存表：检测到非 BLOB 列时自动重建。
         let payload_type: Option<String> = conn
@@ -586,7 +587,10 @@ impl FingerprintCache {
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         // 每批提交以限制内存；中断时 ready=false，下一轮放弃未认证缓存。
-        Ok(Self { conn, bulk })
+        Ok(Self {
+            db_path,
+            conn: Some((conn, bulk)),
+        })
     }
 
     pub fn load(
@@ -599,9 +603,11 @@ impl FingerprintCache {
         let Some(first) = anchors.first() else {
             return Ok(Vec::new());
         };
+        let Some((conn, _)) = self.conn.as_ref() else {
+            return Err("历史指纹缓存连接已关闭".to_string());
+        };
         let last = anchors.last().unwrap();
-        let mut stmt = self
-            .conn
+        let mut stmt = conn
             .prepare("SELECT w.id, f.payload FROM wanted w JOIN fingerprints f ON w.ts_code=f.ts_code AND w.start_date=f.start_date AND w.end_date=f.end_date WHERE w.id BETWEEN ? AND ? ORDER BY w.id")
             .map_err(|e| e.to_string())?;
         let raw_rows = stmt
@@ -689,7 +695,14 @@ impl FingerprintCache {
         if encoded.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        if self.conn.is_none() {
+            let conn = Connection::open(&self.db_path)
+                .map_err(|e| format!("重开历史指纹缓存失败: {e}"))?;
+            let bulk = crate::data::bulk_write::BulkWriteSettings::apply(&conn)?;
+            self.conn = Some((conn, bulk));
+        }
+        let (conn, _) = self.conn.as_mut().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute_batch("CREATE OR REPLACE TEMP TABLE cache_batch_keys(ts_code VARCHAR, start_date VARCHAR, end_date VARCHAR)")
             .map_err(|e| e.to_string())?;
         {
@@ -725,13 +738,28 @@ impl FingerprintCache {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    pub fn finish(self) -> Result<(), String> {
-        let result = self
-            .conn
-            .execute("UPDATE cache_meta SET ready=true", [])
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-        self.bulk.checkpoint_and_finish(&self.conn, result)
+    pub fn release_connection(&mut self) -> Result<(), String> {
+        if let Some((conn, bulk)) = self.conn.take() {
+            bulk.checkpoint_and_finish(&conn, Ok(()))?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<(), String> {
+        if let Some((conn, bulk)) = self.conn.take() {
+            let result = conn
+                .execute("UPDATE cache_meta SET ready=true", [])
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            bulk.checkpoint_and_finish(&conn, result)
+        } else {
+            let conn = Connection::open(&self.db_path)
+                .map_err(|e| format!("提交历史指纹缓存失败: {e}"))?;
+            conn.execute("UPDATE cache_meta SET ready=true", [])
+                .map_err(|e| e.to_string())?;
+            conn.execute_batch("CHECKPOINT")
+                .map_err(|e| format!("落盘历史指纹缓存失败: {e}"))
+        }
     }
 }
 

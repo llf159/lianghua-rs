@@ -62,19 +62,32 @@ export default function CyqChenDetailChart({
       model: "chen",
       has_earlier_snapshots: snapshotWindowStart > 0,
       has_later_snapshots: snapshotWindowEnd < data.snapshots.length,
-      cost_series: data.snapshots.flatMap((snapshot) =>
-        snapshot.tradeDate &&
-        typeof snapshot.mainAvgCost === "number" &&
-        Number.isFinite(snapshot.mainAvgCost) &&
-        snapshot.mainAvgCost > 0
+      cost_series: data.snapshots.flatMap((snapshot) => {
+        if (!snapshot.tradeDate) {
+          return [];
+        }
+        const mainAvgCost =
+          typeof snapshot.mainAvgCost === "number" &&
+          Number.isFinite(snapshot.mainAvgCost) &&
+          snapshot.mainAvgCost > 0
+            ? snapshot.mainAvgCost
+            : null;
+        const mainKnownTotal =
+          typeof snapshot.mainKnownTotal === "number" &&
+          Number.isFinite(snapshot.mainKnownTotal) &&
+          snapshot.mainKnownTotal >= 0
+            ? snapshot.mainKnownTotal
+            : null;
+        return mainAvgCost !== null || mainKnownTotal !== null
           ? [
               {
                 trade_date: snapshot.tradeDate,
-                main_avg_cost: snapshot.mainAvgCost,
+                main_avg_cost: mainAvgCost,
+                main_known_total: mainKnownTotal,
               },
             ]
-          : [],
-      ),
+          : [];
+      }),
       snapshots: data.snapshots
         .slice(snapshotWindowStart, snapshotWindowEnd)
         .flatMap((snapshot) =>

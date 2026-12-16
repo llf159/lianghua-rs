@@ -1,6 +1,7 @@
 use crate::data::cyq_chen::bars::compute_bucket_rate_series;
 use crate::data::cyq_chen::buckets::{
-    apply_weighted_sell, find_bucket_containing_price, holder_chip_entries, nearest_bucket_index,
+    apply_weighted_sell, apply_weighted_sell_groups, find_bucket_containing_price,
+    holder_chip_entries, nearest_bucket_index,
 };
 use crate::data::cyq_chen::{
     ChenChipBar, ChipBucket, ChipDirection, ChipHolder, CompiledChipChangeConfig, EPS, SellEntry,
@@ -9,14 +10,627 @@ use crate::data::cyq_chen::{
 use crate::expr::eval::Runtime;
 use crate::expr::eval::Value;
 use crate::expr::parser::Stmts;
-use std::collections::HashMap;
 use std::sync::Arc;
+
+#[derive(Default)]
+struct FlatColScratch {
+    stack: Vec<ColBuf>,
+    locals: Vec<ColBuf>,
+    rates: [Vec<f64>; 4],
+}
+
+#[derive(Default, Clone)]
+struct ColBuf {
+    is_bool: bool,
+    nums: Vec<f64>,
+    truths: Vec<u8>, // 0 = False, 1 = True, 2 = Unknown
+}
+
+impl ColBuf {
+    fn as_nums<'a>(&'a mut self, span: usize) -> &'a [f64] {
+        if self.is_bool {
+            self.nums.resize(span, f64::NAN);
+            for (dst, &t) in self.nums[..span].iter_mut().zip(&self.truths[..span]) {
+                *dst = match t {
+                    0 => 0.0,
+                    1 => 1.0,
+                    _ => f64::NAN,
+                };
+            }
+            self.is_bool = false;
+        }
+        &self.nums[..span]
+    }
+
+    fn as_truths<'a>(&'a mut self, span: usize) -> &'a [u8] {
+        if !self.is_bool {
+            self.truths.resize(span, 2);
+            for (dst, &v) in self.truths[..span].iter_mut().zip(&self.nums[..span]) {
+                *dst = if v.is_finite() { u8::from(v != 0.0) } else { 2 };
+            }
+            self.is_bool = true;
+        }
+        &self.truths[..span]
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SellScratch {
+    grouped_chips: Vec<[f64; 2]>,
+    group_quantities: Vec<[f64; 2]>,
+    group_offsets: Vec<usize>,
+    age_groups: Vec<(Option<usize>, [f64; 2])>,
+    entries: Vec<SellEntry>,
+    stock_gates: Vec<bool>,
+    day_fired: Vec<usize>,
+    scoped_biases: Vec<usize>,
+    flat: FlatColScratch,
+}
+
+#[derive(Debug)]
 pub(super) struct SellBiasHistory {
+    start_day: usize,
     biases: Vec<(f64, f64)>,
     rule_triggers: Vec<Vec<usize>>,
-    // Keep static trigger masks after the first dynamic rule to preserve bias addition order.
-    tail_triggers: Vec<(usize, Option<Vec<bool>>)>,
+    age_biases: Vec<(f64, f64)>,
+    // bit 0: main bias identical across all age groups; bit 1: retail bias identical across all age groups.
+    age_uniform_mask: Vec<u8>,
+    tail_rules: Vec<usize>,
     expression_caches: Vec<(String, Value)>,
+}
+
+const EVAL_EPS: f64 = 1e-12;
+
+enum FlatVar<'a> {
+    Num(f64),
+    Bool(u8),
+    NumSlice(&'a [Option<f64>]),
+    BoolSlice(&'a [crate::expr::eval::Truth]),
+}
+
+fn eval_flat_prog_columnar<'a>(
+    prog: &super::config::FlatProg,
+    vars: &[FlatVar<'_>],
+    rates: &[Vec<f64>; 4],
+    cost: f64,
+    age: Option<f64>,
+    start_day: usize,
+    span: usize,
+    stack: &'a mut Vec<ColBuf>,
+    locals: &mut Vec<ColBuf>,
+) -> &'a [u8] {
+    use super::config::FlatOp;
+    use crate::expr::eval::Truth;
+    let mut sp = 0usize;
+    let ensure = |stack: &mut Vec<ColBuf>, idx: usize| {
+        if stack.len() <= idx {
+            stack.resize_with(idx + 1, ColBuf::default);
+        }
+    };
+    for op in &prog.ops {
+        match *op {
+            FlatOp::Num(n) => {
+                ensure(stack, sp);
+                let slot = &mut stack[sp];
+                slot.is_bool = false;
+                slot.nums.clear();
+                slot.nums
+                    .resize(span, if n.is_finite() { n } else { f64::NAN });
+                sp += 1;
+            }
+            FlatOp::Var(idx) => {
+                ensure(stack, sp);
+                let slot = &mut stack[sp];
+                match vars[idx as usize] {
+                    FlatVar::Num(n) => {
+                        slot.is_bool = false;
+                        slot.nums.clear();
+                        slot.nums
+                            .resize(span, if n.is_finite() { n } else { f64::NAN });
+                    }
+                    FlatVar::Bool(t) => {
+                        slot.is_bool = true;
+                        slot.truths.clear();
+                        slot.truths.resize(span, t);
+                    }
+                    FlatVar::NumSlice(s) => {
+                        slot.is_bool = false;
+                        slot.nums.clear();
+                        slot.nums.reserve(span);
+                        for v in &s[start_day..start_day + span] {
+                            slot.nums.push(match v {
+                                Some(x) if x.is_finite() => *x,
+                                _ => f64::NAN,
+                            });
+                        }
+                    }
+                    FlatVar::BoolSlice(s) => {
+                        slot.is_bool = true;
+                        slot.truths.clear();
+                        slot.truths.reserve(span);
+                        for t in &s[start_day..start_day + span] {
+                            slot.truths.push(match t {
+                                Truth::False => 0,
+                                Truth::True => 1,
+                                Truth::Unknown => 2,
+                            });
+                        }
+                    }
+                }
+                sp += 1;
+            }
+            FlatOp::Rate(r) => {
+                ensure(stack, sp);
+                let slot = &mut stack[sp];
+                slot.is_bool = false;
+                slot.nums.clear();
+                slot.nums.extend_from_slice(&rates[r as usize][..span]);
+                sp += 1;
+            }
+            FlatOp::Cost => {
+                ensure(stack, sp);
+                let slot = &mut stack[sp];
+                slot.is_bool = false;
+                slot.nums.clear();
+                slot.nums.resize(span, cost);
+                sp += 1;
+            }
+            FlatOp::Age => {
+                ensure(stack, sp);
+                let slot = &mut stack[sp];
+                if let Some(a) = age {
+                    slot.is_bool = false;
+                    slot.nums.clear();
+                    slot.nums.resize(span, a);
+                } else {
+                    slot.is_bool = true;
+                    slot.truths.clear();
+                    slot.truths.resize(span, 2);
+                }
+                sp += 1;
+            }
+            FlatOp::LoadLocal(slot_idx) => {
+                ensure(stack, sp);
+                let src = &locals[slot_idx as usize];
+                let dst = &mut stack[sp];
+                dst.is_bool = src.is_bool;
+                if src.is_bool {
+                    dst.truths.clear();
+                    dst.truths.extend_from_slice(&src.truths[..span]);
+                } else {
+                    dst.nums.clear();
+                    dst.nums.extend_from_slice(&src.nums[..span]);
+                }
+                sp += 1;
+            }
+            FlatOp::StoreLocal(slot_idx) => {
+                sp -= 1;
+                let idx = slot_idx as usize;
+                if locals.len() <= idx {
+                    locals.resize_with(idx + 1, ColBuf::default);
+                }
+                std::mem::swap(&mut locals[idx], &mut stack[sp]);
+            }
+            FlatOp::Pop => {
+                sp -= 1;
+            }
+            FlatOp::Neg => {
+                let s = &mut stack[sp - 1];
+                let _ = s.as_nums(span);
+                for v in &mut s.nums[..span] {
+                    *v = -*v;
+                }
+            }
+            FlatOp::Not => {
+                let s = &mut stack[sp - 1];
+                let _ = s.as_truths(span);
+                for t in &mut s.truths[..span] {
+                    *t = match *t {
+                        0 => 1,
+                        1 => 0,
+                        _ => 2,
+                    };
+                }
+            }
+            FlatOp::Abs => {
+                let s = &mut stack[sp - 1];
+                let _ = s.as_nums(span);
+                for v in &mut s.nums[..span] {
+                    *v = v.abs();
+                }
+            }
+            FlatOp::Min | FlatOp::Max | FlatOp::Add | FlatOp::Sub | FlatOp::Mul | FlatOp::Div => {
+                sp -= 1;
+                let (left_slice, right_slice) = stack.split_at_mut(sp);
+                let lhs = &mut left_slice[sp - 1];
+                let rhs = &mut right_slice[0];
+                let _ = lhs.as_nums(span);
+                let rb = rhs.as_nums(span);
+                let la = &mut lhs.nums[..span];
+                match *op {
+                    FlatOp::Add => {
+                        for (a, &b) in la.iter_mut().zip(rb) {
+                            let r = *a + b;
+                            *a = if r.is_finite() { r } else { f64::NAN };
+                        }
+                    }
+                    FlatOp::Sub => {
+                        for (a, &b) in la.iter_mut().zip(rb) {
+                            let r = *a - b;
+                            *a = if r.is_finite() { r } else { f64::NAN };
+                        }
+                    }
+                    FlatOp::Mul => {
+                        for (a, &b) in la.iter_mut().zip(rb) {
+                            let r = *a * b;
+                            *a = if r.is_finite() { r } else { f64::NAN };
+                        }
+                    }
+                    FlatOp::Div => {
+                        for (a, &b) in la.iter_mut().zip(rb) {
+                            *a = if a.is_finite() && b.is_finite() {
+                                if b.abs() < EVAL_EPS {
+                                    0.0
+                                } else {
+                                    let r = *a / b;
+                                    if r.is_finite() { r } else { f64::NAN }
+                                }
+                            } else {
+                                f64::NAN
+                            };
+                        }
+                    }
+                    FlatOp::Min => {
+                        for (a, &b) in la.iter_mut().zip(rb) {
+                            *a = if a.is_finite() && b.is_finite() {
+                                a.min(b)
+                            } else {
+                                f64::NAN
+                            };
+                        }
+                    }
+                    FlatOp::Max => {
+                        for (a, &b) in la.iter_mut().zip(rb) {
+                            *a = if a.is_finite() && b.is_finite() {
+                                a.max(b)
+                            } else {
+                                f64::NAN
+                            };
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            FlatOp::Eq | FlatOp::Ne | FlatOp::Lt | FlatOp::Le | FlatOp::Gt | FlatOp::Ge => {
+                sp -= 1;
+                let (left_slice, right_slice) = stack.split_at_mut(sp);
+                let lhs = &mut left_slice[sp - 1];
+                let rhs = &mut right_slice[0];
+                let _ = lhs.as_nums(span);
+                let rb = rhs.as_nums(span);
+                lhs.truths.resize(span, 2);
+                let out = &mut lhs.truths[..span];
+                let la = &lhs.nums[..span];
+                match *op {
+                    FlatOp::Eq => {
+                        for ((dst, &a), &b) in out.iter_mut().zip(la).zip(rb) {
+                            *dst = if a.is_finite() && b.is_finite() {
+                                u8::from((a - b).abs() <= EVAL_EPS)
+                            } else {
+                                2
+                            };
+                        }
+                    }
+                    FlatOp::Ne => {
+                        for ((dst, &a), &b) in out.iter_mut().zip(la).zip(rb) {
+                            *dst = if a.is_finite() && b.is_finite() {
+                                u8::from((a - b).abs() > EVAL_EPS)
+                            } else {
+                                2
+                            };
+                        }
+                    }
+                    FlatOp::Lt => {
+                        for ((dst, &a), &b) in out.iter_mut().zip(la).zip(rb) {
+                            *dst = if a.is_finite() && b.is_finite() {
+                                u8::from(a < b - EVAL_EPS)
+                            } else {
+                                2
+                            };
+                        }
+                    }
+                    FlatOp::Le => {
+                        for ((dst, &a), &b) in out.iter_mut().zip(la).zip(rb) {
+                            *dst = if a.is_finite() && b.is_finite() {
+                                u8::from(a <= b + EVAL_EPS)
+                            } else {
+                                2
+                            };
+                        }
+                    }
+                    FlatOp::Gt => {
+                        for ((dst, &a), &b) in out.iter_mut().zip(la).zip(rb) {
+                            *dst = if a.is_finite() && b.is_finite() {
+                                u8::from(a > b + EVAL_EPS)
+                            } else {
+                                2
+                            };
+                        }
+                    }
+                    FlatOp::Ge => {
+                        for ((dst, &a), &b) in out.iter_mut().zip(la).zip(rb) {
+                            *dst = if a.is_finite() && b.is_finite() {
+                                u8::from(a >= b - EVAL_EPS)
+                            } else {
+                                2
+                            };
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                lhs.is_bool = true;
+            }
+            FlatOp::And => {
+                sp -= 1;
+                let (left_slice, right_slice) = stack.split_at_mut(sp);
+                let lhs = &mut left_slice[sp - 1];
+                let rhs = &mut right_slice[0];
+                let _ = lhs.as_truths(span);
+                let rb = rhs.as_truths(span);
+                for (a, &b) in lhs.truths[..span].iter_mut().zip(rb) {
+                    *a = if *a == 0 || b == 0 {
+                        0
+                    } else if *a == 1 && b == 1 {
+                        1
+                    } else {
+                        2
+                    };
+                }
+            }
+            FlatOp::Or => {
+                sp -= 1;
+                let (left_slice, right_slice) = stack.split_at_mut(sp);
+                let lhs = &mut left_slice[sp - 1];
+                let rhs = &mut right_slice[0];
+                let _ = lhs.as_truths(span);
+                let rb = rhs.as_truths(span);
+                for (a, &b) in lhs.truths[..span].iter_mut().zip(rb) {
+                    *a = if *a == 1 || b == 1 {
+                        1
+                    } else if *a == 0 && b == 0 {
+                        0
+                    } else {
+                        2
+                    };
+                }
+            }
+        }
+    }
+    stack[0].as_truths(span)
+}
+
+fn build_flat_sell_bias_history(
+    plan: &super::config::FlatSellPlan,
+    runtime: &Runtime,
+    bars: &[Option<ChenChipBar>],
+    start_day: usize,
+    cost: f64,
+    rate_fields: [bool; 4],
+    age_boundaries: Option<&[usize]>,
+    has_static_age: bool,
+    scratch: &mut FlatColScratch,
+) -> Result<SellBiasHistory, String> {
+    use super::config::FlatSellRuleKind;
+    use crate::expr::eval::Truth;
+    let vars = plan
+        .var_names
+        .iter()
+        .map(|name| match runtime.vars.get(name) {
+            None => Err(format!("变量不存在:{name}")),
+            Some(Value::Num(n)) => Ok(FlatVar::Num(*n)),
+            Some(Value::Bool(t)) => Ok(FlatVar::Bool(match t {
+                Truth::False => 0,
+                Truth::True => 1,
+                Truth::Unknown => 2,
+            })),
+            Some(Value::NumSeries(s)) => Ok(FlatVar::NumSlice(s.as_slice())),
+            Some(Value::SharedNumSeries(s)) => Ok(FlatVar::NumSlice(s.as_slice())),
+            Some(Value::NumWindow { values, range }) => {
+                Ok(FlatVar::NumSlice(&values[range.clone()]))
+            }
+            Some(Value::BoolSeries(s)) => Ok(FlatVar::BoolSlice(s.as_slice())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let span = bars.len().saturating_sub(start_day);
+    let inv_cost_100 = 100.0 / cost;
+    for (idx, needed) in rate_fields.into_iter().enumerate() {
+        if needed {
+            let buf = &mut scratch.rates[idx];
+            buf.clear();
+            buf.reserve(span);
+            for bar in &bars[start_day..start_day + span] {
+                buf.push(match bar {
+                    Some(b) => {
+                        let p = match idx {
+                            0 => b.open,
+                            1 => b.high,
+                            2 => b.low,
+                            _ => b.close,
+                        };
+                        (p - cost) * inv_cost_100
+                    }
+                    None => f64::NAN,
+                });
+            }
+        }
+    }
+
+    let group_count = age_boundaries.map_or(0, |b| b.len() + 1);
+    let mut biases = vec![(0.0, 0.0); span];
+    let mut age_biases = if has_static_age {
+        vec![(0.0, 0.0); span * group_count]
+    } else {
+        Vec::new()
+    };
+
+    for rule in &plan.rules {
+        match &rule.kind {
+            FlatSellRuleKind::Static(prog) => {
+                let triggers = eval_flat_prog_columnar(
+                    prog,
+                    &vars,
+                    &scratch.rates,
+                    cost,
+                    None,
+                    start_day,
+                    span,
+                    &mut scratch.stack,
+                    &mut scratch.locals,
+                );
+                match rule.holder {
+                    ChipHolder::Main => {
+                        for (b, &t) in biases.iter_mut().zip(triggers) {
+                            if t == 1 {
+                                b.0 += rule.value;
+                            }
+                        }
+                    }
+                    ChipHolder::Retail => {
+                        for (b, &t) in biases.iter_mut().zip(triggers) {
+                            if t == 1 {
+                                b.1 += rule.value;
+                            }
+                        }
+                    }
+                }
+            }
+            FlatSellRuleKind::StaticAgeMask { gate, mask } => {
+                if let Some(prog) = gate {
+                    let triggers = eval_flat_prog_columnar(
+                        prog,
+                        &vars,
+                        &scratch.rates,
+                        cost,
+                        None,
+                        start_day,
+                        span,
+                        &mut scratch.stack,
+                        &mut scratch.locals,
+                    );
+                    for (local_d, &t) in triggers.iter().enumerate() {
+                        if t == 1 {
+                            let row =
+                                &mut age_biases[local_d * group_count..(local_d + 1) * group_count];
+                            for (g, slot) in row.iter_mut().enumerate() {
+                                if (mask >> g) & 1 != 0 {
+                                    match rule.holder {
+                                        ChipHolder::Main => slot.0 += rule.value,
+                                        ChipHolder::Retail => slot.1 += rule.value,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for local_d in 0..span {
+                        let row =
+                            &mut age_biases[local_d * group_count..(local_d + 1) * group_count];
+                        for (g, slot) in row.iter_mut().enumerate() {
+                            if (mask >> g) & 1 != 0 {
+                                match rule.holder {
+                                    ChipHolder::Main => slot.0 += rule.value,
+                                    ChipHolder::Retail => slot.1 += rule.value,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            FlatSellRuleKind::StaticAgeEval(prog) => {
+                let boundaries = age_boundaries.unwrap();
+                for g in 0..group_count {
+                    let age_val = boundaries.get(g).map(|&a| a as f64);
+                    let triggers = eval_flat_prog_columnar(
+                        prog,
+                        &vars,
+                        &scratch.rates,
+                        cost,
+                        age_val,
+                        start_day,
+                        span,
+                        &mut scratch.stack,
+                        &mut scratch.locals,
+                    );
+                    for (local_d, &t) in triggers.iter().enumerate() {
+                        if t == 1 {
+                            let slot = &mut age_biases[local_d * group_count + g];
+                            match rule.holder {
+                                ChipHolder::Main => slot.0 += rule.value,
+                                ChipHolder::Retail => slot.1 += rule.value,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let age_uniform_mask = if has_static_age {
+        (0..span)
+            .map(|local_d| {
+                let row = &age_biases[local_d * group_count..(local_d + 1) * group_count];
+                let first = row[0];
+                let main_u = row[1..].iter().all(|b| b.0 == first.0);
+                let retail_u = row[1..].iter().all(|b| b.1 == first.1);
+                u8::from(main_u) | (u8::from(retail_u) << 1)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(SellBiasHistory {
+        start_day,
+        biases,
+        rule_triggers: Vec::new(),
+        age_biases,
+        age_uniform_mask,
+        tail_rules: Vec::new(),
+        expression_caches: Vec::new(),
+    })
+}
+
+fn inject_bucket_rate_series(
+    bucket: &ChipBucket,
+    bars: &[Option<ChenChipBar>],
+    rate_fields: [bool; 4],
+    runtime: &mut Runtime,
+) -> bool {
+    if !rate_fields.iter().any(|needed| *needed) {
+        return false;
+    }
+    let rates = [&bucket.rateo, &bucket.rateh, &bucket.ratel, &bucket.ratec];
+    let missing = std::array::from_fn(|i| rate_fields[i] && rates[i].is_none());
+    let computed = if missing.iter().any(|needed| *needed) {
+        compute_bucket_rate_series(bars, bucket.price(), missing)
+    } else {
+        [None, None, None, None]
+    };
+    for (index, (key, alias)) in [
+        ("RATEO", "rateo"),
+        ("RATEH", "rateh"),
+        ("RATEL", "ratel"),
+        ("RATEC", "ratec"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(series) = rates[index].as_ref().or(computed[index].as_ref()) {
+            set_num_series_arc_with_alias(runtime, key, alias, Arc::clone(series));
+        }
+    }
+    true
 }
 
 pub(super) fn write_main_ratio_for_day(
@@ -41,7 +655,7 @@ pub(super) fn apply_sell_for_day(
     bucket_runtime: &mut Runtime,
     chip_config: &CompiledChipChangeConfig,
     main_ratio_history: &[Arc<Vec<Option<f64>>>],
-    sell_bias_cache: &mut HashMap<(u64, u64), SellBiasHistory>,
+    scratch: &mut SellScratch,
     day_index: usize,
     turnover_rate: f64,
     point_rates: bool,
@@ -73,66 +687,105 @@ pub(super) fn apply_sell_for_day(
     {
         return Err("AGE规则缺少精确年龄账本，请重建筹码".into());
     }
-    let mut grouped_buckets = Vec::new();
-    let mut group_quantities = Vec::new();
-    let mut age_groups = Vec::new();
-    let mut scoped_biases = Vec::new();
-    let mut entries = Vec::new();
+    scratch.grouped_chips.clear();
+    scratch.group_quantities.clear();
+    scratch.age_groups.clear();
+    scratch.scoped_biases.clear();
+    scratch.entries.clear();
     let mut has_main_bias = false;
     let mut has_retail_bias = false;
     let (main_chip_total, retail_chip_total) = holder_chip_totals(buckets);
-    let stock_gates = chip_config
+    if chip_config.sell_uses_stock_totals {
+        if !main_chip_total.is_finite() || !retail_chip_total.is_finite() {
+            return Err("主力/散户总筹码出现非有限数值".to_string());
+        }
+        set_num_with_alias(
+            bucket_runtime,
+            "MAIN_CHIP_TOTAL",
+            "main_chip_total",
+            main_chip_total,
+        );
+        set_num_with_alias(
+            bucket_runtime,
+            "RETAIL_CHIP_TOTAL",
+            "retail_chip_total",
+            retail_chip_total,
+        );
+    }
+
+    scratch.stock_gates.clear();
+    scratch.stock_gates.reserve(chip_config.strategies.len());
+    for strategy in &chip_config.strategies {
+        let active = match strategy.stock_gate.as_ref() {
+            Some(gate) => bucket_runtime
+                .eval_program_bool_at(gate, day_index)
+                .map(|value| value.unwrap_or(false))
+                .map_err(|error| format!("策略 {} 背景计算错误: {}", strategy.name, error.msg))?,
+            None => true,
+        };
+        scratch.stock_gates.push(active);
+    }
+
+    // Evaluate stock-level dynamic rules (e.g. CYQ_MAC, MAIN_CHIP_TOTAL without RATE/AGE) once per day.
+    let mut day_main_bias = 0.0;
+    let mut day_retail_bias = 0.0;
+    scratch.day_fired.clear();
+    for (strategy_index, strategy) in chip_config
         .strategies
         .iter()
-        .map(|strategy| {
-            strategy.stock_gate.as_ref().map_or(Ok(true), |gate| {
-                bucket_runtime
-                    .eval_program_bool_at(gate, day_index)
-                    .map(|value| value.unwrap_or(false))
-                    .map_err(|error| format!("策略 {} 背景计算错误: {}", strategy.name, error.msg))
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+        .enumerate()
+        .filter(|(_, strategy)| strategy.sell_uses_stock_dynamic_only)
+    {
+        if !scratch.stock_gates[strategy_index] {
+            continue;
+        }
+        if condition_triggered_at(
+            bucket_runtime,
+            &strategy.optimized_when_ast,
+            &strategy.assigned_names,
+            &strategy.name,
+            bars.len(),
+            day_index,
+        )? {
+            if track_triggers {
+                scratch.day_fired.push(strategy_index);
+            }
+            match strategy.holder {
+                ChipHolder::Main => day_main_bias += strategy.value,
+                ChipHolder::Retail => day_retail_bias += strategy.value,
+            }
+        }
+    }
 
     // AGE rules whose stock background is false cannot change any age preference.
     // Use the original whole-bucket allocator for that day, with lazy age scaling.
     let age_scoped = chip_config
         .strategies
         .iter()
-        .zip(&stock_gates)
+        .zip(&scratch.stock_gates)
         .any(|(rule, active)| rule.sell_uses_age && *active);
-    let mut group_offsets = if age_scoped {
-        vec![0; buckets.len() + 1]
-    } else {
-        Vec::new()
-    };
+    scratch.group_offsets.clear();
+    if age_scoped {
+        scratch.group_offsets.resize(buckets.len() + 1, 0);
+    }
 
+    let static_age_group_count = chip_config
+        .age_boundaries
+        .as_ref()
+        .map_or(0, |b| b.len() + 1);
     let mut point_strategies = Vec::new();
     if point_rates {
-        if chip_config.sell_uses_bucket_dynamic_state {
-            if !main_chip_total.is_finite() || !retail_chip_total.is_finite() {
-                return Err("主力/散户总筹码出现非有限数值".to_string());
-            }
-            set_num_with_alias(
-                bucket_runtime,
-                "MAIN_CHIP_TOTAL",
-                "main_chip_total",
-                main_chip_total,
-            );
-            set_num_with_alias(
-                bucket_runtime,
-                "RETAIL_CHIP_TOTAL",
-                "retail_chip_total",
-                retail_chip_total,
-            );
-        }
-        for (strategy_index, strategy) in chip_config
-            .strategies
-            .iter()
-            .enumerate()
-            .filter(|(_, strategy)| strategy.direction == ChipDirection::Sell)
+        for (strategy_index, strategy) in
+            chip_config
+                .strategies
+                .iter()
+                .enumerate()
+                .filter(|(_, strategy)| {
+                    strategy.direction == ChipDirection::Sell
+                        && !strategy.sell_uses_stock_dynamic_only
+                })
         {
-            if !stock_gates[strategy_index] {
+            if !scratch.stock_gates[strategy_index] {
                 continue;
             }
             if strategy.sell_uses_age
@@ -151,9 +804,11 @@ pub(super) fn apply_sell_for_day(
         }
     }
 
+    let mut base_fired = Vec::new();
+    let mut rate_injected_for_cache = false;
     for bucket_index in 0..buckets.len() {
         if age_scoped {
-            group_offsets[bucket_index + 1] = grouped_buckets.len();
+            scratch.group_offsets[bucket_index + 1] = scratch.grouped_chips.len();
         }
         if buckets[bucket_index].main_chip <= EPS && buckets[bucket_index].retail_chip <= EPS {
             continue;
@@ -167,16 +822,25 @@ pub(super) fn apply_sell_for_day(
             }
         }
 
-        let cache_key = (
-            buckets[bucket_index].price_low.to_bits(),
-            buckets[bucket_index].price_high.to_bits(),
-        );
-        if point_rates {
+        scratch.scoped_biases.clear();
+        if track_triggers {
+            base_fired.clear();
+            base_fired.extend_from_slice(&scratch.day_fired);
+        }
+
+        let (mut main_bias, mut retail_bias, static_age_uniform) = if point_rates {
             let bucket = &buckets[bucket_index];
             let bar = bars[day_index]
                 .as_ref()
                 .ok_or_else(|| format!("第{day_index}根K线缺少有效数据"))?;
             let cost = bucket.price();
+            if chip_config.sell_uses_bucket_cost {
+                set_runtime_value(
+                    bucket_runtime,
+                    super::config::BUCKET_COST_RUNTIME_KEY,
+                    Value::Num(cost),
+                );
+            }
             for (needed, (key, alias, price)) in chip_config.sell_rate_fields.iter().zip([
                 ("RATEO", "rateo", bar.open),
                 ("RATEH", "rateh", bar.high),
@@ -198,77 +862,9 @@ pub(super) fn apply_sell_for_day(
                     set_runtime_value(bucket_runtime, &cached.key, value);
                 }
             }
-        } else if chip_config.sell_uses_bucket_dynamic_state
-            || !sell_bias_cache.contains_key(&cache_key)
-        {
-            let bucket = &buckets[bucket_index];
-            if !bucket.price().is_finite() || bucket.price() <= 0.0 {
-                return Err("价格分桶中点价非法".to_string());
-            }
-            if !main_chip_total.is_finite() || !retail_chip_total.is_finite() {
-                return Err("主力/散户总筹码出现非有限数值".to_string());
-            }
-            if chip_config.sell_rate_fields.iter().any(|needed| *needed) {
-                let rates = [&bucket.rateo, &bucket.rateh, &bucket.ratel, &bucket.ratec];
-                let missing =
-                    std::array::from_fn(|i| chip_config.sell_rate_fields[i] && rates[i].is_none());
-                let computed = if missing.iter().any(|needed| *needed) {
-                    compute_bucket_rate_series(bars, bucket.price(), missing)
-                } else {
-                    [None, None, None, None]
-                };
-                for (index, (key, alias)) in [
-                    ("RATEO", "rateo"),
-                    ("RATEH", "rateh"),
-                    ("RATEL", "ratel"),
-                    ("RATEC", "ratec"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if let Some(series) = rates[index].as_ref().or(computed[index].as_ref()) {
-                        set_num_series_arc_with_alias(
-                            bucket_runtime,
-                            key,
-                            alias,
-                            Arc::clone(series),
-                        );
-                    }
-                }
-            }
-            if chip_config.sell_uses_bucket_dynamic_state {
-                if let Some(history) = main_ratio_history.get(bucket_index) {
-                    set_num_series_arc_with_alias(
-                        bucket_runtime,
-                        "MAIN_CHIP_RATIO",
-                        "main_chip_ratio",
-                        Arc::clone(history),
-                    );
-                }
-                set_num_with_alias(
-                    bucket_runtime,
-                    "MAIN_CHIP_TOTAL",
-                    "main_chip_total",
-                    main_chip_total,
-                );
-                set_num_with_alias(
-                    bucket_runtime,
-                    "RETAIL_CHIP_TOTAL",
-                    "retail_chip_total",
-                    retail_chip_total,
-                );
-            }
-        }
-        scoped_biases.clear();
-        let mut base_fired = Vec::new();
-        let (main_bias, retail_bias) = if point_rates {
-            let mut main = 0.0;
-            let mut retail = 0.0;
-            let mut seen_dynamic = false;
+            let mut main = day_main_bias;
+            let mut retail = day_retail_bias;
             for &(strategy_index, strategy) in &point_strategies {
-                if strategy.sell_uses_dynamic_state {
-                    seen_dynamic = true;
-                }
                 if strategy.sell_uses_age {
                     if let Some(condition) = &strategy.age_condition {
                         if !condition_triggered_at(
@@ -282,7 +878,7 @@ pub(super) fn apply_sell_for_day(
                             continue;
                         }
                     }
-                    scoped_biases.push((strategy_index, strategy));
+                    scratch.scoped_biases.push(strategy_index);
                     continue;
                 }
                 if !strategy.sell_uses_bucket_state
@@ -295,9 +891,317 @@ pub(super) fn apply_sell_for_day(
                         day_index,
                     )?
                 {
-                    if age_scoped && seen_dynamic {
-                        scoped_biases.push((strategy_index, strategy));
+                    if track_triggers {
+                        base_fired.push(strategy_index);
+                    }
+                    match strategy.holder {
+                        ChipHolder::Main => main += strategy.value,
+                        ChipHolder::Retail => retail += strategy.value,
+                    }
+                }
+            }
+            (main, retail, 3u8)
+        } else {
+            if buckets[bucket_index].sell_bias.is_none() {
+                let bucket = &buckets[bucket_index];
+                if !bucket.price().is_finite() || bucket.price() <= 0.0 {
+                    return Err("价格分桶中点价非法".to_string());
+                }
+                if !track_triggers && let Some(plan) = &chip_config.flat_sell_plan {
+                    let history = build_flat_sell_bias_history(
+                        plan,
+                        bucket_runtime,
+                        bars,
+                        day_index,
+                        bucket.price(),
+                        chip_config.sell_rate_fields,
+                        chip_config.age_boundaries.as_deref(),
+                        chip_config.sell_has_static_age,
+                        &mut scratch.flat,
+                    )?;
+                    buckets[bucket_index].sell_bias = Some(Box::new(history));
+                } else {
+                    if chip_config.sell_uses_bucket_cost {
+                        set_runtime_value(
+                            bucket_runtime,
+                            super::config::BUCKET_COST_RUNTIME_KEY,
+                            Value::Num(bucket.price()),
+                        );
+                    }
+                    if inject_bucket_rate_series(
+                        bucket,
+                        bars,
+                        chip_config.sell_rate_fields,
+                        bucket_runtime,
+                    ) {
+                        rate_injected_for_cache = true;
+                    }
+                    let mut expression_caches = Vec::new();
+                    for strategy in chip_config
+                        .strategies
+                        .iter()
+                        .filter(|strategy| strategy.direction == ChipDirection::Sell)
+                    {
+                        for cached in &strategy.bucket_cached_exprs {
+                            let value = eval_program_scoped(
+                                bucket_runtime,
+                                &cached.program,
+                                &cached.assigned_names,
+                            )
+                            .map_err(|error| {
+                                format!("策略 {} 成本桶历史计算错误: {}", strategy.name, error.msg)
+                            })?
+                            .into_shared();
+                            set_runtime_value(bucket_runtime, &cached.key, value.clone());
+                            expression_caches.push((cached.key.clone(), value));
+                        }
+                    }
+                    let mut biases = vec![(0.0, 0.0); bars.len()];
+                    let mut rule_triggers = if track_triggers {
+                        vec![Vec::new(); bars.len()]
                     } else {
+                        Vec::new()
+                    };
+                    let mut age_biases = if !track_triggers && chip_config.sell_has_static_age {
+                        vec![(0.0, 0.0); bars.len() * static_age_group_count]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut tail_rules = Vec::new();
+                    for (strategy_index, strategy) in chip_config
+                        .strategies
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, strategy)| {
+                            strategy.direction == ChipDirection::Sell
+                                && !strategy.sell_uses_stock_dynamic_only
+                        })
+                    {
+                        if !strategy.sell_uses_dynamic_state {
+                            let value = eval_program_scoped(
+                                bucket_runtime,
+                                &strategy.optimized_when_ast,
+                                &strategy.assigned_names,
+                            )
+                            .map_err(|error| {
+                                format!("策略 {} 表达式计算错误: {}", strategy.name, error.msg)
+                            })?;
+                            let triggers =
+                                Value::as_truth_series(&value, bars.len()).map_err(|error| {
+                                    format!(
+                                        "策略 {} 表达式返回值非布尔: {}",
+                                        strategy.name, error.msg
+                                    )
+                                })?;
+                            for (index, triggered) in triggers.iter().enumerate() {
+                                if triggered.is_true() {
+                                    if track_triggers {
+                                        rule_triggers[index].push(strategy_index);
+                                    }
+                                    match strategy.holder {
+                                        ChipHolder::Main => biases[index].0 += strategy.value,
+                                        ChipHolder::Retail => biases[index].1 += strategy.value,
+                                    }
+                                }
+                            }
+                        } else if !track_triggers && strategy.sell_uses_static_age {
+                            let boundaries = chip_config.age_boundaries.as_ref().unwrap();
+                            if let Some(mask) = strategy.static_age_mask {
+                                let gate_value = if let Some(cond) = &strategy.age_condition {
+                                    Some(
+                                        eval_program_scoped(
+                                            bucket_runtime,
+                                            &cond.gate,
+                                            &cond.gate_assigned_names,
+                                        )
+                                        .map_err(
+                                            |error| {
+                                                format!(
+                                                    "策略 {} 表达式计算错误: {}",
+                                                    strategy.name, error.msg
+                                                )
+                                            },
+                                        )?,
+                                    )
+                                } else if let Some(gate) = &strategy.stock_gate {
+                                    Some(eval_program_scoped(bucket_runtime, gate, &[]).map_err(
+                                        |error| {
+                                            format!(
+                                                "策略 {} 背景计算错误: {}",
+                                                strategy.name, error.msg
+                                            )
+                                        },
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                let gate_triggers = gate_value
+                                    .as_ref()
+                                    .map(|value| {
+                                        Value::as_truth_series(value, bars.len()).map_err(|error| {
+                                            format!(
+                                                "策略 {} 表达式返回值非布尔: {}",
+                                                strategy.name, error.msg
+                                            )
+                                        })
+                                    })
+                                    .transpose()?;
+                                for d in 0..bars.len() {
+                                    if gate_triggers
+                                        .as_ref()
+                                        .is_none_or(|triggers| triggers[d].is_true())
+                                    {
+                                        let row = &mut age_biases[d * static_age_group_count
+                                            ..(d + 1) * static_age_group_count];
+                                        for (g, slot) in row.iter_mut().enumerate() {
+                                            if (mask >> g) & 1 != 0 {
+                                                match strategy.holder {
+                                                    ChipHolder::Main => slot.0 += strategy.value,
+                                                    ChipHolder::Retail => slot.1 += strategy.value,
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                for g in 0..static_age_group_count {
+                                    let age_value = boundaries.get(g).map_or(
+                                        Value::Bool(crate::expr::eval::Truth::Unknown),
+                                        |&age| Value::Num(age as f64),
+                                    );
+                                    set_runtime_value(bucket_runtime, "AGE", age_value.clone());
+                                    set_runtime_value(bucket_runtime, "age", age_value);
+                                    let value = eval_program_scoped(
+                                        bucket_runtime,
+                                        &strategy.optimized_when_ast,
+                                        &strategy.assigned_names,
+                                    )
+                                    .map_err(|error| {
+                                        format!(
+                                            "策略 {} 表达式计算错误: {}",
+                                            strategy.name, error.msg
+                                        )
+                                    })?;
+                                    let triggers = Value::as_truth_series(&value, bars.len())
+                                        .map_err(|error| {
+                                            format!(
+                                                "策略 {} 表达式返回值非布尔: {}",
+                                                strategy.name, error.msg
+                                            )
+                                        })?;
+                                    for (d, triggered) in triggers.iter().enumerate() {
+                                        if triggered.is_true() {
+                                            let slot =
+                                                &mut age_biases[d * static_age_group_count + g];
+                                            match strategy.holder {
+                                                ChipHolder::Main => slot.0 += strategy.value,
+                                                ChipHolder::Retail => slot.1 += strategy.value,
+                                            }
+                                        }
+                                    }
+                                }
+                                bucket_runtime.vars.remove("AGE");
+                                bucket_runtime.vars.remove("age");
+                            }
+                        } else {
+                            tail_rules.push(strategy_index);
+                        }
+                    }
+                    let age_uniform_mask = if !age_biases.is_empty() {
+                        (0..bars.len())
+                            .map(|d| {
+                                let row = &age_biases
+                                    [d * static_age_group_count..(d + 1) * static_age_group_count];
+                                let first = row[0];
+                                let main_u = row[1..].iter().all(|b| b.0 == first.0);
+                                let retail_u = row[1..].iter().all(|b| b.1 == first.1);
+                                u8::from(main_u) | (u8::from(retail_u) << 1)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    buckets[bucket_index].sell_bias = Some(Box::new(SellBiasHistory {
+                        start_day: 0,
+                        biases,
+                        rule_triggers,
+                        age_biases,
+                        age_uniform_mask,
+                        expression_caches: if tail_rules.is_empty() {
+                            Vec::new()
+                        } else {
+                            expression_caches
+                        },
+                        tail_rules,
+                    }));
+                }
+            }
+            let bucket = &buckets[bucket_index];
+            let history = bucket.sell_bias.as_deref().unwrap();
+            let local_day = day_index - history.start_day;
+            if track_triggers && !history.rule_triggers.is_empty() {
+                base_fired.extend_from_slice(&history.rule_triggers[local_day]);
+            }
+            let mut main = history.biases[local_day].0 + day_main_bias;
+            let mut retail = history.biases[local_day].1 + day_retail_bias;
+            if !history.tail_rules.is_empty() {
+                if chip_config.sell_uses_bucket_cost {
+                    set_runtime_value(
+                        bucket_runtime,
+                        super::config::BUCKET_COST_RUNTIME_KEY,
+                        Value::Num(bucket.price()),
+                    );
+                }
+                if inject_bucket_rate_series(
+                    bucket,
+                    bars,
+                    chip_config.sell_rate_fields,
+                    bucket_runtime,
+                ) {
+                    rate_injected_for_cache = true;
+                }
+                if chip_config.sell_uses_main_ratio_history
+                    && let Some(history_series) = main_ratio_history.get(bucket_index)
+                {
+                    set_num_series_arc_with_alias(
+                        bucket_runtime,
+                        "MAIN_CHIP_RATIO",
+                        "main_chip_ratio",
+                        Arc::clone(history_series),
+                    );
+                }
+                for (key, value) in &history.expression_caches {
+                    set_runtime_value(bucket_runtime, key, value.clone());
+                }
+                for &strategy_index in &history.tail_rules {
+                    let strategy = &chip_config.strategies[strategy_index];
+                    if !scratch.stock_gates[strategy_index] {
+                        continue;
+                    }
+                    if strategy.sell_uses_age {
+                        if let Some(condition) = &strategy.age_condition {
+                            if !condition_triggered_at(
+                                bucket_runtime,
+                                &condition.gate,
+                                &condition.gate_assigned_names,
+                                &strategy.name,
+                                bars.len(),
+                                day_index,
+                            )? {
+                                continue;
+                            }
+                        }
+                        scratch.scoped_biases.push(strategy_index);
+                        continue;
+                    }
+                    if condition_triggered_at(
+                        bucket_runtime,
+                        &strategy.optimized_when_ast,
+                        &strategy.assigned_names,
+                        &strategy.name,
+                        bars.len(),
+                        day_index,
+                    )? {
                         if track_triggers {
                             base_fired.push(strategy_index);
                         }
@@ -308,161 +1212,108 @@ pub(super) fn apply_sell_for_day(
                     }
                 }
             }
-            (main, retail)
-        } else {
-            if !sell_bias_cache.contains_key(&cache_key) {
-                let mut expression_caches = Vec::new();
-                for strategy in chip_config
-                    .strategies
-                    .iter()
-                    .filter(|strategy| strategy.direction == ChipDirection::Sell)
-                {
-                    for cached in &strategy.bucket_cached_exprs {
-                        let value = eval_program_scoped(
-                            bucket_runtime,
-                            &cached.program,
-                            &cached.assigned_names,
-                        )
-                        .map_err(|error| {
-                            format!("策略 {} 成本桶历史计算错误: {}", strategy.name, error.msg)
-                        })?
-                        .into_shared();
-                        set_runtime_value(bucket_runtime, &cached.key, value.clone());
-                        expression_caches.push((cached.key.clone(), value));
-                    }
-                }
-                let mut biases = vec![(0.0, 0.0); bars.len()];
-                let mut rule_triggers = if track_triggers {
-                    vec![Vec::new(); bars.len()]
-                } else {
-                    Vec::new()
-                };
-                let mut tail_triggers = Vec::new();
-                let mut dynamic_tail = false;
-                for (strategy_index, strategy) in chip_config
-                    .strategies
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, strategy)| strategy.direction == ChipDirection::Sell)
-                {
-                    if strategy.sell_uses_dynamic_state {
-                        dynamic_tail = true;
-                        tail_triggers.push((strategy_index, None));
-                        continue;
-                    }
-                    let value = eval_program_scoped(
-                        bucket_runtime,
-                        &strategy.optimized_when_ast,
-                        &strategy.assigned_names,
-                    )
-                    .map_err(|error| {
-                        format!("策略 {} 表达式计算错误: {}", strategy.name, error.msg)
-                    })?;
-                    let triggers = Value::as_truth_series(&value, bars.len()).map_err(|error| {
-                        format!("策略 {} 表达式返回值非布尔: {}", strategy.name, error.msg)
-                    })?;
-                    if dynamic_tail {
-                        tail_triggers.push((
-                            strategy_index,
-                            Some(
-                                triggers
-                                    .iter()
-                                    .map(|triggered| triggered.is_true())
-                                    .collect(),
-                            ),
-                        ));
-                        continue;
-                    }
-                    for (index, triggered) in triggers.iter().enumerate() {
-                        if triggered.is_true() {
-                            if track_triggers {
-                                rule_triggers[index].push(strategy_index);
-                            }
-                            match strategy.holder {
-                                ChipHolder::Main => biases[index].0 += strategy.value,
-                                ChipHolder::Retail => biases[index].1 += strategy.value,
-                            }
-                        }
-                    }
-                }
-                sell_bias_cache.insert(
-                    cache_key,
-                    SellBiasHistory {
-                        biases,
-                        rule_triggers,
-                        expression_caches: if tail_triggers.is_empty() {
-                            Vec::new()
-                        } else {
-                            expression_caches
-                        },
-                        tail_triggers,
-                    },
-                );
-            }
-            let history = &sell_bias_cache[&cache_key];
-            if track_triggers && !history.rule_triggers.is_empty() {
-                base_fired.extend_from_slice(&history.rule_triggers[day_index]);
-            }
-            if !history.tail_triggers.is_empty() {
-                for (key, value) in &history.expression_caches {
-                    set_runtime_value(bucket_runtime, key, value.clone());
-                }
-            }
-            let (mut main, mut retail) = history.biases[day_index];
-            for (strategy_index, triggers) in &history.tail_triggers {
-                let strategy = &chip_config.strategies[*strategy_index];
-                if !stock_gates[*strategy_index] {
-                    continue;
-                }
-                if strategy.sell_uses_age {
-                    if let Some(condition) = &strategy.age_condition {
-                        if !condition_triggered_at(
-                            bucket_runtime,
-                            &condition.gate,
-                            &condition.gate_assigned_names,
-                            &strategy.name,
-                            bars.len(),
-                            day_index,
-                        )? {
-                            continue;
-                        }
-                    }
-                    scoped_biases.push((*strategy_index, strategy));
-                    continue;
-                }
-                let triggered = if let Some(triggers) = triggers {
-                    triggers[day_index]
-                } else {
-                    condition_triggered_at(
-                        bucket_runtime,
-                        &strategy.optimized_when_ast,
-                        &strategy.assigned_names,
-                        &strategy.name,
-                        bars.len(),
-                        day_index,
-                    )?
-                };
-                if triggered {
-                    if !age_scoped {
-                        if track_triggers {
-                            base_fired.push(*strategy_index);
-                        }
-                        match strategy.holder {
-                            ChipHolder::Main => main += strategy.value,
-                            ChipHolder::Retail => retail += strategy.value,
-                        }
-                    } else {
-                        scoped_biases.push((*strategy_index, strategy));
-                    }
-                }
-            }
-            (main, retail)
+            let uniform_mask = history
+                .age_uniform_mask
+                .get(local_day)
+                .copied()
+                .unwrap_or(3u8);
+            (main, retail, uniform_mask)
         };
+
         if age_scoped {
-            if main_bias <= 0.0
-                && retail_bias <= 0.0
-                && scoped_biases.iter().all(|(_, rule)| rule.value <= 0.0)
-            {
+            let static_age_slice = if !point_rates {
+                buckets[bucket_index]
+                    .sell_bias
+                    .as_deref()
+                    .filter(|h| !h.age_biases.is_empty())
+                    .map(|h| {
+                        let local_day = day_index - h.start_day;
+                        &h.age_biases[local_day * static_age_group_count
+                            ..(local_day + 1) * static_age_group_count]
+                    })
+            } else {
+                None
+            };
+            let active_holders_uniform = (buckets[bucket_index].main_chip <= EPS
+                || (static_age_uniform & 1) != 0)
+                && (buckets[bucket_index].retail_chip <= EPS || (static_age_uniform & 2) != 0);
+            if active_holders_uniform && scratch.scoped_biases.is_empty() {
+                if let Some(slice) = static_age_slice {
+                    if (static_age_uniform & 1) != 0 {
+                        main_bias += slice[0].0;
+                    }
+                    if (static_age_uniform & 2) != 0 {
+                        retail_bias += slice[0].1;
+                    }
+                }
+                if main_bias <= 0.0 && retail_bias <= 0.0 {
+                    if track_triggers {
+                        for &rule_index in &base_fired {
+                            let holder = chip_config.strategies[rule_index].holder;
+                            if (holder == ChipHolder::Main && buckets[bucket_index].main_chip > EPS)
+                                || (holder == ChipHolder::Retail
+                                    && buckets[bucket_index].retail_chip > EPS)
+                            {
+                                triggered_buckets[rule_index] += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let group_index = scratch.grouped_chips.len();
+                let quantity = [
+                    buckets[bucket_index].main_chip,
+                    buckets[bucket_index].retail_chip,
+                ];
+                scratch.group_quantities.push(quantity);
+                scratch.grouped_chips.push(quantity);
+                if track_triggers && !base_fired.is_empty() {
+                    let mut m = Vec::new();
+                    let mut r = Vec::new();
+                    for &rule_index in &base_fired {
+                        if chip_config.strategies[rule_index].holder == ChipHolder::Main {
+                            if quantity[0] > EPS {
+                                triggered_buckets[rule_index] += 1;
+                                m.push(rule_index);
+                            }
+                        } else if quantity[1] > EPS {
+                            triggered_buckets[rule_index] += 1;
+                            r.push(rule_index);
+                        }
+                    }
+                    if !m.is_empty() || !r.is_empty() {
+                        bucket_fired.push((group_index, [m, r]));
+                    }
+                }
+                let main_effective = main_bias.max(0.0);
+                let retail_effective = retail_bias.max(0.0);
+                if main_effective > EPS && quantity[0] > EPS {
+                    has_main_bias = true;
+                    scratch.entries.push(SellEntry {
+                        bucket_index: group_index,
+                        holder: ChipHolder::Main,
+                        weight: quantity[0] * main_effective,
+                    });
+                }
+                if retail_effective > EPS && quantity[1] > EPS {
+                    has_retail_bias = true;
+                    scratch.entries.push(SellEntry {
+                        bucket_index: group_index,
+                        holder: ChipHolder::Retail,
+                        weight: quantity[1] * retail_effective,
+                    });
+                }
+                scratch.group_offsets[bucket_index + 1] = scratch.grouped_chips.len();
+                continue;
+            }
+
+            let has_positive_age = static_age_slice
+                .is_some_and(|slice| slice.iter().any(|&(m, r)| m > 0.0 || r > 0.0))
+                || scratch
+                    .scoped_biases
+                    .iter()
+                    .any(|&idx| chip_config.strategies[idx].value > 0.0);
+            if main_bias <= 0.0 && retail_bias <= 0.0 && !has_positive_age {
                 if track_triggers {
                     for &rule_index in &base_fired {
                         let holder = chip_config.strategies[rule_index].holder;
@@ -474,47 +1325,32 @@ pub(super) fn apply_sell_for_day(
                         }
                     }
                 }
-                // No rule can give this bucket a positive selling weight.
                 continue;
             }
+
             let (ages, day) = holder_ages.as_ref().unwrap();
-            if scoped_biases.iter().any(|(_, rule)| rule.sell_uses_age) {
-                ages.sell_groups(bucket_index, *day, &mut age_groups);
-            } else {
-                // This bucket's AGE rules failed their cost/inventory gates.
-                // Keep it whole; the ledger will apply the lazy uniform age scale.
-                age_groups.clear();
-                age_groups.push((
-                    None,
-                    [
-                        buckets[bucket_index].main_chip,
-                        buckets[bucket_index].retail_chip,
-                    ],
-                ));
-            }
+            ages.sell_groups(bucket_index, *day, &mut scratch.age_groups);
             let mut bucket_seen = if track_triggers {
                 vec![false; chip_config.strategies.len()]
             } else {
                 Vec::new()
             };
-            for &(age, quantity) in &age_groups {
-                let group_index = grouped_buckets.len();
-                group_quantities.push(quantity);
-                grouped_buckets.push(ChipBucket {
-                    price_low: buckets[bucket_index].price_low,
-                    price_high: buckets[bucket_index].price_high,
-                    main_chip: quantity[0],
-                    retail_chip: quantity[1],
-                    origin: None,
-                    rateo: None,
-                    rateh: None,
-                    ratel: None,
-                    ratec: None,
-                });
+            let needs_runtime_age = scratch
+                .scoped_biases
+                .iter()
+                .any(|&idx| chip_config.strategies[idx].static_age_mask.is_none());
+            for (age_group_idx, &(age, quantity)) in scratch.age_groups.iter().enumerate() {
+                let group_index = scratch.grouped_chips.len();
+                scratch.group_quantities.push(quantity);
+                scratch.grouped_chips.push(quantity);
                 if quantity[0] <= 0.0 && quantity[1] <= 0.0 {
                     continue;
                 }
                 let mut biases = [main_bias, retail_bias];
+                if let Some(slice) = static_age_slice {
+                    biases[0] += slice[age_group_idx].0;
+                    biases[1] += slice[age_group_idx].1;
+                }
                 let mut group_fired = if track_triggers {
                     let mut m = Vec::new();
                     let mut r = Vec::new();
@@ -533,31 +1369,40 @@ pub(super) fn apply_sell_for_day(
                 } else {
                     [Vec::new(), Vec::new()]
                 };
-                let age_value = age.map_or(Value::Bool(crate::expr::eval::Truth::Unknown), |age| {
-                    Value::Num(age as f64)
-                });
-                set_runtime_value(bucket_runtime, "AGE", age_value.clone());
-                set_runtime_value(bucket_runtime, "age", age_value);
-                for &(rule_index, rule) in &scoped_biases {
-                    let (program, names) = rule.age_condition.as_ref().map_or(
-                        (&rule.optimized_when_ast, rule.assigned_names.as_slice()),
-                        |condition| (&condition.when, condition.assigned_names.as_slice()),
-                    );
-                    if !rule.sell_uses_age
-                        || condition_triggered_at(
-                            bucket_runtime,
-                            program,
-                            names,
-                            &rule.name,
-                            bars.len(),
-                            day_index,
-                        )?
-                    {
-                        let h = usize::from(rule.holder == ChipHolder::Retail);
-                        biases[h] += rule.value;
-                        if track_triggers && quantity[h] > EPS {
-                            group_fired[h].push(rule_index);
-                            bucket_seen[rule_index] = true;
+                if !scratch.scoped_biases.is_empty() {
+                    if needs_runtime_age {
+                        let age_value = age
+                            .map_or(Value::Bool(crate::expr::eval::Truth::Unknown), |age| {
+                                Value::Num(age as f64)
+                            });
+                        set_runtime_value(bucket_runtime, "AGE", age_value.clone());
+                        set_runtime_value(bucket_runtime, "age", age_value);
+                    }
+                    for &rule_index in &scratch.scoped_biases {
+                        let rule = &chip_config.strategies[rule_index];
+                        let triggered = if let Some(mask) = rule.static_age_mask {
+                            (mask >> age_group_idx) & 1 != 0
+                        } else {
+                            let (program, names) = rule.age_condition.as_ref().map_or(
+                                (&rule.optimized_when_ast, rule.assigned_names.as_slice()),
+                                |condition| (&condition.when, condition.assigned_names.as_slice()),
+                            );
+                            condition_triggered_at(
+                                bucket_runtime,
+                                program,
+                                names,
+                                &rule.name,
+                                bars.len(),
+                                day_index,
+                            )?
+                        };
+                        if triggered {
+                            let h = usize::from(rule.holder == ChipHolder::Retail);
+                            biases[h] += rule.value;
+                            if track_triggers && quantity[h] > EPS {
+                                group_fired[h].push(rule_index);
+                                bucket_seen[rule_index] = true;
+                            }
                         }
                     }
                 }
@@ -575,7 +1420,7 @@ pub(super) fn apply_sell_for_day(
                         } else {
                             has_retail_bias = true;
                         }
-                        entries.push(SellEntry {
+                        scratch.entries.push(SellEntry {
                             bucket_index: group_index,
                             holder: identity,
                             weight,
@@ -590,13 +1435,13 @@ pub(super) fn apply_sell_for_day(
                     }
                 }
             }
-            group_offsets[bucket_index + 1] = grouped_buckets.len();
+            scratch.group_offsets[bucket_index + 1] = scratch.grouped_chips.len();
             continue;
         }
         if track_triggers && !base_fired.is_empty() {
             let mut m = Vec::new();
             let mut r = Vec::new();
-            for rule_index in base_fired {
+            for &rule_index in &base_fired {
                 if chip_config.strategies[rule_index].holder == ChipHolder::Main {
                     if buckets[bucket_index].main_chip > EPS {
                         triggered_buckets[rule_index] += 1;
@@ -616,7 +1461,7 @@ pub(super) fn apply_sell_for_day(
 
         if main_effective > EPS && buckets[bucket_index].main_chip > EPS {
             has_main_bias = true;
-            entries.push(SellEntry {
+            scratch.entries.push(SellEntry {
                 bucket_index,
                 holder: ChipHolder::Main,
                 weight: buckets[bucket_index].main_chip * main_effective,
@@ -624,7 +1469,7 @@ pub(super) fn apply_sell_for_day(
         }
         if retail_effective > EPS && buckets[bucket_index].retail_chip > EPS {
             has_retail_bias = true;
-            entries.push(SellEntry {
+            scratch.entries.push(SellEntry {
                 bucket_index,
                 holder: ChipHolder::Retail,
                 weight: buckets[bucket_index].retail_chip * retail_effective,
@@ -632,9 +1477,16 @@ pub(super) fn apply_sell_for_day(
         }
     }
 
-    bucket_runtime.vars.remove("MAIN_CHIP_RATIO");
-    bucket_runtime.vars.remove("main_chip_ratio");
-    if !point_rates && !chip_config.sell_uses_bucket_dynamic_state {
+    if chip_config.sell_uses_main_ratio_history {
+        bucket_runtime.vars.remove("MAIN_CHIP_RATIO");
+        bucket_runtime.vars.remove("main_chip_ratio");
+    }
+    if chip_config.sell_uses_bucket_cost {
+        bucket_runtime
+            .vars
+            .remove(super::config::BUCKET_COST_RUNTIME_KEY);
+    }
+    if rate_injected_for_cache && !chip_config.sell_uses_bucket_dynamic_state {
         for key in [
             "RATEO", "rateo", "RATEH", "rateh", "RATEL", "ratel", "RATEC", "ratec",
         ] {
@@ -642,7 +1494,7 @@ pub(super) fn apply_sell_for_day(
         }
     }
 
-    let no_rule_entries = entries.is_empty();
+    let no_rule_entries = scratch.entries.is_empty();
     let before_chips = if track_triggers && !no_rule_entries && !age_scoped {
         buckets
             .iter()
@@ -659,6 +1511,7 @@ pub(super) fn apply_sell_for_day(
         let retail_entries = holder_chip_entries(buckets, ChipHolder::Retail);
         apply_weighted_sell(buckets, retail_entries, turnover_rate)?
     } else if !age_scoped {
+        let entries = std::mem::take(&mut scratch.entries);
         let rem = apply_weighted_sell(buckets, entries, turnover_rate)?;
         if track_triggers {
             for (idx, fired) in &bucket_fired {
@@ -686,12 +1539,16 @@ pub(super) fn apply_sell_for_day(
         }
         rem
     } else {
-        let remaining = apply_weighted_sell(&mut grouped_buckets, entries, turnover_rate)?;
+        let remaining = apply_weighted_sell_groups(
+            &mut scratch.grouped_chips,
+            &mut scratch.entries,
+            turnover_rate,
+        )?;
         if track_triggers {
             for (idx, fired) in &bucket_fired {
                 let sold = [
-                    (group_quantities[*idx][0] - grouped_buckets[*idx].main_chip).max(0.0),
-                    (group_quantities[*idx][1] - grouped_buckets[*idx].retail_chip).max(0.0),
+                    (scratch.group_quantities[*idx][0] - scratch.grouped_chips[*idx][0]).max(0.0),
+                    (scratch.group_quantities[*idx][1] - scratch.grouped_chips[*idx][1]).max(0.0),
                 ];
                 for h in 0..2 {
                     if sold[h] > EPS {
@@ -715,9 +1572,9 @@ pub(super) fn apply_sell_for_day(
         ages.settle_sell_groups(
             buckets,
             *day,
-            &group_offsets,
-            &grouped_buckets,
-            &mut group_quantities,
+            &scratch.group_offsets,
+            &scratch.grouped_chips,
+            &mut scratch.group_quantities,
         )?;
         remaining
     };
@@ -1594,7 +2451,7 @@ bias = {weight}
                 &mut runtime,
                 &chip,
                 &[],
-                &mut HashMap::new(),
+                &mut SellScratch::default(),
                 0,
                 10.0,
                 false,
@@ -1609,6 +2466,168 @@ bias = {weight}
             assert_close(buckets.iter().map(ChipBucket::total_chip).sum(), 90.0);
             assert_close(flow.0, expected_rule);
             assert_close(flow.0 + flow.1, 10.0);
+        }
+    }
+
+    #[test]
+    fn static_age_prefold_and_stock_dynamic_rules_match_exact_evaluation() {
+        let text = r#"
+version = 5
+sell_fallback = "proportional"
+
+[[strategy]]
+name = "buy main"
+holder = "main"
+direction = "buy"
+when = "C > 0"
+bias = 1.0
+
+[[strategy]]
+name = "buy retail"
+holder = "retail"
+direction = "buy"
+when = "C > 0"
+bias = 1.0
+
+[[strategy]]
+name = "static before age"
+holder = "retail"
+direction = "sell"
+when = "RATEC >= 0"
+bias = 0.6
+
+[[strategy]]
+name = "static age mask"
+holder = "retail"
+direction = "sell"
+when = "RATEC >= 2 AND AGE < 5"
+bias = 1.4
+
+[[strategy]]
+name = "static after age with window"
+holder = "retail"
+direction = "sell"
+when = "RATEC < 0 AND LLV(RATEC, 5) <= -3"
+bias = 0.9
+
+[[strategy]]
+name = "static age or without mask"
+holder = "main"
+direction = "sell"
+when = "(AGE >= 10 AND RATEC < 0) OR RATEC < -8"
+bias = 0.8
+
+[[strategy]]
+name = "stock dynamic mac"
+holder = "main"
+direction = "sell"
+when = "C > CYQ_MAC AND CYQ_MAC > 0"
+bias = 0.5
+
+[[strategy]]
+name = "base main sell"
+holder = "main"
+direction = "sell"
+when = "1"
+bias = 0.4
+"#;
+        let fast = ChipChangeConfig::from_toml_str(text)
+            .unwrap()
+            .compile()
+            .unwrap();
+        assert!(fast.sell_has_static_age);
+        assert!(!fast.sell_uses_bucket_dynamic_state);
+        assert!(
+            fast.strategies
+                .iter()
+                .any(|s| s.sell_uses_stock_dynamic_only)
+        );
+
+        let exact = ChipChangeConfig::from_toml_str(
+            &text
+                .replace("AGE < 5", "(AGE + 0) < 5")
+                .replace("AGE >= 10", "(AGE + 0) >= 10"),
+        )
+        .unwrap()
+        .compile()
+        .unwrap();
+        assert!(!exact.sell_has_static_age);
+
+        let row = crate::data::RowData {
+            trade_dates: (0..60)
+                .map(|d| {
+                    (chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+                        + chrono::Duration::days(d))
+                    .format("%Y%m%d")
+                    .to_string()
+                })
+                .collect(),
+            cols: ["O", "H", "L", "C", "TOR"]
+                .into_iter()
+                .map(|key| {
+                    (
+                        key.into(),
+                        (0..60)
+                            .map(|day| {
+                                let wave = ((day as f64) * 0.35).sin() * 1.4;
+                                let base = 10.0 + wave;
+                                Some(match key {
+                                    "O" => base,
+                                    "H" => base + 0.35,
+                                    "L" => base - 0.35,
+                                    "C" => base + 0.1,
+                                    _ => 2.5 + (day % 6) as f64,
+                                })
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        };
+        let cfg = crate::data::cyq_chen::ChenChipConfig {
+            warmup_days: 0,
+            bucket_pct: 2.0,
+        };
+        let mut fast_state = crate::data::cyq_chen::ChenChipFeatureState::default();
+        let mut exact_state = crate::data::cyq_chen::ChenChipFeatureState::default();
+        let fast_snaps =
+            crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[0],
+                &fast,
+                cfg,
+                &mut fast_state,
+            )
+            .unwrap();
+        let exact_snaps =
+            crate::data::cyq_chen::compute_chen_chip_snapshots_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[0],
+                &exact,
+                cfg,
+                &mut exact_state,
+            )
+            .unwrap();
+        assert_eq!(fast_snaps.len(), exact_snaps.len());
+        for (a, b) in fast_snaps.iter().zip(&exact_snaps) {
+            assert_close(a.main_total, b.main_total);
+            assert_close(a.main_avg_cost, b.main_avg_cost);
+            assert_close(a.total_profit_ratio, b.total_profit_ratio);
+            let fa = a.flow.as_ref().unwrap();
+            let fb = b.flow.as_ref().unwrap();
+            assert_close(fa.main_sold, fb.main_sold);
+            assert_close(fa.retail_sold, fb.retail_sold);
+            assert_close(fa.main_bought, fb.main_bought);
+            assert_close(fa.rule_sold, fb.rule_sold);
+            assert_eq!(a.holder_age_pcts.is_some(), b.holder_age_pcts.is_some());
+            if let (Some(la), Some(lb)) = (a.holder_age_pcts, b.holder_age_pcts) {
+                for (ra, rb) in la.iter().flatten().zip(lb.iter().flatten()) {
+                    match (ra, rb) {
+                        (Some(x), Some(y)) => assert_close(*x, *y),
+                        _ => assert_eq!(ra, rb),
+                    }
+                }
+            }
         }
     }
 }
