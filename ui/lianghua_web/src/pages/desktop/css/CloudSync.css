@@ -1389,3 +1389,28 @@ pre.cloud-text-diff-lines { white-space: pre-wrap; overflow-wrap: anywhere; padd
 @media (max-width: 800px) {
   .cloud-field-versions { grid-template-columns: minmax(0, 1fr); }
 }
+
+.strategy-asset-cloud-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1160;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.38);
+}
+
+.strategy-asset-cloud-overlay .cloud-watch-modal {
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  border: 1px solid #dbe3ee;
+  border-radius: 14px;
+  padding: 14px;
+  box-shadow: 0 24px 52px rgba(15, 23, 42, 0.22);
+}
+
+.rules-manage-btn.has-sync-conflict {
+  color: #b45309;
+  border-color: #d97706;
+  background: #fffbeb;
+}

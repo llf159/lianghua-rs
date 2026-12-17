@@ -176,17 +176,17 @@ impl ChipInventoryLedger {
         self.after_buy
             .extend(buckets.iter().map(ChipBucket::total_chip));
         let main_after_buy = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-        // 清理当日无新买入且单桶单方 < 0.005% 的极少量残余筹码，避免古老死桶长期参与逐桶卖方求值与检查点存储。
+        // 清理当日无新买入且单桶单方 < 0.02%（万二）的极少量残余筹码，避免古老死桶长期参与逐桶卖方求值与检查点存储。
         let surviving_total = buckets
             .iter()
             .enumerate()
             .map(|(index, bucket)| {
                 let bought_today = self.after_buy[index] > self.after_sell[index] + EPS;
-                (if bought_today || bucket.main_chip >= 0.005 {
+                (if bought_today || bucket.main_chip >= 0.02 {
                     bucket.main_chip
                 } else {
                     0.0
-                }) + (if bought_today || bucket.retail_chip >= 0.005 {
+                }) + (if bought_today || bucket.retail_chip >= 0.02 {
                     bucket.retail_chip
                 } else {
                     0.0
@@ -198,13 +198,13 @@ impl ChipInventoryLedger {
                 if self.after_buy[index] > self.after_sell[index] + EPS {
                     continue;
                 }
-                if bucket.main_chip > 0.0 && bucket.main_chip < 0.005 {
+                if bucket.main_chip > 0.0 && bucket.main_chip < 0.02 {
                     bucket.main_chip = 0.0;
                     if let Some(origin) = &mut bucket.origin {
                         origin.initial_main = 0.0;
                     }
                 }
-                if bucket.retail_chip > 0.0 && bucket.retail_chip < 0.005 {
+                if bucket.retail_chip > 0.0 && bucket.retail_chip < 0.02 {
                     bucket.retail_chip = 0.0;
                     if let Some(origin) = &mut bucket.origin {
                         origin.initial_retail = 0.0;
@@ -228,13 +228,18 @@ impl ChipInventoryLedger {
             }
         };
         if config.uses_main_cost_history {
-            let main = buckets.iter().map(|bucket| bucket.main_chip).sum::<f64>();
-            let cost = if main > EPS {
-                buckets
-                    .iter()
-                    .map(|bucket| bucket.price() * bucket.main_chip)
-                    .sum::<f64>()
-                    / main
+            let mut known_main = 0.0;
+            let mut weighted_cost = 0.0;
+            for bucket in buckets.iter() {
+                let known = match bucket.origin {
+                    Some(orig) => (bucket.main_chip - orig.initial_main).max(0.0),
+                    None => bucket.main_chip,
+                };
+                known_main += known;
+                weighted_cost += bucket.price() * known;
+            }
+            let cost = if known_main > EPS {
+                weighted_cost / known_main
             } else {
                 0.0
             };

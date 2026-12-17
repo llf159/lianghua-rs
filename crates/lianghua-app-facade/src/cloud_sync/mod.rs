@@ -183,6 +183,7 @@ pub enum SyncScope {
     All,
     Management,
     Watchlists,
+    Strategies,
 }
 
 impl SyncScope {
@@ -192,9 +193,10 @@ impl SyncScope {
             Self::Management => ALL_SLOTS
                 .iter()
                 .copied()
-                .filter(|s| *s != "watchlists")
+                .filter(|s| *s != "watchlists" && *s != "strategies")
                 .collect(),
             Self::Watchlists => vec!["watchlists"],
+            Self::Strategies => vec!["strategies"],
         }
     }
 }

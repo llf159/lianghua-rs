@@ -12,6 +12,7 @@ import {
 import ConfirmDialog from '../../shared/ConfirmDialog'
 import StrategyAssetModal from './StrategyAssetModal'
 import StrategyExpressionPreview from './StrategyExpressionPreview'
+import StrategySyncModal from './components/StrategySyncModal'
 import StrategySyntaxGuideModal from './components/StrategySyntaxGuideModal'
 import './css/StrategyManagePage.css'
 import './css/StrategyRulesManagePage.css'
@@ -121,6 +122,8 @@ export default function StrategyManagePage({ view = 'chip' }: {
   const [chipStrategyError, setChipStrategyError] = useState('')
   const [chipStrategyNotice, setChipStrategyNotice] = useState('')
   const [isAssetModalOpen, setIsAssetModalOpen] = useState(false)
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false)
+  const [syncConflict, setSyncConflict] = useState(false)
 
   const normalizedChipStrategySearchKeyword = chipStrategySearchKeyword.trim().toLowerCase()
   const filteredChipStrategies = useMemo(() => {
@@ -346,6 +349,13 @@ export default function StrategyManagePage({ view = 'chip' }: {
             </span>
           </div>
           <div className="rules-manage-actions">
+            <button
+              className={`rules-manage-btn${syncConflict ? ' has-sync-conflict' : ''}`}
+              type="button"
+              onClick={() => setIsSyncModalOpen(true)}
+            >
+              {syncConflict ? '策略同步（有冲突）' : '策略同步'}
+            </button>
             <button
               className="rules-manage-btn rules-manage-btn-primary"
               type="button"
@@ -774,6 +784,17 @@ export default function StrategyManagePage({ view = 'chip' }: {
           setError('')
           void loadPage()
         }}
+      />
+
+      <StrategySyncModal
+        open={isSyncModalOpen}
+        onClose={() => setIsSyncModalOpen(false)}
+        onSynced={() => {
+          setBusyAction('loading')
+          setError('')
+          void loadPage()
+        }}
+        onConflictChange={setSyncConflict}
       />
     </div>
   )

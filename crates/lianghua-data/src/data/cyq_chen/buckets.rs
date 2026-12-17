@@ -331,6 +331,7 @@ pub(super) fn build_snapshot_with_bins(
     let profit_limit = bar.close + EPS;
 
     let mut main_total = 0.0;
+    let mut main_known_total_raw = 0.0;
     let mut retail_total = 0.0;
     let mut profit_chips = 0.0;
     let mut main_profit_chips = 0.0;
@@ -344,6 +345,10 @@ pub(super) fn build_snapshot_with_bins(
     for (index, bucket) in buckets.iter().enumerate() {
         let price = bucket.price();
         let total_chip = bucket.total_chip();
+        let known_main = match bucket.origin {
+            Some(orig) => (bucket.main_chip - orig.initial_main).max(0.0),
+            None => bucket.main_chip,
+        };
         if include_bins {
             bins.push(ChenChipBin {
                 origin: bucket.origin,
@@ -357,11 +362,12 @@ pub(super) fn build_snapshot_with_bins(
             });
         }
         main_total += bucket.main_chip;
+        main_known_total_raw += known_main;
         retail_total += bucket.retail_chip;
-        main_weighted_cost += price * bucket.main_chip;
+        main_weighted_cost += price * known_main;
         if price <= profit_limit {
             profit_chips += total_chip;
-            main_profit_chips += bucket.main_chip;
+            main_profit_chips += known_main;
         } else if close_valid && price <= bar.close * 1.30 + EPS {
             upper_burden += total_chip;
         }
@@ -394,29 +400,30 @@ pub(super) fn build_snapshot_with_bins(
     } else {
         1.0 - total_profit_ratio
     };
-    let main_profit_ratio = if main_total <= EPS {
+    let main_profit_ratio = if main_known_total_raw <= EPS {
         0.0
     } else {
-        main_profit_chips / main_total
+        main_profit_chips / main_known_total_raw
     };
-    let main_trapped_ratio = if main_total <= EPS {
+    let main_trapped_ratio = if main_known_total_raw <= EPS {
         0.0
     } else {
         1.0 - main_profit_ratio
     };
-    let main_avg_cost = if main_total <= EPS {
+    let main_avg_cost = if main_known_total_raw <= EPS {
         0.0
     } else {
-        main_weighted_cost / main_total
+        main_weighted_cost / main_known_total_raw
     };
     let main_known_total = origin_acc
         .map(|origin| finite_value((main_total - origin.initial_main).max(0.0)))
         .transpose()?;
-    let main_cost_gap = if main_avg_cost > EPS && bar.close.is_finite() {
-        Some(finite_value(100.0 * (bar.close / main_avg_cost - 1.0))?)
-    } else {
-        None
-    };
+    let main_cost_gap =
+        if main_known_total_raw >= 1.0 && main_avg_cost > EPS && bar.close.is_finite() {
+            Some(finite_value(100.0 * (bar.close / main_avg_cost - 1.0))?)
+        } else {
+            None
+        };
     let upper_cost_burden = if close_valid {
         Some(finite_value(upper_burden)?)
     } else {

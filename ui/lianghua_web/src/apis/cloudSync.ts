@@ -280,7 +280,7 @@ export function checkWatchlistCloudAtStartup() {
 
 export async function syncCloud(
   downloadOnly = false,
-  scope: "management" | "watchlists" | "all" = "management",
+  scope: "management" | "watchlists" | "strategies" | "all" = "management",
 ) {
   const { settings, before } = await collectSettings();
   const includeWatch = scope === "watchlists" || scope === "all";

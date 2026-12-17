@@ -17,6 +17,7 @@ import ConfirmDialog from "../../shared/ConfirmDialog";
 import { readStoredSourcePath } from "../../shared/storage";
 import StrategyAssetModal from "./StrategyAssetModal";
 import StrategyExpressionPreview from "./StrategyExpressionPreview";
+import StrategySyncModal from "./components/StrategySyncModal";
 import StrategySyntaxGuideModal from "./components/StrategySyntaxGuideModal";
 import "./css/StrategyManagePage.css";
 import "./css/StrategyRulesManagePage.css";
@@ -65,6 +66,8 @@ export default function StrategyRulesManagePage() {
   const [rawDraft, setRawDraft] = useState("");
   const [syntaxGuideOpen, setSyntaxGuideOpen] = useState(false);
   const [isAssetModalOpen, setIsAssetModalOpen] = useState(false);
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [syncConflict, setSyncConflict] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   useEffect(() => {
@@ -339,6 +342,13 @@ export default function StrategyRulesManagePage() {
                 TOML 源码
               </button>
             </div>
+            <button
+              type="button"
+              className={`rules-manage-btn${syncConflict ? " has-sync-conflict" : ""}`}
+              onClick={() => setIsSyncModalOpen(true)}
+            >
+              {syncConflict ? "策略同步（有冲突）" : "策略同步"}
+            </button>
             <button
               type="button"
               className="rules-manage-btn rules-manage-btn-primary"
@@ -789,6 +799,15 @@ export default function StrategyRulesManagePage() {
         onActivated={() => {
           void load();
         }}
+      />
+
+      <StrategySyncModal
+        open={isSyncModalOpen}
+        onClose={() => setIsSyncModalOpen(false)}
+        onSynced={() => {
+          void load();
+        }}
+        onConflictChange={setSyncConflict}
       />
 
       <StrategySyntaxGuideModal

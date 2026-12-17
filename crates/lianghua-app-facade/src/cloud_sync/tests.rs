@@ -411,3 +411,75 @@ fn merges_watchlists_by_union() {
     let rows = merged.watch_rows.unwrap();
     assert_eq!(rows.len(), 2);
 }
+
+#[test]
+fn management_scope_excludes_strategies_and_strategies_scope_syncs_independently() {
+    let _guard = CLOUD_SYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dav = MockDav::start();
+    let app_a = tempfile::tempdir().unwrap();
+    let src_a = tempfile::tempdir().unwrap();
+    let app_b = tempfile::tempdir().unwrap();
+    let src_b = tempfile::tempdir().unwrap();
+    save_config(app_a.path(), dav.config()).unwrap();
+    save_config(app_b.path(), dav.config()).unwrap();
+
+    fs::write(src_a.path().join("score_rule.toml"), "version = 1\n").unwrap();
+    fs::write(src_a.path().join("ind.toml"), "version = 1\n").unwrap();
+
+    let mgmt = sync_scoped(
+        app_a.path(),
+        src_a.path(),
+        BTreeMap::new(),
+        false,
+        SyncScope::Management,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert!(mgmt.uploaded_slots.contains(&"configs".to_string()));
+    assert!(!mgmt.uploaded_slots.contains(&"strategies".to_string()));
+
+    let strat_up = sync_scoped(
+        app_a.path(),
+        src_a.path(),
+        BTreeMap::new(),
+        false,
+        SyncScope::Strategies,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(strat_up.uploaded_slots, vec!["strategies".to_string()]);
+
+    let mgmt_b = sync_scoped(
+        app_b.path(),
+        src_b.path(),
+        BTreeMap::new(),
+        false,
+        SyncScope::Management,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert!(mgmt_b.downloaded_slots.contains(&"configs".to_string()));
+    assert!(!mgmt_b.downloaded_slots.contains(&"strategies".to_string()));
+    assert!(!src_b.path().join("score_rule.toml").exists());
+
+    let strat_down = sync_scoped(
+        app_b.path(),
+        src_b.path(),
+        BTreeMap::new(),
+        false,
+        SyncScope::Strategies,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(strat_down.downloaded_slots, vec!["strategies".to_string()]);
+    assert_eq!(
+        fs::read_to_string(src_b.path().join("score_rule.toml")).unwrap(),
+        "version = 1\n"
+    );
+}

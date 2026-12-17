@@ -13,7 +13,6 @@ import "../css/CloudSync.css";
 import CloudSlotReview from "./CloudSlotReview";
 
 const MANAGEMENT_SLOTS: CloudSlot[] = [
-  "strategies",
   "configs",
   "settings",
   "triggers",
@@ -114,7 +113,7 @@ export default function CloudSyncPanel({
         <div className="cloud-sync-heading">
           <h3>坚果云 WebDAV 同步</h3>
           <p>
-            同步机会/筹码策略及备份、指标与市场面板配置（含 market_panel.toml）、前端设置、策略触发结果与走势相似排名。自选在「自选观察」独立同步。
+            同步指标与市场面板配置（含 market_panel.toml）、前端设置、策略触发结果与走势相似排名。策略在策略页或「策略资产中心」独立同步，自选在「自选观察」独立同步。
           </p>
         </div>
         <div className="cloud-sync-actions">
@@ -141,7 +140,7 @@ export default function CloudSyncPanel({
         <details className="cloud-sync-help">
           <summary>同步范围与冲突说明</summary>
           <p>
-            云端按策略、指标与面板配置、前端设置、策略触发结果（同策略最多 5 日）、走势相似排名（最新 1 日）分组保存单一当前版本。两端同时修改策略或配置时，可在「云端分组管理」逐文件对比差异并按文件合并，未选中的活动策略自动另存为备份。行情库、筹码库与下载凭据不上传。
+            云端按指标与面板配置、前端设置、策略触发结果（同策略最多 5 日）、走势相似排名（最新 1 日）分组保存单一当前版本。两端同时修改配置时，可在「云端分组管理」逐文件对比差异并按文件合并。策略与自选分别在各自页面独立同步，行情库、筹码库与下载凭据不上传。
           </p>
         </details>
         <div className="cloud-sync-tools">
@@ -215,10 +214,10 @@ export default function CloudSyncPanel({
             <div>
               <span>首次上传合计</span>
               <strong>{formatBytes(estimate.initialUploadBytes)}</strong>
-              <small>策略配置 + 数据库快照</small>
+              <small>配置 + 数据库快照</small>
             </div>
             <div>
-              <span>策略与配置</span>
+              <span>配置与设置</span>
               <strong>{formatBytes(estimate.configurationBytes)}</strong>
               <small>仅改动时上传</small>
             </div>

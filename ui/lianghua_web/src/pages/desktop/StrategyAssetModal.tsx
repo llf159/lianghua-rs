@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { listen } from '@tauri-apps/api/event'
-import { transferCloudSlot, type TransferMode, type SlotPreview } from '../../apis/cloudSync'
 import {
   activateCyqChenStrategyBackup,
   backupCyqChenStrategyFile,
@@ -33,13 +31,11 @@ import {
   type ManagedStrategyBackupItem,
 } from '../../apis/strategyAssets'
 import ConfirmDialog from '../../shared/ConfirmDialog'
-import CloudSlotReview from './components/CloudSlotReview'
-import './css/CloudSync.css'
+import StrategySyncModal from './components/StrategySyncModal'
 import './css/StrategyAssetModal.css'
 
 type BusyAction =
   | 'idle'
-  | 'cloud'
   | 'loading'
   | 'importing'
   | 'creating-empty'
@@ -155,51 +151,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
   const [diffData, setDiffData] = useState<StrategyBackupDiffData | null>(null)
 
   const [cloudOpen, setCloudOpen] = useState(false)
-  const [cloudReviewBusy, setCloudReviewBusy] = useState(false)
-  const [cloudReviewRevision, setCloudReviewRevision] = useState(0)
-  const [pendingCloudTransfer, setPendingCloudTransfer] = useState<TransferMode | null>(null)
-  const [cloudMode, setCloudMode] = useState<TransferMode | null>(null)
-  const [cloudModified, setCloudModified] = useState<string | null>(null)
-  const [cloudProgress, setCloudProgress] = useState('')
-  const [cloudFeedback, setCloudFeedback] = useState('')
-  const isBusy = busyAction !== 'idle' || cloudMode !== null || cloudReviewBusy
-
-  useEffect(() => {
-    if (!open || !cloudOpen) return
-    let cancelled = false
-    const unlisten = listen<string>('cloud-sync-progress', (event) => {
-      if (!cancelled) setCloudProgress(event.payload)
-    })
-    return () => { cancelled = true; void unlisten.then((stop) => stop()) }
-  }, [open, cloudOpen])
-
-  const onCloudPreview = useCallback((preview: SlotPreview) => {
-    setCloudModified(preview.cloudUpdatedAt ?? null)
-  }, [])
-
-  async function onCloudTransfer(mode: TransferMode, label: string) {
-    setBusyAction('cloud')
-    setCloudMode(mode)
-    setCloudFeedback('')
-    setCloudProgress('准备中…')
-    try {
-      const result = await transferCloudSlot('strategies', mode)
-      const slotInfo = result.slots.find((s) => s.slot === 'strategies')
-      setCloudModified(slotInfo?.cloud?.updatedAt ?? null)
-      setCloudReviewRevision((value) => value + 1)
-      setCloudFeedback(`${label}完成${result.warnings.length ? `；${result.warnings.join('；')}` : ''}`)
-      if (mode !== 'upload') {
-        await loadStatus()
-        onActivated?.()
-      }
-    } catch (syncError) {
-      setCloudFeedback(`${label}失败：${String(syncError)}`)
-    } finally {
-      setBusyAction('idle')
-      setCloudMode(null)
-      setCloudProgress('')
-    }
-  }
+  const isBusy = busyAction !== 'idle'
   const autoBackups = useMemo(
     () => status?.backups.filter((item) => item.sourceKind === 'auto_entry') ?? [],
     [status?.backups],
@@ -740,7 +692,7 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
             <h3>策略资产中心</h3>
           </div>
           <div className="strategy-asset-actions">
-            <button className="strategy-asset-btn" type="button" onClick={() => { setCloudModified(null); setCloudOpen(true) }} disabled={isBusy}>
+            <button className="strategy-asset-btn" type="button" onClick={() => setCloudOpen(true)} disabled={isBusy}>
               同步云端
             </button>
             <button className="strategy-asset-btn" type="button" onClick={() => void loadStatus()} disabled={isBusy}>
@@ -752,29 +704,14 @@ export default function StrategyAssetModal(props: StrategyAssetModalProps) {
           </div>
         </div>
 
-        {cloudOpen ? (
-          <div className="strategy-asset-cloud-overlay" onClick={(event) => { if (event.target === event.currentTarget && !isBusy) setCloudOpen(false) }}>
-            <section className="settings-modal cloud-watch-modal cloud-review-dialog" role="dialog" aria-modal="true" aria-label="策略资产同步">
-              <div className="cloud-config-head">
-                <div><h3>策略资产同步</h3><p>机会策略、筹码策略与历史备份</p></div>
-                <button className="cloud-config-close" type="button" aria-label="关闭策略同步" disabled={isBusy} onClick={() => setCloudOpen(false)}>×</button>
-              </div>
-              <div className="cloud-watch-modified"><span>云端最后修改</span><time dateTime={cloudModified ?? undefined}>{cloudReviewBusy ? '读取中…' : cloudModified ? new Date(cloudModified).toLocaleString('zh-CN', { hour12: false }) : '暂无云端策略'}</time></div>
-              <div className="cloud-watch-actions">
-                {([['upload', '整包上传', '本地资产替换云端'], ['download', '整包下载', '接收云端，替换当前策略']] as const).map(([mode, label, description]) => (
-                  <button key={mode} type="button" disabled={isBusy} onClick={() => setPendingCloudTransfer(mode)}>
-                    <strong>{cloudMode === mode ? `${label}中…` : label}</strong><span>{description}</span>
-                  </button>
-                ))}
-              </div>
-              <CloudSlotReview key={cloudReviewRevision} slot="strategies" disabled={busyAction !== 'idle' || cloudMode !== null} onBusyChange={setCloudReviewBusy} onLoaded={onCloudPreview} onResolved={() => { void loadStatus(); onActivated?.() }} />
-              <p className="cloud-watch-hint">两端都有改动时，先核对差异并分别选择策略来源。整包下载前自动备份本地当前策略，已有历史备份继续保留。</p>
-              {cloudMode && cloudProgress ? <p className="cloud-notice cloud-progress" role="status">{cloudProgress}</p> : null}
-              {cloudFeedback ? <p className="cloud-notice" role="status">{cloudFeedback}</p> : null}
-              <ConfirmDialog open={pendingCloudTransfer !== null} title={pendingCloudTransfer === 'upload' ? '确认整包上传策略' : '确认整包下载策略'} message={pendingCloudTransfer === 'upload' ? '本地整个策略包将成为云端当前版本，云端其他分支转入历史。若两端都有需要的改动，请取消并使用分别选择来源的合并。' : '接收云端整包并替换当前打分和筹码策略；替换前自动备份本地。若希望保留某份本地当前策略，请取消并使用分别选择来源的合并。'} busy={isBusy} onCancel={() => setPendingCloudTransfer(null)} onConfirm={() => { const mode = pendingCloudTransfer; setPendingCloudTransfer(null); if (mode) void onCloudTransfer(mode, mode === 'upload' ? '上传' : '下载') }} />
-            </section>
-          </div>
-        ) : null}
+        <StrategySyncModal
+          open={cloudOpen}
+          onClose={() => setCloudOpen(false)}
+          onSynced={() => {
+            void loadStatus()
+            onActivated?.()
+          }}
+        />
 
         <div className="strategy-asset-switcher" role="tablist" aria-label="策略资产类型">
           <button
