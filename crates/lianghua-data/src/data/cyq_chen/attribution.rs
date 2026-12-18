@@ -310,6 +310,42 @@ impl ChenChipAttributionCapture {
         Ok(())
     }
 
+    pub(super) fn normalize(&mut self, buckets: &[ChipBucket]) {
+        for bucket in buckets {
+            let Some(state) = self
+                .buckets
+                .get_mut(&(bucket.price_low.to_bits(), bucket.price_high.to_bits()))
+            else {
+                continue;
+            };
+            for (holder, current) in [bucket.main_chip, bucket.retail_chip]
+                .into_iter()
+                .enumerate()
+            {
+                let tracked = state
+                    .lots
+                    .iter()
+                    .filter(|lot| {
+                        usize::from(self.sources[lot.source].holder == ChipHolder::Retail) == holder
+                    })
+                    .map(|lot| lot.quantity)
+                    .sum::<f64>();
+                let ratio = if tracked > 0.0 {
+                    current / tracked
+                } else {
+                    0.0
+                };
+                for lot in &mut state.lots {
+                    if usize::from(self.sources[lot.source].holder == ChipHolder::Retail) == holder
+                    {
+                        lot.quantity *= ratio;
+                    }
+                }
+            }
+            state.lots.retain(|lot| lot.quantity > 0.0);
+        }
+    }
+
     pub(super) fn finish_day(
         &mut self,
         buckets: &[ChipBucket],

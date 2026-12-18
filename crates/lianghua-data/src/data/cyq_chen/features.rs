@@ -25,7 +25,55 @@ pub struct ChenChipFeatureState {
     pub(super) main_recent20_total_history: Vec<(String, f64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) main_recent20_cost_history: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) retail_cost_history: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) retail_profit_ratio_history: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) retail_overhang20_history: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) retail_recent10_total_history: Vec<(String, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) retail_sold_ratio_history: Vec<(String, f64)>,
     losses: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Default, bincode_next::Decode)]
+pub(in crate::data) struct LegacyChenChipFeatureStateV1 {
+    pub version: u32,
+    pub trade_date: Option<String>,
+    pub observed_days: usize,
+    pub observation_start_date: Option<String>,
+    buckets: Vec<FeatureBucket>,
+    holder_ages: Option<super::ages::HolderAgeState>,
+    main_cost_history: Vec<(String, f64)>,
+    main_known_history: Vec<(String, f64)>,
+    main_recent20_total_history: Vec<(String, f64)>,
+    main_recent20_cost_history: Vec<(String, f64)>,
+    losses: Vec<f64>,
+}
+
+impl From<LegacyChenChipFeatureStateV1> for ChenChipFeatureState {
+    fn from(old: LegacyChenChipFeatureStateV1) -> Self {
+        Self {
+            version: old.version,
+            trade_date: old.trade_date,
+            observed_days: old.observed_days,
+            observation_start_date: old.observation_start_date,
+            buckets: old.buckets,
+            holder_ages: old.holder_ages,
+            main_cost_history: old.main_cost_history,
+            main_known_history: old.main_known_history,
+            main_recent20_total_history: old.main_recent20_total_history,
+            main_recent20_cost_history: old.main_recent20_cost_history,
+            retail_cost_history: Vec::new(),
+            retail_profit_ratio_history: Vec::new(),
+            retail_overhang20_history: Vec::new(),
+            retail_recent10_total_history: Vec::new(),
+            retail_sold_ratio_history: Vec::new(),
+            losses: old.losses,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, bincode_next::Encode, bincode_next::Decode)]

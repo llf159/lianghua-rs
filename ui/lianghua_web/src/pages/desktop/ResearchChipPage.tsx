@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
   getCyqChenStrategyPage,
@@ -25,6 +26,12 @@ import ConfirmDialog from "../../shared/ConfirmDialog";
 import DetailsLink from "../../shared/DetailsLink";
 import GlobalStockSearch from "../../shared/GlobalStockSearch";
 import { getLookupDigits } from "../../shared/stockLookup";
+import {
+  clearStoredChipResearchRoster,
+  readStoredChipResearchRoster,
+  type ChipResearchRoster,
+  type ChipResearchRosterItem,
+} from "../../shared/chipResearchWatchlist";
 import {
   readJsonStorage,
   readStoredSourcePath,
@@ -105,6 +112,47 @@ function normalizeDateInput(value: string) {
   return value.trim().replaceAll("-", "");
 }
 
+function formatTradeDateShort(value: string | null | undefined) {
+  const digits = normalizeDateInput(value ?? "");
+  if (digits.length !== 8) return digits || "--";
+  return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+}
+
+function rosterItemKey(item: Pick<ChipResearchRosterItem, "tsCode" | "triggerTradeDate">) {
+  return `${item.tsCode}|${item.triggerTradeDate}`;
+}
+
+function computeRosterDateRange(
+  triggerTradeDate: string,
+  startInput: string,
+  endInput: string,
+) {
+  const normTrigger = normalizeDateInput(triggerTradeDate);
+  let start = normalizeDateInput(startInput);
+  let end = normalizeDateInput(endInput);
+  let adjusted = false;
+
+  if (normTrigger.length === 8) {
+    if (!start || start > normTrigger) {
+      const year = Number(normTrigger.slice(0, 4));
+      start = Number.isFinite(year) && year > 1990
+        ? `${year - 1}${normTrigger.slice(4)}`
+        : normTrigger;
+      adjusted = true;
+    }
+    if (end && end < normTrigger) {
+      end = "";
+      adjusted = true;
+    }
+  }
+
+  return {
+    startDate: start || null,
+    endDate: end || null,
+    adjusted,
+  };
+}
+
 function formatRatioPercent(value: number | null | undefined) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "--";
   return `${(value * 100).toFixed(2)}%`;
@@ -130,12 +178,44 @@ function snapshotByDate(
 }
 
 export default function ResearchChipPage() {
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [sourcePath, setSourcePath] = useState(() => readStoredSourcePath());
   const [meta, setMeta] = useState<ResearchInitMeta | null>(null);
-  const [modeTab, setModeTab] = useState<"stock" | "pool">("stock");
+  const [modeTab, setModeTab] = useState<"stock" | "roster" | "pool">(() =>
+    searchParams.get("mode") === "roster" ? "roster" : "stock",
+  );
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+
+  // Roster mode state (imported from 表达式选股)
+  const [roster, setRoster] = useState<ChipResearchRoster | null>(() =>
+    readStoredChipResearchRoster(),
+  );
+  const [rosterFilter, setRosterFilter] = useState("");
+  const [rosterSort, setRosterSort] = useState<
+    "imported" | "date_desc" | "date_asc" | "code_asc"
+  >("imported");
+  const [rosterPage, setRosterPage] = useState(1);
+  const [rosterPageSize, setRosterPageSize] = useState(20);
+  const [leftSidebarTab, setLeftSidebarTab] = useState<"roster" | "rules">(
+    "roster",
+  );
+  const [activeRosterKey, setActiveRosterKey] = useState("");
+  const [rosterCacheMetrics, setRosterCacheMetrics] = useState<
+    Record<string, { q: number | null; g: number | null }>
+  >({});
+  const [chartAnchorTradeDate, setChartAnchorTradeDate] = useState("");
+  const rosterCacheRef = useRef<
+    Map<
+      string,
+      { main: CyqChenSingleStockData; base: CyqChenSingleStockData | null }
+    >
+  >(new Map());
+  const pendingPinDateRef = useRef("");
+  const traceReqSeqRef = useRef(0);
+  const autoRunRosterRef = useRef(searchParams.get("mode") === "roster");
 
   // Restore saved local draft; if none exists, auto-load a safe read-only copy of production rules
   const [rules, setRules] = useState<ChipRuleRow[]>(() => {
@@ -445,6 +525,8 @@ export default function ResearchChipPage() {
       const stockName = res.klinePayload?.watermark_name || selectedStock.name;
       setStockResult(res);
       setBaselineStockResult(baseRes);
+      setChartAnchorTradeDate("");
+      pendingPinDateRef.current = "";
       setSelectedTradeDate(lastDate);
       setChartRevision((v) => v + 1);
       setSavedRuns((prev) =>
@@ -484,6 +566,335 @@ export default function ResearchChipPage() {
     retentionHigh,
     baselineRules,
   ]);
+
+  const rosterParamsSignature = useMemo(
+    () =>
+      JSON.stringify({
+        sourcePath: sourcePath.trim(),
+        startDateInput: normalizeDateInput(startDateInput),
+        endDateInput: normalizeDateInput(endDateInput),
+        bucketPct: Math.min(5, Math.max(0.2, parseNumDraft(bucketDraft, 1.0))),
+        warmupDays: Math.max(30, Math.round(parseNumDraft(warmupDraft, 180))),
+        sellFallback,
+        attributionAnchor: normalizeDateInput(attributionAnchor),
+        retentionEnabled,
+        retentionAnchor: normalizeDateInput(retentionAnchor),
+        retentionEvaluation: normalizeDateInput(retentionEvaluation),
+        retentionLow: retentionLow.trim(),
+        retentionHigh: retentionHigh.trim(),
+        strategies: activeStrategies,
+        baselineRules,
+      }),
+    [
+      sourcePath,
+      startDateInput,
+      endDateInput,
+      bucketDraft,
+      warmupDraft,
+      sellFallback,
+      attributionAnchor,
+      retentionEnabled,
+      retentionAnchor,
+      retentionEvaluation,
+      retentionLow,
+      retentionHigh,
+      activeStrategies,
+      baselineRules,
+    ],
+  );
+
+  const buildRosterCacheKey = useCallback(
+    (item: ChipResearchRosterItem) =>
+      `${rosterItemKey(item)}|${rosterParamsSignature}`,
+    [rosterParamsSignature],
+  );
+
+  const filteredRosterItems = useMemo(() => {
+    const items = roster?.items ?? [];
+    const needle = rosterFilter.trim().toLowerCase();
+    const filtered = needle
+      ? items.filter(
+          (item) =>
+            item.tsCode.toLowerCase().includes(needle) ||
+            item.name.toLowerCase().includes(needle) ||
+            item.triggerTradeDate.includes(needle.replaceAll("-", "")) ||
+            item.board.toLowerCase().includes(needle) ||
+            item.pickNote.toLowerCase().includes(needle),
+        )
+      : items;
+
+    if (rosterSort === "imported") return filtered;
+    const sorted = [...filtered];
+    if (rosterSort === "date_desc") {
+      sorted.sort(
+        (a, b) =>
+          b.triggerTradeDate.localeCompare(a.triggerTradeDate) ||
+          a.tsCode.localeCompare(b.tsCode),
+      );
+    } else if (rosterSort === "date_asc") {
+      sorted.sort(
+        (a, b) =>
+          a.triggerTradeDate.localeCompare(b.triggerTradeDate) ||
+          a.tsCode.localeCompare(b.tsCode),
+      );
+    } else if (rosterSort === "code_asc") {
+      sorted.sort((a, b) => a.tsCode.localeCompare(b.tsCode));
+    }
+    return sorted;
+  }, [roster, rosterFilter, rosterSort]);
+
+  const activeRosterIndex = useMemo(
+    () =>
+      filteredRosterItems.findIndex(
+        (item) => rosterItemKey(item) === activeRosterKey,
+      ),
+    [filteredRosterItems, activeRosterKey],
+  );
+
+  const activeRosterItem =
+    activeRosterIndex >= 0 ? filteredRosterItems[activeRosterIndex] : null;
+
+  const rosterTotalPages = Math.max(
+    1,
+    Math.ceil(filteredRosterItems.length / rosterPageSize),
+  );
+  const safeRosterPage = Math.min(Math.max(1, rosterPage), rosterTotalPages);
+  const rosterPageStart = (safeRosterPage - 1) * rosterPageSize;
+  const pagedRosterItems = useMemo(
+    () =>
+      filteredRosterItems.slice(
+        rosterPageStart,
+        rosterPageStart + rosterPageSize,
+      ),
+    [filteredRosterItems, rosterPageStart, rosterPageSize],
+  );
+
+  const runRosterItem = useCallback(
+    async (item: ChipResearchRosterItem, forceRecompute = false) => {
+      const sp = sourcePath.trim();
+      if (!sp) {
+        setError("请先配置数据目录");
+        return;
+      }
+      if (activeStrategies.length === 0) {
+        setError("请至少启用 1 条有效筹码行为规则（或重置为生产副本）");
+        return;
+      }
+      const normAttrAnchor = normalizeDateInput(attributionAnchor);
+      if (normAttrAnchor && normAttrAnchor.length !== 8) {
+        setError("来源留存基准日格式须为 8 位 YYYYMMDD");
+        return;
+      }
+      let retentionReq: {
+        anchorDate: string;
+        evaluationDate: string;
+        priceLow: number;
+        priceHigh: number;
+      } | null = null;
+      if (retentionEnabled) {
+        const aDate = normalizeDateInput(retentionAnchor);
+        const eDate = normalizeDateInput(retentionEvaluation);
+        const pLow = Number(retentionLow.trim());
+        const pHigh = Number(retentionHigh.trim());
+        if (aDate.length !== 8 || eDate.length !== 8 || aDate > eDate) {
+          setError("旧筹码留存的锚点日与评估日须为有效 YYYYMMDD，且锚点日不晚于评估日");
+          return;
+        }
+        if (
+          !retentionLow.trim() ||
+          !retentionHigh.trim() ||
+          !Number.isFinite(pLow) ||
+          !Number.isFinite(pHigh) ||
+          pLow <= 0 ||
+          pLow > pHigh
+        ) {
+          setError("旧筹码留存的价格下界/上界须为有效正数，且下界不高于上界");
+          return;
+        }
+        retentionReq = {
+          anchorDate: aDate,
+          evaluationDate: eDate,
+          priceLow: pLow,
+          priceHigh: pHigh,
+        };
+      }
+
+      const key = rosterItemKey(item);
+      setActiveRosterKey(key);
+      setSelectedStock({ ts_code: item.tsCode, name: item.name });
+      const cacheKey = buildRosterCacheKey(item);
+      const cached = !forceRecompute
+        ? rosterCacheRef.current.get(cacheKey)
+        : undefined;
+
+      if (cached) {
+        const targetSnap = snapshotByDate(
+          cached.main.snapshots,
+          item.triggerTradeDate,
+        );
+        const targetDate =
+          targetSnap?.tradeDate ??
+          cached.main.snapshots[cached.main.snapshots.length - 1]?.tradeDate ??
+          "";
+        setError("");
+        setStockResult(cached.main);
+        setBaselineStockResult(cached.base);
+        setChartAnchorTradeDate(targetDate);
+        pendingPinDateRef.current = targetDate;
+        setSelectedTradeDate(targetDate);
+        setChartRevision((v) => v + 1);
+        setNotice(
+          `已切换名单股：${item.name} (${item.tsCode})，定位触发日 ${formatTradeDateShort(targetDate)}（缓存命中）`,
+        );
+        return;
+      }
+
+      const reqSeq = ++traceReqSeqRef.current;
+      setRunning(true);
+      setError("");
+      setNotice("");
+      const started = performance.now();
+      const bucketPct = Math.min(5, Math.max(0.2, parseNumDraft(bucketDraft, 1.0)));
+      const warmupDays = Math.max(30, Math.round(parseNumDraft(warmupDraft, 180)));
+      const range = computeRosterDateRange(
+        item.triggerTradeDate,
+        startDateInput,
+        endDateInput,
+      );
+
+      try {
+        const mainPromise = runCyqChenSingleStockTest({
+          sourcePath: sp,
+          tsCode: item.tsCode,
+          startDate: range.startDate,
+          endDate: range.endDate,
+          bucketPct,
+          warmupDays,
+          version: 5,
+          sellFallback,
+          attributionAnchorDate: normAttrAnchor || null,
+          retention: retentionReq,
+          strategies: activeStrategies,
+        });
+        const basePromise =
+          baselineRules && baselineRules.length > 0
+            ? runCyqChenSingleStockTest({
+                sourcePath: sp,
+                tsCode: item.tsCode,
+                startDate: range.startDate,
+                endDate: range.endDate,
+                bucketPct,
+                warmupDays,
+                version: 5,
+                sellFallback,
+                strategies: baselineRules,
+              }).catch(() => null)
+            : Promise.resolve(null);
+
+        const [res, baseRes] = await Promise.all([mainPromise, basePromise]);
+        if (traceReqSeqRef.current !== reqSeq) {
+          return;
+        }
+
+        const targetSnap = snapshotByDate(res.snapshots, item.triggerTradeDate);
+        const cache = rosterCacheRef.current;
+        cache.delete(cacheKey);
+        cache.set(cacheKey, { main: res, base: baseRes });
+        const evictedKeys: string[] = [];
+        while (cache.size > 24) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey === undefined) break;
+          cache.delete(oldestKey);
+          evictedKeys.push(oldestKey);
+        }
+        setRosterCacheMetrics((prev) => {
+          const next = { ...prev };
+          for (const evicted of evictedKeys) {
+            delete next[evicted];
+          }
+          next[cacheKey] = {
+            q: targetSnap?.mainKnownTotal ?? null,
+            g: targetSnap?.mainCostGap ?? null,
+          };
+          return next;
+        });
+
+        const targetDate =
+          targetSnap?.tradeDate ??
+          res.snapshots[res.snapshots.length - 1]?.tradeDate ??
+          "";
+        const stockName = res.klinePayload?.watermark_name || item.name;
+        setStockResult(res);
+        setBaselineStockResult(baseRes);
+        setChartAnchorTradeDate(targetDate);
+        pendingPinDateRef.current = targetDate;
+        setSelectedTradeDate(targetDate);
+        setChartRevision((v) => v + 1);
+        const elapsedSec = ((performance.now() - started) / 1000).toFixed(2);
+        setNotice(
+          `名单回放完成：${stockName} (${res.resolvedTsCode})，已定位触发日 ${formatTradeDateShort(targetDate)}${range.adjusted ? "（已自动扩展窗口覆盖触发日）" : ""}，耗时 ${elapsedSec}s`,
+        );
+      } catch (err) {
+        if (traceReqSeqRef.current === reqSeq) {
+          setError(`名单个股回放失败 (${item.tsCode}): ${String(err)}`);
+        }
+      } finally {
+        if (traceReqSeqRef.current === reqSeq) {
+          setRunning(false);
+        }
+      }
+    },
+    [
+      sourcePath,
+      activeStrategies,
+      attributionAnchor,
+      retentionEnabled,
+      retentionAnchor,
+      retentionEvaluation,
+      retentionLow,
+      retentionHigh,
+      buildRosterCacheKey,
+      bucketDraft,
+      warmupDraft,
+      startDateInput,
+      endDateInput,
+      sellFallback,
+      baselineRules,
+    ],
+  );
+
+  useEffect(() => {
+    if (searchParams.get("mode") !== "roster") return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("mode");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  useEffect(() => {
+    if (
+      !autoRunRosterRef.current ||
+      modeTab !== "roster" ||
+      !roster ||
+      roster.items.length === 0 ||
+      !sourcePath.trim() ||
+      activeStrategies.length === 0
+    ) {
+      return;
+    }
+    autoRunRosterRef.current = false;
+    void runRosterItem(roster.items[0]);
+  }, [modeTab, roster, sourcePath, activeStrategies.length, runRosterItem]);
+
+  useEffect(() => {
+    const pinDate = pendingPinDateRef.current;
+    if (!pinDate || !stockResult) return;
+    const rafId = window.requestAnimationFrame(() => {
+      chartRef.current?.selectDate(pinDate);
+      setSelectedTradeDate(pinDate);
+      pendingPinDateRef.current = "";
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [chartRevision, stockResult]);
 
   const handleRunPool = useCallback(async () => {
     const sp = sourcePath.trim();
@@ -706,10 +1117,23 @@ export default function ResearchChipPage() {
               </button>
               <button
                 type="button"
+                className={`rw-seg-btn ${modeTab === "roster" ? "active" : ""}`}
+                onClick={() => {
+                  const latest = readStoredChipResearchRoster();
+                  setRoster(latest);
+                  setModeTab("roster");
+                  setLeftSidebarTab("roster");
+                }}
+              >
+                2. 名单模式
+                {roster?.items.length ? ` (${roster.items.length})` : ""}
+              </button>
+              <button
+                type="button"
                 className={`rw-seg-btn ${modeTab === "pool" ? "active" : ""}`}
                 onClick={() => setModeTab("pool")}
               >
-                2. 抽样池三维验收 (Q/G/U)
+                3. 抽样池三维验收 (Q/G/U)
               </button>
             </div>
           </div>
@@ -743,12 +1167,220 @@ export default function ResearchChipPage() {
       {notice ? <div className="rw-notice">{notice}</div> : null}
 
       <div className="rw-main">
-        {/* 左侧：按四维标签页管理筹码行为规则 */}
+        {/* 左侧：名单模式下可切换研究名单 / 筹码行为规则；其他模式展示筹码行为规则 */}
         <aside className="rw-left">
-          <section
-            className="rw-card"
-            style={{ display: "flex", flexDirection: "column", gap: 10 }}
-          >
+          {modeTab === "roster" ? (
+            <div className="rw-seg rw-left-seg">
+              <button
+                type="button"
+                className={`rw-seg-btn ${leftSidebarTab === "roster" ? "active" : ""}`}
+                onClick={() => setLeftSidebarTab("roster")}
+              >
+                研究名单 ({roster?.items.length ?? 0})
+              </button>
+              <button
+                type="button"
+                className={`rw-seg-btn ${leftSidebarTab === "rules" ? "active" : ""}`}
+                onClick={() => setLeftSidebarTab("rules")}
+              >
+                筹码规则 ({activeStrategies.length}/{rules.length})
+              </button>
+            </div>
+          ) : null}
+
+          {modeTab === "roster" && leftSidebarTab === "roster" ? (
+            <section className="rw-card rw-roster-side-card">
+              <div className="rw-topbar">
+                <h2 className="rw-section-title">
+                  研究名单 ({filteredRosterItems.length}
+                  {roster && filteredRosterItems.length !== roster.items.length
+                    ? `/${roster.items.length}`
+                    : ""}
+                  )
+                </h2>
+                <div className="rw-controls">
+                  <button
+                    type="button"
+                    className="rw-btn"
+                    onClick={() => navigate("/stock-pick/expression")}
+                  >
+                    去选股
+                  </button>
+                  {roster?.items.length ? (
+                    <button
+                      type="button"
+                      className="rw-btn"
+                      onClick={() => {
+                        clearStoredChipResearchRoster();
+                        setRoster(null);
+                        setActiveRosterKey("");
+                        setRosterPage(1);
+                        setNotice("已清空筹码研究名单");
+                      }}
+                    >
+                      清空
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {roster?.expression ? (
+                <div className="rw-roster-expr" title={roster.expression}>
+                  <code className="rw-mono">{roster.expression}</code>
+                </div>
+              ) : null}
+
+              <div className="rw-roster-side-filters">
+                <input
+                  className="rw-input"
+                  style={{ flex: 1, minWidth: 0 }}
+                  placeholder="筛选代码 / 名称 / 触发日"
+                  value={rosterFilter}
+                  onChange={(e) => {
+                    setRosterFilter(e.target.value);
+                    setRosterPage(1);
+                  }}
+                />
+                <select
+                  className="rw-select"
+                  aria-label="名单排序"
+                  value={rosterSort}
+                  onChange={(e) => {
+                    setRosterSort(
+                      e.target.value as
+                        | "imported"
+                        | "date_desc"
+                        | "date_asc"
+                        | "code_asc",
+                    );
+                    setRosterPage(1);
+                  }}
+                >
+                  <option value="imported">导入序</option>
+                  <option value="date_desc">触发日↓</option>
+                  <option value="date_asc">触发日↑</option>
+                  <option value="code_asc">代码↑</option>
+                </select>
+              </div>
+
+              {roster && roster.items.length > 0 ? (
+                <>
+                  <div className="rw-roster-side-list">
+                    {pagedRosterItems.length === 0 ? (
+                      <div className="rw-muted" style={{ fontSize: 12, padding: 10 }}>
+                        没有匹配的名单记录。
+                      </div>
+                    ) : (
+                      pagedRosterItems.map((item, idx) => {
+                        const key = rosterItemKey(item);
+                        const isActive = key === activeRosterKey;
+                        const cachedMetric =
+                          rosterCacheMetrics[buildRosterCacheKey(item)];
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            className={`rw-roster-side-item${isActive ? " is-active" : ""}`}
+                            onClick={() => void runRosterItem(item)}
+                          >
+                            <div className="rw-roster-side-row1">
+                              <span className="rw-roster-side-name">
+                                <span className="rw-mono rw-muted">
+                                  {rosterPageStart + idx + 1}.
+                                </span>{" "}
+                                <strong>{item.name}</strong>{" "}
+                                <span className="rw-mono rw-muted">
+                                  {getLookupDigits(item.tsCode) || item.tsCode}
+                                </span>
+                              </span>
+                              <span className="rw-mono rw-roster-side-date">
+                                {formatTradeDateShort(item.triggerTradeDate)}
+                              </span>
+                            </div>
+                            <div className="rw-roster-side-row2">
+                              <span className="rw-roster-side-meta">
+                                {cachedMetric ? (
+                                  <span className="rw-mono">
+                                    Q {fmtPlain(cachedMetric.q, 1)} · G{" "}
+                                    {fmtPct(cachedMetric.g, 1)}
+                                  </span>
+                                ) : (
+                                  <span className="rw-muted">
+                                    {[item.board, item.pickNote]
+                                      .filter(Boolean)
+                                      .join(" · ") || "--"}
+                                  </span>
+                                )}
+                              </span>
+                              {isActive && running ? (
+                                <span className="rw-badge rw-badge-warn">回放中</span>
+                              ) : isActive ? (
+                                <span className="rw-badge rw-badge-ok">当前</span>
+                              ) : cachedMetric ? (
+                                <span className="rw-badge">已缓存</span>
+                              ) : null}
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="rw-roster-side-pager">
+                    <button
+                      type="button"
+                      className="rw-btn"
+                      disabled={safeRosterPage <= 1}
+                      onClick={() => setRosterPage(safeRosterPage - 1)}
+                    >
+                      ◀
+                    </button>
+                    <span className="rw-mono rw-muted">
+                      {safeRosterPage} / {rosterTotalPages} 页
+                    </span>
+                    <button
+                      type="button"
+                      className="rw-btn"
+                      disabled={safeRosterPage >= rosterTotalPages}
+                      onClick={() => setRosterPage(safeRosterPage + 1)}
+                    >
+                      ▶
+                    </button>
+                    <select
+                      className="rw-select"
+                      aria-label="每页条数"
+                      value={rosterPageSize}
+                      onChange={(e) => {
+                        setRosterPageSize(Number(e.target.value));
+                        setRosterPage(1);
+                      }}
+                    >
+                      <option value={15}>15条</option>
+                      <option value={20}>20条</option>
+                      <option value={50}>50条</option>
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <div className="rw-roster-empty">
+                  <span>
+                    暂无名单。请先在「表达式选股」筛选股票后点击「导入筹码研究名单」。
+                  </span>
+                  <button
+                    type="button"
+                    className="rw-btn rw-btn-primary"
+                    onClick={() => navigate("/stock-pick/expression")}
+                  >
+                    前往表达式选股
+                  </button>
+                </div>
+              )}
+            </section>
+          ) : (
+            <section
+              className="rw-card"
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
             <div className="rw-topbar">
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <h2 className="rw-section-title">
@@ -1034,29 +1666,268 @@ export default function ResearchChipPage() {
               </div>
             ) : null}
           </section>
+          )}
         </aside>
 
-        {/* 右侧：Tab 1 个股逐K回放与博弈 / Tab 2 抽样池三维验收 */}
+        {/* 右侧：Tab 1 个股逐K回放与博弈 / Tab 2 名单模式 / Tab 3 抽样池三维验收 */}
         <main className="rw-right">
-          {modeTab === "stock" ? (
+          {modeTab === "stock" || modeTab === "roster" ? (
             <>
-              <section className="rw-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="rw-section-head" style={{ marginBottom: 0 }}>
-                  <div className="rw-controls">
-                    <div className="rw-stock-search">
-                      <GlobalStockSearch
-                        inline
-                        inlineLabel={`${selectedStock.name} ${getLookupDigits(selectedStock.ts_code) || selectedStock.ts_code}`}
-                        selectedStock={selectedStock}
-                        onSelect={(row) => setSelectedStock(row)}
-                      />
+              {modeTab === "stock" ? (
+                <section className="rw-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="rw-section-head" style={{ marginBottom: 0 }}>
+                    <div className="rw-controls">
+                      <div className="rw-stock-search">
+                        <GlobalStockSearch
+                          inline
+                          inlineLabel={`${selectedStock.name} ${getLookupDigits(selectedStock.ts_code) || selectedStock.ts_code}`}
+                          selectedStock={selectedStock}
+                          onSelect={(row) => setSelectedStock(row)}
+                        />
+                      </div>
+                      <label>
+                        起始日{" "}
+                        <input
+                          className="rw-input rw-mono"
+                          style={{ width: 88 }}
+                          placeholder="YYYYMMDD"
+                          value={startDateInput}
+                          onChange={(e) => setStartDateInput(e.target.value)}
+                        />
+                      </label>
+                      <label>
+                        结束日{" "}
+                        <input
+                          className="rw-input rw-mono"
+                          style={{ width: 88 }}
+                          placeholder="最新"
+                          value={endDateInput}
+                          onChange={(e) => setEndDateInput(e.target.value)}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="rw-btn rw-btn-primary"
+                        disabled={running}
+                        onClick={() => void handleRunTrace()}
+                      >
+                        {running ? "回放中…" : "▶ 逐K回放"}
+                      </button>
                     </div>
+                    <div className="rw-controls">
+                      {stockResult ? (
+                        <DetailsLink
+                          className="rw-btn"
+                          tsCode={stockResult.resolvedTsCode}
+                          tradeDate={selectedSnapshot?.tradeDate ?? stockResult.endDate}
+                          sourcePath={sourcePath}
+                          navigationItems={[
+                            {
+                              tsCode: stockResult.resolvedTsCode,
+                              tradeDate:
+                                selectedSnapshot?.tradeDate ?? stockResult.endDate,
+                              sourcePath,
+                              name:
+                                stockResult.klinePayload?.watermark_name ||
+                                selectedStock.name,
+                            },
+                          ]}
+                        >
+                          打开详情页
+                        </DetailsLink>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {/* 可折叠高级参数：兜底卖出 / 来源基准日 / 旧筹码留存 */}
+                  <details className="rw-advanced-details">
+                    <summary>
+                      高级参数（兜底卖出 / 来源留存基准 / 旧筹码留存
+                      {retentionEnabled ? " · 已启用" : ""}）
+                    </summary>
+                    <div className="rw-advanced-body">
+                      <div className="rw-controls">
+                        <label>
+                          兜底卖出{" "}
+                          <select
+                            className="rw-select"
+                            value={sellFallback}
+                            onChange={(e) =>
+                              setSellFallback(e.target.value as ChipSellFallback)
+                            }
+                          >
+                            <option value="proportional">按比例 (proportional)</option>
+                            <option value="retail_first">散户优先 (retail_first)</option>
+                          </select>
+                        </label>
+                        <label>
+                          来源留存基准日{" "}
+                          <input
+                            className="rw-input rw-mono"
+                            style={{ width: 96 }}
+                            placeholder="默认输出首日"
+                            value={attributionAnchor}
+                            onChange={(e) => setAttributionAnchor(e.target.value)}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={retentionEnabled}
+                            onChange={(e) => setRetentionEnabled(e.target.checked)}
+                          />
+                          启用固定区间旧筹码留存
+                        </label>
+                      </div>
+                      {retentionEnabled ? (
+                        <div className="rw-controls">
+                          <label>
+                            锚点日{" "}
+                            <input
+                              className="rw-input rw-mono"
+                              style={{ width: 92 }}
+                              placeholder="YYYYMMDD"
+                              value={retentionAnchor}
+                              onChange={(e) => setRetentionAnchor(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            评估日{" "}
+                            <input
+                              className="rw-input rw-mono"
+                              style={{ width: 92 }}
+                              placeholder="YYYYMMDD"
+                              value={retentionEvaluation}
+                              onChange={(e) =>
+                                setRetentionEvaluation(e.target.value)
+                              }
+                            />
+                          </label>
+                          <label>
+                            低价{" "}
+                            <input
+                              className="rw-input rw-mono"
+                              style={{ width: 72 }}
+                              placeholder="前复权"
+                              value={retentionLow}
+                              onChange={(e) => setRetentionLow(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            高价{" "}
+                            <input
+                              className="rw-input rw-mono"
+                              style={{ width: 72 }}
+                              placeholder="前复权"
+                              value={retentionHigh}
+                              onChange={(e) => setRetentionHigh(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                      ) : null}
+                    </div>
+                  </details>
+
+                  {savedRuns.length > 1 ? (
+                    <div className="rw-controls">
+                      <span className="rw-muted">最近回放：</span>
+                      {savedRuns.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="rw-btn"
+                          style={{
+                            padding: "2px 8px",
+                            fontSize: 11,
+                            borderColor:
+                              stockResult === item.data
+                                ? "var(--accent, #2563eb)"
+                                : undefined,
+                          }}
+                          onClick={() => {
+                            const last =
+                              item.data.snapshots[item.data.snapshots.length - 1]
+                                ?.tradeDate ?? "";
+                            setSelectedStock(item.stock);
+                            setStockResult(item.data);
+                            setChartAnchorTradeDate("");
+                            pendingPinDateRef.current = "";
+                            setSelectedTradeDate(last);
+                            setChartRevision((v) => v + 1);
+                          }}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
+              ) : (
+                <section className="rw-card rw-roster-top-bar">
+                  <div className="rw-controls">
+                    {activeRosterItem ? (
+                      <>
+                        <span>
+                          <strong>{activeRosterItem.name}</strong>{" "}
+                          <span className="rw-mono rw-muted">
+                            {activeRosterItem.tsCode}
+                          </span>
+                        </span>
+                        <span className="rw-badge rw-mono">
+                          触发日 {formatTradeDateShort(activeRosterItem.triggerTradeDate)}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="rw-muted">请从左侧名单选择股票</span>
+                    )}
+                    <button
+                      type="button"
+                      className="rw-btn"
+                      disabled={running || activeRosterIndex <= 0}
+                      onClick={() => {
+                        const nextIdx = activeRosterIndex - 1;
+                        const prev = filteredRosterItems[nextIdx];
+                        if (prev) {
+                          setRosterPage(Math.floor(nextIdx / rosterPageSize) + 1);
+                          void runRosterItem(prev);
+                        }
+                      }}
+                    >
+                      ◀ 上一只
+                    </button>
+                    {activeRosterIndex >= 0 ? (
+                      <span className="rw-mono rw-muted">
+                        {activeRosterIndex + 1}/{filteredRosterItems.length}
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="rw-btn"
+                      disabled={
+                        running ||
+                        filteredRosterItems.length === 0 ||
+                        activeRosterIndex >= filteredRosterItems.length - 1
+                      }
+                      onClick={() => {
+                        const nextIdx =
+                          activeRosterIndex >= 0 ? activeRosterIndex + 1 : 0;
+                        const next = filteredRosterItems[nextIdx];
+                        if (next) {
+                          setRosterPage(Math.floor(nextIdx / rosterPageSize) + 1);
+                          void runRosterItem(next);
+                        }
+                      }}
+                    >
+                      下一只 ▶
+                    </button>
+                  </div>
+                  <div className="rw-controls">
                     <label>
                       起始日{" "}
                       <input
                         className="rw-input rw-mono"
-                        style={{ width: 88 }}
-                        placeholder="YYYYMMDD"
+                        style={{ width: 84 }}
+                        placeholder="自动覆盖"
                         value={startDateInput}
                         onChange={(e) => setStartDateInput(e.target.value)}
                       />
@@ -1065,167 +1936,58 @@ export default function ResearchChipPage() {
                       结束日{" "}
                       <input
                         className="rw-input rw-mono"
-                        style={{ width: 88 }}
+                        style={{ width: 84 }}
                         placeholder="最新"
                         value={endDateInput}
                         onChange={(e) => setEndDateInput(e.target.value)}
                       />
                     </label>
-                    <button
-                      type="button"
-                      className="rw-btn rw-btn-primary"
-                      disabled={running}
-                      onClick={() => void handleRunTrace()}
-                    >
-                      {running ? "回放中…" : "▶ 逐K回放"}
-                    </button>
-                  </div>
-                  <div className="rw-controls">
+                    {activeRosterItem ? (
+                      <button
+                        type="button"
+                        className="rw-btn rw-btn-primary"
+                        disabled={running}
+                        onClick={() => void runRosterItem(activeRosterItem, true)}
+                      >
+                        {running ? "回放中…" : "▶ 重算"}
+                      </button>
+                    ) : null}
                     {stockResult ? (
                       <DetailsLink
                         className="rw-btn"
                         tsCode={stockResult.resolvedTsCode}
                         tradeDate={selectedSnapshot?.tradeDate ?? stockResult.endDate}
                         sourcePath={sourcePath}
-                        navigationItems={[
-                          {
-                            tsCode: stockResult.resolvedTsCode,
-                            tradeDate:
-                              selectedSnapshot?.tradeDate ?? stockResult.endDate,
-                            sourcePath,
-                            name:
-                              stockResult.klinePayload?.watermark_name ||
-                              selectedStock.name,
-                          },
-                        ]}
+                        navigationItems={
+                          filteredRosterItems.length > 0
+                            ? filteredRosterItems.map((it) => ({
+                                tsCode: it.tsCode,
+                                tradeDate:
+                                  it.triggerTradeDate ||
+                                  selectedSnapshot?.tradeDate ||
+                                  stockResult.endDate,
+                                sourcePath,
+                                name: it.name,
+                              }))
+                            : [
+                                {
+                                  tsCode: stockResult.resolvedTsCode,
+                                  tradeDate:
+                                    selectedSnapshot?.tradeDate ?? stockResult.endDate,
+                                  sourcePath,
+                                  name:
+                                    stockResult.klinePayload?.watermark_name ||
+                                    selectedStock.name,
+                                },
+                              ]
+                        }
                       >
                         打开详情页
                       </DetailsLink>
                     ) : null}
                   </div>
-                </div>
-
-                {/* 可折叠高级参数：兜底卖出 / 来源基准日 / 旧筹码留存 */}
-                <details className="rw-advanced-details">
-                  <summary>
-                    高级参数（兜底卖出 / 来源留存基准 / 旧筹码留存
-                    {retentionEnabled ? " · 已启用" : ""}）
-                  </summary>
-                  <div className="rw-advanced-body">
-                    <div className="rw-controls">
-                      <label>
-                        兜底卖出{" "}
-                        <select
-                          className="rw-select"
-                          value={sellFallback}
-                          onChange={(e) =>
-                            setSellFallback(e.target.value as ChipSellFallback)
-                          }
-                        >
-                          <option value="proportional">按比例 (proportional)</option>
-                          <option value="retail_first">散户优先 (retail_first)</option>
-                        </select>
-                      </label>
-                      <label>
-                        来源留存基准日{" "}
-                        <input
-                          className="rw-input rw-mono"
-                          style={{ width: 96 }}
-                          placeholder="默认输出首日"
-                          value={attributionAnchor}
-                          onChange={(e) => setAttributionAnchor(e.target.value)}
-                        />
-                      </label>
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <input
-                          type="checkbox"
-                          checked={retentionEnabled}
-                          onChange={(e) => setRetentionEnabled(e.target.checked)}
-                        />
-                        启用固定区间旧筹码留存
-                      </label>
-                    </div>
-                    {retentionEnabled ? (
-                      <div className="rw-controls">
-                        <label>
-                          锚点日{" "}
-                          <input
-                            className="rw-input rw-mono"
-                            style={{ width: 92 }}
-                            placeholder="YYYYMMDD"
-                            value={retentionAnchor}
-                            onChange={(e) => setRetentionAnchor(e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          评估日{" "}
-                          <input
-                            className="rw-input rw-mono"
-                            style={{ width: 92 }}
-                            placeholder="YYYYMMDD"
-                            value={retentionEvaluation}
-                            onChange={(e) =>
-                              setRetentionEvaluation(e.target.value)
-                            }
-                          />
-                        </label>
-                        <label>
-                          低价{" "}
-                          <input
-                            className="rw-input rw-mono"
-                            style={{ width: 72 }}
-                            placeholder="前复权"
-                            value={retentionLow}
-                            onChange={(e) => setRetentionLow(e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          高价{" "}
-                          <input
-                            className="rw-input rw-mono"
-                            style={{ width: 72 }}
-                            placeholder="前复权"
-                            value={retentionHigh}
-                            onChange={(e) => setRetentionHigh(e.target.value)}
-                          />
-                        </label>
-                      </div>
-                    ) : null}
-                  </div>
-                </details>
-
-                {savedRuns.length > 1 ? (
-                  <div className="rw-controls">
-                    <span className="rw-muted">最近回放：</span>
-                    {savedRuns.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className="rw-btn"
-                        style={{
-                          padding: "2px 8px",
-                          fontSize: 11,
-                          borderColor:
-                            stockResult === item.data
-                              ? "var(--accent, #2563eb)"
-                              : undefined,
-                        }}
-                        onClick={() => {
-                          const last =
-                            item.data.snapshots[item.data.snapshots.length - 1]
-                              ?.tradeDate ?? "";
-                          setSelectedStock(item.stock);
-                          setStockResult(item.data);
-                          setSelectedTradeDate(last);
-                          setChartRevision((v) => v + 1);
-                        }}
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </section>
+                </section>
+              )}
 
               {stockResult ? (
                 <>
@@ -1237,6 +1999,7 @@ export default function ResearchChipPage() {
                       selectedTradeDate={
                         selectedSnapshot?.tradeDate ?? selectedTradeDate
                       }
+                      anchorTradeDate={chartAnchorTradeDate || undefined}
                       onSelectTradeDate={setSelectedTradeDate}
                     />
                   </div>
@@ -1264,6 +2027,15 @@ export default function ResearchChipPage() {
                         ) : null}
                       </div>
                       <div className="rw-controls">
+                        {modeTab === "roster" && chartAnchorTradeDate ? (
+                          <button
+                            type="button"
+                            className="rw-btn"
+                            onClick={() => selectDateSynced(chartAnchorTradeDate)}
+                          >
+                            定位触发日 ({formatTradeDateShort(chartAnchorTradeDate)})
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className="rw-btn"
@@ -1872,7 +2644,9 @@ export default function ResearchChipPage() {
                     className="rw-muted"
                     style={{ padding: 24, fontSize: 12 }}
                   >
-                    在左侧按四维维护好筹码规则后，用上方搜索框选择股票并点击「逐K回放」，即可在主图中拖动准线核对每日主散博弈、建仓来源、持仓年龄与分桶明细。
+                    {modeTab === "roster"
+                      ? "点击上方研究名单中的任意股票，即可自动回放并定位到该股对应触发日期的主图与每日主散博弈明细。"
+                      : "在左侧按四维维护好筹码规则后，用上方搜索框选择股票并点击「逐K回放」，即可在主图中拖动准线核对每日主散博弈、建仓来源、持仓年龄与分桶明细。"}
                   </div>
                 </section>
               )}

@@ -419,7 +419,7 @@ pub(super) fn build_snapshot_with_bins(
         .map(|origin| finite_value((main_total - origin.initial_main).max(0.0)))
         .transpose()?;
     let main_cost_gap =
-        if main_known_total_raw >= 1.0 && main_avg_cost > EPS && bar.close.is_finite() {
+        if main_known_total_raw >= 3.0 && main_avg_cost > EPS && bar.close.is_finite() {
             Some(finite_value(100.0 * (bar.close / main_avg_cost - 1.0))?)
         } else {
             None

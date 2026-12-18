@@ -81,6 +81,18 @@ pub(crate) const INVENTORY_RUNTIME_KEYS: &[&str] = &[
     "CYQ_MAIN_KNOWN",
     "CYQ_MAIN_RECENT20",
     "CYQ_MAIN_RECENT20_COST",
+    "CYQ_RAC",
+    "CYQ_RAC_CHG10",
+    "CYQ_R_PROFIT",
+    "CYQ_R_PROFIT_CHG10",
+    "CYQ_R_OVERHANG20",
+    "CYQ_R_OVERHANG20_CHG5",
+    "CYQ_R_OVERHANG20_REL20",
+    "CYQ_R_RECENT10",
+    "CYQ_R_RECENT10_CHG3",
+    "CYQ_R_RECENT10_REL15",
+    "CYQ_R_SOLD_RATIO",
+    "CYQ_R_SOLD_MA5",
 ];
 
 impl CompiledChipChangeConfig {
@@ -281,8 +293,10 @@ impl ChipChangeConfig {
             let assigned_names = collect_assigned_names_from_expr_program(&optimized_when_ast);
             // A dynamic holding condition still needs its stock background to be true.
             // Cache the stock-only AND terms once, then skip the bucket work on other days.
+            let buy_uses_dynamic_state = direction == ChipDirection::Buy
+                && program_depends_on_runtime_keys(&when_ast, INVENTORY_RUNTIME_KEYS);
             let mut stock_gate = None;
-            if sell_uses_dynamic_state {
+            if sell_uses_dynamic_state || buy_uses_dynamic_state {
                 let dynamic_keys = [
                     INVENTORY_RUNTIME_KEYS,
                     &["RATEO", "RATEH", "RATEL", "RATEC"],
@@ -337,6 +351,60 @@ impl ChipChangeConfig {
                         stock_gate = Some(Stmts {
                             item: vec![Stmt::Expr(Expr::Ident(key))],
                         });
+                    }
+                }
+            }
+            let mut stock_dynamic_gate = None;
+            let mut stock_dynamic_gate_assigned_names = Vec::new();
+            if sell_uses_dynamic_state {
+                let bucket_only_keys = [
+                    &["MAIN_CHIP_RATIO", "RATEO", "RATEH", "RATEL", "RATEC"][..],
+                    age_refs.as_slice(),
+                ]
+                .concat();
+                let mut locals = HashMap::new();
+                let mut prefix = Vec::new();
+                for stmt in when_ast
+                    .item
+                    .iter()
+                    .take(when_ast.item.len().saturating_sub(1))
+                {
+                    if let Stmt::Assign { name, value } = stmt {
+                        let is_bucket = expr_depends_on_dynamic(value, &locals, &bucket_only_keys);
+                        locals.insert(name.clone(), is_bucket);
+                        if !is_bucket {
+                            prefix.push(stmt.clone());
+                        }
+                    }
+                }
+                if let Some(Stmt::Expr(expr)) = when_ast.item.last() {
+                    let mut pending = vec![expr];
+                    let mut terms = Vec::new();
+                    while let Some(expr) = pending.pop() {
+                        if let Expr::Binary {
+                            op: crate::expr::parser::BinaryOp::And,
+                            lhs,
+                            rhs,
+                        } = expr
+                        {
+                            pending.push(rhs);
+                            pending.push(lhs);
+                        } else if !expr_depends_on_dynamic(expr, &locals, &bucket_only_keys) {
+                            terms.push(expr.clone());
+                        }
+                    }
+                    if let Some(gate) = terms.into_iter().reduce(|lhs, rhs| Expr::Binary {
+                        op: crate::expr::parser::BinaryOp::And,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    }) {
+                        prefix.push(Stmt::Expr(gate));
+                        let program = prune_unused_assignments(prefix);
+                        if program_depends_on_runtime_keys(&program, INVENTORY_RUNTIME_KEYS) {
+                            stock_dynamic_gate_assigned_names =
+                                collect_assigned_names_from_expr_program(&program);
+                            stock_dynamic_gate = Some(program);
+                        }
                     }
                 }
             }
@@ -432,6 +500,8 @@ impl ChipChangeConfig {
                 cached_exprs,
                 bucket_cached_exprs,
                 stock_gate,
+                stock_dynamic_gate,
+                stock_dynamic_gate_assigned_names,
                 age_condition,
                 static_age_mask: None,
                 assigned_names,
@@ -664,6 +734,10 @@ impl ChipChangeConfig {
         let uses_main_cost_history = strategies
             .iter()
             .any(|strategy| program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAC"]));
+        let main_cost_uses_series = uses_main_cost_history
+            && strategies.iter().any(|strategy| {
+                program_uses_keys_in_window_call(&strategy.when_ast, &["CYQ_MAC"])
+            });
         let uses_main_known_history = strategies.iter().any(|strategy| {
             program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAIN_KNOWN"])
         });
@@ -673,6 +747,58 @@ impl ChipChangeConfig {
                 &["CYQ_MAIN_RECENT20", "CYQ_MAIN_RECENT20_COST"],
             )
         });
+        let uses_retail_cost_history = strategies.iter().any(|strategy| {
+            program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_RAC", "CYQ_RAC_CHG10"])
+        });
+        let uses_retail_profit_history = strategies.iter().any(|strategy| {
+            program_depends_on_runtime_keys(
+                &strategy.when_ast,
+                &["CYQ_R_PROFIT", "CYQ_R_PROFIT_CHG10"],
+            )
+        });
+        let uses_retail_overhang20_history = strategies.iter().any(|strategy| {
+            program_depends_on_runtime_keys(
+                &strategy.when_ast,
+                &[
+                    "CYQ_R_OVERHANG20",
+                    "CYQ_R_OVERHANG20_CHG5",
+                    "CYQ_R_OVERHANG20_REL20",
+                ],
+            )
+        });
+        let uses_retail_recent10_history = strategies.iter().any(|strategy| {
+            program_depends_on_runtime_keys(
+                &strategy.when_ast,
+                &[
+                    "CYQ_R_RECENT10",
+                    "CYQ_R_RECENT10_CHG3",
+                    "CYQ_R_RECENT10_REL15",
+                ],
+            )
+        });
+        let uses_retail_sold_ratio_history = strategies.iter().any(|strategy| {
+            program_depends_on_runtime_keys(
+                &strategy.when_ast,
+                &["CYQ_R_SOLD_RATIO", "CYQ_R_SOLD_MA5"],
+            )
+        });
+        let retail_opponent_uses_series = (uses_retail_cost_history
+            || uses_retail_profit_history
+            || uses_retail_overhang20_history
+            || uses_retail_recent10_history
+            || uses_retail_sold_ratio_history)
+            && strategies.iter().any(|strategy| {
+                program_uses_keys_in_window_call(
+                    &strategy.when_ast,
+                    &[
+                        "CYQ_RAC",
+                        "CYQ_R_PROFIT",
+                        "CYQ_R_OVERHANG20",
+                        "CYQ_R_RECENT10",
+                        "CYQ_R_SOLD_RATIO",
+                    ],
+                )
+            });
         let history_keep_days = {
             let mut has_recursive = false;
             let mut max_warmup = 0usize;
@@ -714,7 +840,29 @@ impl ChipChangeConfig {
                     .saturating_add(32)
             }
         };
-        let flat_sell_plan = if !sell_uses_bucket_dynamic_state && !sell_uses_main_ratio_history {
+        let tail_sell_uses_point_rates = !sell_uses_main_ratio_history
+            && strategies
+                .iter()
+                .filter(|strategy| strategy.sell_uses_bucket_dynamic)
+                .all(|strategy| {
+                    strategy.optimized_when_ast.item.iter().all(|stmt| {
+                        expr_supports_point_evaluation(match stmt {
+                            Stmt::Assign { value, .. } => value,
+                            Stmt::Expr(expr) => expr,
+                        })
+                    }) && strategy.bucket_cached_exprs.iter().all(|cached| {
+                        cached.program.item.iter().all(|stmt| {
+                            expr_supports_point_evaluation(match stmt {
+                                Stmt::Assign { value, .. } => value,
+                                Stmt::Expr(expr) => expr,
+                            })
+                        })
+                    })
+                });
+        let dynamic_sell_uses_bucket_cache = strategies
+            .iter()
+            .any(|s| s.sell_uses_bucket_dynamic && !s.bucket_cached_exprs.is_empty());
+        let flat_sell_plan = if !dynamic_sell_uses_bucket_cache && !sell_uses_main_ratio_history {
             compile_flat_sell_plan(&strategies)
         } else {
             None
@@ -731,12 +879,20 @@ impl ChipChangeConfig {
             buy_rate_fields,
             age_boundaries,
             sell_uses_point_rates,
+            tail_sell_uses_point_rates,
             flat_sell_plan,
             sell_uses_main_ratio_history,
             sell_uses_bucket_dynamic_state,
             uses_main_cost_history,
+            main_cost_uses_series,
             uses_main_known_history,
             uses_main_recent20_history,
+            uses_retail_cost_history,
+            uses_retail_profit_history,
+            uses_retail_overhang20_history,
+            uses_retail_recent10_history,
+            uses_retail_sold_ratio_history,
+            retail_opponent_uses_series,
             history_keep_days,
         })
     }
@@ -938,6 +1094,70 @@ pub(super) fn optimize_strategy_expr(
     }
 }
 
+fn program_uses_keys_in_window_call(program: &Stmts, keys: &[&str]) -> bool {
+    let mut locals: HashMap<String, bool> = HashMap::new();
+    let mut in_window = false;
+    fn expr_has_key(expr: &Expr, locals: &HashMap<String, bool>, keys: &[&str]) -> bool {
+        match expr {
+            Expr::Ident(name) => {
+                locals.get(name).copied().unwrap_or(false)
+                    || keys.iter().any(|k| name.eq_ignore_ascii_case(k))
+            }
+            Expr::Unary { rhs, .. } => expr_has_key(rhs, locals, keys),
+            Expr::Binary { lhs, rhs, .. } => {
+                expr_has_key(lhs, locals, keys) || expr_has_key(rhs, locals, keys)
+            }
+            Expr::Call { args, .. } => args.iter().any(|a| expr_has_key(a, locals, keys)),
+            Expr::Number(_) => false,
+        }
+    }
+    fn walk(expr: &Expr, locals: &HashMap<String, bool>, keys: &[&str], in_window: &mut bool) {
+        if *in_window {
+            return;
+        }
+        match expr {
+            Expr::Call { name, args } => {
+                let is_point = matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "ABS" | "MAX" | "MIN" | "DIV" | "IF" | "NOT" | "ISVALID" | "ROUND" | "FLOOR" | "CEIL"
+                );
+                if !is_point && args.iter().any(|a| expr_has_key(a, locals, keys)) {
+                    *in_window = true;
+                    return;
+                }
+                for a in args {
+                    walk(a, locals, keys, in_window);
+                }
+            }
+            Expr::Unary { rhs, .. } => walk(rhs, locals, keys, in_window),
+            Expr::Binary { lhs, rhs, .. } => {
+                walk(lhs, locals, keys, in_window);
+                walk(rhs, locals, keys, in_window);
+            }
+            Expr::Number(_) | Expr::Ident(_) => {}
+        }
+    }
+    for stmt in &program.item {
+        match stmt {
+            Stmt::Assign { name, value } => {
+                walk(value, &locals, keys, &mut in_window);
+                if in_window {
+                    return true;
+                }
+                let dep = expr_has_key(value, &locals, keys);
+                locals.insert(name.clone(), dep);
+            }
+            Stmt::Expr(expr) => {
+                walk(expr, &locals, keys, &mut in_window);
+                if in_window {
+                    return true;
+                }
+            }
+        }
+    }
+    in_window
+}
+
 fn program_depends_on_runtime_keys(program: &Stmts, runtime_keys: &[&str]) -> bool {
     let mut locals = HashMap::new();
     for stmt in &program.item {
@@ -1101,10 +1321,11 @@ fn compile_flat_sell_plan(strategies: &[CompiledChipChangeStrategy]) -> Option<F
     let mut var_index: HashMap<String, u16> = HashMap::new();
     let mut rules = Vec::new();
 
-    for strategy in strategies
-        .iter()
-        .filter(|s| s.direction == ChipDirection::Sell && !s.sell_uses_stock_dynamic_only)
-    {
+    for strategy in strategies.iter().filter(|s| {
+        s.direction == ChipDirection::Sell
+            && !s.sell_uses_stock_dynamic_only
+            && !s.sell_uses_bucket_dynamic
+    }) {
         if !strategy.sell_uses_dynamic_state {
             let prog = compile_flat_prog(
                 &strategy.bucket_cached_exprs,

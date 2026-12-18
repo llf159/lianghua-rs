@@ -26,7 +26,7 @@ pub(super) const CYQ_CHEN_SNAPSHOT_TABLE: &str = "cyq_chen_snapshot";
 pub(super) const CYQ_CHEN_BIN_TABLE: &str = "cyq_chen_bin";
 pub(super) const CYQ_CHEN_META_TABLE: &str = "cyq_chen_meta";
 pub(super) const DEFAULT_ADJ_TYPE: &str = "qfq";
-pub(super) const CYQ_CHEN_SCHEMA_VERSION: &str = "10";
+pub(super) const CYQ_CHEN_SCHEMA_VERSION: &str = "11";
 
 // 在任务边界取样，避免运行中频繁收缩队列或修改共享数据库设置。
 #[derive(Clone, Copy)]
@@ -118,6 +118,7 @@ pub struct CyqChenCheckpointRecovery<'a> {
 }
 
 const CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX: &str = "bz1:";
+const CYQ_CHEN_CP_STATE_V2_PREFIX: &str = "bz2:";
 
 fn compress_bytes_with_prefix(prefix: &str, bytes: &[u8]) -> Result<String, String> {
     use base64::Engine as _;
@@ -163,7 +164,7 @@ pub(super) fn encode_cyq_chen_checkpoint_state(
 ) -> Result<String, String> {
     let bytes = bincode_next::encode_to_vec(state, bincode_next::config::standard())
         .map_err(|e| format!("筹码特征检查点编码失败: {e}"))?;
-    compress_bytes_with_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX, &bytes)
+    compress_bytes_with_prefix(CYQ_CHEN_CP_STATE_V2_PREFIX, &bytes)
 }
 
 pub(super) fn decode_cyq_chen_checkpoint(
@@ -190,12 +191,18 @@ pub(super) fn decode_cyq_chen_checkpoint(
 
     let feature_raw = feature_raw.ok_or_else(|| "缺少筹码特征检查点".to_string())?;
     let state: crate::data::cyq_chen::ChenChipFeatureState =
-        if let Some(b64) = feature_raw.strip_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX) {
+        if let Some(b64) = feature_raw.strip_prefix(CYQ_CHEN_CP_STATE_V2_PREFIX) {
             let bytes = decompress_b64_bytes(b64)?;
             let (decoded, _) =
                 bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
                     .map_err(|e| format!("筹码特征检查点二进制解码失败: {e}"))?;
             decoded
+        } else if let Some(b64) = feature_raw.strip_prefix(CYQ_CHEN_CP_BINCODE_ZLIB_PREFIX) {
+            let bytes = decompress_b64_bytes(b64)?;
+            let (decoded, _): (crate::data::cyq_chen::LegacyChenChipFeatureStateV1, usize) =
+                bincode_next::decode_from_slice(&bytes, bincode_next::config::standard())
+                    .map_err(|e| format!("旧版筹码特征检查点二进制解码失败: {e}"))?;
+            decoded.into()
         } else {
             serde_json::from_str(feature_raw).map_err(|e| format!("筹码特征检查点损坏: {e}"))?
         };

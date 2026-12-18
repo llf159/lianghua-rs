@@ -710,3 +710,141 @@
   overflow: hidden;
   background: var(--surface-muted, #e2e8f0);
 }
+
+/* === 筹码研究：名单模式（左侧定高分页列表） === */
+
+.rw-left-seg {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.rw-roster-side-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rw-roster-expr {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--surface-muted, #f8fafc);
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  font-size: 11px;
+  overflow: hidden;
+}
+
+.rw-roster-expr code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.rw-roster-side-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rw-roster-side-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 460px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.rw-roster-side-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  border-radius: 6px;
+  background: var(--surface-card, #ffffff);
+  color: var(--text-primary, #1e293b);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rw-roster-side-item:hover {
+  border-color: var(--accent, #2563eb);
+  background: rgba(37, 99, 235, 0.04);
+}
+
+.rw-roster-side-item.is-active {
+  border-color: var(--accent, #2563eb);
+  background: rgba(37, 99, 235, 0.1);
+}
+
+.rw-roster-side-row1,
+.rw-roster-side-row2 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rw-roster-side-name,
+.rw-roster-side-meta {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rw-roster-side-date {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent, #2563eb);
+}
+
+.rw-roster-side-row2 {
+  font-size: 11px;
+}
+
+.rw-roster-side-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle, #e2e8f0);
+  font-size: 12px;
+}
+
+.rw-roster-top-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rw-roster-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--surface-muted, #f8fafc);
+  border: 1px dashed var(--border-subtle, #cbd5e1);
+  font-size: 12px;
+  color: var(--text-secondary, #64748b);
+}

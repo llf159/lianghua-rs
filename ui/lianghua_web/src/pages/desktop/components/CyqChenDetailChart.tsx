@@ -10,11 +10,13 @@ export default function CyqChenDetailChart({
   ref,
   data,
   selectedTradeDate,
+  anchorTradeDate,
   onSelectTradeDate,
 }: {
   ref: Ref<DetailChartHandle>;
   data: CyqChenSingleStockData;
   selectedTradeDate: string;
+  anchorTradeDate?: string;
   onSelectTradeDate: (date: string) => void;
 }) {
   const cardRef = useRef<HTMLElement>(null);
@@ -142,7 +144,7 @@ export default function CyqChenDetailChart({
       kline={kline}
       sourcePathTrimmed=""
       resolvedTsCode={data.resolvedTsCode}
-      resolvedTradeDate={data.endDate}
+      resolvedTradeDate={anchorTradeDate || data.endDate}
       quoteTradeDate={null}
       overviewName={kline.watermark_name}
       watermarkConcept=""

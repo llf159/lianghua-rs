@@ -21,6 +21,11 @@ pub(super) struct ChipInventoryLedger {
     main_known_series: Arc<Vec<Option<f64>>>,
     main_recent20_total_series: Arc<Vec<Option<f64>>>,
     main_recent20_cost_series: Arc<Vec<Option<f64>>>,
+    retail_cost_series: Arc<Vec<Option<f64>>>,
+    retail_profit_ratio_series: Arc<Vec<Option<f64>>>,
+    retail_overhang20_series: Arc<Vec<Option<f64>>>,
+    retail_recent10_total_series: Arc<Vec<Option<f64>>>,
+    retail_sold_ratio_series: Arc<Vec<Option<f64>>>,
 }
 
 impl ChipInventoryLedger {
@@ -59,9 +64,10 @@ impl ChipInventoryLedger {
             capture.begin_day(buckets, ages, day);
         }
         let (main_before, retail_before) = holder_chip_totals(buckets);
-        for (enabled, key, alias, history, series) in [
+        for (enabled, use_series, key, alias, history, series) in [
             (
                 config.uses_main_cost_history,
+                config.main_cost_uses_series,
                 "CYQ_MAC",
                 "cyq_mac",
                 &features.main_cost_history,
@@ -69,6 +75,7 @@ impl ChipInventoryLedger {
             ),
             (
                 config.uses_main_known_history,
+                true,
                 "CYQ_MAIN_KNOWN",
                 "cyq_main_known",
                 &features.main_known_history,
@@ -76,6 +83,7 @@ impl ChipInventoryLedger {
             ),
             (
                 config.uses_main_recent20_history,
+                true,
                 "CYQ_MAIN_RECENT20",
                 "cyq_main_recent20",
                 &features.main_recent20_total_history,
@@ -83,14 +91,63 @@ impl ChipInventoryLedger {
             ),
             (
                 config.uses_main_recent20_history,
+                true,
                 "CYQ_MAIN_RECENT20_COST",
                 "cyq_main_recent20_cost",
                 &features.main_recent20_cost_history,
                 &mut self.main_recent20_cost_series,
             ),
+            (
+                config.uses_retail_cost_history,
+                config.retail_opponent_uses_series,
+                "CYQ_RAC",
+                "cyq_rac",
+                &features.retail_cost_history,
+                &mut self.retail_cost_series,
+            ),
+            (
+                config.uses_retail_profit_history,
+                config.retail_opponent_uses_series,
+                "CYQ_R_PROFIT",
+                "cyq_r_profit",
+                &features.retail_profit_ratio_history,
+                &mut self.retail_profit_ratio_series,
+            ),
+            (
+                config.uses_retail_overhang20_history,
+                config.retail_opponent_uses_series,
+                "CYQ_R_OVERHANG20",
+                "cyq_r_overhang20",
+                &features.retail_overhang20_history,
+                &mut self.retail_overhang20_series,
+            ),
+            (
+                config.uses_retail_recent10_history,
+                config.retail_opponent_uses_series,
+                "CYQ_R_RECENT10",
+                "cyq_r_recent10",
+                &features.retail_recent10_total_history,
+                &mut self.retail_recent10_total_series,
+            ),
+            (
+                config.uses_retail_sold_ratio_history,
+                config.retail_opponent_uses_series,
+                "CYQ_R_SOLD_RATIO",
+                "cyq_r_sold_ratio",
+                &features.retail_sold_ratio_history,
+                &mut self.retail_sold_ratio_series,
+            ),
         ] {
             if !enabled {
                 continue;
+            }
+            if !use_series {
+                if let Some((_, val)) = history.last() {
+                    for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
+                        set_num_with_alias(runtime, key, alias, *val);
+                    }
+                    continue;
+                }
             }
             if series.is_empty() {
                 let required_len = features.observed_days.min(config.history_keep_days);
@@ -131,6 +188,101 @@ impl ChipInventoryLedger {
             ),
         ] {
             set_num_with_alias(buy_runtime, key, alias, value);
+        }
+        // O(1) 标量派生对手盘跨日变化指标，避免表达式层对动态序列调用 REF/MA/HHV 触发 O(T^2) 整列重算。
+        if config.uses_retail_cost_history {
+            let chg10 = if features.retail_cost_history.len() > 10 {
+                let cur = features.retail_cost_history.last().unwrap().1;
+                let prev = features.retail_cost_history[features.retail_cost_history.len() - 11].1;
+                if prev > EPS {
+                    (cur / prev - 1.0) * 100.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            for rt in [&mut *buy_runtime, &mut *sell_runtime] {
+                set_num_with_alias(rt, "CYQ_RAC_CHG10", "cyq_rac_chg10", chg10);
+            }
+        }
+        if config.uses_retail_profit_history {
+            let chg10 = if features.retail_profit_ratio_history.len() > 10 {
+                let cur = features.retail_profit_ratio_history.last().unwrap().1;
+                let prev = features.retail_profit_ratio_history
+                    [features.retail_profit_ratio_history.len() - 11]
+                    .1;
+                cur - prev
+            } else {
+                0.0
+            };
+            for rt in [&mut *buy_runtime, &mut *sell_runtime] {
+                set_num_with_alias(rt, "CYQ_R_PROFIT_CHG10", "cyq_r_profit_chg10", chg10);
+            }
+        }
+        if config.uses_retail_overhang20_history {
+            let h = &features.retail_overhang20_history;
+            let chg5 = if h.len() > 5 {
+                h.last().unwrap().1 - h[h.len() - 6].1
+            } else {
+                0.0
+            };
+            let rel20 = if h.len() > 1 {
+                let cur = h.last().unwrap().1;
+                let start = h.len().saturating_sub(21);
+                let prev_max = h[start..h.len() - 1]
+                    .iter()
+                    .map(|(_, v)| *v)
+                    .fold(0.0_f64, f64::max);
+                if prev_max > EPS { cur / prev_max } else { 1.0 }
+            } else {
+                1.0
+            };
+            for rt in [&mut *buy_runtime, &mut *sell_runtime] {
+                set_num_with_alias(rt, "CYQ_R_OVERHANG20_CHG5", "cyq_r_overhang20_chg5", chg5);
+                set_num_with_alias(
+                    rt,
+                    "CYQ_R_OVERHANG20_REL20",
+                    "cyq_r_overhang20_rel20",
+                    rel20,
+                );
+            }
+        }
+        if config.uses_retail_recent10_history {
+            let h = &features.retail_recent10_total_history;
+            let chg3 = if h.len() > 3 {
+                h.last().unwrap().1 - h[h.len() - 4].1
+            } else {
+                0.0
+            };
+            let rel15 = if h.len() > 1 {
+                let cur = h.last().unwrap().1;
+                let start = h.len().saturating_sub(16);
+                let prev_max = h[start..h.len() - 1]
+                    .iter()
+                    .map(|(_, v)| *v)
+                    .fold(0.0_f64, f64::max);
+                if prev_max > EPS { cur / prev_max } else { 1.0 }
+            } else {
+                1.0
+            };
+            for rt in [&mut *buy_runtime, &mut *sell_runtime] {
+                set_num_with_alias(rt, "CYQ_R_RECENT10_CHG3", "cyq_r_recent10_chg3", chg3);
+                set_num_with_alias(rt, "CYQ_R_RECENT10_REL15", "cyq_r_recent10_rel15", rel15);
+            }
+        }
+        if config.uses_retail_sold_ratio_history {
+            let h = &features.retail_sold_ratio_history;
+            let ma5 = if !h.is_empty() {
+                let start = h.len().saturating_sub(5);
+                let slice = &h[start..];
+                slice.iter().map(|(_, v)| *v).sum::<f64>() / slice.len() as f64
+            } else {
+                0.0
+            };
+            for rt in [&mut *buy_runtime, &mut *sell_runtime] {
+                set_num_with_alias(rt, "CYQ_R_SOLD_MA5", "cyq_r_sold_ma5", ma5);
+            }
         }
         self.before.clear();
         self.before
@@ -214,6 +366,9 @@ impl ChipInventoryLedger {
         }
         normalize_buckets(buckets)?;
         ages.normalize(buckets);
+        if let Some(capture) = attribution.as_deref_mut() {
+            capture.normalize(buckets);
+        }
         features.observe(
             bar,
             buckets,
@@ -289,6 +444,81 @@ impl ChipInventoryLedger {
             || (flow.main_bought + flow.retail_bought - bar.model_turnover_rate).abs() > EPS
         {
             return Err("筹码结算成交不守恒".into());
+        }
+        if config.uses_retail_cost_history
+            || config.uses_retail_profit_history
+            || config.uses_retail_overhang20_history
+        {
+            let mut retail_total = 0.0;
+            let mut retail_weighted_cost = 0.0;
+            let mut retail_profit = 0.0;
+            let mut retail_overhang20 = 0.0;
+            let close = bar.close;
+            let upper20 = close * 1.20;
+            for bucket in buckets.iter() {
+                let r = bucket.retail_chip;
+                if r <= 0.0 {
+                    continue;
+                }
+                let p = bucket.price();
+                retail_total += r;
+                retail_weighted_cost += p * r;
+                if p <= close {
+                    retail_profit += r;
+                } else if p <= upper20 {
+                    retail_overhang20 += r;
+                }
+            }
+            if config.uses_retail_cost_history {
+                let rac = if retail_total > EPS {
+                    retail_weighted_cost / retail_total
+                } else {
+                    0.0
+                };
+                features
+                    .retail_cost_history
+                    .push((bar.trade_date.clone(), rac));
+                trim_history(&mut features.retail_cost_history);
+            }
+            if config.uses_retail_profit_history {
+                let profit_ratio = if retail_total > EPS {
+                    (retail_profit / retail_total) * 100.0
+                } else {
+                    0.0
+                };
+                features
+                    .retail_profit_ratio_history
+                    .push((bar.trade_date.clone(), profit_ratio));
+                trim_history(&mut features.retail_profit_ratio_history);
+            }
+            if config.uses_retail_overhang20_history {
+                features
+                    .retail_overhang20_history
+                    .push((bar.trade_date.clone(), retail_overhang20));
+                trim_history(&mut features.retail_overhang20_history);
+            }
+        }
+        if config.uses_retail_recent10_history {
+            let (quantity, _) = features
+                .holder_ages
+                .as_ref()
+                .ok_or("近期散户筹码缺少年龄账本")?
+                .recent_holder_position(1, day, 10);
+            features
+                .retail_recent10_total_history
+                .push((bar.trade_date.clone(), quantity));
+            trim_history(&mut features.retail_recent10_total_history);
+        }
+        if config.uses_retail_sold_ratio_history {
+            let sold_ratio = if bar.model_turnover_rate > EPS {
+                (flow.retail_sold / bar.model_turnover_rate) * 100.0
+            } else {
+                0.0
+            };
+            features
+                .retail_sold_ratio_history
+                .push((bar.trade_date.clone(), sold_ratio));
+            trim_history(&mut features.retail_sold_ratio_history);
         }
         Ok(flow)
     }
@@ -523,6 +753,99 @@ bias = 0.25
                 actual.flow.as_ref().unwrap().main_sold,
             );
             assert_eq!(expected.holder_age_pcts, actual.holder_age_pcts);
+        }
+    }
+
+    #[test]
+    fn retail_opponent_history_is_lagged_and_resumes_continuously() {
+        let text = r#"
+version=5
+sell_fallback="proportional"
+[[strategy]]
+name="retail sell"
+holder="retail"
+direction="sell"
+when="C>0"
+bias=1.0
+[[strategy]]
+name="main buy on opponent"
+holder="main"
+direction="buy"
+when="CYQ_RAC>0 AND REF(CYQ_RAC,1)>0 AND CYQ_R_PROFIT>=0 AND CYQ_R_OVERHANG20>=0 AND CYQ_R_RECENT10>=0 AND CYQ_R_SOLD_RATIO>=0"
+bias=2.0
+[[strategy]]
+name="retail buy"
+holder="retail"
+direction="buy"
+when="C>0"
+bias=1.0
+"#;
+        let config = ChipChangeConfig::from_toml_str(text)
+            .unwrap()
+            .compile()
+            .unwrap();
+        let row = sample_row_data();
+        let n = row.trade_dates.len();
+        let compute = ChenChipConfig {
+            warmup_days: 0,
+            bucket_pct: 5.0,
+        };
+        let mut full_state = ChenChipFeatureState::default();
+        let full = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &row,
+            &row.trade_dates[0],
+            &config,
+            compute,
+            &mut full_state,
+        )
+        .unwrap();
+        assert_eq!(full_state.retail_cost_history.len(), n);
+        assert_eq!(full_state.retail_profit_ratio_history.len(), n);
+        assert_eq!(full_state.retail_overhang20_history.len(), n);
+        assert_eq!(full_state.retail_recent10_total_history.len(), n);
+        assert_eq!(full_state.retail_sold_ratio_history.len(), n);
+
+        let mut prefix = row.clone();
+        prefix.trade_dates.truncate(2);
+        for values in prefix.cols.values_mut() {
+            values.truncate(2);
+        }
+        let mut prefix_state = ChenChipFeatureState::default();
+        let head = compute_chen_chip_snapshots_with_compiled_config_with_features(
+            &prefix,
+            &row.trade_dates[0],
+            &config,
+            compute,
+            &mut prefix_state,
+        )
+        .unwrap();
+        let encoded =
+            crate::data::cyq_chen_data::encode_cyq_chen_checkpoint_state(&prefix_state).unwrap();
+        let encoded_bins =
+            crate::data::cyq_chen_data::encode_cyq_chen_checkpoint_bins(&head[1].bins).unwrap();
+        let (decoded_bins, mut restored) = crate::data::cyq_chen_data::decode_cyq_chen_checkpoint(
+            &row.trade_dates[1],
+            &encoded_bins,
+            Some(&encoded),
+        )
+        .unwrap();
+        let tail =
+            compute_chen_chip_snapshots_from_initial_bins_with_compiled_config_with_features(
+                &row,
+                &row.trade_dates[2],
+                &decoded_bins,
+                &[],
+                &config,
+                compute,
+                &mut restored,
+            )
+            .unwrap();
+        for (expected, actual) in full[2..].iter().zip(&tail) {
+            assert_close(expected.main_total, actual.main_total);
+            assert_close(
+                expected.flow.as_ref().unwrap().main_bought,
+                actual.flow.as_ref().unwrap().main_bought,
+            );
         }
     }
 }

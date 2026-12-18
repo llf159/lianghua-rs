@@ -26,6 +26,7 @@ use crate::data::cyq_chen::simulate::{
 #[cfg(test)]
 mod test_support;
 
+pub(in crate::data) use features::LegacyChenChipFeatureStateV1;
 pub use features::{CYQ_CHEN_AGE_SUMMARY_VERSION, CYQ_CHEN_FEATURE_VERSION, ChenChipFeatureState};
 
 pub use config::{
@@ -154,10 +155,18 @@ pub struct CompiledChipChangeConfig {
     sell_uses_stock_totals: bool,
     sell_uses_bucket_cost: bool,
     sell_uses_point_rates: bool,
+    tail_sell_uses_point_rates: bool,
     flat_sell_plan: Option<config::FlatSellPlan>,
     uses_main_cost_history: bool,
+    main_cost_uses_series: bool,
     uses_main_known_history: bool,
     uses_main_recent20_history: bool,
+    uses_retail_cost_history: bool,
+    uses_retail_profit_history: bool,
+    uses_retail_overhang20_history: bool,
+    uses_retail_recent10_history: bool,
+    uses_retail_sold_ratio_history: bool,
+    retail_opponent_uses_series: bool,
     history_keep_days: usize,
     pub(in crate::data) sell_uses_main_ratio_history: bool,
     pub(in crate::data) sell_uses_bucket_dynamic_state: bool,
@@ -176,6 +185,8 @@ pub struct CompiledChipChangeStrategy {
     cached_exprs: Vec<CompiledChipCachedExpr>,
     bucket_cached_exprs: Vec<CompiledChipCachedExpr>,
     stock_gate: Option<Stmts>,
+    stock_dynamic_gate: Option<Stmts>,
+    stock_dynamic_gate_assigned_names: Vec<String>,
     age_condition: Option<CompiledChipAgeCondition>,
     static_age_mask: Option<u64>,
     assigned_names: Vec<String>,

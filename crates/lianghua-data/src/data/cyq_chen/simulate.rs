@@ -716,13 +716,27 @@ pub(super) fn apply_sell_for_day(
     scratch.stock_gates.clear();
     scratch.stock_gates.reserve(chip_config.strategies.len());
     for strategy in &chip_config.strategies {
-        let active = match strategy.stock_gate.as_ref() {
+        if strategy.direction != ChipDirection::Sell {
+            scratch.stock_gates.push(true);
+            continue;
+        }
+        let mut active = match strategy.stock_gate.as_ref() {
             Some(gate) => bucket_runtime
                 .eval_program_bool_at(gate, day_index)
                 .map(|value| value.unwrap_or(false))
                 .map_err(|error| format!("策略 {} 背景计算错误: {}", strategy.name, error.msg))?,
             None => true,
         };
+        if active && let Some(dyn_gate) = strategy.stock_dynamic_gate.as_ref() {
+            active = condition_triggered_at(
+                bucket_runtime,
+                dyn_gate,
+                &strategy.stock_dynamic_gate_assigned_names,
+                &strategy.name,
+                bars.len(),
+                day_index,
+            )?;
+        }
         scratch.stock_gates.push(active);
     }
 
@@ -908,7 +922,7 @@ pub(super) fn apply_sell_for_day(
                     return Err("价格分桶中点价非法".to_string());
                 }
                 if !track_triggers && let Some(plan) = &chip_config.flat_sell_plan {
-                    let history = build_flat_sell_bias_history(
+                    let mut history = build_flat_sell_bias_history(
                         plan,
                         bucket_runtime,
                         bars,
@@ -919,6 +933,13 @@ pub(super) fn apply_sell_for_day(
                         chip_config.sell_has_static_age,
                         &mut scratch.flat,
                     )?;
+                    history.tail_rules = chip_config
+                        .strategies
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.sell_uses_bucket_dynamic)
+                        .map(|(i, _)| i)
+                        .collect();
                     buckets[bucket_index].sell_bias = Some(Box::new(history));
                 } else {
                     if chip_config.sell_uses_bucket_cost {
@@ -1144,7 +1165,9 @@ pub(super) fn apply_sell_for_day(
             }
             let mut main = history.biases[local_day].0 + day_main_bias;
             let mut retail = history.biases[local_day].1 + day_retail_bias;
-            if !history.tail_rules.is_empty() {
+            if !history.tail_rules.is_empty()
+                && history.tail_rules.iter().any(|&i| scratch.stock_gates[i])
+            {
                 if chip_config.sell_uses_bucket_cost {
                     set_runtime_value(
                         bucket_runtime,
@@ -1152,7 +1175,28 @@ pub(super) fn apply_sell_for_day(
                         Value::Num(bucket.price()),
                     );
                 }
-                if inject_bucket_rate_series(
+                if chip_config.tail_sell_uses_point_rates {
+                    let bar = bars[day_index]
+                        .as_ref()
+                        .ok_or_else(|| format!("第{day_index}根K线缺少有效数据"))?;
+                    let cost = bucket.price();
+                    for (needed, (key, alias, price)) in chip_config.sell_rate_fields.iter().zip([
+                        ("RATEO", "rateo", bar.open),
+                        ("RATEH", "rateh", bar.high),
+                        ("RATEL", "ratel", bar.low),
+                        ("RATEC", "ratec", bar.close),
+                    ]) {
+                        if *needed {
+                            set_num_with_alias(
+                                bucket_runtime,
+                                key,
+                                alias,
+                                (price - cost) / cost * 100.0,
+                            );
+                        }
+                    }
+                    rate_injected_for_cache = true;
+                } else if inject_bucket_rate_series(
                     bucket,
                     bars,
                     chip_config.sell_rate_fields,
@@ -1976,6 +2020,15 @@ pub(super) fn strategy_bias_at(
     len: usize,
     day_index: usize,
 ) -> Result<Option<f64>, String> {
+    if let Some(gate) = strategy.stock_gate.as_ref() {
+        let active = runtime
+            .eval_program_bool_at(gate, day_index)
+            .map(|value| value.unwrap_or(false))
+            .map_err(|error| format!("策略 {} 背景计算错误: {}", strategy.name, error.msg))?;
+        if !active {
+            return Ok(None);
+        }
+    }
     if !condition_triggered_at(
         runtime,
         &strategy.optimized_when_ast,

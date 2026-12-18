@@ -16,6 +16,7 @@ import {
   INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY,
   writeStoredIntradayMonitorWatchlist,
 } from '../../shared/intradayMonitorWatchlist'
+import { writeStoredChipResearchRoster } from '../../shared/chipResearchWatchlist'
 import ExpressionStockPickTemplateManagerModal, {
   type ExpressionStockPickTemplate,
 } from './components/ExpressionStockPickTemplateManagerModal'
@@ -39,7 +40,7 @@ type PersistedExpressionStockPickFilterState = {
   board: (typeof STOCK_PICK_BOARD_OPTIONS)[number]
   defaultBoardFilter: (typeof STOCK_PICK_BOARD_OPTIONS)[number]
   referenceTradeDate: string
-  lookbackPeriods: string
+  startTradeDate: string
   scopeWay: (typeof STOCK_PICK_SCOPE_OPTIONS)[number]
   consecThreshold: string
   expression: string
@@ -58,11 +59,7 @@ type LegacyPersistedExpressionStockPickState = Partial<PersistedExpressionStockP
   startDate?: string
   endDate?: string
   resolvedEndDate?: string
-}
-
-function parsePositiveInt(value: string, fallback: number) {
-  const parsed = Number(value)
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback
+  lookbackPeriods?: string
 }
 
 function normalizeTemplate(input: unknown): ExpressionStockPickTemplate | null {
@@ -76,6 +73,29 @@ function normalizeTemplate(input: unknown): ExpressionStockPickTemplate | null {
     name: item.name,
     expression: item.expression,
   }
+}
+
+function toIsoDate(value: string) {
+  const digits = value.trim().replaceAll('-', '')
+  if (digits.length !== 8) return ''
+  return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`
+}
+
+function fromIsoDate(value: string) {
+  return value.trim().replaceAll('-', '')
+}
+
+function resolveTradeDateOnOrBefore(tradeDates: string[], targetYmd: string) {
+  if (!targetYmd || tradeDates.length === 0) return targetYmd
+  let best = ''
+  let earliest = tradeDates[0]
+  for (const d of tradeDates) {
+    if (d < earliest) earliest = d
+    if (d <= targetYmd && d > best) {
+      best = d
+    }
+  }
+  return best || earliest
 }
 
 function buildStockCodeText(
@@ -137,8 +157,12 @@ export default function ExpressionStockPickPage() {
           : typeof merged.endDate === 'string'
             ? merged.endDate
             : '',
-      lookbackPeriods:
-        typeof merged.lookbackPeriods === 'string' ? merged.lookbackPeriods : '1',
+      startTradeDate:
+        typeof merged.startTradeDate === 'string'
+          ? merged.startTradeDate
+          : typeof merged.startDate === 'string'
+            ? merged.startDate
+            : '',
       scopeWay:
         merged.scopeWay && STOCK_PICK_SCOPE_OPTIONS.includes(merged.scopeWay)
           ? merged.scopeWay
@@ -171,7 +195,7 @@ export default function ExpressionStockPickPage() {
     () => persistedState?.board ?? readStoredDefaultBoardFilter(),
   )
   const [referenceTradeDate, setReferenceTradeDate] = useState(() => persistedState?.referenceTradeDate ?? '')
-  const [lookbackPeriods, setLookbackPeriods] = useState(() => persistedState?.lookbackPeriods ?? '1')
+  const [startTradeDate, setStartTradeDate] = useState(() => persistedState?.startTradeDate ?? '')
   const [scopeWay, setScopeWay] = useState<(typeof STOCK_PICK_SCOPE_OPTIONS)[number]>(() => persistedState?.scopeWay ?? 'LAST')
   const [consecThreshold, setConsecThreshold] = useState(() => persistedState?.consecThreshold ?? '2')
   const [expression, setExpression] = useState(() => persistedState?.expression ?? DEFAULT_EXPRESSION)
@@ -209,6 +233,39 @@ export default function ExpressionStockPickPage() {
     }
   }, [board, excludeStBoard])
 
+  const { earliestTradeDate, latestAvailableTradeDate } = useMemo(() => {
+    if (tradeDateOptions.length === 0) {
+      return { earliestTradeDate: '', latestAvailableTradeDate: latestTradeDate || '' }
+    }
+    let min = tradeDateOptions[0]
+    let max = tradeDateOptions[0]
+    for (const d of tradeDateOptions) {
+      if (d < min) min = d
+      if (d > max) max = d
+    }
+    return { earliestTradeDate: min, latestAvailableTradeDate: max }
+  }, [tradeDateOptions, latestTradeDate])
+
+  const effectiveStartTradeDate = useMemo(() => {
+    if (startTradeDate && (!referenceTradeDate || startTradeDate <= referenceTradeDate)) {
+      return startTradeDate
+    }
+    return referenceTradeDate
+  }, [startTradeDate, referenceTradeDate])
+
+  const selectedLookbackPeriods = useMemo(() => {
+    if (!referenceTradeDate || !effectiveStartTradeDate || tradeDateOptions.length === 0) {
+      return 1
+    }
+    let count = 0
+    for (const d of tradeDateOptions) {
+      if (d >= effectiveStartTradeDate && d <= referenceTradeDate) {
+        count += 1
+      }
+    }
+    return Math.max(1, count)
+  }, [tradeDateOptions, referenceTradeDate, effectiveStartTradeDate])
+
   useEffect(() => {
     writeJsonStorage(
       window.sessionStorage,
@@ -217,13 +274,13 @@ export default function ExpressionStockPickPage() {
         board,
         defaultBoardFilter: readStoredDefaultBoardFilter(),
         referenceTradeDate,
-        lookbackPeriods,
+        startTradeDate: effectiveStartTradeDate,
         scopeWay,
         consecThreshold,
         expression,
       } satisfies PersistedExpressionStockPickFilterState,
     )
-  }, [board, referenceTradeDate, lookbackPeriods, scopeWay, consecThreshold, expression])
+  }, [board, referenceTradeDate, effectiveStartTradeDate, scopeWay, consecThreshold, expression])
 
   useEffect(() => {
     writeJsonStorage(
@@ -277,7 +334,7 @@ export default function ExpressionStockPickPage() {
         board,
         excludeStBoard: excludeStBoard || undefined,
         referenceTradeDate,
-        lookbackPeriods: scopeWay === 'LAST' ? undefined : parsePositiveInt(lookbackPeriods, 1),
+        lookbackPeriods: scopeWay === 'LAST' ? undefined : selectedLookbackPeriods,
         scopeWay,
         expression,
         consecThreshold: scopeWay === 'CONSEC' ? Number(consecThreshold) : undefined,
@@ -371,6 +428,34 @@ export default function ExpressionStockPickPage() {
     navigate('/intraday-monitor')
   }
 
+  function onImportToChipResearch() {
+    if (rows.length === 0) {
+      setCopySucceeded(false)
+      setCopyNotice('当前没有可导入的股票。')
+      return
+    }
+
+    const fallbackDate = (resolvedReferenceTradeDate || referenceTradeDate || '').replaceAll('-', '')
+    writeStoredChipResearchRoster({
+      items: rows.map((row) => ({
+        tsCode: row.ts_code,
+        name: row.name?.trim() || row.ts_code,
+        board: row.board,
+        concept: row.concept ?? '',
+        triggerTradeDate: (row.latest_trigger_trade_date || fallbackDate).replaceAll('-', ''),
+        pickNote: row.pick_note,
+      })),
+      importedAt: new Date().toISOString(),
+      expression,
+      scopeWay,
+      board,
+      referenceTradeDate: (referenceTradeDate || '').replaceAll('-', ''),
+      resolvedStartDate: (resolvedStartDate || '').replaceAll('-', ''),
+      resolvedEndDate: (resolvedReferenceTradeDate || '').replaceAll('-', ''),
+    })
+    navigate('/research/chip?mode=roster')
+  }
+
   return (
     <section className="stock-pick-card">
       <div className="stock-pick-section-head">
@@ -393,17 +478,22 @@ export default function ExpressionStockPickPage() {
 
         <label className="stock-pick-field">
           <span>参考日</span>
-          <select
-            value={referenceTradeDate}
-            onChange={(event) => setReferenceTradeDate(event.target.value)}
+          <input
+            type="date"
+            value={toIsoDate(referenceTradeDate)}
+            min={toIsoDate(earliestTradeDate) || undefined}
+            max={toIsoDate(latestAvailableTradeDate) || undefined}
+            onChange={(event) => {
+              const picked = fromIsoDate(event.target.value)
+              if (picked.length !== 8) return
+              const nextRef = resolveTradeDateOnOrBefore(tradeDateOptions, picked)
+              setReferenceTradeDate(nextRef)
+              if (startTradeDate && startTradeDate > nextRef) {
+                setStartTradeDate(nextRef)
+              }
+            }}
             disabled={optionsLoading}
-          >
-            {tradeDateOptions.map((item) => (
-              <option key={item} value={item}>
-                {formatDateLabel(item)}
-              </option>
-            ))}
-          </select>
+          />
         </label>
 
         <label className="stock-pick-field">
@@ -418,14 +508,27 @@ export default function ExpressionStockPickPage() {
         </label>
 
         <label className="stock-pick-field">
-          <span>前推周期数</span>
+          <span>
+            选股起始日期
+            {scopeWay !== 'LAST' && selectedLookbackPeriods > 0
+              ? ` (${selectedLookbackPeriods}交易日)`
+              : ''}
+          </span>
           <input
-            type="number"
-            min={1}
-            step={1}
-            value={lookbackPeriods}
-            onChange={(event) => setLookbackPeriods(event.target.value)}
-            disabled={scopeWay === 'LAST'}
+            type="date"
+            value={toIsoDate(effectiveStartTradeDate)}
+            min={toIsoDate(earliestTradeDate) || undefined}
+            max={toIsoDate(referenceTradeDate || latestAvailableTradeDate) || undefined}
+            onChange={(event) => {
+              const picked = fromIsoDate(event.target.value)
+              if (picked.length !== 8) return
+              setStartTradeDate(
+                referenceTradeDate && picked > referenceTradeDate
+                  ? referenceTradeDate
+                  : picked,
+              )
+            }}
+            disabled={optionsLoading || scopeWay === 'LAST'}
           />
         </label>
 
@@ -526,6 +629,14 @@ export default function ExpressionStockPickPage() {
             </label>
           </div>
           <div className="stock-pick-result-action-stack">
+            <button
+              type="button"
+              className="stock-pick-chip-btn"
+              onClick={onImportToChipResearch}
+              disabled={rows.length === 0}
+            >
+              导入筹码研究名单
+            </button>
             <button
               type="button"
               className="stock-pick-chip-btn"

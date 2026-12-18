@@ -543,7 +543,12 @@ impl HolderAgeState {
         mass
     }
 
-    pub(super) fn recent_main_position(&self, day: usize, window: usize) -> (f64, f64) {
+    pub(super) fn recent_holder_position(
+        &self,
+        holder_index: usize,
+        day: usize,
+        window: usize,
+    ) -> (f64, f64) {
         let mut quantity = 0.0;
         let mut value = 0.0;
         for state in &self.buckets {
@@ -552,7 +557,7 @@ impl HolderAgeState {
                 .iter()
                 .rev()
                 .take_while(|(born, _)| day - born < window)
-                .map(|(_, mass)| mass[0] * state.scale[0])
+                .map(|(_, mass)| mass[holder_index] * state.scale[holder_index])
                 .sum::<f64>();
             quantity += recent;
             value += recent * (state.low + state.high) / 2.0;
@@ -565,6 +570,10 @@ impl HolderAgeState {
                 0.0
             },
         )
+    }
+
+    pub(super) fn recent_main_position(&self, day: usize, window: usize) -> (f64, f64) {
+        self.recent_holder_position(0, day, window)
     }
 }
 
