@@ -239,7 +239,7 @@ export default function OverviewSimilarityRankingPage() {
         <tr>
           <th>排名</th>
           <th>股票</th>
-          <th>三日优排名</th>
+          <th className="trigger-sim-rules-cell">三日内触发策略</th>
           <th>总市值(亿)</th>
           <th title="按风险调整残差排雷分排序的榜内名次刻度">榜内分</th>
           <th title="同板块同市值残差收益 + 0.5×MAE 后经贝叶斯收缩的风险调整分（越高越优，尾部用于排雷）">风调残差</th>
@@ -440,6 +440,7 @@ export default function OverviewSimilarityRankingPage() {
               <tbody>
                 {data.items.map((row) => {
                   const conceptText = formatConceptText(row.concept, excludedConcepts)
+                  const recentTriggersText = (row.recentTriggers3d ?? []).join('、')
                   const successMatch = row.topMatches.find((match) => match.templateClass > 0)
                   const failureMatch = row.topMatches.find((match) => match.templateClass < 0)
                   const renderTemplateMatch = (
@@ -480,7 +481,9 @@ export default function OverviewSimilarityRankingPage() {
                           <span>{row.tsCode}</span>
                         </DetailsLink>
                       </td>
-                      <td>{row.bestRank3d ?? '--'}</td>
+                      <td className="trigger-sim-rules-cell" title={recentTriggersText || undefined}>
+                        {recentTriggersText || '--'}
+                      </td>
                       <td>{formatNumber(row.totalMvYi, 2)}</td>
                       <td>{formatNumber(row.rankingScore)}</td>
                       <td className={outcomeTone(row.predictionSignal)}>

@@ -516,7 +516,7 @@ mod tests {
             board: None,
             original_score: None,
             original_rank: None,
-            best_rank_3d: None,
+            recent_triggers_3d: Vec::new(),
             ranking_score: None,
             prediction_signal: signal,
             confidence: 0.0,

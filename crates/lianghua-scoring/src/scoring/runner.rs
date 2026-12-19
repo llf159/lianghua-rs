@@ -281,7 +281,7 @@ pub fn scoring_all_to_db(
         &used_cyq_chen_keys,
     );
     let required_runtime_keys = collect_scoring_runtime_keys(&rules_cache);
-    let dr = DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?;
+    let mut dr = DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?;
     let tc_list = DataReader::list_ts_code(&dr, adj_type, start_date, end_date)?;
     let computed_trade_dates = dr.list_trade_dates(adj_type, start_date, end_date)?;
     let prepare_ms = prepare_started.elapsed().as_millis() as u64;
@@ -360,6 +360,7 @@ pub fn scoring_all_to_db(
                 .saturating_mul((rules_cache.len() + 8).saturating_mul(64)),
             128,
         );
+        dr.preload_market_cache(&query_start_date, end_date)?;
         let worker_sources = Mutex::new((
             dr,
             CyqChenFieldInjector::new(source_dir, &used_cyq_chen_keys),

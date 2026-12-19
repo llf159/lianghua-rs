@@ -134,7 +134,8 @@ pub struct StrategyTriggerRankingRow {
     pub board: Option<String>,
     pub original_score: Option<f64>,
     pub original_rank: Option<i64>,
-    pub best_rank_3d: Option<i64>,
+    #[serde(default)]
+    pub recent_triggers_3d: Vec<String>,
     pub ranking_score: Option<f64>,
     /// Risk-adjusted shrunk residual score: (weighted board-mv residual + 0.5 * weighted MAE) * n_eff / (n_eff + 12).
     pub prediction_signal: Option<f64>,

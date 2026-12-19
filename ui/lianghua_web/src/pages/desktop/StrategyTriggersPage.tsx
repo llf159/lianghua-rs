@@ -793,12 +793,19 @@ export default function StrategyTriggersPage() {
   ) => {
     const columns = buildColumns(showRuleCol);
     const tableMinWidth = columns.reduce((sum, col) => sum + col.width, 0);
-    const navigationItems: DetailsNavigationItem[] = rows.map((r) => ({
-      tsCode: r.tsCode,
-      tradeDate: r.tradeDate,
-      sourcePath,
-      name: r.name,
-    }));
+    const seenNavigationKeys = new Set<string>();
+    const navigationItems: DetailsNavigationItem[] = [];
+    for (const r of rows) {
+      const key = `${r.tsCode.trim()}|${r.tradeDate.trim()}`;
+      if (seenNavigationKeys.has(key)) continue;
+      seenNavigationKeys.add(key);
+      navigationItems.push({
+        tsCode: r.tsCode,
+        tradeDate: r.tradeDate,
+        sourcePath,
+        name: r.name,
+      });
+    }
 
     const renderColGroup = () => (
       <colgroup>

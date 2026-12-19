@@ -283,9 +283,32 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                   )
                 ORDER BY rank NULLS LAST, ts_code
                 LIMIT ?
+            ),
+            recent_dates AS (
+                SELECT DISTINCT trade_date
+                FROM strategy_triggers
+                WHERE trade_date <= ?
+                ORDER BY trade_date DESC
+                LIMIT 3
+            ),
+            recent_triggers AS (
+                SELECT ts_code,
+                       STRING_AGG(rule_name, chr(31) ORDER BY last_trade_date DESC, rule_name ASC) AS recent_triggers_3d
+                FROM (
+                    SELECT st.ts_code,
+                           st.rule_name,
+                           MAX(st.trade_date) AS last_trade_date
+                    FROM strategy_triggers st
+                    JOIN recent_dates rd ON rd.trade_date = st.trade_date
+                    JOIN ranked r ON r.ts_code = st.ts_code
+                    WHERE COALESCE(TRIM(st.rule_name), '') <> ''
+                    GROUP BY st.ts_code, st.rule_name
+                )
+                GROUP BY ts_code
             )
-            SELECT r.*, CAST(NULL AS BIGINT) AS best_rank_3d
+            SELECT r.*, rt.recent_triggers_3d
             FROM ranked r
+            LEFT JOIN recent_triggers rt ON rt.ts_code = r.ts_code
             ORDER BY r.rank NULLS LAST, r.ts_code
             "#,
                 )
@@ -296,7 +319,8 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                     config_key,
                     ts_code,
                     ts_code,
-                    limit as i64
+                    limit as i64,
+                    trade_date
                 ])
                 .map_err(|e| format!("查询相似排行失败: {e}"))?;
             let mut out = Vec::new();
@@ -318,9 +342,17 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                     board: None,
                     original_score: row.get(5).map_err(|e| format!("读取原始分失败: {e}"))?,
                     original_rank: row.get(6).map_err(|e| format!("读取原始排名失败: {e}"))?,
-                    best_rank_3d: row
-                        .get(22)
-                        .map_err(|e| format!("读取三日优排名失败: {e}"))?,
+                    recent_triggers_3d: row
+                        .get::<_, Option<String>>(22)
+                        .map_err(|e| format!("读取三日内触发策略失败: {e}"))?
+                        .map(|joined| {
+                            joined
+                                .split('\x1f')
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     ranking_score: row.get(7).map_err(|e| format!("读取排行分失败: {e}"))?,
                     prediction_signal: row.get(8).map_err(|e| format!("读取预测信号失败: {e}"))?,
                     confidence: row.get(9).map_err(|e| format!("读取样本支持失败: {e}"))?,

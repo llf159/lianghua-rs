@@ -114,7 +114,7 @@ export type StrategyTriggerRankingRow = {
   totalMvYi?: number | null
   originalScore?: number | null
   originalRank?: number | null
-  bestRank3d?: number | null
+  recentTriggers3d: string[]
   rankingScore?: number | null
   predictionSignal?: number | null
   confidence: number

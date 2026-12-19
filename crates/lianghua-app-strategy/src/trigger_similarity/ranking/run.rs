@@ -1594,7 +1594,7 @@ fn score_ranking_target(
         total_mv_yi: None,
         original_score: target.total_score,
         original_rank: target.original_rank,
-        best_rank_3d: None,
+        recent_triggers_3d: Vec::new(),
         ranking_score: None,
         prediction_signal,
         confidence,
