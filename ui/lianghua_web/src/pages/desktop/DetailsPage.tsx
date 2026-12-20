@@ -282,7 +282,8 @@ function formatAutoRefreshSeconds(intervalMs: number) {
 
 function captureContentScroll(chartCard: HTMLElement | null): ScrollSnapshot {
   const contentElement = getContentScrollElement();
-  const chartRect = chartCard?.getBoundingClientRect();
+  const top = contentElement?.scrollTop ?? window.scrollY;
+  const chartRect = top > 4 ? chartCard?.getBoundingClientRect() : undefined;
   const contentRect = contentElement?.getBoundingClientRect();
   const viewportTop = contentRect?.top ?? 0;
   const viewportBottom = contentRect?.bottom ?? window.innerHeight;
@@ -296,13 +297,16 @@ function captureContentScroll(chartCard: HTMLElement | null): ScrollSnapshot {
 
   return {
     left: contentElement?.scrollLeft ?? window.scrollX,
-    top: contentElement?.scrollTop ?? window.scrollY,
+    top,
     chartEdge,
     chartEdgeViewportOffset:
       chartEdge === "bottom"
         ? (chartRect?.bottom ?? null)
-        : chartEdge === "top"
-          ? (chartRect?.top ?? null)
+        : chartEdge === "top" && chartRect
+          ? chartRect.top > viewportTop &&
+            chartRect.top <= (viewportTop + viewportBottom) / 2
+            ? viewportTop
+            : chartRect.top
           : null,
   };
 }
@@ -2018,6 +2022,8 @@ export default function DetailsPage({
         watermarkConcept={watermarkConcept}
         detailLoading={detailLoading}
         detailIndicatorsLoading={detailIndicatorsLoading}
+        detailIntradayPending={detailIntradayVisible && detailIntradayLoading}
+        detailIntradayReadyKey={detailIntradayData ? `${detailIntradayData.ts_code}:${detailIntradayData.trade_date}:${detailIntradayData.points.length}` : ""}
         detailIndicatorsNotice={detailIndicatorsNotice}
         pendingIntervalRestore={pendingIntervalRestore}
         setPendingIntervalRestore={setPendingIntervalRestore}

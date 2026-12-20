@@ -155,6 +155,7 @@ type SpeedPeriod = (typeof SPEED_PERIOD_OPTIONS)[number];
 type BoardFilter = (typeof STOCK_PICK_BOARD_OPTIONS)[number] | "自选";
 type SortKey =
   | "strategy_trigger"
+  | "intraday_watch"
   | "similarity_rank"
   | "other_sort_value"
   | "realtime_change_pct"
@@ -452,6 +453,9 @@ function formatStrategyTriggerTitle(row: AllMarketMonitorRow) {
       const parts: string[] = [];
       if (isFiniteNumber(t.progress)) {
         parts.push(`推进 ${t.progress.toFixed(1)}`);
+      }
+      if (isFiniteNumber(t.intraday_watch)) {
+        parts.push(`盘中 ${t.intraday_watch.toFixed(1)}`);
       }
       if (isFiniteNumber(t.days_ago) && t.days_ago > 0) {
         parts.push(
@@ -1786,6 +1790,7 @@ export default function AllMarketMonitorPage() {
           return recency + (top.progress ?? 0);
         },
       },
+      intraday_watch: { value: (row: DisplayRow) => row.max_intraday_watch },
       similarity_rank: { value: (row: DisplayRow) => row.similarity_rank },
       other_sort_value: { value: (row: DisplayRow) => row.other_sort_value },
       realtime_change_pct: {
@@ -2278,6 +2283,18 @@ export default function AllMarketMonitorPage() {
                     ) : (
                       "--"
                     )}
+                  </td>
+                  <td
+                    className="all-market-intraday-watch-col all-market-basic-col"
+                    title={
+                      isFiniteNumber(row.max_intraday_watch)
+                        ? triggerTitle || "策略盘中观察得分"
+                        : "当前触发策略未配置 intraday_watch"
+                    }
+                  >
+                    {isFiniteNumber(row.max_intraday_watch)
+                      ? formatNumber(row.max_intraday_watch, 1)
+                      : "--"}
                   </td>
                   <td
                     className={
@@ -2904,6 +2921,16 @@ export default function AllMarketMonitorPage() {
                       )}
                     >
                       {renderSortHeader("触发场景", "strategy_trigger")}
+                    </th>
+                    <th
+                      className="all-market-intraday-watch-col all-market-basic-col"
+                      aria-sort={getAriaSort(
+                        sortKey === "intraday_watch",
+                        sortDirection,
+                      )}
+                      title="由已触发策略各自配置的 intraday_watch 表达式在盘中实时计算；未配置的策略留空"
+                    >
+                      {renderSortHeader("盘中观察", "intraday_watch")}
                     </th>
                     <th
                       className="all-market-basic-col"

@@ -1054,7 +1054,7 @@
   width: 100%;
   min-width: 1290px;
   border-collapse: collapse;
-  table-layout: fixed;
+  table-layout: auto;
   font-size: 13px;
 }
 
@@ -1086,16 +1086,25 @@
 .all-market-table td:nth-child(2),
 .all-market-table th.all-market-strategy-col,
 .all-market-table td.all-market-strategy-col {
-  width: 116px;
+  width: auto;
+  min-width: 116px;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 .all-market-table th:nth-child(3),
-.all-market-table td:nth-child(3) {
-  width: 60px;
+.all-market-table td:nth-child(3),
+.all-market-table th.all-market-intraday-watch-col,
+.all-market-table td.all-market-intraday-watch-col {
+  width: 88px;
 }
 
 .all-market-table th:nth-child(4),
-.all-market-table td:nth-child(4),
+.all-market-table td:nth-child(4) {
+  width: 68px;
+}
+
 .all-market-table th:nth-child(5),
 .all-market-table td:nth-child(5),
 .all-market-table th:nth-child(6),
@@ -1107,28 +1116,33 @@
 .all-market-table th:nth-child(9),
 .all-market-table td:nth-child(9),
 .all-market-table th:nth-child(10),
-.all-market-table td:nth-child(10) {
-  width: 82px;
-}
-
+.all-market-table td:nth-child(10),
 .all-market-table th:nth-child(11),
 .all-market-table td:nth-child(11) {
-  width: 140px;
+  width: 82px;
 }
 
 .all-market-table th:nth-child(12),
 .all-market-table td:nth-child(12) {
-  width: 120px;
+  width: 140px;
+  max-width: 140px;
 }
 
 .all-market-table th:nth-child(13),
 .all-market-table td:nth-child(13) {
-  width: 88px;
+  width: 120px;
+  max-width: 120px;
 }
 
 .all-market-table th:nth-child(14),
 .all-market-table td:nth-child(14) {
+  width: 88px;
+}
+
+.all-market-table th:nth-child(15),
+.all-market-table td:nth-child(15) {
   width: 220px;
+  max-width: 220px;
 }
 
 .all-market-table th.all-market-other-sort-col,
@@ -1139,11 +1153,13 @@
 .all-market-table th.all-market-scene-col,
 .all-market-table td.all-market-scene-col {
   width: 140px;
+  max-width: 140px;
 }
 
 .all-market-table th.all-market-template-col,
 .all-market-table td.all-market-template-col {
   width: 120px;
+  max-width: 120px;
 }
 
 .all-market-table th.all-market-mv-col,
@@ -1154,6 +1170,7 @@
 .all-market-table th.all-market-concept-col,
 .all-market-table td.all-market-concept-col {
   width: 220px;
+  max-width: 220px;
 }
 
 .all-market-compact-basic-cell {
@@ -1884,7 +1901,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  max-width: 100%;
+  max-width: none;
   padding: 1px 6px;
   border-radius: 999px;
   border: 1px solid #cbd5e1;
@@ -1894,8 +1911,6 @@
   font-weight: 600;
   line-height: 1.35;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .all-market-trigger-pill.is-progress-high,

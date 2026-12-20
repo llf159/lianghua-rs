@@ -9,6 +9,7 @@ export type StrategyManageRuleItem = {
   explain: string;
   when: string;
   fields: Record<string, string>;
+  intradayWatch?: string | null;
 };
 
 export type StrategyManageRuleDraft = {
@@ -19,6 +20,7 @@ export type StrategyManageRuleDraft = {
   explain: string;
   when: string;
   fields: Record<string, string>;
+  intradayWatch?: string | null;
 };
 
 export type StrategyManagePageData = {

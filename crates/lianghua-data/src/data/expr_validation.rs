@@ -16,7 +16,19 @@ use super::{
 
 const INDEX_PREFIXES: &[&str] = &["I", "ISZ", "I300", "I500", "ICY", "I50", "I1000"];
 
-const INTRADAY_REALTIME_FIELD_NAMES: &[&str] = &["RT_OP", "RT_FH", "RT_VR", "RT_VR5H", "RT_AVG"];
+const INTRADAY_REALTIME_FIELD_NAMES: &[&str] = &[
+    "RT_OP",
+    "RT_FH",
+    "RT_VR",
+    "RT_VR5H",
+    "RT_AVG",
+    "RT_VVOL",
+    "RT_VAMT",
+    "RT_VVR",
+    "RT_RL",
+    "RT_MKT_AVG",
+    "RT_MKT_MED",
+];
 
 const CHIP_RATE_FIELDS: &[&str] = &["RATEO", "RATEH", "RATEL", "RATEC"];
 
@@ -28,6 +40,12 @@ const SCOPED_FIELD_HINTS: &[(&str, &str)] = &[
     ("RT_VR", "实时监控模板"),
     ("RT_VR5H", "实时监控模板"),
     ("RT_AVG", "实时监控模板"),
+    ("RT_VVOL", "实时监控模板"),
+    ("RT_VAMT", "实时监控模板"),
+    ("RT_VVR", "实时监控模板"),
+    ("RT_RL", "实时监控模板"),
+    ("RT_MKT_AVG", "实时监控模板"),
+    ("RT_MKT_MED", "实时监控模板"),
     ("RANK", "表达式选股 / 实时监控 / 详情图表"),
     ("SCORE", "表达式选股 / 实时监控 / 详情图表"),
     ("S_RANK", "表达式选股 / 实时监控 / 详情图表"),

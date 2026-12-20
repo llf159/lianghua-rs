@@ -383,6 +383,7 @@ pub fn run_opportunity_research(
             explain: String::new(),
             when: req.when_expr.clone(),
             fields: req.fields.clone(),
+            intraday_watch: None,
         };
         let cached = cache_rules(vec![draft_rule])?;
         let rule = &cached[0];

@@ -51,6 +51,7 @@ fn scoring_complex_rules_match_independent_calculation() {
                 ("vr".into(), "DIV(V, REF(V, 1))".into()),
                 ("above_12".into(), "C >= 12".into()),
             ]),
+            intraday_watch: None,
         },
         ScoreRule {
             id: Some("streak_reset".into()),
@@ -60,6 +61,7 @@ fn scoring_complex_rules_match_independent_calculation() {
             explain: String::new(),
             when: "X > 0".into(),
             fields: BTreeMap::new(),
+            intraday_watch: None,
         },
     ])
     .unwrap();

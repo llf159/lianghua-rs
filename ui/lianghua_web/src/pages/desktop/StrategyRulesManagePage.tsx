@@ -33,6 +33,7 @@ function emptyDraft(): {
   explain: string;
   when: string;
   fieldRows: FieldRow[];
+  intradayWatch: string;
 } {
   return {
     id: "",
@@ -42,6 +43,7 @@ function emptyDraft(): {
     explain: "",
     when: "",
     fieldRows: [],
+    intradayWatch: "",
   };
 }
 
@@ -160,6 +162,7 @@ export default function StrategyRulesManagePage() {
         key,
         expr,
       })),
+      intradayWatch: rule.intradayWatch ?? "",
     });
     setMessage(null);
     setError(null);
@@ -179,6 +182,7 @@ export default function StrategyRulesManagePage() {
         key,
         expr,
       })),
+      intradayWatch: rule.intradayWatch ?? "",
     });
     setMessage(`已复制「${rule.name}」到编辑器，请修改名称后保存。`);
     setError(null);
@@ -203,6 +207,7 @@ export default function StrategyRulesManagePage() {
       explain: form.explain.trim(),
       when: form.when.trim(),
       fields,
+      intradayWatch: form.intradayWatch.trim() || null,
     };
   };
 
@@ -739,6 +744,21 @@ export default function StrategyRulesManagePage() {
                       ))}
                     </div>
                   )}
+                </section>
+                <section className="rules-manage-editor-section">
+                  <div className="rules-manage-editor-section-head">
+                    <span>盘中观察（intraday_watch，可选）</span>
+                  </div>
+                  <textarea
+                    className="rules-manage-textarea"
+                    rows={3}
+                    spellCheck={false}
+                    placeholder="留空则不参与盘中观察；仅在实时监控中对本策略触发股计算，支持 RT_VVR、RT_RL、RT_MKT_AVG、RT_OP、RT_FH 等"
+                    value={form.intradayWatch}
+                    onChange={(e) =>
+                      setForm({ ...form, intradayWatch: e.target.value })
+                    }
+                  />
                 </section>
               </div>
             </div>

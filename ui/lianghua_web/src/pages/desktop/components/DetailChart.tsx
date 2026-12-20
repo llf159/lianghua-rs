@@ -3627,6 +3627,8 @@ function DetailChart({
   watermarkConcept,
   detailLoading,
   detailIndicatorsLoading,
+  detailIntradayPending = false,
+  detailIntradayReadyKey = "",
   detailIndicatorsNotice,
   pendingIntervalRestore,
   setPendingIntervalRestore,
@@ -3648,6 +3650,8 @@ function DetailChart({
   watermarkConcept: string;
   detailLoading: boolean;
   detailIndicatorsLoading: boolean;
+  detailIntradayPending?: boolean;
+  detailIntradayReadyKey?: string;
   detailIndicatorsNotice: string;
   pendingIntervalRestore: IntervalRestoreRequest | null;
   setPendingIntervalRestore: Dispatch<
@@ -4535,7 +4539,7 @@ function DetailChart({
         scrollDelta === null ? pendingScroll.top : window.scrollY + scrollDelta,
       );
     }
-    if (!detailIndicatorsLoading) {
+    if (!detailIndicatorsLoading && !detailIntradayPending) {
       pendingPageScrollRef.current = null;
     }
   }, [
@@ -4543,6 +4547,8 @@ function DetailChart({
     pendingPageScrollRef,
     chartShellHeight,
     detailIndicatorsLoading,
+    detailIntradayPending,
+    detailIntradayReadyKey,
     detailLoading,
     resolvedTradeDate,
     resolvedTsCode,

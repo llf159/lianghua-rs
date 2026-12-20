@@ -1842,6 +1842,8 @@ pub struct ScoreRule {
     pub when: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub fields: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intraday_watch: Option<String>,
 }
 
 impl ScoreRule {
@@ -1889,6 +1891,11 @@ impl ScoreConfig {
             source_dir,
             None,
         );
+        let intraday_validator = expr_validation::RegionValidationContext::new(
+            expr_validation::ExpressionRegion::IntradayMonitor,
+            source_dir,
+            None,
+        );
         let mut rule_ids = HashSet::new();
         let mut rule_names = HashSet::new();
         for (i, r) in cfg.rule.iter().enumerate() {
@@ -1929,6 +1936,18 @@ impl ScoreConfig {
                     .map_err(|error| format!("第{n}条规则({name}) fields.{field_name}：{error}"))?;
                 lianghua_core::tracking::TrackExpression::compile(field_expr, &HashSet::new())
                     .map_err(|error| format!("第{n}条规则({name}) fields.{field_name}：{error}"))?;
+            }
+            if let Some(intraday_expr) = r
+                .intraday_watch
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                intraday_validator
+                    .validate_expression(intraday_expr)
+                    .map_err(|error| format!("第{n}条规则({name}) intraday_watch：{error}"))?;
+                lianghua_core::tracking::TrackExpression::compile(intraday_expr, &HashSet::new())
+                    .map_err(|error| format!("第{n}条规则({name}) intraday_watch：{error}"))?;
             }
         }
         Ok(())

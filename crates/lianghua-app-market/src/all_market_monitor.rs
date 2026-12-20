@@ -48,8 +48,9 @@ use crate::{
     },
 };
 use lianghua_app_expression::{
-    RT_AVERAGE_PRICE, RT_FALL_FROM_HIGH_PCT, RT_OPEN_CHANGE_PCT, RT_OPENING_VOLUME_RATIO_HIGH,
-    RT_VOLUME_RATIO,
+    RT_AVERAGE_PRICE, RT_FALL_FROM_HIGH_PCT, RT_MARKET_AVG_PCT, RT_MARKET_MEDIAN_PCT,
+    RT_OPEN_CHANGE_PCT, RT_OPENING_VOLUME_RATIO_HIGH, RT_REBOUND_FROM_LOW_PCT, RT_VIRTUAL_AMOUNT,
+    RT_VIRTUAL_VOLUME, RT_VIRTUAL_VOLUME_RATIO, RT_VOLUME_RATIO,
 };
 use lianghua_app_shared::build_concepts_map;
 
@@ -77,6 +78,7 @@ pub struct AllMarketStrategyTrigger {
     pub trade_date: String,
     pub days_ago: usize,
     pub progress: Option<f64>,
+    pub intraday_watch: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,6 +109,7 @@ pub struct AllMarketMonitorRow {
     pub concept: String,
     pub strategy_triggers: Vec<AllMarketStrategyTrigger>,
     pub max_trigger_progress: Option<f64>,
+    pub max_intraday_watch: Option<f64>,
     pub similarity_rank: Option<i64>,
     pub realtime_trade_date: Option<String>,
     pub realtime_price: Option<f64>,
@@ -292,8 +295,12 @@ fn load_rank_context(
     conn: &Connection,
     lookback_days: usize,
     rule_tags_map: &HashMap<String, Vec<String>>,
+    quote_trade_date: Option<&str>,
 ) -> Result<RankCacheEntry, String> {
     let lookback_days = lookback_days.clamp(1, 20);
+    let cutoff_date = quote_trade_date
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let mut rank_date = String::new();
     let mut ranks: HashMap<String, RankContext> = HashMap::new();
 
@@ -305,22 +312,42 @@ fn load_rank_context(
         )
         .unwrap_or(false);
     if has_triggers {
-        let mut date_stmt = conn
-            .prepare(
-                "SELECT DISTINCT trade_date FROM strategy_triggers WHERE trade_date IS NOT NULL ORDER BY trade_date DESC LIMIT ?",
-            )
-            .map_err(|e| format!("预编译监控触发日期失败: {e}"))?;
-        let mut date_rows = date_stmt
-            .query([lookback_days as i64])
-            .map_err(|e| format!("查询监控触发日期失败: {e}"))?;
         let mut recent_dates: Vec<String> = Vec::with_capacity(lookback_days);
-        while let Some(row) = date_rows
-            .next()
-            .map_err(|e| format!("读取监控触发日期失败: {e}"))?
-        {
-            let td: String = row.get(0).map_err(|e| format!("读取触发日期失败: {e}"))?;
-            if !td.trim().is_empty() {
-                recent_dates.push(td);
+        if let Some(cutoff) = cutoff_date {
+            let mut date_stmt = conn
+                .prepare(
+                    "SELECT DISTINCT trade_date FROM strategy_triggers WHERE trade_date IS NOT NULL AND trade_date < ? ORDER BY trade_date DESC LIMIT ?",
+                )
+                .map_err(|e| format!("预编译监控触发日期失败: {e}"))?;
+            let mut date_rows = date_stmt
+                .query(params![cutoff, lookback_days as i64])
+                .map_err(|e| format!("查询监控触发日期失败: {e}"))?;
+            while let Some(row) = date_rows
+                .next()
+                .map_err(|e| format!("读取监控触发日期失败: {e}"))?
+            {
+                let td: String = row.get(0).map_err(|e| format!("读取触发日期失败: {e}"))?;
+                if !td.trim().is_empty() {
+                    recent_dates.push(td);
+                }
+            }
+        } else {
+            let mut date_stmt = conn
+                .prepare(
+                    "SELECT DISTINCT trade_date FROM strategy_triggers WHERE trade_date IS NOT NULL ORDER BY trade_date DESC LIMIT ?",
+                )
+                .map_err(|e| format!("预编译监控触发日期失败: {e}"))?;
+            let mut date_rows = date_stmt
+                .query([lookback_days as i64])
+                .map_err(|e| format!("查询监控触发日期失败: {e}"))?;
+            while let Some(row) = date_rows
+                .next()
+                .map_err(|e| format!("读取监控触发日期失败: {e}"))?
+            {
+                let td: String = row.get(0).map_err(|e| format!("读取触发日期失败: {e}"))?;
+                if !td.trim().is_empty() {
+                    recent_dates.push(td);
+                }
             }
         }
 
@@ -390,6 +417,7 @@ fn load_rank_context(
                         trade_date,
                         days_ago,
                         progress,
+                        intraday_watch: None,
                     });
                 }
             }
@@ -424,19 +452,39 @@ fn load_rank_context(
     let similarity_board = similarity_board
         && crate::data::similarity_algorithm_is_current(conn, "similarity_db").unwrap_or(false);
     if similarity_board {
-        let mut stmt = conn
-            .prepare(
+        let (sql, cutoff_param) = if let Some(cutoff) = cutoff_date {
+            (
+                r#"
+                SELECT trade_date, ts_code, rank
+                FROM similarity_db.main.strategy_trigger_similarity_summary
+                WHERE trade_date = (
+                    SELECT MAX(trade_date)
+                    FROM similarity_db.main.strategy_trigger_similarity_summary
+                    WHERE trade_date < ?
+                )
+                    AND rank IS NOT NULL
+                "#,
+                Some(cutoff),
+            )
+        } else {
+            (
                 r#"
                 SELECT trade_date, ts_code, rank
                 FROM similarity_db.main.strategy_trigger_similarity_summary
                 WHERE trade_date = (SELECT MAX(trade_date) FROM similarity_db.main.strategy_trigger_similarity_summary)
                     AND rank IS NOT NULL
                 "#,
+                None,
             )
+        };
+        let mut stmt = conn
+            .prepare(sql)
             .map_err(|e| format!("预编译监控相似排名失败: {e}"))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("查询监控相似排名失败: {e}"))?;
+        let mut rows = match cutoff_param {
+            Some(cutoff) => stmt.query([cutoff]),
+            None => stmt.query([]),
+        }
+        .map_err(|e| format!("查询监控相似排名失败: {e}"))?;
         while let Some(row) = rows
             .next()
             .map_err(|e| format!("读取监控相似排名失败: {e}"))?
@@ -676,7 +724,7 @@ fn cached_template_runtime(
         return Ok(entry);
     }
 
-    let reader = DataReader::new_with_runtime_keys(source_path, &required_runtime_keys)
+    let mut reader = DataReader::new_with_runtime_keys(source_path, &required_runtime_keys)
         .map_err(|e| format!("模板预热初始化日K读取器失败: {e}"))?;
     let (start_date, end_date) =
         (|conn: &Connection, need_rows: usize| -> Result<(String, String), String> {
@@ -722,6 +770,7 @@ fn cached_template_runtime(
                 .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())?;
             Ok((start_date, end_date))
         })(&reader.conn, need_rows)?;
+    reader.preload_market_cache(&start_date, &end_date)?;
     let raw_rows = reader.load_batch(&ts_codes, DEFAULT_ADJ_TYPE, &start_date, &end_date)?;
     let stock_board_map = stocks
         .iter()
@@ -778,6 +827,8 @@ fn build_template_runtime_row_data(
     entry: &AllMarketTemplateRuntimeCacheEntry,
     row: &AllMarketMonitorRow,
     quote: &SinaQuote,
+    average_volume: Option<f64>,
+    market_stats: (Option<f64>, Option<f64>),
 ) -> Result<RowData, String> {
     let trade_date = if let Some(value) = row
         .realtime_trade_date
@@ -807,6 +858,79 @@ fn build_template_runtime_row_data(
         row.board.trim() == "ST",
         entry.total_share_map.get(&row.ts_code).copied(),
     )?;
+    let cum_share = normalize_quote_time(&quote.time).and_then(|normalized| {
+        let hour: u32 = normalized[0..2].parse().ok()?;
+        let minute: u32 = normalized[3..5].parse().ok()?;
+        let second: u32 = normalized[6..8].parse().ok()?;
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let seconds = hour * 3600 + minute * 60 + second;
+        let elapsed_minutes = match seconds {
+            0..34200 => return None,
+            34200..=41400 => ((seconds - 34200) as f64 / 60.0).max(1.0),
+            41401..46800 => 120.0,
+            46800..=54000 => 120.0 + (seconds - 46800) as f64 / 60.0,
+            _ => return Some(1.0),
+        };
+        let knots = [
+            (0.0, 0.000),
+            (1.0, 0.025),
+            (5.0, 0.083),
+            (15.0, 0.173),
+            (30.0, 0.272),
+            (60.0, 0.407),
+            (90.0, 0.516),
+            (120.0, 0.605),
+            (150.0, 0.715),
+            (180.0, 0.801),
+            (210.0, 0.878),
+            (240.0, 1.000),
+        ];
+        for pair in knots.windows(2) {
+            let (t0, w0) = pair[0];
+            let (t1, w1) = pair[1];
+            if elapsed_minutes <= t1 {
+                let frac = (elapsed_minutes - t0) / (t1 - t0);
+                return Some(w0 + (w1 - w0) * frac);
+            }
+        }
+        Some(1.0)
+    });
+    let (virtual_vol, virtual_amount) = match cum_share {
+        Some(w) if quote.vol.is_finite() && quote.vol >= 0.0 => {
+            let vvol = if w >= 1.0 || quote.vol == 0.0 {
+                quote.vol
+            } else if let Some(ma5) = average_volume.filter(|v| v.is_finite() && *v > 0.0) {
+                quote.vol + (0.5 * (quote.vol / w) + 0.5 * ma5) * (1.0 - w)
+            } else {
+                quote.vol / w
+            };
+            let vamt = (quote.amount.is_finite() && quote.amount >= 0.0).then(|| {
+                if w >= 1.0 || quote.vol == 0.0 {
+                    quote.amount
+                } else {
+                    quote.amount * (vvol / quote.vol)
+                }
+            });
+            (Some(vvol), vamt)
+        }
+        _ => (None, None),
+    };
+
+    let virtual_vol_ratio = virtual_vol
+        .zip(average_volume.filter(|v| v.is_finite() && *v > 0.0))
+        .map(|(vvol, ma5)| vvol / ma5);
+    let rebound_from_low_pct = if quote.pre_close > 0.0
+        && quote.low.is_finite()
+        && quote.low > 0.0
+        && quote.price.is_finite()
+    {
+        Some(((quote.price - quote.low) / quote.pre_close).max(0.0) * 100.0)
+    } else {
+        None
+    };
+
     inject_latest_num_fields(
         &mut row_data,
         &[
@@ -821,12 +945,18 @@ fn build_template_runtime_row_data(
                     }
                 })(quote),
             ),
+            (RT_REBOUND_FROM_LOW_PCT, rebound_from_low_pct),
             (RT_VOLUME_RATIO, row.realtime_vol_ratio),
             (
                 RT_OPENING_VOLUME_RATIO_HIGH,
                 row.realtime_vol_ratio_opening_high,
             ),
             (RT_AVERAGE_PRICE, row.realtime_avg_price),
+            (RT_VIRTUAL_VOLUME, virtual_vol),
+            (RT_VIRTUAL_AMOUNT, virtual_amount),
+            (RT_VIRTUAL_VOLUME_RATIO, virtual_vol_ratio),
+            (RT_MARKET_AVG_PCT, market_stats.0),
+            (RT_MARKET_MEDIAN_PCT, market_stats.1),
             ("S_RANK", row.similarity_rank.map(|value| value as f64)),
         ],
     )?;
@@ -842,14 +972,13 @@ fn build_template_runtime_row_data(
 }
 
 fn eval_other_sort_value(
-    runtime: &Runtime,
-    ast: &crate::expr::parser::Stmts,
+    runtime: &mut Runtime,
+    compiled: &crate::expr::optimize::CompiledExpression,
 ) -> Result<Option<f64>, String> {
-    let mut rt = runtime.clone();
-    let value = rt
-        .eval_program(ast)
+    let value = compiled
+        .evaluate(runtime)
         .map_err(|error| format!("表达式计算错误:{}", error.msg))?;
-    let len = rt_max_len(&rt);
+    let len = rt_max_len(runtime);
     (|value: &Value, len: usize| -> Result<Option<f64>, String> {
         match value {
             Value::Num(value) => Ok(value.is_finite().then_some(*value)),
@@ -938,6 +1067,7 @@ fn build_rows(
                     .map(|item| item.strategy_triggers.clone())
                     .unwrap_or_default(),
                 max_trigger_progress: rank.and_then(|item| item.max_trigger_progress),
+                max_intraday_watch: None,
                 similarity_rank: rank.and_then(|item| item.similarity_rank),
                 realtime_trade_date: quote.and_then(|item| normalize_quote_trade_date(&item.date)),
                 realtime_price: quote.map(|item| item.price),
@@ -1264,7 +1394,11 @@ pub fn get_all_market_monitor_snapshot(
     }
 
     let lookback_days = trigger_lookback_days.unwrap_or(1).clamp(1, 20);
-    let rank_cache_key = format!("{source_path}::{lookback_days}");
+    let quote_trade_date = fetch_meta.quote_trade_date.as_deref();
+    let rank_cache_key = format!(
+        "{source_path}::{lookback_days}::{}",
+        quote_trade_date.unwrap_or("")
+    );
     let rank_context = (|| -> Result<RankCacheEntry, String> {
         let mut cache = rank_context_cache()
             .lock()
@@ -1282,6 +1416,7 @@ pub fn get_all_market_monitor_snapshot(
             &open_result_conn(source_path)?,
             lookback_days,
             &rule_tags_map,
+            quote_trade_date,
         )?;
         if !entry.rank_date.is_empty() {
             cache.insert(rank_cache_key.clone(), entry.clone());
@@ -1349,6 +1484,114 @@ pub fn get_all_market_monitor_snapshot(
             }
         }
     }
+    let market_stats = {
+        let mut pcts: Vec<f64> = rows
+            .iter()
+            .filter_map(|row| row.realtime_change_pct.filter(|v| v.is_finite()))
+            .collect();
+        if pcts.is_empty() {
+            (None, None)
+        } else {
+            let avg = pcts.iter().sum::<f64>() / pcts.len() as f64;
+            pcts.sort_by(|a, b| a.total_cmp(b));
+            let mid = pcts.len() / 2;
+            let med = if pcts.len() % 2 == 1 {
+                pcts[mid]
+            } else {
+                (pcts[mid - 1] + pcts[mid]) * 0.5
+            };
+            (Some(avg), Some(med))
+        }
+    };
+    let intraday_watch_templates: Vec<IntradayMonitorTemplate> =
+        if rows.iter().any(|row| !row.strategy_triggers.is_empty()) {
+            crate::data::ScoreConfig::load(source_path)
+                .map(|cfg| {
+                    cfg.rule
+                        .into_iter()
+                        .filter(|r| r.enabled)
+                        .filter_map(|r| {
+                            let expr = r.intraday_watch.as_deref()?.trim().to_string();
+                            if expr.is_empty() {
+                                return None;
+                            }
+                            let id = r.effective_id().to_string();
+                            Some(IntradayMonitorTemplate {
+                                id,
+                                name: r.name,
+                                expression: expr,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    if !intraday_watch_templates.is_empty()
+        && let Ok(entry) = cached_template_runtime(
+            source_path,
+            &meta.stocks,
+            &intraday_watch_templates,
+            TemplateRuntimeDataMode::QuoteOnly,
+        )
+    {
+        rows.par_iter_mut().for_each(|row| {
+            let has_watch_trigger = row.strategy_triggers.iter().any(|trigger| {
+                matches!(
+                    entry.compiled_templates.get(&trigger.rule_id),
+                    Some(CompiledIntradayMonitorTemplate::Ready(_))
+                )
+            });
+            if !has_watch_trigger {
+                return;
+            }
+            let Some(quote) = quotes.get(&row.ts_code) else {
+                return;
+            };
+            let avg_vol = daily_baselines
+                .rows
+                .get(&row.ts_code)
+                .and_then(|baseline| baseline.average_volume);
+            let Ok(row_data) =
+                build_template_runtime_row_data(&entry, row, quote, avg_vol, market_stats)
+            else {
+                return;
+            };
+            let Ok(mut runtime) = row_into_rt(row_data) else {
+                return;
+            };
+            for trigger in &mut row.strategy_triggers {
+                let Some(CompiledIntradayMonitorTemplate::Ready(compiled)) =
+                    entry.compiled_templates.get(&trigger.rule_id)
+                else {
+                    continue;
+                };
+                let snapshots = compiled
+                    .assigned_names
+                    .iter()
+                    .map(|name| (name, runtime.vars.get(name).cloned()))
+                    .collect::<Vec<_>>();
+                let value = eval_other_sort_value(&mut runtime, &compiled.compiled).ok().flatten();
+                for (name, previous) in snapshots {
+                    match previous {
+                        Some(prev) => {
+                            runtime.vars.insert(name.clone(), prev);
+                        }
+                        None => {
+                            runtime.vars.remove(name);
+                        }
+                    }
+                }
+                trigger.intraday_watch = value;
+            }
+            row.max_intraday_watch = row
+                .strategy_triggers
+                .iter()
+                .filter_map(|trigger| trigger.intraday_watch)
+                .reduce(f64::max);
+        });
+    }
     timings.rows_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
     stage_started = Instant::now();
     let template_warning_message = if template_enabled.unwrap_or(false) {
@@ -1397,12 +1640,22 @@ pub fn get_all_market_monitor_snapshot(
                 .par_iter_mut()
                 .filter_map(|row| {
                     let quote = quotes.get(&row.ts_code)?;
-                    let row_data = match build_template_runtime_row_data(&entry, row, quote) {
+                    let avg_vol = daily_baselines
+                        .rows
+                        .get(&row.ts_code)
+                        .and_then(|baseline| baseline.average_volume);
+                    let row_data = match build_template_runtime_row_data(
+                        &entry,
+                        row,
+                        quote,
+                        avg_vol,
+                        market_stats,
+                    ) {
                         Ok(data) => data,
                         Err(error) => return Some(vec![format!("{}: {}", row.ts_code, error)]),
                     };
                     let series_len = row_data.trade_dates.len();
-                    let runtime = match row_into_rt(row_data) {
+                    let mut runtime = match row_into_rt(row_data) {
                         Ok(runtime) => runtime,
                         Err(error) => {
                             return Some(vec![format!(
@@ -1420,12 +1673,28 @@ pub fn get_all_market_monitor_snapshot(
                             {
                                 return Ok(hit);
                             }
-                            // 含函数的程序仍按完整序列求值，各模板赋值互相隔离。
-                            let mut rt = runtime.clone();
-                            let value = rt
-                                .eval_program(&template.ast)
-                                .map_err(|error| format!("表达式计算错误:{}", error.msg))?;
-                            let len = rt_max_len(&rt);
+                            // 含函数的程序复用编译期 CSE 计划，仅快照/恢复本模板赋值变量，避免克隆整份 runtime。
+                            let snapshots = template
+                                .assigned_names
+                                .iter()
+                                .map(|name| (name, runtime.vars.get(name).cloned()))
+                                .collect::<Vec<_>>();
+                            let eval_result = template
+                                .compiled
+                                .evaluate(&mut runtime)
+                                .map_err(|error| format!("表达式计算错误:{}", error.msg));
+                            let len = rt_max_len(&runtime);
+                            for (name, previous) in snapshots {
+                                match previous {
+                                    Some(value) => {
+                                        runtime.vars.insert(name.clone(), value);
+                                    }
+                                    None => {
+                                        runtime.vars.remove(name);
+                                    }
+                                }
+                            }
+                            let value = eval_result?;
                             let series = Value::as_bool_series(&value, len)
                                 .map_err(|error| format!("表达式返回值非布尔:{}", error.msg))?;
                             Ok(series.last().copied().unwrap_or(false))
@@ -1523,18 +1792,18 @@ pub fn get_all_market_monitor_snapshot(
                                 row_data.cols.insert(name, series);
                             }
                         }
-                        let runtime = match row_data.validate().and_then(|_| row_into_rt(row_data))
-                        {
-                            Ok(runtime) => runtime,
-                            Err(error) => {
-                                return Some(Err(format!(
-                                    "{}: runtime 构建失败: {}",
-                                    stock.ts_code, error
-                                )));
-                            }
-                        };
+                        let mut runtime =
+                            match row_data.validate().and_then(|_| row_into_rt(row_data)) {
+                                Ok(runtime) => runtime,
+                                Err(error) => {
+                                    return Some(Err(format!(
+                                        "{}: runtime 构建失败: {}",
+                                        stock.ts_code, error
+                                    )));
+                                }
+                            };
                         Some(
-                            eval_other_sort_value(&runtime, &compiled.ast)
+                            eval_other_sort_value(&mut runtime, &compiled.compiled)
                                 .map(|value| (stock.ts_code.clone(), value))
                                 .map_err(|error| format!("{}: {}", stock.ts_code, error)),
                         )
@@ -1594,18 +1863,28 @@ pub fn get_all_market_monitor_snapshot(
             .enumerate()
             .filter_map(|(row_index, row)| {
                 let quote = quotes.get(&row.ts_code)?;
-                let row_data = match build_template_runtime_row_data(&entry, row, quote) {
+                let avg_vol = daily_baselines
+                    .rows
+                    .get(&row.ts_code)
+                    .and_then(|baseline| baseline.average_volume);
+                let row_data = match build_template_runtime_row_data(
+                    &entry,
+                    row,
+                    quote,
+                    avg_vol,
+                    market_stats,
+                ) {
                     Ok(row_data) => row_data,
                     Err(error) => return Some(Err(format!("{}: {}", row.ts_code, error))),
                 };
-                let runtime = match row_into_rt(row_data) {
+                let mut runtime = match row_into_rt(row_data) {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         return Some(Err(format!("{}: runtime 构建失败: {}", row.ts_code, error)));
                     }
                 };
                 Some(
-                    eval_other_sort_value(&runtime, &compiled.ast)
+                    eval_other_sort_value(&mut runtime, &compiled.compiled)
                         .map(|value| (row_index, value))
                         .map_err(|error| format!("{}: {}", row.ts_code, error)),
                 )
@@ -1674,7 +1953,7 @@ mod tests {
     fn similarity_ranks_load_and_respect_algorithm_version() {
         let conn = Connection::open_in_memory().unwrap();
         let empty_tags = HashMap::new();
-        let empty = load_rank_context(&conn, 1, &empty_tags).unwrap();
+        let empty = load_rank_context(&conn, 1, &empty_tags, None).unwrap();
         assert!(empty.rank_date.is_empty());
         assert!(empty.ranks.is_empty());
 
@@ -1709,7 +1988,7 @@ mod tests {
             ("r1".to_string(), vec!["主升".to_string()]),
             ("r2".to_string(), vec!["洗盘".to_string()]),
         ]);
-        let context = load_rank_context(&conn, 1, &rule_tags).unwrap();
+        let context = load_rank_context(&conn, 1, &rule_tags, None).unwrap();
         assert_eq!(context.rank_date, "20261013");
         assert_eq!(context.ranks["a"].strategy_triggers.len(), 2);
         assert_eq!(
@@ -1722,7 +2001,13 @@ mod tests {
         assert_eq!(context.ranks["a"].similarity_rank, Some(7));
         assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
 
-        let lookback = load_rank_context(&conn, 3, &rule_tags).unwrap();
+        let prior = load_rank_context(&conn, 1, &rule_tags, Some("20261013")).unwrap();
+        assert_eq!(prior.rank_date, "20261012");
+        assert_eq!(prior.ranks["a"].strategy_triggers.len(), 1);
+        assert_eq!(prior.ranks["a"].strategy_triggers[0].rule_name, "旧日策略");
+        assert_eq!(prior.ranks["a"].similarity_rank, Some(99));
+
+        let lookback = load_rank_context(&conn, 3, &rule_tags, None).unwrap();
         assert_eq!(lookback.rank_date, "20261013");
         assert_eq!(lookback.ranks["a"].strategy_triggers.len(), 3);
         assert_eq!(
@@ -1745,7 +2030,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let stale = load_rank_context(&conn, 1, &rule_tags).unwrap();
+        let stale = load_rank_context(&conn, 1, &rule_tags, None).unwrap();
         assert_eq!(stale.ranks["a"].similarity_rank, None);
         assert_eq!(stale.ranks["a"].strategy_triggers.len(), 2);
         assert!(!stale.ranks.contains_key("similarity_only"));
@@ -1940,6 +2225,7 @@ mod tests {
                     trade_date: "20240603".to_string(),
                     days_ago: 0,
                     progress: Some(82.0),
+                    intraday_watch: None,
                 }],
                 max_trigger_progress: Some(82.0),
                 similarity_rank: Some(3),
@@ -2042,8 +2328,14 @@ mod tests {
         rows[0].realtime_vol_ratio = Some(3.0);
         for (opening_high, expected) in [(Some(2.0), true), (Some(4.0), false), (None, false)] {
             rows[0].realtime_vol_ratio_opening_high = opening_high;
-            let row_data =
-                build_template_runtime_row_data(&entry, &rows[0], &quotes["000001.SZ"]).unwrap();
+            let row_data = build_template_runtime_row_data(
+                &entry,
+                &rows[0],
+                &quotes["000001.SZ"],
+                None,
+                (None, None),
+            )
+            .unwrap();
             assert_eq!(
                 row_data.cols[RT_OPENING_VOLUME_RATIO_HIGH],
                 vec![None, opening_high]
@@ -2054,6 +2346,55 @@ mod tests {
                 Value::as_bool_series(&value, 2).unwrap(),
                 vec![false, expected]
             );
+        }
+
+        // M6 (U型分时权重 + 5日均量对半收缩) 与无均量时 M2 (纯 U 型) 退化，及 RT_VVR/RT_RL/RT_MKT 核对
+        for (time, ma5, expected_vvol) in [
+            ("09:25:00", Some(2000.0), None),
+            ("10:00:00", Some(2000.0), Some(1000.0 + (0.5 * (1000.0 / 0.272) + 0.5 * 2000.0) * 0.728)),
+            ("10:00:00", None, Some(1000.0 / 0.272)),
+            ("12:00:00", Some(2000.0), Some(1000.0 + (0.5 * (1000.0 / 0.605) + 0.5 * 2000.0) * 0.395)),
+            ("14:00:00", Some(2000.0), Some(1000.0 + (0.5 * (1000.0 / 0.801) + 0.5 * 2000.0) * 0.199)),
+            ("15:00:03", Some(2000.0), Some(1000.0)),
+        ] {
+            let mut quote = quotes["000001.SZ"].clone();
+            quote.time = time.to_string();
+            quote.pre_close = 10.0;
+            quote.low = 9.7;
+            quote.price = 9.9;
+            quote.vol = 1000.0;
+            quote.amount = 1_200_000.0;
+            let row_data = build_template_runtime_row_data(
+                &entry,
+                &rows[0],
+                &quote,
+                ma5,
+                (Some(-0.8), Some(-0.6)),
+            )
+            .unwrap();
+            assert_eq!(row_data.cols["V"][1], Some(1000.0));
+            assert_eq!(row_data.cols["AMOUNT"][1], Some(1_200_000.0));
+            assert!((row_data.cols[RT_REBOUND_FROM_LOW_PCT][1].unwrap() - 2.0).abs() < 1e-6);
+            assert_eq!(row_data.cols[RT_MARKET_AVG_PCT][1], Some(-0.8));
+            assert_eq!(row_data.cols[RT_MARKET_MEDIAN_PCT][1], Some(-0.6));
+            let actual_vvol = row_data.cols[RT_VIRTUAL_VOLUME][1];
+            let actual_vamt = row_data.cols[RT_VIRTUAL_AMOUNT][1];
+            let actual_vvr = row_data.cols[RT_VIRTUAL_VOLUME_RATIO][1];
+            match expected_vvol {
+                Some(expected) => {
+                    assert!((actual_vvol.unwrap() - expected).abs() < 1e-6);
+                    assert!((actual_vamt.unwrap() - 1_200_000.0 * (expected / 1000.0)).abs() < 1e-3);
+                    match ma5 {
+                        Some(m) => assert!((actual_vvr.unwrap() - expected / m).abs() < 1e-6),
+                        None => assert_eq!(actual_vvr, None),
+                    }
+                }
+                None => {
+                    assert_eq!(actual_vvol, None);
+                    assert_eq!(actual_vamt, None);
+                    assert_eq!(actual_vvr, None);
+                }
+            }
         }
     }
 
@@ -2108,6 +2449,112 @@ mod tests {
             1
         );
         drop(cache);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn intraday_watch_supports_ref_market_panel_fields() {
+        let directory = std::env::temp_dir().join(format!(
+            "lianghua-watch-mkt-panel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source_path = directory.to_str().unwrap();
+        let ind_text = "version = 1\n[[ind]]\nname = 'MKT_ALL_DD20'\nscope = 'market'\nexpr = 'CS_MEAN(PCT_CHG)'\nprec = 4\n";
+        std::fs::write(ind_toml_path(source_path), ind_text).unwrap();
+        let inds = crate::data::IndsData::parse_from_text(ind_text).unwrap();
+        let signature = crate::data::panel::config_signature(source_path, &inds).unwrap();
+
+        let conn = Connection::open(source_db_path(source_path)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_data (ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE, pct_chg DOUBLE, vol DOUBLE, amount DOUBLE, tor DOUBLE);
+             INSERT INTO stock_data VALUES
+               ('000001.SZ', '20240603', 'qfq', 10.0, 10.2, 9.9, 10.1, 10.0, 1.0, 1000.0, 1010000.0, 1.0),
+               ('000001.SZ', '20240604', 'qfq', 10.1, 10.3, 10.0, 10.2, 10.1, 0.99, 1100.0, 1122000.0, 1.1);
+             CREATE TABLE indicator_panel_values (name VARCHAR, ts_code VARCHAR, trade_date VARCHAR, value DOUBLE);
+             CREATE TABLE indicator_panel_sessions (trade_date VARCHAR PRIMARY KEY);
+             CREATE TABLE indicator_panel_state (id INTEGER PRIMARY KEY, version INTEGER, signature VARCHAR, dirty_from VARCHAR);
+             INSERT INTO indicator_panel_sessions VALUES ('20240603'), ('20240604');
+             INSERT INTO indicator_panel_values VALUES
+               ('MKT_ALL_DD20', '', '20240603', 3.5),
+               ('MKT_ALL_DD20', '', '20240604', 6.25);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO indicator_panel_state VALUES (1, 1, ?, NULL)",
+            [signature],
+        )
+        .unwrap();
+        drop(conn);
+
+        let stocks = vec![StockMeta {
+            ts_code: "000001.SZ".to_string(),
+            name: "平安银行".to_string(),
+            board: "主板".to_string(),
+            industry: "银行".to_string(),
+            total_mv_yi: Some(100.0),
+            concept: String::new(),
+        }];
+        let templates = vec![IntradayMonitorTemplate {
+            id: "w1".to_string(),
+            name: "市场面板观察".to_string(),
+            expression: "REF(MKT_ALL_DD20, 1) * 2 + RT_MKT_AVG".to_string(),
+        }];
+        let entry = cached_template_runtime(
+            source_path,
+            &stocks,
+            &templates,
+            TemplateRuntimeDataMode::QuoteOnly,
+        )
+        .unwrap();
+        let quote = SinaQuote {
+            date: "2024-06-05".to_string(),
+            time: "14:55:00".to_string(),
+            ts_code: "000001.SZ".to_string(),
+            name: "平安银行".to_string(),
+            open: 10.2,
+            high: 10.4,
+            low: 10.1,
+            price: 10.3,
+            pre_close: 10.2,
+            vol: 1200.0,
+            amount: 1_236_000.0,
+            change_pct: Some(0.98),
+        };
+        let meta = SourceMetaCacheEntry {
+            stocks: stocks.clone(),
+            warning: None,
+        };
+        let rows = build_rows(
+            &meta,
+            &HashMap::new(),
+            &HashMap::from([("000001.SZ".to_string(), quote.clone())]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &RealtimeFetchMeta {
+                requested_count: 1,
+                effective_count: 1,
+                fetched_count: 1,
+                truncated: false,
+                refreshed_at: Some("20240605 14:55:00".to_string()),
+                quote_trade_date: Some("20240605".to_string()),
+                quote_time: Some("14:55:00".to_string()),
+            },
+        );
+        let row_data = build_template_runtime_row_data(&entry, &rows[0], &quote, Some(1050.0), (Some(1.5), Some(1.2))).unwrap();
+        let mut runtime = row_into_rt(row_data).unwrap();
+        let CompiledIntradayMonitorTemplate::Ready(compiled) = entry.compiled_templates.get("w1").unwrap() else {
+            panic!("template should compile");
+        };
+        let value = eval_other_sort_value(&mut runtime, &compiled.compiled).unwrap().unwrap();
+        // 20240604 的 MKT_ALL_DD20 = 6.25，当日 RT_MKT_AVG = 1.5 => 6.25 * 2 + 1.5 = 14.0
+        assert!((value - 14.0).abs() < 1e-6, "unexpected value: {value}");
+
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

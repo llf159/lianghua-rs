@@ -19,6 +19,7 @@ export type AllMarketStrategyTrigger = {
   trade_date?: string;
   days_ago?: number;
   progress?: number | null;
+  intraday_watch?: number | null;
 };
 
 export type AllMarketMonitorRow = {
@@ -29,6 +30,7 @@ export type AllMarketMonitorRow = {
   concept?: string;
   strategy_triggers?: AllMarketStrategyTrigger[];
   max_trigger_progress?: number | null;
+  max_intraday_watch?: number | null;
   similarity_rank?: number | null;
   realtime_trade_date?: string | null;
   realtime_price?: number | null;

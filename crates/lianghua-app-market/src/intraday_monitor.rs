@@ -12,7 +12,8 @@ use crate::{
         },
     },
     expr::{
-        parser::Stmts,
+        optimize::CompiledExpression,
+        parser::{Stmt, Stmts},
         validation::{
             estimate_expression_warmup, parse_expression_program, validate_expression_functions,
         },
@@ -54,6 +55,8 @@ pub struct IntradayMonitorTemplate {
 pub(crate) struct ReadyIntradayMonitorTemplate {
     pub(crate) name: String,
     pub(crate) ast: Stmts,
+    pub(crate) compiled: CompiledExpression,
+    pub(crate) assigned_names: Vec<String>,
     pub(crate) warmup_need: usize,
 }
 
@@ -133,9 +136,21 @@ pub(crate) fn compile_intraday_templates(
                 .map_err(|e| format!("表达式解析错误在{}:{}", e.idx, e.msg))?;
             validate_expression_functions(&ast)?;
             let warmup_need = estimate_expression_warmup(&ast)?;
+            let compiled = CompiledExpression::compile(&ast, true, &HashSet::new());
+            let mut seen_assigned = HashSet::new();
+            let mut assigned_names = Vec::new();
+            for stmt in &compiled.program().item {
+                if let Stmt::Assign { name, .. } = stmt
+                    && seen_assigned.insert(name.clone())
+                {
+                    assigned_names.push(name.clone());
+                }
+            }
             Ok(ReadyIntradayMonitorTemplate {
                 name: name.clone(),
                 ast,
+                compiled,
+                assigned_names,
                 warmup_need,
             })
         })();
@@ -303,7 +318,7 @@ mod tests {
     fn template_validation_supports_current_realtime_and_injected_fields() {
         validate_intraday_monitor_template_expression(
             None,
-            "S_RANK <= 100 AND RT_OP >= 1 AND RT_FH <= 1 AND RT_VR > RT_VR5H AND CYQ_TPR >= 0"
+            "S_RANK <= 100 AND RT_OP >= 1 AND RT_FH <= 1 AND RT_RL >= 1 AND RT_VR > RT_VR5H AND RT_VVOL > REF(V, 1) AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_MKT_AVG <= -0.5 AND RT_MKT_MED <= -0.5 AND CYQ_TPR >= 0"
                 .to_string(),
         )
         .expect("current realtime and injected fields should validate");
@@ -317,7 +332,7 @@ mod tests {
     #[test]
     fn intraday_template_runtime_key_collection_skips_injected_fields() {
         let program = parse_expression_program(
-            "M := MA(C, 5); M > MY_RT_IND AND S_RANK <= 50 AND RT_VR > RT_VR5H AND TOTAL_MV_YI > 10 AND CYQ_TPR > 0.6",
+            "M := MA(C, 5); M > MY_RT_IND AND S_RANK <= 50 AND RT_VR > RT_VR5H AND RT_VVOL > 0 AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_RL >= 1 AND RT_MKT_AVG <= 0 AND RT_MKT_MED <= 0 AND TOTAL_MV_YI > 10 AND CYQ_TPR > 0.6",
         )
         .expect("expression should parse");
 
@@ -331,6 +346,12 @@ mod tests {
             "S_RANK",
             "RT_VR",
             "RT_VR5H",
+            "RT_VVOL",
+            "RT_VAMT",
+            "RT_VVR",
+            "RT_RL",
+            "RT_MKT_AVG",
+            "RT_MKT_MED",
             "TOTAL_MV_YI",
             "ZHANG",
             "CYQ_TPR",

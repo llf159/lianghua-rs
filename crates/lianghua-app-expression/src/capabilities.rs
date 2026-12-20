@@ -7,6 +7,12 @@ pub const RT_FALL_FROM_HIGH_PCT: &str = "RT_FH";
 pub const RT_VOLUME_RATIO: &str = "RT_VR";
 pub const RT_OPENING_VOLUME_RATIO_HIGH: &str = "RT_VR5H";
 pub const RT_AVERAGE_PRICE: &str = "RT_AVG";
+pub const RT_VIRTUAL_VOLUME: &str = "RT_VVOL";
+pub const RT_VIRTUAL_AMOUNT: &str = "RT_VAMT";
+pub const RT_VIRTUAL_VOLUME_RATIO: &str = "RT_VVR";
+pub const RT_REBOUND_FROM_LOW_PCT: &str = "RT_RL";
+pub const RT_MARKET_AVG_PCT: &str = "RT_MKT_AVG";
+pub const RT_MARKET_MEDIAN_PCT: &str = "RT_MKT_MED";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExpressionFieldDefinition {
@@ -40,6 +46,36 @@ pub const INTRADAY_REALTIME_FIELDS: &[ExpressionFieldDefinition] = &[
         name: RT_AVERAGE_PRICE,
         description: "行情源返回的均价；新浪源没有该字段时为空。",
         example: "C > RT_AVG",
+    },
+    ExpressionFieldDefinition {
+        name: RT_VIRTUAL_VOLUME,
+        description: "盘中虚拟成交量（手），按 A 股 U 型分时累计成交占比曲线与本地五日均量对半收缩外推全天；缺少本地五日均量时退化为纯 U 型分时占比外推，午休沿用 11:30 占比，收盘后等于当日真实成交量，开盘前及历史日为空。",
+        example: "RT_VVOL / REF(V, 1) >= 1.5",
+    },
+    ExpressionFieldDefinition {
+        name: RT_VIRTUAL_AMOUNT,
+        description: "盘中虚拟成交额（元），按盘中均价与 RT_VVOL 同比例外推全天，收盘后等于当日真实成交额，开盘前及历史日为空。",
+        example: "RT_VAMT >= 500000000",
+    },
+    ExpressionFieldDefinition {
+        name: RT_VIRTUAL_VOLUME_RATIO,
+        description: "盘中虚拟量比，计算口径为 RT_VVOL ÷ 本地前五个交易日日均量；缺少本地五日均量或开盘前为空，适合盘中排除爆量。",
+        example: "RT_VVR < 1.8",
+    },
+    ExpressionFieldDefinition {
+        name: RT_REBOUND_FROM_LOW_PCT,
+        description: "当前价相对于今日低点的反弹幅度，计算口径为 (当前价 - 今低) / 昨收 × 100%，单位是百分比；返回值恒为非负数。",
+        example: "RT_RL >= 1.5",
+    },
+    ExpressionFieldDefinition {
+        name: RT_MARKET_AVG_PCT,
+        description: "本轮全市场有效股票的实时等权平均涨幅（%），所有股票共享同一读数，用于区分当日大盘强弱环境。",
+        example: "RT_MKT_AVG <= -0.5",
+    },
+    ExpressionFieldDefinition {
+        name: RT_MARKET_MEDIAN_PCT,
+        description: "本轮全市场有效股票的实时涨幅中位数（%），所有股票共享同一读数，用于区分当日多数个股强弱环境。",
+        example: "RT_MKT_MED >= 0.5",
     },
 ];
 
@@ -110,7 +146,19 @@ mod tests {
                 field.name
             );
         }
-        for core_field in ["RT_OP", "RT_FH", "RT_VR", "RT_VR5H", "RT_AVG"] {
+        for core_field in [
+            "RT_OP",
+            "RT_FH",
+            "RT_VR",
+            "RT_VR5H",
+            "RT_AVG",
+            "RT_VVOL",
+            "RT_VAMT",
+            "RT_VVR",
+            "RT_RL",
+            "RT_MKT_AVG",
+            "RT_MKT_MED",
+        ] {
             assert!(
                 field_names.contains(core_field),
                 "missing realtime field {core_field}"
