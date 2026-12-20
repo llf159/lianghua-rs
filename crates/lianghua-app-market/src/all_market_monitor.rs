@@ -18,28 +18,27 @@ use crate::{
     crawler::{SinaQuote, default_realtime_index_ts_codes},
     data::tools::{
         CyqChenFieldInjector, FundamentalFieldInjector, SimilarityRankFieldInjector,
-        collect_used_fundamental_runtime_keys, inject_empty_optional_cyq_chen_fields,
-        inject_latest_num_fields, inject_stock_extra_fields, load_total_share_map, rt_max_len,
+        calc_zhang_pct, collect_used_fundamental_runtime_keys, inject_stock_extra_fields,
+        rt_max_len,
     },
     data::{
         DataReader, RowData, ind_toml_path, load_stock_list, load_trade_date_list, result_db_path,
-        runtime::row_into_rt, source_db_path,
+        score_rule_path, source_db_path,
     },
-    download::ind_calc::{
-        IndsCache, cache_ind_build, calc_inds_with_cache_lossy, warmup_ind_estimate,
-    },
+    download::ind_calc::{IndsCache, cache_ind_build, calc_inds_into_rt_lossy},
     expr::{
         eval::{Runtime, Value},
         parser::{Expr, Stmt, Stmts},
+        validation::estimate_expression_warmup,
     },
     utils::utils::board_category,
 };
 use crate::{
     intraday_monitor::{
         CompiledIntradayMonitorTemplate, DEFAULT_ADJ_TYPE, IntradayMonitorTemplate,
-        add_indicator_input_runtime_keys, build_quote_only_runtime_row_data,
+        RUNTIME_INPUT_KEYS, ReadyIntradayMonitorTemplate, add_indicator_input_runtime_keys,
         collect_intraday_template_cyq_chen_keys, collect_intraday_template_runtime_keys,
-        compile_intraday_templates, merge_realtime_quote_into_row_data, normalize_runtime_row_data,
+        compile_intraday_templates, normalize_runtime_row_data,
     },
     realtime::{
         RealtimeFetchMeta, fetch_all_market_mixed_realtime_quote_map_for_codes,
@@ -236,15 +235,149 @@ static TEMPLATE_RUNTIME_CACHE: OnceLock<
 static OTHER_SORT_DAILY_VALUE_CACHE: OnceLock<
     Mutex<HashMap<String, Arc<HashMap<String, Option<f64>>>>>,
 > = OnceLock::new();
+static SCORE_WATCH_CACHE: OnceLock<Mutex<HashMap<String, ScoreWatchCacheEntry>>> = OnceLock::new();
+
+struct ScoreWatchCacheEntry {
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    templates: Arc<Vec<IntradayMonitorTemplate>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UsedTemplateFields {
+    quote_cols_mask: u16,
+    rt_open_change_pct: bool,
+    rt_fall_from_high_pct: bool,
+    rt_rebound_from_low_pct: bool,
+    rt_volume_ratio: bool,
+    rt_opening_volume_ratio_high: bool,
+    rt_average_price: bool,
+    rt_virtual_volume: bool,
+    rt_virtual_amount: bool,
+    rt_virtual_volume_ratio: bool,
+    rt_market_avg_pct: bool,
+    rt_market_median_pct: bool,
+    s_rank: bool,
+    zhang: bool,
+    board_id: bool,
+    total_mv_yi: bool,
+}
+
+impl UsedTemplateFields {
+    fn from_programs(
+        programs: &[&Stmts],
+        indicator_cache: &[IndsCache],
+        include_all_rt_for_tests: bool,
+    ) -> Self {
+        let mut idents = HashSet::new();
+        for program in programs {
+            collect_program_idents(program, &mut idents);
+        }
+        for ind in indicator_cache {
+            collect_program_idents(&ind.expr, &mut idents);
+        }
+        let mut out = Self::default();
+        if !indicator_cache.is_empty() || include_all_rt_for_tests {
+            out.quote_cols_mask = (1u16 << RUNTIME_INPUT_KEYS.len()) - 1;
+        } else {
+            for (idx, key) in RUNTIME_INPUT_KEYS.iter().enumerate() {
+                if idents.contains(*key) {
+                    out.quote_cols_mask |= 1u16 << idx;
+                }
+            }
+        }
+        let has = |key: &str| include_all_rt_for_tests || idents.contains(key);
+        out.rt_open_change_pct = has(RT_OPEN_CHANGE_PCT);
+        out.rt_fall_from_high_pct = has(RT_FALL_FROM_HIGH_PCT);
+        out.rt_rebound_from_low_pct = has(RT_REBOUND_FROM_LOW_PCT);
+        out.rt_volume_ratio = has(RT_VOLUME_RATIO);
+        out.rt_opening_volume_ratio_high = has(RT_OPENING_VOLUME_RATIO_HIGH);
+        out.rt_average_price = has(RT_AVERAGE_PRICE);
+        out.rt_virtual_volume = has(RT_VIRTUAL_VOLUME);
+        out.rt_virtual_amount = has(RT_VIRTUAL_AMOUNT);
+        out.rt_virtual_volume_ratio = has(RT_VIRTUAL_VOLUME_RATIO);
+        out.rt_market_avg_pct = has(RT_MARKET_AVG_PCT);
+        out.rt_market_median_pct = has(RT_MARKET_MEDIAN_PCT);
+        out.s_rank = has("S_RANK");
+        out.zhang = has("ZHANG");
+        out.board_id = has("BOARD_ID");
+        out.total_mv_yi = has("TOTAL_MV_YI");
+        out
+    }
+
+    fn needs_quote_col(&self, idx: usize) -> bool {
+        (self.quote_cols_mask & (1u16 << idx)) != 0
+    }
+
+    fn needs_virtual_vol(&self) -> bool {
+        self.rt_virtual_volume || self.rt_virtual_amount || self.rt_virtual_volume_ratio
+    }
+}
+
+/// 缓存的单股历史基座：静态列与可变价量列均以 `Arc` 共享，盘中刷新零拷贝覆盖末位。
+struct CachedStockRuntimeBase {
+    last_trade_date: Option<String>,
+    base_len: usize,
+    static_cols: Vec<(String, Arc<Vec<Option<f64>>>)>,
+    mutable_cols: Vec<(usize, Arc<Vec<Option<f64>>>)>,
+    s_rank_history: Option<Arc<Vec<Option<f64>>>>,
+}
+
+impl CachedStockRuntimeBase {
+    fn from_row_data(mut row_data: RowData, used_fields: &UsedTemplateFields) -> Self {
+        let base_len = row_data.trade_dates.len();
+        let last_trade_date = row_data.trade_dates.pop();
+        let mut mutable_cols = Vec::new();
+        for (idx, key) in RUNTIME_INPUT_KEYS.iter().enumerate() {
+            if let Some(series) = row_data.cols.remove(*key)
+                && used_fields.needs_quote_col(idx)
+            {
+                mutable_cols.push((idx, Arc::new(series)));
+            }
+        }
+        let s_rank_history = if used_fields.s_rank {
+            row_data.cols.remove("S_RANK").map(Arc::new)
+        } else {
+            row_data.cols.remove("S_RANK");
+            None
+        };
+        let mut static_cols = Vec::with_capacity(row_data.cols.len());
+        for (name, mut series) in row_data.cols {
+            let is_constant = name == "ZHANG" || name == "BOARD_ID";
+            let keep = match name.as_str() {
+                "ZHANG" => used_fields.zhang,
+                "BOARD_ID" => used_fields.board_id,
+                "TOTAL_MV_YI" => used_fields.total_mv_yi,
+                _ => true,
+            };
+            if !keep {
+                continue;
+            }
+            let pad = if is_constant {
+                series.last().copied().flatten()
+            } else {
+                None
+            };
+            series.push(pad);
+            static_cols.push((name, Arc::new(series)));
+        }
+        Self {
+            last_trade_date,
+            base_len,
+            static_cols,
+            mutable_cols,
+            s_rank_history,
+        }
+    }
+}
 
 struct AllMarketTemplateRuntimeCacheEntry {
     cache_key: String,
     cache_prefix: String,
     template_order: Vec<String>,
     compiled_templates: HashMap<String, CompiledIntradayMonitorTemplate>,
-    base_rows: HashMap<String, RowData>,
+    base_stocks: HashMap<String, CachedStockRuntimeBase>,
+    used_fields: UsedTemplateFields,
     indicator_cache: Vec<IndsCache>,
-    total_share_map: HashMap<String, f64>,
     cyq_chen_runtime_keys: HashSet<String>,
     warning_messages: Vec<String>,
 }
@@ -536,6 +669,79 @@ fn hash_to_hex<T: Hash>(value: &T) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+fn collect_expr_idents(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Ident(name) => {
+            out.insert(name.to_ascii_uppercase());
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_idents(arg, out);
+            }
+        }
+        Expr::Unary { rhs, .. } => collect_expr_idents(rhs, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_idents(lhs, out);
+            collect_expr_idents(rhs, out);
+        }
+        Expr::Number(_) => {}
+    }
+}
+
+fn collect_program_idents(program: &Stmts, out: &mut HashSet<String>) {
+    for stmt in &program.item {
+        match stmt {
+            Stmt::Expr(expr) => collect_expr_idents(expr, out),
+            Stmt::Assign { value, .. } => collect_expr_idents(value, out),
+        }
+    }
+}
+
+fn cached_intraday_watch_templates(source_path: &str) -> Arc<Vec<IntradayMonitorTemplate>> {
+    let stamp = std::fs::metadata(score_rule_path(source_path))
+        .ok()
+        .map(|metadata| (metadata.modified().ok(), metadata.len()));
+    let cache = SCORE_WATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(source_path)
+        && entry.stamp == stamp
+    {
+        return entry.templates.clone();
+    }
+    let templates = Arc::new(
+        crate::data::ScoreConfig::load(source_path)
+            .map(|cfg| {
+                cfg.rule
+                    .into_iter()
+                    .filter(|r| r.enabled)
+                    .filter_map(|r| {
+                        let expr = r.intraday_watch.as_deref()?.trim().to_string();
+                        if expr.is_empty() {
+                            return None;
+                        }
+                        let id = r.effective_id().to_string();
+                        Some(IntradayMonitorTemplate {
+                            id,
+                            name: r.name,
+                            expression: expr,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            source_path.to_string(),
+            ScoreWatchCacheEntry {
+                stamp,
+                templates: templates.clone(),
+            },
+        );
+    }
+    templates
+}
+
 fn expr_uses_ident(expr: &Expr, targets: &HashSet<&str>) -> bool {
     match expr {
         Expr::Ident(name) => targets.contains(name.to_ascii_uppercase().as_str()),
@@ -676,8 +882,13 @@ fn cached_template_runtime(
         0
     } else {
         add_indicator_input_runtime_keys(&mut required_runtime_keys);
-        warmup_ind_estimate(source_path).unwrap_or(0)
+        indicator_cache
+            .iter()
+            .filter_map(|ind| estimate_expression_warmup(&ind.expr).ok())
+            .max()
+            .unwrap_or(0)
     };
+    let used_fields = UsedTemplateFields::from_programs(&ready_programs, &indicator_cache, false);
     let needs_history = data_mode == TemplateRuntimeDataMode::History
         || template_warmup_need > 0
         || indicator_warmup_need > 0
@@ -690,7 +901,6 @@ fn cached_template_runtime(
         .map(|item| item.ts_code.clone())
         .collect::<Vec<_>>();
 
-    let total_share_map = load_total_share_map(source_path).unwrap_or_default();
     let warning_messages = template_order
         .iter()
         .filter_map(|template_id| match compiled_templates.get(template_id) {
@@ -710,9 +920,9 @@ fn cached_template_runtime(
             cache_prefix: lookup_prefix.clone(),
             template_order,
             compiled_templates,
-            base_rows: HashMap::new(),
+            base_stocks: HashMap::new(),
+            used_fields,
             indicator_cache,
-            total_share_map,
             cyq_chen_runtime_keys,
             warning_messages,
         });
@@ -781,27 +991,31 @@ fn cached_template_runtime(
         FundamentalFieldInjector::new(source_path, &fundamental_runtime_keys);
     let similarity_rank_injector =
         SimilarityRankFieldInjector::new(source_path, uses_similarity_rank);
-    let mut base_rows = HashMap::with_capacity(raw_rows.len());
 
-    for (ts_code, row_data) in raw_rows {
-        let mut row_data = normalize_runtime_row_data(row_data)?;
-        let is_st = stock_board_map
-            .get(ts_code.as_str())
-            .map(|board| board.trim() == "ST")
-            .unwrap_or(false);
-        inject_stock_extra_fields(
-            &mut row_data,
-            &ts_code,
-            is_st,
-            total_share_map.get(&ts_code).copied(),
-        )?;
-        if uses_similarity_rank {
-            similarity_rank_injector.inject(&mut row_data, &ts_code)?;
-        }
+    let mut prepared_rows: Vec<(String, RowData)> = raw_rows
+        .into_par_iter()
+        .map(|(ts_code, row_data)| -> Result<(String, RowData), String> {
+            let mut row_data = normalize_runtime_row_data(row_data)?;
+            let is_st = stock_board_map
+                .get(ts_code.as_str())
+                .map(|board| board.trim() == "ST")
+                .unwrap_or(false);
+            inject_stock_extra_fields(&mut row_data, &ts_code, is_st, None)?;
+            Ok((ts_code, row_data))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if uses_similarity_rank {
+        similarity_rank_injector.inject_batch(&mut prepared_rows)?;
+    }
+
+    let mut base_stocks = HashMap::with_capacity(prepared_rows.len());
+    for (ts_code, mut row_data) in prepared_rows {
         let _ = cyq_injector.inject(&mut row_data, &ts_code);
         let _ = fundamental_injector.inject(&mut row_data, &ts_code);
         row_data.validate()?;
-        base_rows.insert(ts_code, row_data);
+        let base = CachedStockRuntimeBase::from_row_data(row_data, &used_fields);
+        base_stocks.insert(ts_code, base);
     }
 
     let entry = Arc::new(AllMarketTemplateRuntimeCacheEntry {
@@ -809,9 +1023,9 @@ fn cached_template_runtime(
         cache_prefix: lookup_prefix.clone(),
         template_order,
         compiled_templates,
-        base_rows,
+        base_stocks,
+        used_fields,
         indicator_cache,
-        total_share_map,
         cyq_chen_runtime_keys,
         warning_messages,
     });
@@ -823,159 +1037,359 @@ fn cached_template_runtime(
     Ok(entry)
 }
 
-fn build_template_runtime_row_data(
+#[inline]
+fn insert_latest_rt_field(
+    runtime: &mut Runtime,
+    key: &'static str,
+    value: Option<f64>,
+    series_len: usize,
+) {
+    let val = Value::LatestNum {
+        len: series_len.max(1),
+        value,
+    };
+    if let Some(slot) = runtime.vars.get_mut(key) {
+        *slot = val;
+    } else {
+        runtime.vars.insert(key.to_string(), val);
+    }
+}
+
+#[inline]
+fn set_runtime_var(runtime: &mut Runtime, key: &str, val: Value) {
+    if let Some(slot) = runtime.vars.get_mut(key) {
+        *slot = val;
+    } else {
+        runtime.vars.insert(key.to_string(), val);
+    }
+}
+
+fn build_historical_runtime(
+    entry: &AllMarketTemplateRuntimeCacheEntry,
+    base: &CachedStockRuntimeBase,
+) -> (Runtime, usize) {
+    let series_len = base.base_len;
+    let mut runtime = Runtime {
+        vars: HashMap::with_capacity(
+            base.static_cols.len()
+                + base.mutable_cols.len()
+                + usize::from(base.s_rank_history.is_some())
+                + entry.indicator_cache.len(),
+        ),
+    };
+    for (name, arc) in &base.static_cols {
+        runtime.vars.insert(
+            name.clone(),
+            Value::NumWindow {
+                values: Arc::clone(arc),
+                range: 0..series_len,
+            },
+        );
+    }
+    for (idx, hist) in &base.mutable_cols {
+        runtime.vars.insert(
+            RUNTIME_INPUT_KEYS[*idx].to_string(),
+            Value::SharedNumSeries(Arc::clone(hist)),
+        );
+    }
+    if let Some(hist) = &base.s_rank_history {
+        runtime
+            .vars
+            .insert("S_RANK".to_string(), Value::SharedNumSeries(Arc::clone(hist)));
+    }
+    if !entry.indicator_cache.is_empty() {
+        calc_inds_into_rt_lossy(&entry.indicator_cache, &mut runtime, series_len);
+    }
+    (runtime, series_len)
+}
+
+fn populate_template_runtime(
+    runtime: &mut Runtime,
     entry: &AllMarketTemplateRuntimeCacheEntry,
     row: &AllMarketMonitorRow,
     quote: &SinaQuote,
     average_volume: Option<f64>,
     market_stats: (Option<f64>, Option<f64>),
-) -> Result<RowData, String> {
+) -> Result<usize, String> {
     let trade_date = if let Some(value) = row
         .realtime_trade_date
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        value.to_string()
+        std::borrow::Cow::Borrowed(value)
     } else {
-        normalize_quote_trade_date(&quote.date)
-            .ok_or_else(|| format!("{} 缺少实时行情日期", row.ts_code))?
+        std::borrow::Cow::Owned(
+            normalize_quote_trade_date(&quote.date)
+                .ok_or_else(|| format!("{} 缺少实时行情日期", row.ts_code))?,
+        )
     };
 
-    let mut row_data = if let Some(base_row) = entry.base_rows.get(&row.ts_code) {
-        let mut row_data = base_row.clone();
-        merge_realtime_quote_into_row_data(&mut row_data, quote, &trade_date)?;
-        row_data
+    let change = quote.price - quote.pre_close;
+    let pct_chg = if quote.pre_close.abs() > f64::EPSILON {
+        Some(change / quote.pre_close * 100.0)
     } else {
-        let mut row_data = build_quote_only_runtime_row_data(quote, &trade_date)?;
-        inject_empty_optional_cyq_chen_fields(&mut row_data, &entry.cyq_chen_runtime_keys)?;
-        row_data
+        quote.change_pct
     };
+    let quote_vals: [Option<f64>; 10] = [
+        Some(quote.open),
+        Some(quote.high),
+        Some(quote.low),
+        Some(quote.price),
+        Some(quote.vol),
+        Some(quote.amount),
+        Some(quote.pre_close),
+        Some(change),
+        pct_chg,
+        None,
+    ];
 
-    inject_stock_extra_fields(
-        &mut row_data,
-        &row.ts_code,
-        row.board.trim() == "ST",
-        entry.total_share_map.get(&row.ts_code).copied(),
-    )?;
-    let cum_share = normalize_quote_time(&quote.time).and_then(|normalized| {
-        let hour: u32 = normalized[0..2].parse().ok()?;
-        let minute: u32 = normalized[3..5].parse().ok()?;
-        let second: u32 = normalized[6..8].parse().ok()?;
-        if hour > 23 || minute > 59 || second > 59 {
-            return None;
-        }
-        let seconds = hour * 3600 + minute * 60 + second;
-        let elapsed_minutes = match seconds {
-            0..34200 => return None,
-            34200..=41400 => ((seconds - 34200) as f64 / 60.0).max(1.0),
-            41401..46800 => 120.0,
-            46800..=54000 => 120.0 + (seconds - 46800) as f64 / 60.0,
-            _ => return Some(1.0),
+    let used = &entry.used_fields;
+    let series_len = if let Some(base) = entry.base_stocks.get(&row.ts_code) {
+        let replace_last = base.last_trade_date.as_deref() == Some(trade_date.as_ref());
+        let (head_len, series_len) = if replace_last {
+            (base.base_len.saturating_sub(1), base.base_len)
+        } else {
+            (base.base_len, base.base_len + 1)
         };
-        let knots = [
-            (0.0, 0.000),
-            (1.0, 0.025),
-            (5.0, 0.083),
-            (15.0, 0.173),
-            (30.0, 0.272),
-            (60.0, 0.407),
-            (90.0, 0.516),
-            (120.0, 0.605),
-            (150.0, 0.715),
-            (180.0, 0.801),
-            (210.0, 0.878),
-            (240.0, 1.000),
-        ];
-        for pair in knots.windows(2) {
-            let (t0, w0) = pair[0];
-            let (t1, w1) = pair[1];
-            if elapsed_minutes <= t1 {
-                let frac = (elapsed_minutes - t0) / (t1 - t0);
-                return Some(w0 + (w1 - w0) * frac);
+        for (name, arc) in &base.static_cols {
+            let val = if replace_last {
+                Value::NumWindow {
+                    values: Arc::clone(arc),
+                    range: 0..series_len,
+                }
+            } else {
+                Value::SharedNumSeries(Arc::clone(arc))
+            };
+            set_runtime_var(runtime, name, val);
+        }
+        for (idx, hist) in &base.mutable_cols {
+            set_runtime_var(
+                runtime,
+                RUNTIME_INPUT_KEYS[*idx],
+                Value::SeriesWithTail {
+                    head: Arc::clone(hist),
+                    head_len,
+                    tail: quote_vals[*idx],
+                },
+            );
+        }
+        if used.s_rank {
+            let latest_s_rank = row.similarity_rank.map(|value| value as f64);
+            if let Some(hist) = &base.s_rank_history {
+                set_runtime_var(
+                    runtime,
+                    "S_RANK",
+                    Value::SeriesWithTail {
+                        head: Arc::clone(hist),
+                        head_len,
+                        tail: latest_s_rank,
+                    },
+                );
+            } else {
+                insert_latest_rt_field(runtime, "S_RANK", latest_s_rank, series_len);
             }
         }
-        Some(1.0)
-    });
-    let (virtual_vol, virtual_amount) = match cum_share {
-        Some(w) if quote.vol.is_finite() && quote.vol >= 0.0 => {
-            let vvol = if w >= 1.0 || quote.vol == 0.0 {
-                quote.vol
-            } else if let Some(ma5) = average_volume.filter(|v| v.is_finite() && *v > 0.0) {
-                quote.vol + (0.5 * (quote.vol / w) + 0.5 * ma5) * (1.0 - w)
-            } else {
-                quote.vol / w
-            };
-            let vamt = (quote.amount.is_finite() && quote.amount >= 0.0).then(|| {
-                if w >= 1.0 || quote.vol == 0.0 {
-                    quote.amount
-                } else {
-                    quote.amount * (vvol / quote.vol)
-                }
-            });
-            (Some(vvol), vamt)
-        }
-        _ => (None, None),
-    };
-
-    let virtual_vol_ratio = virtual_vol
-        .zip(average_volume.filter(|v| v.is_finite() && *v > 0.0))
-        .map(|(vvol, ma5)| vvol / ma5);
-    let rebound_from_low_pct = if quote.pre_close > 0.0
-        && quote.low.is_finite()
-        && quote.low > 0.0
-        && quote.price.is_finite()
-    {
-        Some(((quote.price - quote.low) / quote.pre_close).max(0.0) * 100.0)
+        series_len
     } else {
-        None
+        let series_len = 1usize;
+        for (idx, key) in RUNTIME_INPUT_KEYS.iter().enumerate() {
+            if used.needs_quote_col(idx) {
+                insert_latest_rt_field(runtime, key, quote_vals[idx], 1);
+            }
+        }
+        for key in &entry.cyq_chen_runtime_keys {
+            set_runtime_var(runtime, key, Value::LatestNum { len: 1, value: None });
+        }
+        if used.zhang {
+            let zhang = calc_zhang_pct(&row.ts_code, row.board.trim() == "ST");
+            set_runtime_var(runtime, "ZHANG", Value::Num(zhang));
+        }
+        if used.board_id {
+            let board_id = match board_category(&row.ts_code, None) {
+                "主板" => Some(1.0),
+                "创业板" => Some(2.0),
+                "科创板" => Some(3.0),
+                "北交所" => Some(4.0),
+                _ => None,
+            };
+            insert_latest_rt_field(runtime, "BOARD_ID", board_id, 1);
+        }
+        if used.total_mv_yi {
+            insert_latest_rt_field(runtime, "TOTAL_MV_YI", row.total_mv_yi, 1);
+        }
+        if used.s_rank {
+            insert_latest_rt_field(
+                runtime,
+                "S_RANK",
+                row.similarity_rank.map(|value| value as f64),
+                1,
+            );
+        }
+        series_len
     };
 
-    inject_latest_num_fields(
-        &mut row_data,
-        &[
-            (RT_OPEN_CHANGE_PCT, row.realtime_change_open_pct),
-            (
-                RT_FALL_FROM_HIGH_PCT,
-                (|quote: &SinaQuote| -> Option<f64> {
-                    if quote.high > 0.0 {
-                        Some(((quote.high - quote.price) / quote.high).max(0.0) * 100.0)
+    if used.rt_open_change_pct {
+        insert_latest_rt_field(
+            runtime,
+            RT_OPEN_CHANGE_PCT,
+            row.realtime_change_open_pct,
+            series_len,
+        );
+    }
+    if used.rt_fall_from_high_pct {
+        let fall = if quote.high > 0.0 {
+            Some(((quote.high - quote.price) / quote.high).max(0.0) * 100.0)
+        } else {
+            None
+        };
+        insert_latest_rt_field(runtime, RT_FALL_FROM_HIGH_PCT, fall, series_len);
+    }
+    if used.rt_rebound_from_low_pct {
+        let rebound = if quote.pre_close > 0.0
+            && quote.low.is_finite()
+            && quote.low > 0.0
+            && quote.price.is_finite()
+        {
+            Some(((quote.price - quote.low) / quote.pre_close).max(0.0) * 100.0)
+        } else {
+            None
+        };
+        insert_latest_rt_field(runtime, RT_REBOUND_FROM_LOW_PCT, rebound, series_len);
+    }
+    if used.rt_volume_ratio {
+        insert_latest_rt_field(
+            runtime,
+            RT_VOLUME_RATIO,
+            row.realtime_vol_ratio,
+            series_len,
+        );
+    }
+    if used.rt_opening_volume_ratio_high {
+        insert_latest_rt_field(
+            runtime,
+            RT_OPENING_VOLUME_RATIO_HIGH,
+            row.realtime_vol_ratio_opening_high,
+            series_len,
+        );
+    }
+    if used.rt_average_price {
+        insert_latest_rt_field(
+            runtime,
+            RT_AVERAGE_PRICE,
+            row.realtime_avg_price,
+            series_len,
+        );
+    }
+    if used.needs_virtual_vol() {
+        let cum_share = normalize_quote_time(&quote.time).and_then(|normalized| {
+            let hour: u32 = normalized[0..2].parse().ok()?;
+            let minute: u32 = normalized[3..5].parse().ok()?;
+            let second: u32 = normalized[6..8].parse().ok()?;
+            if hour > 23 || minute > 59 || second > 59 {
+                return None;
+            }
+            let seconds = hour * 3600 + minute * 60 + second;
+            let elapsed_minutes = match seconds {
+                0..34200 => return None,
+                34200..=41400 => ((seconds - 34200) as f64 / 60.0).max(1.0),
+                41401..46800 => 120.0,
+                46800..=54000 => 120.0 + (seconds - 46800) as f64 / 60.0,
+                _ => return Some(1.0),
+            };
+            let knots = [
+                (0.0, 0.000),
+                (1.0, 0.025),
+                (5.0, 0.083),
+                (15.0, 0.173),
+                (30.0, 0.272),
+                (60.0, 0.407),
+                (90.0, 0.516),
+                (120.0, 0.605),
+                (150.0, 0.715),
+                (180.0, 0.801),
+                (210.0, 0.878),
+                (240.0, 1.000),
+            ];
+            for pair in knots.windows(2) {
+                let (t0, w0) = pair[0];
+                let (t1, w1) = pair[1];
+                if elapsed_minutes <= t1 {
+                    let frac = (elapsed_minutes - t0) / (t1 - t0);
+                    return Some(w0 + (w1 - w0) * frac);
+                }
+            }
+            Some(1.0)
+        });
+        let (virtual_vol, virtual_amount) = match cum_share {
+            Some(w) if quote.vol.is_finite() && quote.vol >= 0.0 => {
+                let vvol = if w >= 1.0 || quote.vol == 0.0 {
+                    quote.vol
+                } else if let Some(ma5) = average_volume.filter(|v| v.is_finite() && *v > 0.0) {
+                    quote.vol + (0.5 * (quote.vol / w) + 0.5 * ma5) * (1.0 - w)
+                } else {
+                    quote.vol / w
+                };
+                let vamt = (quote.amount.is_finite() && quote.amount >= 0.0).then(|| {
+                    if w >= 1.0 || quote.vol == 0.0 {
+                        quote.amount
                     } else {
-                        None
+                        quote.amount * (vvol / quote.vol)
                     }
-                })(quote),
-            ),
-            (RT_REBOUND_FROM_LOW_PCT, rebound_from_low_pct),
-            (RT_VOLUME_RATIO, row.realtime_vol_ratio),
-            (
-                RT_OPENING_VOLUME_RATIO_HIGH,
-                row.realtime_vol_ratio_opening_high,
-            ),
-            (RT_AVERAGE_PRICE, row.realtime_avg_price),
-            (RT_VIRTUAL_VOLUME, virtual_vol),
-            (RT_VIRTUAL_AMOUNT, virtual_amount),
-            (RT_VIRTUAL_VOLUME_RATIO, virtual_vol_ratio),
-            (RT_MARKET_AVG_PCT, market_stats.0),
-            (RT_MARKET_MEDIAN_PCT, market_stats.1),
-            ("S_RANK", row.similarity_rank.map(|value| value as f64)),
-        ],
-    )?;
-
-    if !entry.indicator_cache.is_empty() {
-        for (name, series) in calc_inds_with_cache_lossy(&entry.indicator_cache, &row_data) {
-            row_data.cols.insert(name, series);
+                });
+                (Some(vvol), vamt)
+            }
+            _ => (None, None),
+        };
+        if used.rt_virtual_volume {
+            insert_latest_rt_field(runtime, RT_VIRTUAL_VOLUME, virtual_vol, series_len);
+        }
+        if used.rt_virtual_amount {
+            insert_latest_rt_field(runtime, RT_VIRTUAL_AMOUNT, virtual_amount, series_len);
+        }
+        if used.rt_virtual_volume_ratio {
+            let virtual_vol_ratio = virtual_vol
+                .zip(average_volume.filter(|v| v.is_finite() && *v > 0.0))
+                .map(|(vvol, ma5)| vvol / ma5);
+            insert_latest_rt_field(
+                runtime,
+                RT_VIRTUAL_VOLUME_RATIO,
+                virtual_vol_ratio,
+                series_len,
+            );
         }
     }
+    if used.rt_market_avg_pct {
+        insert_latest_rt_field(runtime, RT_MARKET_AVG_PCT, market_stats.0, series_len);
+    }
+    if used.rt_market_median_pct {
+        insert_latest_rt_field(runtime, RT_MARKET_MEDIAN_PCT, market_stats.1, series_len);
+    }
 
-    row_data.validate()?;
-    Ok(row_data)
+    if !entry.indicator_cache.is_empty() {
+        calc_inds_into_rt_lossy(&entry.indicator_cache, runtime, series_len);
+    }
+
+    Ok(series_len)
 }
 
 fn eval_other_sort_value(
     runtime: &mut Runtime,
-    compiled: &crate::expr::optimize::CompiledExpression,
+    template: &ReadyIntradayMonitorTemplate,
+    series_len: usize,
 ) -> Result<Option<f64>, String> {
-    let value = compiled
+    if let Some(value) = runtime
+        .eval_program_value_at(&template.ast, series_len.saturating_sub(1))
+        .map_err(|error| format!("表达式计算错误:{}", error.msg))?
+    {
+        return match value {
+            Value::Num(v) => Ok(v.is_finite().then_some(v)),
+            Value::Bool(v) => Ok(v.as_num()),
+            _ => Ok(None),
+        };
+    }
+    let value = template
+        .compiled
         .evaluate(runtime)
         .map_err(|error| format!("表达式计算错误:{}", error.msg))?;
     let len = rt_max_len(runtime);
@@ -983,7 +1397,11 @@ fn eval_other_sort_value(
         match value {
             Value::Num(value) => Ok(value.is_finite().then_some(*value)),
             Value::Bool(value) => Ok(value.as_num()),
-            Value::NumSeries(_) | Value::SharedNumSeries(_) | Value::NumWindow { .. } => {
+            Value::NumSeries(_)
+            | Value::SharedNumSeries(_)
+            | Value::NumWindow { .. }
+            | Value::LatestNum { .. }
+            | Value::SeriesWithTail { .. } => {
                 let series = Value::as_num_series(value, len)
                     .map_err(|error| format!("表达式返回值非数值:{}", error.msg))?;
                 Ok(series
@@ -1503,31 +1921,11 @@ pub fn get_all_market_monitor_snapshot(
             (Some(avg), Some(med))
         }
     };
-    let intraday_watch_templates: Vec<IntradayMonitorTemplate> =
-        if rows.iter().any(|row| !row.strategy_triggers.is_empty()) {
-            crate::data::ScoreConfig::load(source_path)
-                .map(|cfg| {
-                    cfg.rule
-                        .into_iter()
-                        .filter(|r| r.enabled)
-                        .filter_map(|r| {
-                            let expr = r.intraday_watch.as_deref()?.trim().to_string();
-                            if expr.is_empty() {
-                                return None;
-                            }
-                            let id = r.effective_id().to_string();
-                            Some(IntradayMonitorTemplate {
-                                id,
-                                name: r.name,
-                                expression: expr,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let intraday_watch_templates = if rows.iter().any(|row| !row.strategy_triggers.is_empty()) {
+        cached_intraday_watch_templates(source_path)
+    } else {
+        Arc::new(Vec::new())
+    };
     if !intraday_watch_templates.is_empty()
         && let Ok(entry) = cached_template_runtime(
             source_path,
@@ -1536,61 +1934,72 @@ pub fn get_all_market_monitor_snapshot(
             TemplateRuntimeDataMode::QuoteOnly,
         )
     {
-        rows.par_iter_mut().for_each(|row| {
-            let has_watch_trigger = row.strategy_triggers.iter().any(|trigger| {
-                matches!(
-                    entry.compiled_templates.get(&trigger.rule_id),
-                    Some(CompiledIntradayMonitorTemplate::Ready(_))
-                )
-            });
-            if !has_watch_trigger {
-                return;
-            }
-            let Some(quote) = quotes.get(&row.ts_code) else {
-                return;
-            };
-            let avg_vol = daily_baselines
-                .rows
-                .get(&row.ts_code)
-                .and_then(|baseline| baseline.average_volume);
-            let Ok(row_data) =
-                build_template_runtime_row_data(&entry, row, quote, avg_vol, market_stats)
-            else {
-                return;
-            };
-            let Ok(mut runtime) = row_into_rt(row_data) else {
-                return;
-            };
-            for trigger in &mut row.strategy_triggers {
-                let Some(CompiledIntradayMonitorTemplate::Ready(compiled)) =
-                    entry.compiled_templates.get(&trigger.rule_id)
-                else {
-                    continue;
+        rows.par_iter_mut()
+            .for_each_init(Runtime::default, |runtime, row| {
+                let has_watch_trigger = row.strategy_triggers.iter().any(|trigger| {
+                    matches!(
+                        entry.compiled_templates.get(&trigger.rule_id),
+                        Some(CompiledIntradayMonitorTemplate::Ready(_))
+                    )
+                });
+                if !has_watch_trigger {
+                    return;
+                }
+                let Some(quote) = quotes.get(&row.ts_code) else {
+                    return;
                 };
-                let snapshots = compiled
-                    .assigned_names
-                    .iter()
-                    .map(|name| (name, runtime.vars.get(name).cloned()))
-                    .collect::<Vec<_>>();
-                let value = eval_other_sort_value(&mut runtime, &compiled.compiled).ok().flatten();
-                for (name, previous) in snapshots {
-                    match previous {
-                        Some(prev) => {
-                            runtime.vars.insert(name.clone(), prev);
-                        }
-                        None => {
-                            runtime.vars.remove(name);
+                let avg_vol = daily_baselines
+                    .rows
+                    .get(&row.ts_code)
+                    .and_then(|baseline| baseline.average_volume);
+                runtime.vars.clear();
+                let Ok(series_len) =
+                    populate_template_runtime(runtime, &entry, row, quote, avg_vol, market_stats)
+                else {
+                    return;
+                };
+                for trigger in &mut row.strategy_triggers {
+                    let Some(CompiledIntradayMonitorTemplate::Ready(compiled)) =
+                        entry.compiled_templates.get(&trigger.rule_id)
+                    else {
+                        continue;
+                    };
+                    if let Ok(Some(value)) =
+                        runtime.eval_program_value_at(&compiled.ast, series_len.saturating_sub(1))
+                    {
+                        trigger.intraday_watch = match value {
+                            Value::Num(v) => v.is_finite().then_some(v),
+                            Value::Bool(v) => v.as_num(),
+                            _ => None,
+                        };
+                        continue;
+                    }
+                    let snapshots = compiled
+                        .assigned_names
+                        .iter()
+                        .map(|name| (name, runtime.vars.get(name).cloned()))
+                        .collect::<Vec<_>>();
+                    let value = eval_other_sort_value(runtime, compiled, series_len)
+                        .ok()
+                        .flatten();
+                    for (name, previous) in snapshots {
+                        match previous {
+                            Some(prev) => {
+                                runtime.vars.insert(name.clone(), prev);
+                            }
+                            None => {
+                                runtime.vars.remove(name);
+                            }
                         }
                     }
+                    trigger.intraday_watch = value;
                 }
-                trigger.intraday_watch = value;
-            }
-            row.max_intraday_watch = row
-                .strategy_triggers
-                .iter()
-                .filter_map(|trigger| trigger.intraday_watch)
-                .reduce(f64::max);
-        });
+                row.max_intraday_watch = row
+                    .strategy_triggers
+                    .iter()
+                    .filter_map(|trigger| trigger.intraday_watch)
+                    .reduce(f64::max);
+            });
     }
     timings.rows_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
     stage_started = Instant::now();
@@ -1635,34 +2044,26 @@ pub fn get_all_market_monitor_snapshot(
                 return build_template_warning_message(warning_messages);
             }
 
-            // 按股票完成构建和全部模板求值，工作线程处理完就释放 runtime。
+            // 按工作线程复用 Runtime 哈希表，零拷贝挂载历史列并完成全部模板求值。
             let eval_warnings = rows
                 .par_iter_mut()
-                .filter_map(|row| {
+                .map_init(Runtime::default, |runtime, row| {
                     let quote = quotes.get(&row.ts_code)?;
                     let avg_vol = daily_baselines
                         .rows
                         .get(&row.ts_code)
                         .and_then(|baseline| baseline.average_volume);
-                    let row_data = match build_template_runtime_row_data(
+                    runtime.vars.clear();
+                    let series_len = match populate_template_runtime(
+                        runtime,
                         &entry,
                         row,
                         quote,
                         avg_vol,
                         market_stats,
                     ) {
-                        Ok(data) => data,
+                        Ok(len) => len,
                         Err(error) => return Some(vec![format!("{}: {}", row.ts_code, error)]),
-                    };
-                    let series_len = row_data.trade_dates.len();
-                    let mut runtime = match row_into_rt(row_data) {
-                        Ok(runtime) => runtime,
-                        Err(error) => {
-                            return Some(vec![format!(
-                                "{}: runtime 构建失败: {}",
-                                row.ts_code, error
-                            )]);
-                        }
                     };
                     let mut warnings = Vec::new();
                     for (id, template) in &ready_templates {
@@ -1681,9 +2082,9 @@ pub fn get_all_market_monitor_snapshot(
                                 .collect::<Vec<_>>();
                             let eval_result = template
                                 .compiled
-                                .evaluate(&mut runtime)
+                                .evaluate(runtime)
                                 .map_err(|error| format!("表达式计算错误:{}", error.msg));
-                            let len = rt_max_len(&runtime);
+                            let len = rt_max_len(runtime);
                             for (name, previous) in snapshots {
                                 match previous {
                                     Some(value) => {
@@ -1714,8 +2115,13 @@ pub fn get_all_market_monitor_snapshot(
                                 .push(format!("{}: {} · {}", row.ts_code, template.name, error)),
                         }
                     }
-                    Some(warnings)
+                    if warnings.is_empty() {
+                        None
+                    } else {
+                        Some(warnings)
+                    }
                 })
+                .flatten()
                 .collect::<Vec<_>>();
             warning_messages.extend(eval_warnings.into_iter().flatten());
 
@@ -1783,27 +2189,10 @@ pub fn get_all_market_monitor_snapshot(
                 let eval_results = stocks
                     .par_iter()
                     .filter_map(|stock| {
-                        let base_row = entry.base_rows.get(&stock.ts_code)?;
-                        let mut row_data = base_row.clone();
-                        if !entry.indicator_cache.is_empty() {
-                            for (name, series) in
-                                calc_inds_with_cache_lossy(&entry.indicator_cache, &row_data)
-                            {
-                                row_data.cols.insert(name, series);
-                            }
-                        }
-                        let mut runtime =
-                            match row_data.validate().and_then(|_| row_into_rt(row_data)) {
-                                Ok(runtime) => runtime,
-                                Err(error) => {
-                                    return Some(Err(format!(
-                                        "{}: runtime 构建失败: {}",
-                                        stock.ts_code, error
-                                    )));
-                                }
-                            };
+                        let base = entry.base_stocks.get(&stock.ts_code)?;
+                        let (mut runtime, series_len) = build_historical_runtime(&entry, base);
                         Some(
-                            eval_other_sort_value(&mut runtime, &compiled.compiled)
+                            eval_other_sort_value(&mut runtime, compiled, series_len)
                                 .map(|value| (stock.ts_code.clone(), value))
                                 .map_err(|error| format!("{}: {}", stock.ts_code, error)),
                         )
@@ -1861,34 +2250,31 @@ pub fn get_all_market_monitor_snapshot(
         let build_results = rows
             .par_iter()
             .enumerate()
-            .filter_map(|(row_index, row)| {
+            .map_init(Runtime::default, |runtime, (row_index, row)| {
                 let quote = quotes.get(&row.ts_code)?;
                 let avg_vol = daily_baselines
                     .rows
                     .get(&row.ts_code)
                     .and_then(|baseline| baseline.average_volume);
-                let row_data = match build_template_runtime_row_data(
+                runtime.vars.clear();
+                let series_len = match populate_template_runtime(
+                    runtime,
                     &entry,
                     row,
                     quote,
                     avg_vol,
                     market_stats,
                 ) {
-                    Ok(row_data) => row_data,
+                    Ok(len) => len,
                     Err(error) => return Some(Err(format!("{}: {}", row.ts_code, error))),
                 };
-                let mut runtime = match row_into_rt(row_data) {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        return Some(Err(format!("{}: runtime 构建失败: {}", row.ts_code, error)));
-                    }
-                };
                 Some(
-                    eval_other_sort_value(&mut runtime, &compiled.compiled)
+                    eval_other_sort_value(runtime, compiled, series_len)
                         .map(|value| (row_index, value))
                         .map_err(|error| format!("{}: {}", row.ts_code, error)),
                 )
             })
+            .flatten()
             .collect::<Vec<_>>();
 
         let mut warnings = entry.warning_messages.clone();
@@ -2307,20 +2693,23 @@ mod tests {
         assert_eq!(rows[1].max_trigger_progress, None);
         assert_eq!(rows[1].realtime_price, None);
 
+        let used_all = UsedTemplateFields::from_programs(&[], &[], true);
+        let base_row = normalize_runtime_row_data(RowData {
+            trade_dates: vec!["20240531".to_string()],
+            cols: HashMap::new(),
+        })
+        .unwrap();
         let entry = AllMarketTemplateRuntimeCacheEntry {
             cache_key: String::new(),
             cache_prefix: String::new(),
             template_order: Vec::new(),
             compiled_templates: HashMap::new(),
-            base_rows: HashMap::from([(
+            base_stocks: HashMap::from([(
                 rows[0].ts_code.clone(),
-                RowData {
-                    trade_dates: vec!["20240531".to_string()],
-                    cols: HashMap::new(),
-                },
+                CachedStockRuntimeBase::from_row_data(base_row, &used_all),
             )]),
+            used_fields: used_all,
             indicator_cache: Vec::new(),
-            total_share_map: HashMap::new(),
             cyq_chen_runtime_keys: HashSet::new(),
             warning_messages: Vec::new(),
         };
@@ -2328,7 +2717,9 @@ mod tests {
         rows[0].realtime_vol_ratio = Some(3.0);
         for (opening_high, expected) in [(Some(2.0), true), (Some(4.0), false), (None, false)] {
             rows[0].realtime_vol_ratio_opening_high = opening_high;
-            let row_data = build_template_runtime_row_data(
+            let mut runtime = Runtime::default();
+            let series_len = populate_template_runtime(
+                &mut runtime,
                 &entry,
                 &rows[0],
                 &quotes["000001.SZ"],
@@ -2336,11 +2727,13 @@ mod tests {
                 (None, None),
             )
             .unwrap();
+            assert_eq!(series_len, 2);
             assert_eq!(
-                row_data.cols[RT_OPENING_VOLUME_RATIO_HIGH],
-                vec![None, opening_high]
+                Value::as_num_series(&runtime.vars[RT_OPENING_VOLUME_RATIO_HIGH], 2)
+                    .unwrap()
+                    .as_ref(),
+                &[None, opening_high]
             );
-            let mut runtime = row_into_rt(row_data).unwrap();
             let value = runtime.eval_program(&program).unwrap();
             assert_eq!(
                 Value::as_bool_series(&value, 2).unwrap(),
@@ -2364,7 +2757,9 @@ mod tests {
             quote.price = 9.9;
             quote.vol = 1000.0;
             quote.amount = 1_200_000.0;
-            let row_data = build_template_runtime_row_data(
+            let mut runtime = Runtime::default();
+            let series_len = populate_template_runtime(
+                &mut runtime,
                 &entry,
                 &rows[0],
                 &quote,
@@ -2372,14 +2767,18 @@ mod tests {
                 (Some(-0.8), Some(-0.6)),
             )
             .unwrap();
-            assert_eq!(row_data.cols["V"][1], Some(1000.0));
-            assert_eq!(row_data.cols["AMOUNT"][1], Some(1_200_000.0));
-            assert!((row_data.cols[RT_REBOUND_FROM_LOW_PCT][1].unwrap() - 2.0).abs() < 1e-6);
-            assert_eq!(row_data.cols[RT_MARKET_AVG_PCT][1], Some(-0.8));
-            assert_eq!(row_data.cols[RT_MARKET_MEDIAN_PCT][1], Some(-0.6));
-            let actual_vvol = row_data.cols[RT_VIRTUAL_VOLUME][1];
-            let actual_vamt = row_data.cols[RT_VIRTUAL_AMOUNT][1];
-            let actual_vvr = row_data.cols[RT_VIRTUAL_VOLUME_RATIO][1];
+            assert_eq!(series_len, 2);
+            let get_last = |key: &str| {
+                Value::as_num_series(&runtime.vars[key], 2).unwrap()[1]
+            };
+            assert_eq!(get_last("V"), Some(1000.0));
+            assert_eq!(get_last("AMOUNT"), Some(1_200_000.0));
+            assert!((get_last(RT_REBOUND_FROM_LOW_PCT).unwrap() - 2.0).abs() < 1e-6);
+            assert_eq!(get_last(RT_MARKET_AVG_PCT), Some(-0.8));
+            assert_eq!(get_last(RT_MARKET_MEDIAN_PCT), Some(-0.6));
+            let actual_vvol = get_last(RT_VIRTUAL_VOLUME);
+            let actual_vamt = get_last(RT_VIRTUAL_AMOUNT);
+            let actual_vvr = get_last(RT_VIRTUAL_VOLUME_RATIO);
             match expected_vvol {
                 Some(expected) => {
                     assert!((actual_vvol.unwrap() - expected).abs() < 1e-6);
@@ -2546,12 +2945,20 @@ mod tests {
                 quote_time: Some("14:55:00".to_string()),
             },
         );
-        let row_data = build_template_runtime_row_data(&entry, &rows[0], &quote, Some(1050.0), (Some(1.5), Some(1.2))).unwrap();
-        let mut runtime = row_into_rt(row_data).unwrap();
+        let mut runtime = Runtime::default();
+        let series_len = populate_template_runtime(
+            &mut runtime,
+            &entry,
+            &rows[0],
+            &quote,
+            Some(1050.0),
+            (Some(1.5), Some(1.2)),
+        )
+        .unwrap();
         let CompiledIntradayMonitorTemplate::Ready(compiled) = entry.compiled_templates.get("w1").unwrap() else {
             panic!("template should compile");
         };
-        let value = eval_other_sort_value(&mut runtime, &compiled.compiled).unwrap().unwrap();
+        let value = eval_other_sort_value(&mut runtime, compiled, series_len).unwrap().unwrap();
         // 20240604 的 MKT_ALL_DD20 = 6.25，当日 RT_MKT_AVG = 1.5 => 6.25 * 2 + 1.5 = 14.0
         assert!((value - 14.0).abs() < 1e-6, "unexpected value: {value}");
 

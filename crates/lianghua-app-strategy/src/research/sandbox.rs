@@ -748,6 +748,11 @@ pub fn run_market_research(req: MarketResearchRequest) -> Result<ResearchRunResu
             .iter()
             .map(|x| x.map(|v| v != 0.0).unwrap_or(false))
             .collect(),
+        other @ (Value::LatestNum { .. } | Value::SeriesWithTail { .. }) => {
+            Value::as_bool_series(&other, n_days)
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| vec![false; n_days])
+        }
     };
 
     let mut matched_dates: HashSet<&str> = HashSet::new();
@@ -1630,6 +1635,14 @@ fn eval_market_val_to_f64(val: Value, n_days: usize) -> Vec<Option<f64>> {
             .iter()
             .map(|o| o.filter(|v| v.is_finite()))
             .collect(),
+        other @ (Value::LatestNum { .. } | Value::SeriesWithTail { .. }) => {
+            other
+                .into_num_series(n_days)
+                .unwrap_or_else(|_| vec![None; n_days])
+                .into_iter()
+                .map(|o| o.filter(|v| v.is_finite()))
+                .collect()
+        }
         Value::Bool(t) => vec![
             match t {
                 Truth::True => Some(1.0),

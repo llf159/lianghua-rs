@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    crawler::SinaQuote,
     data::{
         RowData, RuntimeKeyCollectOptions, collect_runtime_keys_from_expr_programs,
         tools::{
@@ -22,7 +21,7 @@ use crate::{
 use lianghua_app_expression::INTRADAY_REALTIME_FIELDS;
 
 pub(crate) const DEFAULT_ADJ_TYPE: &str = "qfq";
-const RUNTIME_INPUT_KEYS: [&str; 10] = [
+pub(crate) const RUNTIME_INPUT_KEYS: [&str; 10] = [
     "O",
     "H",
     "L",
@@ -219,95 +218,6 @@ pub(crate) fn normalize_runtime_row_data(row_data: RowData) -> Result<RowData, S
     };
     out.validate()?;
     Ok(out)
-}
-
-pub(crate) fn build_quote_only_runtime_row_data(
-    quote: &SinaQuote,
-    trade_date: &str,
-) -> Result<RowData, String> {
-    let trade_date = trade_date.trim();
-    if trade_date.is_empty() {
-        return Err("缺少可用日期，无法仅用实时行情构建 runtime".to_string());
-    }
-    let change = quote.price - quote.pre_close;
-    let pct_chg = if quote.pre_close.abs() > f64::EPSILON {
-        Some(change / quote.pre_close * 100.0)
-    } else {
-        quote.change_pct
-    };
-    let mut cols = HashMap::with_capacity(RUNTIME_INPUT_KEYS.len());
-    cols.insert("O".to_string(), vec![Some(quote.open)]);
-    cols.insert("H".to_string(), vec![Some(quote.high)]);
-    cols.insert("L".to_string(), vec![Some(quote.low)]);
-    cols.insert("C".to_string(), vec![Some(quote.price)]);
-    cols.insert("V".to_string(), vec![Some(quote.vol)]);
-    cols.insert("AMOUNT".to_string(), vec![Some(quote.amount)]);
-    cols.insert("PRE_CLOSE".to_string(), vec![Some(quote.pre_close)]);
-    cols.insert("CHANGE".to_string(), vec![Some(change)]);
-    cols.insert("PCT_CHG".to_string(), vec![pct_chg]);
-    cols.insert("TOR".to_string(), vec![None]);
-
-    let out = RowData {
-        trade_dates: vec![trade_date.to_string()],
-        cols,
-    };
-    out.validate()?;
-    Ok(out)
-}
-
-pub(crate) fn merge_realtime_quote_into_row_data(
-    row_data: &mut RowData,
-    quote: &SinaQuote,
-    trade_date: &str,
-) -> Result<(), String> {
-    let trade_date = trade_date.trim();
-    if trade_date.is_empty() {
-        return Err("缺少可用日期，无法拼接实时行情".to_string());
-    }
-    let replace_last = row_data
-        .trade_dates
-        .last()
-        .map(|value| value == trade_date)
-        .unwrap_or(false);
-
-    if !replace_last {
-        row_data.trade_dates.push(trade_date.to_string());
-        for series in row_data.cols.values_mut() {
-            series.push(None);
-        }
-    }
-
-    let last_index = row_data.trade_dates.len().saturating_sub(1);
-    let change = quote.price - quote.pre_close;
-    let pct_chg = if quote.pre_close.abs() > f64::EPSILON {
-        Some(change / quote.pre_close * 100.0)
-    } else {
-        quote.change_pct
-    };
-
-    for (key, value) in [
-        ("O", Some(quote.open)),
-        ("H", Some(quote.high)),
-        ("L", Some(quote.low)),
-        ("C", Some(quote.price)),
-        ("V", Some(quote.vol)),
-        ("AMOUNT", Some(quote.amount)),
-        ("PRE_CLOSE", Some(quote.pre_close)),
-        ("CHANGE", Some(change)),
-        ("PCT_CHG", pct_chg),
-        ("TOR", None),
-    ] {
-        let series = row_data
-            .cols
-            .entry(key.to_string())
-            .or_insert_with(|| vec![None; row_data.trade_dates.len()]);
-        if series.len() < row_data.trade_dates.len() {
-            series.resize(row_data.trade_dates.len(), None);
-        }
-        series[last_index] = value;
-    }
-
-    row_data.validate()
 }
 
 #[cfg(test)]

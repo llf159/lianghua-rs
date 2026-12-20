@@ -100,6 +100,21 @@ fn day_value_as_truth(value: DayValue) -> Truth {
     Truth::from_num(day_value_as_num(value))
 }
 
+fn expr_uses_any_local(expr: &Expr, locals: &HashMap<String, DayValue>) -> bool {
+    if locals.is_empty() {
+        return false;
+    }
+    match expr {
+        Expr::Number(_) => false,
+        Expr::Ident(name) => locals.contains_key(name),
+        Expr::Call { args, .. } => args.iter().any(|arg| expr_uses_any_local(arg, locals)),
+        Expr::Unary { rhs, .. } => expr_uses_any_local(rhs, locals),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_uses_any_local(lhs, locals) || expr_uses_any_local(rhs, locals)
+        }
+    }
+}
+
 #[inline(always)]
 fn eval_day_binary(op: &BinaryOp, lhs: DayValue, rhs: DayValue) -> DayValue {
     if matches!(op, BinaryOp::And) {
@@ -773,6 +788,19 @@ impl Runtime {
                 None => Ok(Value::Bool(Truth::Unknown)),
             },
             Value::NumWindow { values, range } => match values[range.start + idx] {
+                Some(n) => Ok(Value::Num(n)),
+                None => Ok(Value::Bool(Truth::Unknown)),
+            },
+            Value::LatestNum { len: vlen, value } => match if idx + 1 == vlen { value } else { None }
+            {
+                Some(n) => Ok(Value::Num(n)),
+                None => Ok(Value::Bool(Truth::Unknown)),
+            },
+            Value::SeriesWithTail {
+                head,
+                head_len,
+                tail,
+            } => match if idx == head_len { tail } else { head[idx] } {
                 Some(n) => Ok(Value::Num(n)),
                 None => Ok(Value::Bool(Truth::Unknown)),
             },
@@ -2246,6 +2274,20 @@ impl Runtime {
             Value::NumWindow { values, range } => Ok(DayValue::Num(
                 values[range.clone()].get(day_index).copied().flatten(),
             )),
+            Value::LatestNum { len, value } => Ok(DayValue::Num(
+                if day_index + 1 == *len { *value } else { None },
+            )),
+            Value::SeriesWithTail {
+                head,
+                head_len,
+                tail,
+            } => Ok(DayValue::Num(if day_index == *head_len {
+                *tail
+            } else if day_index < *head_len {
+                head.get(day_index).copied().flatten()
+            } else {
+                None
+            })),
             Value::SharedNumSeries(series) => {
                 Ok(DayValue::Num(series.get(day_index).copied().flatten()))
             }
@@ -2253,6 +2295,39 @@ impl Runtime {
                 series.get(day_index).copied().unwrap_or(Truth::Unknown),
             )),
         }
+    }
+
+    fn num_view(&self, name: &str) -> Option<NumSeriesView<'_>> {
+        match self.vars.get(name)? {
+            Value::NumSeries(series) => Some(NumSeriesView::Slice(series.as_slice())),
+            Value::SharedNumSeries(series) => Some(NumSeriesView::Slice(series.as_slice())),
+            Value::NumWindow { values, range } => Some(NumSeriesView::Slice(&values[range.clone()])),
+            Value::LatestNum { len, value } => Some(NumSeriesView::Latest {
+                len: *len,
+                value: *value,
+            }),
+            Value::SeriesWithTail {
+                head,
+                head_len,
+                tail,
+            } => Some(NumSeriesView::WithTail {
+                head: &head[..*head_len],
+                tail: *tail,
+            }),
+            _ => None,
+        }
+    }
+
+    fn eval_window_num_at(
+        &self,
+        expr: &Expr,
+        d: usize,
+        empty_locals: &HashMap<String, DayValue>,
+    ) -> Result<Option<Option<f64>>, EvalErr> {
+        let Some(val) = self.eval_expr_bool_at(expr, empty_locals, d)? else {
+            return Ok(None);
+        };
+        Ok(Some(day_value_as_num(val)))
     }
 
     fn eval_expr_bool_at(
@@ -2276,59 +2351,405 @@ impl Runtime {
             }
             Expr::Call { name, args } => {
                 let function = ExpressionFunction::parse(name);
-                if function == Some(ExpressionFunction::Ref)
-                    && let [Expr::Ident(key), Expr::Number(offset)] = args.as_slice()
-                    && !locals.contains_key(key)
-                    && offset.is_finite()
-                    && *offset >= 0.0
-                    && offset.fract() == 0.0
-                    && matches!(
-                        self.vars.get(key),
-                        Some(
-                            Value::NumSeries(_)
-                                | Value::SharedNumSeries(_)
-                                | Value::NumWindow { .. }
-                                | Value::BoolSeries(_)
-                        )
-                    )
-                {
-                    let value = day_index
-                        .checked_sub(*offset as usize)
-                        .map(|index| self.day_value(key, index))
-                        .transpose()?
-                        .map(day_value_as_num)
-                        .flatten();
-                    return Ok(Some(DayValue::Num(value)));
-                }
-                let arity = match function {
-                    Some(ExpressionFunction::Abs) => 1,
-                    Some(ExpressionFunction::Min | ExpressionFunction::Max) => 2,
-                    _ => return Ok(None),
-                };
-                if args.len() != arity {
-                    return Err(EvalErr {
-                        msg: format!("{name}需要{arity}个参数"),
-                    });
-                }
-                let Some(lhs) = self.eval_expr_bool_at(&args[0], locals, day_index)? else {
-                    return Ok(None);
-                };
-                let lhs = day_value_as_num(lhs);
-                let value = if arity == 1 {
-                    lhs.map(f64::abs)
-                } else {
-                    let Some(rhs) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
-                        return Ok(None);
-                    };
-                    lhs.zip(day_value_as_num(rhs)).map(|(x, y)| {
-                        if function == Some(ExpressionFunction::Min) {
-                            x.min(y)
-                        } else {
-                            x.max(y)
+                match function {
+                    Some(ExpressionFunction::Abs) => {
+                        if args.len() != 1 {
+                            return Err(EvalErr {
+                                msg: format!("{name}需要1个参数"),
+                            });
                         }
-                    })
-                };
-                Ok(Some(DayValue::Num(value)))
+                        let Some(lhs) = self.eval_expr_bool_at(&args[0], locals, day_index)? else {
+                            return Ok(None);
+                        };
+                        Ok(Some(DayValue::Num(day_value_as_num(lhs).map(f64::abs))))
+                    }
+                    Some(ExpressionFunction::Min | ExpressionFunction::Max) => {
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: format!("{name}需要2个参数"),
+                            });
+                        }
+                        let Some(lhs) = self.eval_expr_bool_at(&args[0], locals, day_index)? else {
+                            return Ok(None);
+                        };
+                        let Some(rhs) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
+                            return Ok(None);
+                        };
+                        let value = day_value_as_num(lhs).zip(day_value_as_num(rhs)).map(|(x, y)| {
+                            if function == Some(ExpressionFunction::Min) {
+                                x.min(y)
+                            } else {
+                                x.max(y)
+                            }
+                        });
+                        Ok(Some(DayValue::Num(value)))
+                    }
+                    Some(ExpressionFunction::Div) => {
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: "DIV需要两个参数".to_string(),
+                            });
+                        }
+                        let Some(lhs) = self.eval_expr_bool_at(&args[0], locals, day_index)? else {
+                            return Ok(None);
+                        };
+                        let Some(rhs) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
+                            return Ok(None);
+                        };
+                        let value = day_value_as_num(lhs).zip(day_value_as_num(rhs)).map(|(l, r)| {
+                            if r.abs() < EPS { 0.0 } else { l / r }
+                        });
+                        Ok(Some(DayValue::Num(value)))
+                    }
+                    Some(ExpressionFunction::If) => {
+                        if args.len() != 3 {
+                            return Err(EvalErr {
+                                msg: "IF需要三个参数".to_string(),
+                            });
+                        }
+                        let Some(cond) = self.eval_expr_bool_at(&args[0], locals, day_index)? else {
+                            return Ok(None);
+                        };
+                        match day_value_as_truth(cond) {
+                            Truth::True => {
+                                let Some(v) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
+                                    return Ok(None);
+                                };
+                                Ok(Some(DayValue::Num(day_value_as_num(v))))
+                            }
+                            Truth::False => {
+                                let Some(v) = self.eval_expr_bool_at(&args[2], locals, day_index)? else {
+                                    return Ok(None);
+                                };
+                                Ok(Some(DayValue::Num(day_value_as_num(v))))
+                            }
+                            Truth::Unknown => Ok(Some(DayValue::Num(None))),
+                        }
+                    }
+                    Some(ExpressionFunction::Ref) => {
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: "REF需要两个参数".to_string(),
+                            });
+                        }
+                        let Expr::Number(ori_n) = args[1] else {
+                            return Ok(None);
+                        };
+                        if !ori_n.is_finite() {
+                            return Ok(None);
+                        }
+                        let std_n = if ori_n as i64 <= 0 { 0 } else { ori_n as usize };
+                        if let Expr::Ident(key) = &args[0]
+                            && !locals.contains_key(key)
+                        {
+                            if let Some(view) = self.num_view(key) {
+                                let val = day_index
+                                    .checked_sub(std_n)
+                                    .and_then(|idx| view.get(idx));
+                                return Ok(Some(DayValue::Num(val)));
+                            }
+                            if matches!(self.vars.get(key), Some(Value::BoolSeries(_))) {
+                                let val = day_index
+                                    .checked_sub(std_n)
+                                    .map(|idx| self.day_value(key, idx))
+                                    .transpose()?
+                                    .and_then(day_value_as_num);
+                                return Ok(Some(DayValue::Num(val)));
+                            }
+                            return Ok(None);
+                        }
+                        if expr_uses_any_local(&args[0], locals) {
+                            return Ok(None);
+                        }
+                        let Some(target_idx) = day_index.checked_sub(std_n) else {
+                            return Ok(Some(DayValue::Num(None)));
+                        };
+                        let empty = HashMap::new();
+                        let Some(v) = self.eval_expr_bool_at(&args[0], &empty, target_idx)? else {
+                            return Ok(None);
+                        };
+                        Ok(Some(DayValue::Num(day_value_as_num(v))))
+                    }
+                    Some(ExpressionFunction::Ma | ExpressionFunction::Sum) => {
+                        let is_ma = function == Some(ExpressionFunction::Ma);
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: format!("{name}需要两个参数"),
+                            });
+                        }
+                        let Expr::Number(ori_n) = args[1] else {
+                            return Ok(None);
+                        };
+                        if !ori_n.is_finite() {
+                            return Ok(None);
+                        }
+                        let period = if ori_n as i64 <= 0 { 1 } else { ori_n as usize };
+                        if day_index + 1 < period {
+                            return Ok(Some(DayValue::Num(None)));
+                        }
+                        let start = day_index + 1 - period;
+                        if let Expr::Ident(key) = &args[0]
+                            && !locals.contains_key(key)
+                        {
+                            let Some(view) = self.num_view(key) else {
+                                return Ok(None);
+                            };
+                            if day_index >= view.len() {
+                                return Ok(Some(DayValue::Num(None)));
+                            }
+                            let mut sum = 0.0;
+                            for d in start..=day_index {
+                                match view.get(d) {
+                                    Some(x) => sum += x,
+                                    None => return Ok(Some(DayValue::Num(None))),
+                                }
+                            }
+                            let res = if is_ma { sum / period as f64 } else { sum };
+                            return Ok(Some(DayValue::Num(Some(res))));
+                        }
+                        if expr_uses_any_local(&args[0], locals) {
+                            return Ok(None);
+                        }
+                        let empty = HashMap::new();
+                        let mut sum = 0.0;
+                        for d in start..=day_index {
+                            let Some(val) = self.eval_window_num_at(&args[0], d, &empty)? else {
+                                return Ok(None);
+                            };
+                            match val {
+                                Some(x) => sum += x,
+                                None => return Ok(Some(DayValue::Num(None))),
+                            }
+                        }
+                        let res = if is_ma { sum / period as f64 } else { sum };
+                        Ok(Some(DayValue::Num(Some(res))))
+                    }
+                    Some(ExpressionFunction::Hhv | ExpressionFunction::Llv) => {
+                        let highest = function == Some(ExpressionFunction::Hhv);
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: format!("{name}需要两个参数"),
+                            });
+                        }
+                        let Expr::Number(ori_n) = args[1] else {
+                            return Ok(None);
+                        };
+                        if !ori_n.is_finite() {
+                            return Ok(None);
+                        }
+                        let period = if ori_n as i64 <= 0 { 1 } else { ori_n as usize };
+                        if day_index + 1 < period {
+                            return Ok(Some(DayValue::Num(None)));
+                        }
+                        let start = day_index + 1 - period;
+                        if let Expr::Ident(key) = &args[0]
+                            && !locals.contains_key(key)
+                        {
+                            let Some(view) = self.num_view(key) else {
+                                return Ok(None);
+                            };
+                            if day_index >= view.len() {
+                                return Ok(Some(DayValue::Num(None)));
+                            }
+                            let Some(mut extreme) = view.get(start) else {
+                                return Ok(Some(DayValue::Num(None)));
+                            };
+                            for d in start + 1..=day_index {
+                                match view.get(d) {
+                                    Some(x) => {
+                                        if (highest && x > extreme) || (!highest && x < extreme) {
+                                            extreme = x;
+                                        }
+                                    }
+                                    None => return Ok(Some(DayValue::Num(None))),
+                                }
+                            }
+                            return Ok(Some(DayValue::Num(Some(extreme))));
+                        }
+                        if expr_uses_any_local(&args[0], locals) {
+                            return Ok(None);
+                        }
+                        let empty = HashMap::new();
+                        let Some(first) = self.eval_window_num_at(&args[0], start, &empty)? else {
+                            return Ok(None);
+                        };
+                        let Some(mut extreme) = first else {
+                            return Ok(Some(DayValue::Num(None)));
+                        };
+                        for d in start + 1..=day_index {
+                            let Some(val) = self.eval_window_num_at(&args[0], d, &empty)? else {
+                                return Ok(None);
+                            };
+                            match val {
+                                Some(x) => {
+                                    if (highest && x > extreme) || (!highest && x < extreme) {
+                                        extreme = x;
+                                    }
+                                }
+                                None => return Ok(Some(DayValue::Num(None))),
+                            }
+                        }
+                        Ok(Some(DayValue::Num(Some(extreme))))
+                    }
+                    Some(ExpressionFunction::Std) => {
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: "STD需要两个参数".to_string(),
+                            });
+                        }
+                        let Expr::Number(ori_n) = args[1] else {
+                            return Ok(None);
+                        };
+                        if !ori_n.is_finite() {
+                            return Ok(None);
+                        }
+                        let period = if ori_n as i64 <= 0 { 1 } else { ori_n as usize };
+                        if day_index + 1 < period {
+                            return Ok(Some(DayValue::Num(None)));
+                        }
+                        let start = day_index + 1 - period;
+                        if let Expr::Ident(key) = &args[0]
+                            && !locals.contains_key(key)
+                        {
+                            let Some(view) = self.num_view(key) else {
+                                return Ok(None);
+                            };
+                            if day_index >= view.len() {
+                                return Ok(Some(DayValue::Num(None)));
+                            }
+                            let mut sum = 0.0;
+                            for d in start..=day_index {
+                                match view.get(d) {
+                                    Some(x) => sum += x,
+                                    None => return Ok(Some(DayValue::Num(None))),
+                                }
+                            }
+                            let mean = sum / period as f64;
+                            let mut sum_sq = 0.0;
+                            for d in start..=day_index {
+                                if let Some(x) = view.get(d) {
+                                    sum_sq += (x - mean).powi(2);
+                                }
+                            }
+                            return Ok(Some(DayValue::Num(Some((sum_sq / period as f64).sqrt()))));
+                        }
+                        if expr_uses_any_local(&args[0], locals) {
+                            return Ok(None);
+                        }
+                        let empty = HashMap::new();
+                        let mut vals = Vec::with_capacity(period);
+                        let mut sum = 0.0;
+                        for d in start..=day_index {
+                            let Some(val) = self.eval_window_num_at(&args[0], d, &empty)? else {
+                                return Ok(None);
+                            };
+                            match val {
+                                Some(x) => {
+                                    sum += x;
+                                    vals.push(x);
+                                }
+                                None => return Ok(Some(DayValue::Num(None))),
+                            }
+                        }
+                        let mean = sum / period as f64;
+                        let sum_sq: f64 = vals.iter().map(|x| (x - mean).powi(2)).sum();
+                        Ok(Some(DayValue::Num(Some((sum_sq / period as f64).sqrt()))))
+                    }
+                    Some(ExpressionFunction::Count | ExpressionFunction::Exist) => {
+                        let exists = function == Some(ExpressionFunction::Exist);
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: format!("{name}参数数量错误"),
+                            });
+                        }
+                        let Expr::Number(ori_n) = args[1] else {
+                            return Ok(None);
+                        };
+                        if !ori_n.is_finite() {
+                            return Ok(None);
+                        }
+                        let period = if ori_n as i64 <= 0 { 1 } else { ori_n as usize };
+                        if expr_uses_any_local(&args[0], locals) {
+                            return Ok(None);
+                        }
+                        let empty = HashMap::new();
+                        let start = (day_index + 1).saturating_sub(period);
+                        let mut missing = day_index + 1 < period;
+                        if exists {
+                            for d in (start..=day_index).rev() {
+                                let Some(val) = self.eval_expr_bool_at(&args[0], &empty, d)? else {
+                                    return Ok(None);
+                                };
+                                let truth = day_value_as_truth(val);
+                                if truth.is_true() {
+                                    return Ok(Some(DayValue::Bool(Truth::True)));
+                                }
+                                if !truth.is_known() {
+                                    missing = true;
+                                }
+                            }
+                            Ok(Some(DayValue::Bool(if missing {
+                                Truth::Unknown
+                            } else {
+                                Truth::False
+                            })))
+                        } else {
+                            if missing {
+                                return Ok(Some(DayValue::Num(None)));
+                            }
+                            let mut hits = 0usize;
+                            for d in start..=day_index {
+                                let Some(val) = self.eval_expr_bool_at(&args[0], &empty, d)? else {
+                                    return Ok(None);
+                                };
+                                let truth = day_value_as_truth(val);
+                                if !truth.is_known() {
+                                    return Ok(Some(DayValue::Num(None)));
+                                }
+                                hits += usize::from(truth.is_true());
+                            }
+                            Ok(Some(DayValue::Num(Some(hits as f64))))
+                        }
+                    }
+                    Some(ExpressionFunction::Cross) => {
+                        if args.len() != 2 {
+                            return Err(EvalErr {
+                                msg: "CROSS需要两个参数".to_string(),
+                            });
+                        }
+                        if day_index == 0 {
+                            return Ok(Some(DayValue::Bool(Truth::Unknown)));
+                        }
+                        if expr_uses_any_local(&args[0], locals)
+                            || expr_uses_any_local(&args[1], locals)
+                        {
+                            return Ok(None);
+                        }
+                        let empty = HashMap::new();
+                        let Some(a) = self.eval_window_num_at(&args[0], day_index, &empty)? else {
+                            return Ok(None);
+                        };
+                        let Some(b) = self.eval_window_num_at(&args[1], day_index, &empty)? else {
+                            return Ok(None);
+                        };
+                        let Some(pa) = self.eval_window_num_at(&args[0], day_index - 1, &empty)? else {
+                            return Ok(None);
+                        };
+                        let Some(pb) = self.eval_window_num_at(&args[1], day_index - 1, &empty)? else {
+                            return Ok(None);
+                        };
+                        let hit = match (a, b, pa, pb) {
+                            (Some(a), Some(b), Some(pa), Some(pb))
+                                if [a, b, pa, pb].iter().all(|n| n.is_finite()) =>
+                            {
+                                (a > b + EPS && (pa < pb - EPS || (pa - pb).abs() <= EPS)).into()
+                            }
+                            _ => Truth::Unknown,
+                        };
+                        Ok(Some(DayValue::Bool(hit)))
+                    }
+                    _ => Ok(None),
+                }
             }
             Expr::Unary { op, rhs } => {
                 let Some(rhs) = self.eval_expr_bool_at(rhs, locals, day_index)? else {
@@ -2339,16 +2760,54 @@ impl Runtime {
                     UnaryOp::Not => DayValue::Bool(!day_value_as_truth(rhs)),
                 }))
             }
-            Expr::Binary { op, lhs, rhs } => {
-                let Some(lhs) = self.eval_expr_bool_at(lhs, locals, day_index)? else {
-                    return Ok(None);
-                };
-                let Some(rhs) = self.eval_expr_bool_at(rhs, locals, day_index)? else {
-                    return Ok(None);
-                };
-                let value = eval_day_binary(op, lhs, rhs);
-                Ok(Some(value))
-            }
+            Expr::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And => {
+                    let lhs_val = self.eval_expr_bool_at(lhs, locals, day_index)?;
+                    if let Some(l) = lhs_val
+                        && day_value_as_truth(l) == Truth::False
+                    {
+                        return Ok(Some(DayValue::Bool(Truth::False)));
+                    }
+                    let rhs_val = self.eval_expr_bool_at(rhs, locals, day_index)?;
+                    if let Some(r) = rhs_val
+                        && day_value_as_truth(r) == Truth::False
+                    {
+                        return Ok(Some(DayValue::Bool(Truth::False)));
+                    }
+                    match (lhs_val, rhs_val) {
+                        (Some(l), Some(r)) => Ok(Some(eval_day_binary(op, l, r))),
+                        _ => Ok(None),
+                    }
+                }
+                BinaryOp::Or => {
+                    let lhs_val = self.eval_expr_bool_at(lhs, locals, day_index)?;
+                    if let Some(l) = lhs_val
+                        && day_value_as_truth(l) == Truth::True
+                    {
+                        return Ok(Some(DayValue::Bool(Truth::True)));
+                    }
+                    let rhs_val = self.eval_expr_bool_at(rhs, locals, day_index)?;
+                    if let Some(r) = rhs_val
+                        && day_value_as_truth(r) == Truth::True
+                    {
+                        return Ok(Some(DayValue::Bool(Truth::True)));
+                    }
+                    match (lhs_val, rhs_val) {
+                        (Some(l), Some(r)) => Ok(Some(eval_day_binary(op, l, r))),
+                        _ => Ok(None),
+                    }
+                }
+                _ => {
+                    let Some(lhs) = self.eval_expr_bool_at(lhs, locals, day_index)? else {
+                        return Ok(None);
+                    };
+                    let Some(rhs) = self.eval_expr_bool_at(rhs, locals, day_index)? else {
+                        return Ok(None);
+                    };
+                    let value = eval_day_binary(op, lhs, rhs);
+                    Ok(Some(value))
+                }
+            },
         }
     }
 
@@ -2421,8 +2880,63 @@ pub enum Value {
         values: Arc<Vec<Option<f64>>>,
         range: Range<usize>,
     },
+    /// Length-`len` series where indices `0..len-1` are `None` and index `len-1` is `value`.
+    LatestNum {
+        len: usize,
+        value: Option<f64>,
+    },
+    /// Length-`head_len + 1` series sharing `head[..head_len]` with a single overridden `tail`.
+    SeriesWithTail {
+        head: Arc<Vec<Option<f64>>>,
+        head_len: usize,
+        tail: Option<f64>,
+    },
     Bool(Truth),
     BoolSeries(Vec<Truth>),
+}
+
+enum NumSeriesView<'a> {
+    Slice(&'a [Option<f64>]),
+    WithTail {
+        head: &'a [Option<f64>],
+        tail: Option<f64>,
+    },
+    Latest {
+        len: usize,
+        value: Option<f64>,
+    },
+}
+
+impl<'a> NumSeriesView<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::WithTail { head, .. } => head.len() + 1,
+            Self::Latest { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> Option<f64> {
+        match self {
+            Self::Slice(s) => s.get(i).copied().flatten(),
+            Self::WithTail { head, tail } => {
+                if i == head.len() {
+                    *tail
+                } else {
+                    head.get(i).copied().flatten()
+                }
+            }
+            Self::Latest { len, value } => {
+                if i + 1 == *len {
+                    *value
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 impl Value {
@@ -2444,6 +2958,8 @@ impl Value {
             Value::NumSeries(n) => n.len(),
             Value::SharedNumSeries(n) => n.len(),
             Value::NumWindow { range, .. } => range.len(),
+            Value::LatestNum { len, .. } => *len,
+            Value::SeriesWithTail { head_len, .. } => head_len + 1,
             Value::BoolSeries(b) => b.len(),
         }
     }
@@ -2454,11 +2970,13 @@ impl Value {
             Value::Bool(b) => b.as_num().ok_or_else(|| EvalErr {
                 msg: "布尔值未知".into(),
             }),
-            Value::NumSeries(_) | Value::SharedNumSeries(_) | Value::NumWindow { .. } => {
-                Err(EvalErr {
-                    msg: "需要标量数字，但拿到数值序列，可用LAST函数转换".to_string(),
-                })
-            }
+            Value::NumSeries(_)
+            | Value::SharedNumSeries(_)
+            | Value::NumWindow { .. }
+            | Value::LatestNum { .. }
+            | Value::SeriesWithTail { .. } => Err(EvalErr {
+                msg: "需要标量数字，但拿到数值序列，可用LAST函数转换".to_string(),
+            }),
             Value::BoolSeries(_) => Err(EvalErr {
                 msg: "需要标量数字，但拿到布尔序列".to_string(),
             }),
@@ -2469,11 +2987,13 @@ impl Value {
         match v {
             Value::Num(n) => Ok(Truth::from_num(Some(*n)).is_true()),
             Value::Bool(b) => Ok(b.is_true()),
-            Value::NumSeries(_) | Value::SharedNumSeries(_) | Value::NumWindow { .. } => {
-                Err(EvalErr {
-                    msg: "需要布尔，但拿到数值序列".to_string(),
-                })
-            }
+            Value::NumSeries(_)
+            | Value::SharedNumSeries(_)
+            | Value::NumWindow { .. }
+            | Value::LatestNum { .. }
+            | Value::SeriesWithTail { .. } => Err(EvalErr {
+                msg: "需要布尔，但拿到数值序列".to_string(),
+            }),
             Value::BoolSeries(_) => Err(EvalErr {
                 msg: "需要布尔，但拿到布尔序列，可用LAST函数转换".to_string(),
             }),
@@ -2487,6 +3007,33 @@ impl Value {
             Value::NumSeries(ns) => ns.as_slice(),
             Value::SharedNumSeries(ns) => ns.as_slice(),
             Value::NumWindow { values, range } => &values[range.clone()],
+            Value::LatestNum { len: vlen, value } => {
+                if *vlen != len {
+                    return Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    });
+                }
+                let mut out = vec![None; len];
+                if let Some(last) = out.last_mut() {
+                    *last = *value;
+                }
+                return Ok(Cow::Owned(out));
+            }
+            Value::SeriesWithTail {
+                head,
+                head_len,
+                tail,
+            } => {
+                if head_len + 1 != len {
+                    return Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    });
+                }
+                let mut out = Vec::with_capacity(len);
+                out.extend_from_slice(&head[..*head_len]);
+                out.push(*tail);
+                return Ok(Cow::Owned(out));
+            }
             Value::BoolSeries(bs) => {
                 if bs.len() != len {
                     return Err(EvalErr {
@@ -2529,6 +3076,35 @@ impl Value {
             Value::NumWindow { values, range } => {
                 if range.len() == len {
                     Ok(values[range].to_vec())
+                } else {
+                    Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    })
+                }
+            }
+            Value::LatestNum { len: vlen, value } => {
+                if vlen == len {
+                    let mut out = vec![None; len];
+                    if let Some(last) = out.last_mut() {
+                        *last = value;
+                    }
+                    Ok(out)
+                } else {
+                    Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    })
+                }
+            }
+            Value::SeriesWithTail {
+                head,
+                head_len,
+                tail,
+            } => {
+                if head_len + 1 == len {
+                    let mut out = Vec::with_capacity(len);
+                    out.extend_from_slice(&head[..head_len]);
+                    out.push(tail);
+                    Ok(out)
                 } else {
                     Err(EvalErr {
                         msg: "数值序列长度不对".to_string(),
@@ -2601,6 +3177,8 @@ impl Value {
 enum NumOperand<'a> {
     Scalar(Option<f64>),
     Series(&'a [Option<f64>]),
+    Latest { len: usize, value: Option<f64> },
+    WithTail { head: &'a [Option<f64>], tail: Option<f64> },
     BoolSeries(&'a [Truth]),
 }
 
@@ -2612,6 +3190,29 @@ impl<'a> NumOperand<'a> {
             Value::NumSeries(ns) => Self::checked_series(ns.as_slice(), len),
             Value::SharedNumSeries(ns) => Self::checked_series(ns.as_slice(), len),
             Value::NumWindow { values, range } => Self::checked_series(&values[range.clone()], len),
+            Value::LatestNum { len: vlen, value } => {
+                if *vlen != len {
+                    return Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    });
+                }
+                Ok(Self::Latest { len, value: *value })
+            }
+            Value::SeriesWithTail {
+                head,
+                head_len,
+                tail,
+            } => {
+                if head_len + 1 != len {
+                    return Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    });
+                }
+                Ok(Self::WithTail {
+                    head: &head[..*head_len],
+                    tail: *tail,
+                })
+            }
             Value::BoolSeries(bs) => {
                 if bs.len() != len {
                     return Err(EvalErr {
@@ -2637,6 +3238,8 @@ impl<'a> NumOperand<'a> {
         match self {
             Self::Scalar(v) => *v,
             Self::Series(s) => s[i],
+            Self::Latest { len, value } => if i + 1 == *len { *value } else { None },
+            Self::WithTail { head, tail } => if i == head.len() { *tail } else { head[i] },
             Self::BoolSeries(bs) => bs[i].as_num(),
         }
     }
@@ -2646,6 +3249,8 @@ enum TruthOperand<'a> {
     Scalar(Truth),
     Series(&'a [Truth]),
     NumSeries(&'a [Option<f64>]),
+    Latest { len: usize, value: Truth },
+    WithTail { head: &'a [Option<f64>], tail: Truth },
 }
 
 impl<'a> TruthOperand<'a> {
@@ -2664,6 +3269,32 @@ impl<'a> TruthOperand<'a> {
             Value::NumSeries(ns) => Self::checked_num(ns.as_slice(), len),
             Value::SharedNumSeries(ns) => Self::checked_num(ns.as_slice(), len),
             Value::NumWindow { values, range } => Self::checked_num(&values[range.clone()], len),
+            Value::LatestNum { len: vlen, value } => {
+                if *vlen != len {
+                    return Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    });
+                }
+                Ok(Self::Latest {
+                    len,
+                    value: Truth::from_num(*value),
+                })
+            }
+            Value::SeriesWithTail {
+                head,
+                head_len,
+                tail,
+            } => {
+                if head_len + 1 != len {
+                    return Err(EvalErr {
+                        msg: "数值序列长度不对".to_string(),
+                    });
+                }
+                Ok(Self::WithTail {
+                    head: &head[..*head_len],
+                    tail: Truth::from_num(*tail),
+                })
+            }
         }
     }
 
@@ -2682,6 +3313,14 @@ impl<'a> TruthOperand<'a> {
             Self::Scalar(t) => *t,
             Self::Series(s) => s[i],
             Self::NumSeries(ns) => Truth::from_num(ns[i]),
+            Self::Latest { len, value } => if i + 1 == *len { *value } else { Truth::Unknown },
+            Self::WithTail { head, tail } => {
+                if i == head.len() {
+                    *tail
+                } else {
+                    Truth::from_num(head[i])
+                }
+            }
         }
     }
 }
@@ -2897,13 +3536,111 @@ mod tests {
 
     #[test]
     fn eval_program_bool_at_defers_programs_with_calls() {
-        let stmts = parse_expression_program("C > MA(C, 3)").unwrap();
+        let stmts = parse_expression_program("C > EMA(C, 3)").unwrap();
         let mut rt = Runtime::default();
         rt.vars.insert(
             "C".into(),
             Value::NumSeries(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]),
         );
         assert_eq!(rt.eval_program_bool_at(&stmts, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn eval_program_bool_at_matches_full_series_for_rolling_and_short_circuit() {
+        let mut rt = Runtime::default();
+        rt.vars.insert(
+            "C".into(),
+            Value::NumSeries(vec![
+                Some(10.0),
+                Some(10.5),
+                None,
+                Some(11.0),
+                Some(11.2),
+                Some(12.0),
+                Some(11.8),
+                Some(12.5),
+            ]),
+        );
+        rt.vars.insert(
+            "O".into(),
+            Value::NumSeries(vec![
+                Some(9.9),
+                Some(10.6),
+                Some(10.4),
+                Some(10.8),
+                Some(11.3),
+                Some(11.5),
+                Some(12.1),
+                Some(12.0),
+            ]),
+        );
+        rt.vars.insert(
+            "H".into(),
+            Value::NumSeries(vec![
+                Some(10.2),
+                Some(10.8),
+                Some(10.7),
+                Some(11.2),
+                Some(11.5),
+                Some(12.2),
+                Some(12.3),
+                Some(12.7),
+            ]),
+        );
+        rt.vars.insert(
+            "L".into(),
+            Value::NumSeries(vec![
+                Some(9.8),
+                Some(10.2),
+                Some(10.1),
+                Some(10.6),
+                Some(10.9),
+                Some(11.4),
+                Some(11.6),
+                Some(11.9),
+            ]),
+        );
+        rt.vars.insert(
+            "V".into(),
+            Value::NumSeries(vec![
+                Some(100.0),
+                Some(120.0),
+                Some(110.0),
+                Some(150.0),
+                Some(130.0),
+                Some(200.0),
+                Some(180.0),
+                Some(220.0),
+            ]),
+        );
+        let expressions = [
+            "C > MA(C, 3) AND MA(C, 2) > MA(C, 4)",
+            "C >= HHV(H, 3) * 0.98 AND LLV(L, 3) > 9.5",
+            "SUM(V, 3) > SUM(REF(V, 2), 3)",
+            "COUNT(C > O, 3) >= 2 AND EXIST(C > 12.0, 3)",
+            "CROSS(C, MA(C, 3))",
+            "IF(C > O, DIV(C - O, O), 0) > 0.01",
+            "STD(C, 3) / MA(C, 3) < 0.05",
+            "C < 0 AND C > EMA(C, 3)",
+            "C > EMA(C, 3) AND C < 0",
+            "C > 0 OR C > EMA(C, 3)",
+        ];
+        for expr in expressions {
+            let stmts = parse_expression_program(expr).unwrap();
+            let mut full_rt = rt.clone();
+            let full_val = full_rt.eval_program(&stmts).unwrap();
+            let full_bools = Value::as_bool_series(&full_val, 8).unwrap();
+            for day_index in 0..8 {
+                let fast = rt.eval_program_bool_at(&stmts, day_index).unwrap();
+                if day_index != 2 || !expr.contains("EMA") {
+                    let b = fast
+                        .unwrap_or_else(|| panic!("expected fast path for `{expr}` day={day_index}"));
+                    assert_eq!(b, full_bools[day_index], "expr=`{expr}` day={day_index}");
+                } else if let Some(b) = fast {
+                    assert_eq!(b, full_bools[day_index], "expr=`{expr}` day={day_index}");
+                }
+            }
+        }
     }
 
     #[test]

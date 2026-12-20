@@ -355,6 +355,20 @@ pub fn value_at(value: &Value, index: usize) -> Option<f64> {
         Value::NumSeries(values) => values.get(index).copied().flatten(),
         Value::SharedNumSeries(values) => values.get(index).copied().flatten(),
         Value::NumWindow { values, range } => values[range.clone()].get(index).copied().flatten(),
+        Value::LatestNum { len, value } => (index + 1 == *len).then_some(*value).flatten(),
+        Value::SeriesWithTail {
+            head,
+            head_len,
+            tail,
+        } => {
+            if index == *head_len {
+                *tail
+            } else if index < *head_len {
+                head.get(index).copied().flatten()
+            } else {
+                None
+            }
+        }
         Value::BoolSeries(values) => values.get(index).and_then(|value| value.as_num()),
     }
     .filter(|value| value.is_finite())

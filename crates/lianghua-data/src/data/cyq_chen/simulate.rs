@@ -438,6 +438,9 @@ fn build_flat_sell_bias_history(
             Some(Value::NumWindow { values, range }) => {
                 Ok(FlatVar::NumSlice(&values[range.clone()]))
             }
+            Some(Value::LatestNum { .. } | Value::SeriesWithTail { .. }) => {
+                Err(format!("筹码表达式暂不支持虚拟序列变量 {name}"))
+            }
             Some(Value::BoolSeries(s)) => Ok(FlatVar::BoolSlice(s.as_slice())),
         })
         .collect::<Result<Vec<_>, _>>()?;

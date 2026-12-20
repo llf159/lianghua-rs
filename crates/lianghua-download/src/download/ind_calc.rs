@@ -21,7 +21,7 @@ use crate::{
         runtime::row_into_rt,
     },
     download::ProBarRow,
-    expr::eval::Value,
+    expr::eval::{Runtime, Value},
     expr::{
         optimize::CompiledExpression,
         parser::{Expr, Stmt, Stmts},
@@ -689,6 +689,22 @@ pub fn calc_inds_with_cache(
 
     drop(rt);
     Ok(collect_calculated_indicators(calculated))
+}
+
+pub fn calc_inds_into_rt_lossy(inds_cache: &[IndsCache], rt: &mut Runtime, series_len: usize) {
+    for ind in inds_cache {
+        let Ok(value) = ind.compiled_expr.evaluate(rt) else {
+            continue;
+        };
+        let Ok(series) = value.into_num_series(series_len) else {
+            continue;
+        };
+        let rounded_series = round_series(series, ind.perc);
+        rt.vars.insert(
+            ind.name.clone(),
+            Value::SharedNumSeries(Arc::new(rounded_series)),
+        );
+    }
 }
 
 pub fn calc_inds_with_cache_lossy(
