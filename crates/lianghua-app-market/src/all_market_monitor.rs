@@ -895,7 +895,7 @@ fn cached_template_runtime(
         || uses_similarity_rank
         || !cyq_chen_runtime_keys.is_empty()
         || !fundamental_runtime_keys.is_empty();
-    let need_rows = template_warmup_need.max(indicator_warmup_need).max(1);
+    let need_rows = template_warmup_need.max(indicator_warmup_need) + 1;
     let ts_codes = stocks
         .iter()
         .map(|item| item.ts_code.clone())
@@ -1009,14 +1009,24 @@ fn cached_template_runtime(
         similarity_rank_injector.inject_batch(&mut prepared_rows)?;
     }
 
-    let mut base_stocks = HashMap::with_capacity(prepared_rows.len());
-    for (ts_code, mut row_data) in prepared_rows {
-        let _ = cyq_injector.inject(&mut row_data, &ts_code);
-        let _ = fundamental_injector.inject(&mut row_data, &ts_code);
-        row_data.validate()?;
-        let base = CachedStockRuntimeBase::from_row_data(row_data, &used_fields);
-        base_stocks.insert(ts_code, base);
+    if !cyq_chen_runtime_keys.is_empty() {
+        let _ = cyq_injector.inject_batch(&mut prepared_rows);
     }
+
+    if !fundamental_runtime_keys.is_empty() {
+        for (ts_code, row_data) in &mut prepared_rows {
+            let _ = fundamental_injector.inject(row_data, ts_code);
+        }
+    }
+
+    let base_stocks: HashMap<String, CachedStockRuntimeBase> = prepared_rows
+        .into_par_iter()
+        .map(|(ts_code, row_data)| -> Result<(String, CachedStockRuntimeBase), String> {
+            row_data.validate()?;
+            let base = CachedStockRuntimeBase::from_row_data(row_data, &used_fields);
+            Ok((ts_code, base))
+        })
+        .collect::<Result<HashMap<_, _>, _>>()?;
 
     let entry = Arc::new(AllMarketTemplateRuntimeCacheEntry {
         cache_key: lookup_key.clone(),
@@ -1813,42 +1823,46 @@ pub fn get_all_market_monitor_snapshot(
 
     let lookback_days = trigger_lookback_days.unwrap_or(1).clamp(1, 20);
     let quote_trade_date = fetch_meta.quote_trade_date.as_deref();
+    let baseline_ref_date = quote_trade_date
+        .map(str::to_string)
+        .unwrap_or_else(|| now.format("%Y%m%d").to_string());
     let rank_cache_key = format!(
         "{source_path}::{lookback_days}::{}",
         quote_trade_date.unwrap_or("")
     );
-    let rank_context = (|| -> Result<RankCacheEntry, String> {
-        let mut cache = rank_context_cache()
-            .lock()
-            .map_err(|_| "排名缓存锁已损坏".to_string())?;
-        if let Some(entry) = cache.get(&rank_cache_key) {
-            return Ok(entry.clone());
-        }
-        let mut rule_tags_map = HashMap::new();
-        if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
-            for r in cfg.rule {
-                rule_tags_map.insert(r.effective_id().to_string(), r.tags);
+    let (rank_context, daily_baselines) = std::thread::scope(|scope| {
+        let baseline_handle =
+            scope.spawn(|| daily_baseline::load(source_path, &baseline_ref_date, false));
+        let rank_result = (|| -> Result<RankCacheEntry, String> {
+            let mut cache = rank_context_cache()
+                .lock()
+                .map_err(|_| "排名缓存锁已损坏".to_string())?;
+            if let Some(entry) = cache.get(&rank_cache_key) {
+                return Ok(entry.clone());
             }
-        }
-        let entry = load_rank_context(
-            &open_result_conn(source_path)?,
-            lookback_days,
-            &rule_tags_map,
-            quote_trade_date,
-        )?;
-        if !entry.rank_date.is_empty() {
-            cache.insert(rank_cache_key.clone(), entry.clone());
-        }
-        Ok(entry)
-    })()?;
-    let daily_baselines = daily_baseline::load(
-        source_path,
-        fetch_meta
-            .quote_trade_date
-            .as_deref()
-            .unwrap_or(&now.format("%Y%m%d").to_string()),
-        false,
-    );
+            let mut rule_tags_map = HashMap::new();
+            if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
+                for r in cfg.rule {
+                    rule_tags_map.insert(r.effective_id().to_string(), r.tags);
+                }
+            }
+            let entry = load_rank_context(
+                &open_result_conn(source_path)?,
+                lookback_days,
+                &rule_tags_map,
+                quote_trade_date,
+            )?;
+            if !entry.rank_date.is_empty() {
+                cache.insert(rank_cache_key.clone(), entry.clone());
+            }
+            Ok(entry)
+        })();
+        let baselines = baseline_handle
+            .join()
+            .unwrap_or_else(|_| Err("加载本地日线基准线程异常".to_string()));
+        (rank_result, baselines)
+    });
+    let rank_context = rank_context?;
     let daily_baselines = match daily_baselines {
         Ok(baselines) => baselines,
         Err(_) => {
@@ -1926,10 +1940,25 @@ pub fn get_all_market_monitor_snapshot(
     } else {
         Arc::new(Vec::new())
     };
+    let watch_stocks: Vec<StockMeta> = if intraday_watch_templates.is_empty() {
+        Vec::new()
+    } else {
+        let triggered_codes: HashSet<&str> = rows
+            .iter()
+            .filter(|row| !row.strategy_triggers.is_empty())
+            .map(|row| row.ts_code.as_str())
+            .collect();
+        meta.stocks
+            .iter()
+            .filter(|stock| triggered_codes.contains(stock.ts_code.as_str()))
+            .cloned()
+            .collect()
+    };
     if !intraday_watch_templates.is_empty()
+        && !watch_stocks.is_empty()
         && let Ok(entry) = cached_template_runtime(
             source_path,
-            &meta.stocks,
+            &watch_stocks,
             &intraday_watch_templates,
             TemplateRuntimeDataMode::QuoteOnly,
         )
@@ -2962,6 +2991,127 @@ mod tests {
         // 20240604 的 MKT_ALL_DD20 = 6.25，当日 RT_MKT_AVG = 1.5 => 6.25 * 2 + 1.5 = 14.0
         assert!((value - 14.0).abs() < 1e-6, "unexpected value: {value}");
 
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn intraday_watch_replace_last_preserves_ref_ma_warmup() {
+        let directory = std::env::temp_dir().join(format!(
+            "lianghua_watch_replace_last_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let source_db = source_db_path(directory.to_str().unwrap());
+        let conn = Connection::open(&source_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_data (
+                ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR,
+                open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE,
+                change DOUBLE, pct_chg DOUBLE, vol DOUBLE, amount DOUBLE, tor DOUBLE
+            );",
+        )
+        .unwrap();
+        // 插入 6 个交易日，最新日为 20240606；REF(MA(V, 5), 1) 的 warmup=5，需要 6 行
+        for (i, td) in ["20240601", "20240602", "20240603", "20240604", "20240605", "20240606"]
+            .iter()
+            .enumerate()
+        {
+            let v = 100.0 * (i as f64 + 1.0);
+            conn.execute(
+                "INSERT INTO stock_data VALUES ('000001.SZ', ?, 'qfq', 10, 10.5, 9.8, 10.2, 10.0, 0.2, 2.0, ?, 1000, 1.0)",
+                params![td, v],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let stocks = vec![StockMeta {
+            ts_code: "000001.SZ".to_string(),
+            name: "平安银行".to_string(),
+            board: "主板".to_string(),
+            industry: String::new(),
+            total_mv_yi: Some(2000.0),
+            concept: String::new(),
+        }];
+        let templates = vec![IntradayMonitorTemplate {
+            id: "w_ref_ma".to_string(),
+            name: "w_ref_ma".to_string(),
+            expression: "DIV(V, MAX(REF(MA(V, 5), 1), 1))".to_string(),
+        }];
+        let entry = cached_template_runtime(
+            directory.to_str().unwrap(),
+            &stocks,
+            &templates,
+            TemplateRuntimeDataMode::QuoteOnly,
+        )
+        .unwrap();
+        // 模拟盘后/周末刷新：quote.date == base.last_trade_date (20240606) => replace_last = true
+        let quote = SinaQuote {
+            ts_code: "000001.SZ".to_string(),
+            name: "平安银行".to_string(),
+            date: "2024-06-06".to_string(),
+            time: "15:00:00".to_string(),
+            open: 10.0,
+            high: 10.5,
+            low: 9.8,
+            price: 10.2,
+            pre_close: 10.0,
+            vol: 600.0,
+            amount: 1000.0,
+            change_pct: Some(2.0),
+        };
+        let meta = SourceMetaCacheEntry {
+            stocks: stocks.clone(),
+            warning: None,
+        };
+        let rows = build_rows(
+            &meta,
+            &HashMap::new(),
+            &HashMap::from([("000001.SZ".to_string(), quote.clone())]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &RealtimeFetchMeta {
+                requested_count: 1,
+                effective_count: 1,
+                fetched_count: 1,
+                truncated: false,
+                refreshed_at: Some("20240606 15:00:00".to_string()),
+                quote_trade_date: Some("20240606".to_string()),
+                quote_time: Some("15:00:00".to_string()),
+            },
+        );
+        let mut runtime = Runtime::default();
+        let series_len = populate_template_runtime(
+            &mut runtime,
+            &entry,
+            &rows[0],
+            &quote,
+            Some(300.0),
+            (Some(0.0), Some(0.0)),
+        )
+        .unwrap();
+        let CompiledIntradayMonitorTemplate::Ready(compiled) =
+            entry.compiled_templates.get("w_ref_ma").unwrap()
+        else {
+            panic!("template should compile");
+        };
+        let val = runtime
+            .eval_program_value_at(&compiled.ast, series_len.saturating_sub(1))
+            .ok()
+            .flatten()
+            .and_then(|v| match v {
+                Value::Num(n) if n.is_finite() => Some(n),
+                _ => None,
+            })
+            .or_else(|| eval_other_sort_value(&mut runtime, compiled, series_len).ok().flatten());
+        // 前 5 日 V = [100, 200, 300, 400, 500], MA = 300; 当日 V = 600 => 600 / 300 = 2.0
+        assert!(
+            val.is_some_and(|v| (v - 2.0).abs() < 1e-6),
+            "replace_last=true 应正常算出 REF(MA(V,5),1)，实际={val:?}"
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

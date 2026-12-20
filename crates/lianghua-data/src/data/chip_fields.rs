@@ -474,21 +474,37 @@ impl CyqChenFieldInjector {
         else {
             return Vec::new();
         };
-        let placeholders = std::iter::repeat_n("?", stock_rows.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT snap.ts_code, {select_columns} FROM {CYQ_CHEN_SNAPSHOT_TABLE} AS snap \
-             WHERE snap.ts_code IN ({placeholders}) AND snap.adj_type = ? AND snap.feature_version = {CYQ_CHEN_FEATURE_VERSION} \
-               AND snap.trade_date >= ? AND snap.trade_date <= ?"
-        );
-        let mut query_params = stock_rows
-            .iter()
-            .map(|(ts_code, _)| ts_code.clone())
-            .collect::<Vec<_>>();
-        query_params.push(DEFAULT_CYQ_CHEN_ADJ_TYPE.to_string());
-        query_params.push(first_date);
-        query_params.push(last_date);
+        let use_code_filter = stock_rows.len() <= 512;
+        let (sql, query_params) = if use_code_filter {
+            let placeholders = std::iter::repeat_n("?", stock_rows.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT snap.ts_code, {select_columns} FROM {CYQ_CHEN_SNAPSHOT_TABLE} AS snap \
+                 WHERE snap.ts_code IN ({placeholders}) AND snap.adj_type = ? AND snap.feature_version = {CYQ_CHEN_FEATURE_VERSION} \
+                   AND snap.trade_date >= ? AND snap.trade_date <= ?"
+            );
+            let mut params = stock_rows
+                .iter()
+                .map(|(ts_code, _)| ts_code.clone())
+                .collect::<Vec<_>>();
+            params.push(DEFAULT_CYQ_CHEN_ADJ_TYPE.to_string());
+            params.push(first_date);
+            params.push(last_date);
+            (sql, params)
+        } else {
+            let sql = format!(
+                "SELECT snap.ts_code, {select_columns} FROM {CYQ_CHEN_SNAPSHOT_TABLE} AS snap \
+                 WHERE snap.adj_type = ? AND snap.feature_version = {CYQ_CHEN_FEATURE_VERSION} \
+                   AND snap.trade_date >= ? AND snap.trade_date <= ?"
+            );
+            let params = vec![
+                DEFAULT_CYQ_CHEN_ADJ_TYPE.to_string(),
+                first_date,
+                last_date,
+            ];
+            (sql, params)
+        };
         let stock_index = stock_rows
             .iter()
             .enumerate()
