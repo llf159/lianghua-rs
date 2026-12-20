@@ -249,6 +249,11 @@ impl RegionValidationContext {
         self
     }
 
+    pub fn with_strict_fields(mut self, strict_fields: bool) -> Self {
+        self.strict_fields = strict_fields;
+        self
+    }
+
     pub fn add_allowed_field(&mut self, name: impl Into<String>) {
         let name = name.into();
         self.foreign_hints.retain(|(field, _)| *field != name);

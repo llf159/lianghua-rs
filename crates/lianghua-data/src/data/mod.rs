@@ -1891,11 +1891,20 @@ impl ScoreConfig {
             source_dir,
             None,
         );
-        let intraday_validator = expr_validation::RegionValidationContext::new(
+        let mut intraday_validator = expr_validation::RegionValidationContext::new(
             expr_validation::ExpressionRegion::IntradayMonitor,
             source_dir,
             None,
         );
+        if let Some(dir) = source_dir.map(str::trim).filter(|value| !value.is_empty()) {
+            if let Ok(inds) = IndsData::load_inds(dir) {
+                for ind in inds {
+                    intraday_validator.add_allowed_field(ind.name);
+                }
+            }
+        } else {
+            intraday_validator = intraday_validator.with_strict_fields(false);
+        }
         let mut rule_ids = HashSet::new();
         let mut rule_names = HashSet::new();
         for (i, r) in cfg.rule.iter().enumerate() {
