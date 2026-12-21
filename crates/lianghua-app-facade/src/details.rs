@@ -16,7 +16,10 @@ use crate::{
             TencentIntradayData, fetch_tencent_intraday_text, normalize_eastmoney_intraday_text,
             parse_tencent_intraday_text,
         },
-        volume_ratio::parse_tencent_volume_ratio,
+        volume_ratio::{
+            IntradayVolumeSource, fetch_intraday_json_from_source, parse_intraday_from_source,
+            parse_tencent_volume_ratio, parse_volume_ratio_from_source,
+        },
     },
     data::tools::{SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list},
     data::{RowData, ScoreConfig},
@@ -2093,22 +2096,85 @@ pub fn get_stock_detail_intraday(
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("创建分时行情客户端失败: {e}"))?;
-    let eastmoney_first = INTRADAY_SOURCE_SEQUENCE.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+    #[derive(Clone, Copy)]
+    enum DetailIntradaySource {
+        Tencent,
+        Eastmoney,
+        Provider(IntradayVolumeSource),
+    }
+
+    enum FetchedIntradayRaw {
+        TencentText(String),
+        SourceJson(IntradayVolumeSource, serde_json::Value),
+    }
+
+    let has_eastmoney_session =
+        lianghua_app_market::volume_ratio::volume_ratio_session_fetch("eastmoney")
+            .ok()
+            .flatten()
+            .is_some();
+    let mut primary = vec![
+        DetailIntradaySource::Tencent,
+        DetailIntradaySource::Provider(IntradayVolumeSource::Tonghuashun),
+    ];
+    if normalized_ts_code.ends_with(".SH") {
+        primary.push(DetailIntradaySource::Provider(IntradayVolumeSource::Sse));
+    } else if normalized_ts_code.ends_with(".SZ") {
+        primary.push(DetailIntradaySource::Provider(IntradayVolumeSource::Szse));
+    }
+    if has_eastmoney_session {
+        primary.push(DetailIntradaySource::Eastmoney);
+    }
+    let start = INTRADAY_SOURCE_SEQUENCE.fetch_add(1, Ordering::Relaxed) % primary.len();
+    primary.rotate_left(start);
+    if !has_eastmoney_session {
+        primary.push(DetailIntradaySource::Eastmoney);
+    }
+
     let mut errors = Vec::new();
     let mut selected = None;
-    for eastmoney in [eastmoney_first, !eastmoney_first] {
-        let fetched = if eastmoney {
-            lianghua_app_market::volume_ratio::fetch_eastmoney_intraday_text(
-                &http,
-                &normalized_ts_code,
-            )
-            .and_then(|raw| normalize_eastmoney_intraday_text(&raw, &normalized_ts_code))
-        } else {
-            fetch_tencent_intraday_text(&http, &normalized_ts_code)
+    for source in primary {
+        let fetched = match source {
+            DetailIntradaySource::Tencent => fetch_tencent_intraday_text(&http, &normalized_ts_code)
+                .and_then(|raw| {
+                    let mut intraday = parse_tencent_intraday_text(&raw, &normalized_ts_code)?;
+                    intraday.source = "tencent";
+                    Ok((FetchedIntradayRaw::TencentText(raw), intraday))
+                }),
+            DetailIntradaySource::Eastmoney => {
+                lianghua_app_market::volume_ratio::fetch_eastmoney_intraday_text(
+                    &http,
+                    &normalized_ts_code,
+                )
+                .and_then(|raw| normalize_eastmoney_intraday_text(&raw, &normalized_ts_code))
+                .and_then(|raw| {
+                    let mut intraday = parse_tencent_intraday_text(&raw, &normalized_ts_code)?;
+                    intraday.source = "eastmoney";
+                    Ok((FetchedIntradayRaw::TencentText(raw), intraday))
+                })
+            }
+            DetailIntradaySource::Provider(provider) => {
+                let json = if matches!(provider, IntradayVolumeSource::Tonghuashun) {
+                    match lianghua_app_market::volume_ratio::volume_ratio_session_fetch(
+                        "tonghuashun",
+                    ) {
+                        Ok(Some(fetch)) => fetch(&normalized_ts_code).and_then(|raw| {
+                            serde_json::from_str(&raw)
+                                .map_err(|_| "同花顺分时响应格式异常".to_string())
+                        }),
+                        _ => fetch_intraday_json_from_source(&http, provider, &normalized_ts_code),
+                    }
+                } else {
+                    fetch_intraday_json_from_source(&http, provider, &normalized_ts_code)
+                };
+                json.and_then(|value| {
+                    let intraday =
+                        parse_intraday_from_source(&value, provider, &normalized_ts_code)?;
+                    Ok((FetchedIntradayRaw::SourceJson(provider, value), intraday))
+                })
+            }
         };
-        match fetched.and_then(|raw| {
-            let mut intraday = parse_tencent_intraday_text(&raw, &normalized_ts_code)?;
-            intraday.source = if eastmoney { "eastmoney" } else { "tencent" };
+        match fetched.and_then(|(raw, intraday)| {
             if intraday.points.is_empty() {
                 return Err("分时响应为空".to_string());
             }
@@ -2132,7 +2198,14 @@ pub fn get_stock_detail_intraday(
             .get(&normalized_ts_code)
             .copied()
             .ok_or_else(|| "该股票缺少前五个交易日的完整成交量基准".to_string())?;
-        parse_tencent_volume_ratio(&raw, &normalized_ts_code, average)
+        match &raw {
+            FetchedIntradayRaw::TencentText(text) => {
+                parse_tencent_volume_ratio(text, &normalized_ts_code, average)
+            }
+            FetchedIntradayRaw::SourceJson(provider, value) => {
+                parse_volume_ratio_from_source(value, *provider, &normalized_ts_code, average)
+            }
+        }
     });
     match volume_ratio {
         Ok(data) => intraday.volume_ratio_points = data.points,

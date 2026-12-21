@@ -172,6 +172,9 @@ pub fn parse_tencent_intraday_text(
 
                 Ok(format!("{hour:02}:{minute:02}"))
             })(fields[0])?;
+            if super::volume_ratio::intraday_trading_minutes(fields[0]).is_none() {
+                continue;
+            }
             let price = parse_non_negative_f64(fields[1], "price", row)?;
             let cumulative_vol = parse_non_negative_f64(fields[2], "cumulative_vol", row)?;
             let cumulative_amount = parse_non_negative_f64(fields[3], "cumulative_amount", row)?;
@@ -280,16 +283,35 @@ pub(super) fn format_intraday_request_error(
     ts_code: &str,
     error: reqwest::Error,
 ) -> String {
-    let kind = if error.is_timeout() {
-        "请求超时，尚未取得有效响应"
-    } else if error.is_connect() {
-        "连接失败，含 DNS/TCP/TLS，请查看底层原因"
+    let reason = if error.is_timeout() {
+        "请求超时"
     } else {
-        "请求发送或响应头读取失败"
+        let is_connect = error.is_connect();
+        let detail = format!("{:?}", error.without_url()).to_ascii_lowercase();
+        if detail.contains("unexpectedeof")
+            || detail.contains("close_notify")
+            || detail.contains("connection reset")
+            || detail.contains("broken pipe")
+            || detail.contains("incomplete message")
+        {
+            "连接被对端中断"
+        } else if detail.contains("dns")
+            || detail.contains("failed to lookup")
+            || detail.contains("no such host")
+        {
+            "域名解析失败"
+        } else if detail.contains("tls")
+            || detail.contains("certificate")
+            || detail.contains("handshake")
+        {
+            "安全连接失败"
+        } else if is_connect {
+            "连接失败"
+        } else {
+            "网络请求失败"
+        }
     };
-    // Display 只给出 error sending request；Debug 保留 source 链，去掉冗长 URL。
-    let error = error.without_url();
-    format!("请求{provider}分时失败（{kind}）: {ts_code}; 原因: {error:?}")
+    format!("{provider}分时{reason}（{ts_code}）")
 }
 
 pub(super) fn format_intraday_http_error(
@@ -298,8 +320,14 @@ pub(super) fn format_intraday_http_error(
     error: reqwest::Error,
 ) -> String {
     let status = error.status().map(|status| status.as_u16()).unwrap_or(0);
-    let error = error.without_url();
-    format!("{provider}分时 HTTP 错误: {ts_code}; HTTP状态={status}; {error}")
+    let reason = match status {
+        401 | 403 => "访问受限",
+        404 => "接口不存在",
+        429 => "请求过于频繁",
+        500..=599 => "服务暂不可用",
+        _ => "响应异常",
+    };
+    format!("{provider}分时{reason}（{ts_code}，HTTP状态={status}）")
 }
 
 pub fn fetch_tencent_intraday_text(
@@ -317,7 +345,7 @@ pub fn fetch_tencent_intraday_text(
         .error_for_status()
         .map_err(|e| format_intraday_http_error("腾讯", ts_code, e))?
         .text()
-        .map_err(|e| format!("读取腾讯分时行情响应失败: ts_code={ts_code}, err={e:?}"))
+        .map_err(|e| format_intraday_request_error("腾讯", ts_code, e))
 }
 
 pub async fn fetch_tencent_intraday_async(
@@ -338,7 +366,7 @@ pub async fn fetch_tencent_intraday_async(
             .map_err(|e| format_intraday_http_error("腾讯", ts_code, e))?
             .text()
             .await
-            .map_err(|e| format!("读取腾讯分时行情响应失败: ts_code={ts_code}, err={e:?}"))
+            .map_err(|e| format_intraday_request_error("腾讯", ts_code, e))
     }
     .await?;
     parse_tencent_intraday_text(&raw, ts_code)
@@ -480,6 +508,34 @@ mod tests {
 
         assert!(error.contains("code=1"));
         assert!(error.contains("bad request"));
+    }
+
+    #[test]
+    fn skips_post_market_rows_even_when_cumulative_amount_rolls_back() {
+        let raw = r#"{
+            "code": 0,
+            "data": {
+                "sz002911": {
+                    "data": {
+                        "data": [
+                            "1459 12.42 44743 55840289.48",
+                            "1500 12.44 45231 56447361.48",
+                            "1511 12.44 45234 56447324"
+                        ],
+                        "date": "20261221"
+                    }
+                }
+            }
+        }"#;
+        let data = parse_tencent_intraday_text(raw, "002911.SZ")
+            .expect("post-market rollback should be ignored");
+        assert_eq!(
+            data.points
+                .iter()
+                .map(|point| point.time.as_str())
+                .collect::<Vec<_>>(),
+            vec!["14:59", "15:00"]
+        );
     }
 
     #[test]
@@ -803,6 +859,6 @@ pub fn fetch_eastmoney_intraday_text(
         .error_for_status()
         .map_err(|e| format_intraday_http_error("东财", ts_code, e))?
         .text()
-        .map_err(|e| format!("读取东财分时失败: {e:?}"))?;
+        .map_err(|e| format_intraday_request_error("东财", ts_code, e))?;
     Ok(raw)
 }

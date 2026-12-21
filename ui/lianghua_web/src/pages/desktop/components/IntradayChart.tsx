@@ -303,7 +303,17 @@ export default function IntradayChart({
       <div className="details-intraday-head">
         <div>
           <h3 className="details-subtitle">分时图</h3>
-          <span className="details-intraday-source">{data?.source === "eastmoney" ? "东财" : "腾讯"} · 当日分钟行情</span>
+          <span className="details-intraday-source">
+            {data?.source === "eastmoney"
+              ? "东财"
+              : data?.source === "tonghuashun"
+                ? "同花顺"
+                : data?.source === "sse"
+                  ? "上交所"
+                  : data?.source === "szse"
+                    ? "深交所"
+                    : "腾讯"} · 当日分钟行情
+          </span>
         </div>
         <div className="details-intraday-head-actions" role="group" aria-label="分时图操作">
           {expanded && points.length === 0 ? refreshButton : null}

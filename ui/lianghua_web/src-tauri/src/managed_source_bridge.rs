@@ -1818,6 +1818,14 @@ pub async fn get_managed_strategy_backup_diff(
                     active_file_path.display()
                 )
             })?;
+            let (backup_text, active_text) = if normalized_backup_id == "rank-published" {
+                (
+                    strip_intraday_watch_for_rank_diff(&backup_text),
+                    strip_intraday_watch_for_rank_diff(&active_text),
+                )
+            } else {
+                (backup_text, active_text)
+            };
             let (lines, changed_line_count) =
                 (|backup_text: &str,
                   active_text: &str|
@@ -2333,4 +2341,87 @@ pub async fn export_managed_strategy_bundle(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn strip_intraday_watch_for_rank_diff(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut multiline_delim: Option<&str> = None;
+
+    for line in text.lines() {
+        if let Some(delim) = multiline_delim {
+            if line.contains(delim) {
+                multiline_delim = None;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("intraday_watch") {
+            let after_key = rest.trim_start();
+            if let Some(val) = after_key.strip_prefix('=') {
+                let val_trimmed = val.trim_start();
+                if let Some(after_open) = val_trimmed.strip_prefix("\"\"\"") {
+                    if !after_open.contains("\"\"\"") {
+                        multiline_delim = Some("\"\"\"");
+                    }
+                } else if let Some(after_open) = val_trimmed.strip_prefix("'''") {
+                    if !after_open.contains("'''") {
+                        multiline_delim = Some("'''");
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(line);
+    }
+
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod rank_diff_tests {
+    use super::strip_intraday_watch_for_rank_diff;
+
+    #[test]
+    fn rank_published_diff_ignores_intraday_watch_only_changes() {
+        let before = r#"
+[[rule]]
+name = "新高无量"
+when = "H >= HHV(H, 15)"
+intraday_watch = """
+W1 := RT_RL;
+W2 := DIV(V, MAX(REF(MA(V, 20), 1), 1));
+35.0 + W1
+"""
+[rule.fields]
+progress = "50.0"
+"#;
+        let after_watch_only = r#"
+[[rule]]
+name = "新高无量"
+when = "H >= HHV(H, 15)"
+intraday_watch = """
+W1 := RT_RL;
+W2 := DIV(RT_VVOL, MAX(REF(MA(V, 20), 1), 1));
+35.0 + W1
+"""
+[rule.fields]
+progress = "50.0"
+"#;
+        let after_when_change = r#"
+[[rule]]
+name = "新高无量"
+when = "H >= HHV(H, 20)"
+intraday_watch = "35.0"
+[rule.fields]
+progress = "50.0"
+"#;
+        assert_eq!(
+            strip_intraday_watch_for_rank_diff(before),
+            strip_intraday_watch_for_rank_diff(after_watch_only)
+        );
+        assert_ne!(
+            strip_intraday_watch_for_rank_diff(before),
+            strip_intraday_watch_for_rank_diff(after_when_change)
+        );
+    }
 }

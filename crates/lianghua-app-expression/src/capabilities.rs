@@ -44,7 +44,7 @@ pub const INTRADAY_REALTIME_FIELDS: &[ExpressionFieldDefinition] = &[
     },
     ExpressionFieldDefinition {
         name: RT_AVERAGE_PRICE,
-        description: "行情源返回的均价；新浪源没有该字段时为空。",
+        description: "盘中分时均价（VWAP）；优先使用行情源返回均价，缺失时按当日成交额 ÷ (成交量手数 × 100) 兜底计算。",
         example: "C > RT_AVG",
     },
     ExpressionFieldDefinition {

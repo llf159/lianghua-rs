@@ -1,3 +1,7 @@
+use super::super::intraday::{
+    TencentIntradayData, TencentIntradayPoint, TencentIntradaySummary, format_intraday_http_error,
+    format_intraday_request_error,
+};
 use super::{TencentVolumeRatioData, TencentVolumeRatioPoint, intraday_trading_minutes};
 use reqwest::{blocking::Client, header};
 use serde_json::Value;
@@ -12,6 +16,15 @@ pub enum IntradayVolumeSource {
 }
 
 impl IntradayVolumeSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tonghuashun => "同花顺",
+            Self::Xueqiu => "雪球",
+            Self::Sse => "上交所",
+            Self::Szse => "深交所",
+        }
+    }
+
     fn market(self, ts_code: &str) -> Result<(&str, &str), String> {
         let (code, exchange) = ts_code.split_once('.').ok_or("分时股票代码格式错误")?;
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
@@ -50,12 +63,82 @@ impl IntradayRequest {
         }
         Ok(request)
     }
+
+    pub fn http_async(
+        &self,
+        http: &reqwest::Client,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let mut request = http.request(
+            self.method.parse().map_err(|_| "分时请求方法无效")?,
+            &self.url,
+        );
+        for (key, value) in &self.headers {
+            request = request.header(key, value);
+        }
+        if let Some(body) = &self.body {
+            request = request.json(body);
+        }
+        Ok(request)
+    }
+}
+
+/// 构造同花顺分时请求；`trade_date` 为 `None` 时取当日，`Some("YYYYMMDD")` 时取指定历史交易日。
+pub fn tonghuashun_intraday_request(
+    ts_code: &str,
+    trade_date: Option<&str>,
+) -> Result<IntradayRequest, String> {
+    let (code, exchange) = IntradayVolumeSource::Tonghuashun.market(ts_code)?;
+    let trade_date_num = match trade_date.map(str::trim).filter(|s| !s.is_empty()) {
+        None => 0u64,
+        Some(raw) => {
+            if raw.len() != 8 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("历史分时日期格式须为 YYYYMMDD: {raw}"));
+            }
+            chrono::NaiveDate::parse_from_str(raw, "%Y%m%d")
+                .map_err(|e| format!("历史分时日期无效: {raw}, {e}"))?;
+            raw.parse::<u64>()
+                .map_err(|e| format!("历史分时日期解析失败: {raw}, {e}"))?
+        }
+    };
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("X-Fuyao-Auth", "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJhdXRob3JpemVyX25hbWVzcGFjZSI6ImNvbW1vbi1ocS1hZ2dyIiwibGljZW5zZWVfdHlwZSI6IkZST05UX0FQUCIsImxpY2Vuc2VlX25hbWVzcGFjZSI6Imh4a2xpbmUtTkVXU19hcHBOZXdzRmxvd0hvbWVfUGFnZSJ9.ldrvWTheNnGOa_rH_buA6OoUpLtW2bhcdr3fABrGHbk"),
+        ("Source-Id", "hxkline-NEWS_appNewsFlowHome_Page"),
+        ("Platform", "hxkline"),
+        ("X-Auth-Type", "ths"),
+        ("X-Auth-Version", "1.0"),
+        ("X-Auth-ProgId", "7047"),
+        ("X-Auth-AppName", "AINVEST"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+    let market = match exchange {
+        "SH" => "17",
+        "SZ" => "33",
+        _ => "151",
+    };
+    Ok(IntradayRequest {
+        url: "https://quota-h.10jqka.com.cn/fuyao/common_hq_aggr/quote/v1/single_trend".into(),
+        method: "POST".into(),
+        headers,
+        body: Some(serde_json::json!({
+            "code_list": [{"codes": [code], "market": market}],
+            "trade_class": "intraday",
+            "trade_date": trade_date_num,
+            "begin_time": 0,
+            "end_time": 0,
+        })),
+    })
 }
 
 pub fn volume_ratio_request(
     source: IntradayVolumeSource,
     ts_code: &str,
 ) -> Result<IntradayRequest, String> {
+    if matches!(source, IntradayVolumeSource::Tonghuashun) {
+        return tonghuashun_intraday_request(ts_code, None);
+    }
     let (code, exchange) = source.market(ts_code)?;
     let mut request = IntradayRequest {
         url: String::new(),
@@ -64,22 +147,7 @@ pub fn volume_ratio_request(
         body: None,
     };
     match source {
-        IntradayVolumeSource::Tonghuashun => {
-            request.url =
-                "https://quota-h.10jqka.com.cn/fuyao/common_hq_aggr/quote/v1/single_trend".into();
-            request.method = "POST".into();
-            request.headers = [
-                ("Content-Type", "application/json"),
-                ("X-Fuyao-Auth", "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJhdXRob3JpemVyX25hbWVzcGFjZSI6ImNvbW1vbi1ocS1hZ2dyIiwibGljZW5zZWVfdHlwZSI6IkZST05UX0FQUCIsImxpY2Vuc2VlX25hbWVzcGFjZSI6Imh4a2xpbmUtTkVXU19hcHBOZXdzRmxvd0hvbWVfUGFnZSJ9.ldrvWTheNnGOa_rH_buA6OoUpLtW2bhcdr3fABrGHbk"),
-                ("Source-Id", "hxkline-NEWS_appNewsFlowHome_Page"),
-                ("Platform", "hxkline"), ("X-Auth-Type", "ths"), ("X-Auth-Version", "1.0"),
-                ("X-Auth-ProgId", "7047"), ("X-Auth-AppName", "AINVEST"),
-            ].into_iter().map(|(k,v)| (k.into(),v.into())).collect();
-            request.body = Some(
-                serde_json::json!({"code_list":[{"codes":[code],"market":match exchange {"SH"=>"17","SZ"=>"33",_=>"151"}}],
-                "trade_class":"intraday","trade_date":0,"begin_time":0,"end_time":0}),
-            );
-        }
+        IntradayVolumeSource::Tonghuashun => unreachable!(),
         IntradayVolumeSource::Xueqiu => {
             request.url = format!(
                 "https://stock.xueqiu.com/v5/stock/chart/minute.json?symbol={exchange}{code}&period=1d"
@@ -104,18 +172,20 @@ pub fn volume_ratio_request(
     Ok(request)
 }
 
-fn response_json(request: reqwest::blocking::RequestBuilder) -> Result<Value, String> {
+fn response_json_for(
+    provider: &str,
+    ts_code: &str,
+    request: reqwest::blocking::RequestBuilder,
+) -> Result<Value, String> {
     let response = request
         .header(header::USER_AGENT, "Mozilla/5.0")
         .send()
-        .map_err(|e| format!("请求分时失败: {e}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("分时 HTTP 错误; HTTP状态={};", status.as_u16()));
-    }
+        .map_err(|e| format_intraday_request_error(provider, ts_code, e))?
+        .error_for_status()
+        .map_err(|e| format_intraday_http_error(provider, ts_code, e))?;
     response
         .json()
-        .map_err(|e| format!("解析分时 JSON 失败: {e}"))
+        .map_err(|e| format_intraday_request_error(provider, ts_code, e))
 }
 
 fn number(value: &Value) -> Result<f64, String> {
@@ -312,6 +382,381 @@ pub fn parse_volume_ratio_from_source(
     Ok(data)
 }
 
+/// 解析同花顺 `single_trend` JSON 为完整逐分钟分时数据（含未复权昨收、分时均价与累计量额）。
+pub fn parse_tonghuashun_intraday_json(
+    data: &Value,
+    ts_code: &str,
+) -> Result<TencentIntradayData, String> {
+    let (code, exchange) = IntradayVolumeSource::Tonghuashun.market(ts_code)?;
+    if data["status_code"].as_i64() != Some(0) {
+        return Err(format!("同花顺分时业务错误: {}", data["status_msg"]));
+    }
+    let quotes = data["data"]["quote_data"]
+        .as_array()
+        .ok_or("同花顺缺少分时标的")?;
+    let market = match exchange {
+        "SH" => "17",
+        "SZ" => "33",
+        _ => "151",
+    };
+    let quote = quotes
+        .iter()
+        .find(|q| q["code"].as_str() == Some(code) && q["market"].as_str() == Some(market))
+        .ok_or("同花顺分时标的不匹配")?;
+    let fields = quote["data_fields"]
+        .as_array()
+        .ok_or("同花顺缺少分时字段")?;
+    let time_idx = fields
+        .iter()
+        .position(|v| v.as_str() == Some("1"))
+        .ok_or("同花顺缺少时间字段")?;
+    let price_idx = fields
+        .iter()
+        .position(|v| v.as_str() == Some("10"))
+        .ok_or("同花顺缺少价格字段")?;
+    let vol_idx = fields
+        .iter()
+        .position(|v| v.as_str() == Some("13"))
+        .ok_or("同花顺缺少累计量字段")?;
+    let amt_idx = fields
+        .iter()
+        .position(|v| v.as_str() == Some("19"))
+        .ok_or("同花顺缺少累计额字段")?;
+    let pre_close = number(&quote["base_price"])?;
+
+    let mut trade_date = String::new();
+    let mut points = Vec::new();
+    let mut prev_cum_vol_hand = 0.0f64;
+    let mut prev_cum_amt = 0.0f64;
+    let mut open = 0.0f64;
+    let mut high = f64::NEG_INFINITY;
+    let mut low = f64::INFINITY;
+
+    for row in quote["value"].as_array().ok_or("同花顺缺少分时序列")? {
+        if row[price_idx].is_null() {
+            continue;
+        }
+        let price = number(&row[price_idx])?;
+        if price <= 0.0 {
+            continue;
+        }
+        let (date, hhmm) = timestamp(&row[time_idx])?;
+        if intraday_trading_minutes(&hhmm).is_none() {
+            continue;
+        }
+        if trade_date.is_empty() {
+            trade_date = date;
+            open = price;
+        }
+        high = high.max(price);
+        low = low.min(price);
+
+        let cum_vol_shares = if row[vol_idx].is_null() {
+            prev_cum_vol_hand * 100.0
+        } else {
+            number(&row[vol_idx])?
+        };
+        let cum_amt = if row[amt_idx].is_null() {
+            prev_cum_amt
+        } else {
+            number(&row[amt_idx])?
+        };
+        let cum_vol_hand = cum_vol_shares / 100.0;
+        let vol_hand = (cum_vol_hand - prev_cum_vol_hand).max(0.0);
+        let amt_delta = (cum_amt - prev_cum_amt).max(0.0);
+        prev_cum_vol_hand = cum_vol_hand;
+        prev_cum_amt = cum_amt;
+
+        let average_price = if cum_vol_shares > 0.0 && cum_amt > 0.0 {
+            let avg = cum_amt / cum_vol_shares;
+            (avg.is_finite() && avg > 0.0).then_some(avg)
+        } else {
+            None
+        };
+        let time = format!("{}:{}", &hhmm[..2], &hhmm[2..4]);
+        points.push(TencentIntradayPoint {
+            time,
+            price,
+            average_price,
+            vol: vol_hand,
+            amount: amt_delta,
+            cumulative_vol: cum_vol_hand,
+            cumulative_amount: cum_amt,
+        });
+    }
+
+    let last = points.last().ok_or("同花顺分时序列为空")?;
+    let change_pct = (pre_close > 0.0).then(|| (last.price / pre_close - 1.0) * 100.0);
+    let summary = TencentIntradaySummary {
+        name: String::new(),
+        refreshed_at: Some(last.time.clone()),
+        latest_price: last.price,
+        pre_close,
+        open,
+        high,
+        low,
+        upper_limit: None,
+        lower_limit: None,
+        change_pct,
+        average_price: last.average_price,
+        total_vol: last.cumulative_vol,
+        total_amount: last.cumulative_amount,
+    };
+
+    Ok(TencentIntradayData {
+        source: "tonghuashun",
+        ts_code: ts_code.to_string(),
+        trade_date,
+        summary: Some(summary),
+        points,
+        volume_ratio_points: Vec::new(),
+        volume_ratio_error: None,
+    })
+}
+
+/// 将同花顺 / 上交所 / 深交所的原始分时 JSON 解析为统一分时曲线。
+pub fn parse_intraday_from_source(
+    data: &Value,
+    source: IntradayVolumeSource,
+    ts_code: &str,
+) -> Result<TencentIntradayData, String> {
+    match source {
+        IntradayVolumeSource::Tonghuashun => parse_tonghuashun_intraday_json(data, ts_code),
+        IntradayVolumeSource::Sse => {
+            let (code, _) = source.market(ts_code)?;
+            if data["code"].as_str() != Some(code) {
+                return Err("上交所分时标的不匹配".into());
+            }
+            let trade_date = data["date"].as_u64().ok_or("上交所缺少日期")?.to_string();
+            chrono::NaiveDate::parse_from_str(&trade_date, "%Y%m%d")
+                .map_err(|_| "上交所分时日期格式无效".to_string())?;
+            let mut points = Vec::new();
+            let mut cumulative_vol = 0.0f64;
+            let mut cumulative_amount = 0.0f64;
+            let mut high = f64::NEG_INFINITY;
+            let mut low = f64::INFINITY;
+            for row in data["line"].as_array().ok_or("上交所缺少分时序列")? {
+                let raw_time = row[0].as_u64().ok_or("上交所分时时间无效")?;
+                if raw_time > 235959 || raw_time % 100 != 0 {
+                    return Err("上交所分时时间无效".into());
+                }
+                let hhmm = format!("{:04}", raw_time / 100);
+                if intraday_trading_minutes(&hhmm).is_none() {
+                    continue;
+                }
+                let price = number(&row[1])?;
+                if price <= 0.0 {
+                    continue;
+                }
+                let vol_hand = number(&row[2])? / 100.0;
+                let amount = if row[4].is_null() {
+                    0.0
+                } else {
+                    number(&row[4])?
+                };
+                cumulative_vol += vol_hand;
+                cumulative_amount += amount;
+                high = high.max(price);
+                low = low.min(price);
+                let average_price = number(&row[3])
+                    .ok()
+                    .filter(|v| *v > 0.0)
+                    .or_else(|| {
+                        (cumulative_vol > 0.0 && cumulative_amount > 0.0)
+                            .then(|| cumulative_amount / (cumulative_vol * 100.0))
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    });
+                points.push(TencentIntradayPoint {
+                    time: format!("{}:{}", &hhmm[..2], &hhmm[2..4]),
+                    price,
+                    average_price,
+                    vol: vol_hand,
+                    amount,
+                    cumulative_vol,
+                    cumulative_amount,
+                });
+            }
+            let first = points.first().ok_or("上交所分时序列为空")?;
+            let last = points.last().ok_or("上交所分时序列为空")?;
+            let pre_close = number(&data["prev_close"]).unwrap_or(0.0);
+            let high = number(&data["highest"]).ok().filter(|v| *v > 0.0).unwrap_or(high);
+            let low = number(&data["lowest"]).ok().filter(|v| *v > 0.0).unwrap_or(low);
+            let change_pct = (pre_close > 0.0).then(|| (last.price / pre_close - 1.0) * 100.0);
+            let summary = TencentIntradaySummary {
+                name: String::new(),
+                refreshed_at: Some(last.time.clone()),
+                latest_price: last.price,
+                pre_close,
+                open: first.price,
+                high,
+                low,
+                upper_limit: None,
+                lower_limit: None,
+                change_pct,
+                average_price: last.average_price,
+                total_vol: last.cumulative_vol,
+                total_amount: last.cumulative_amount,
+            };
+            Ok(TencentIntradayData {
+                source: "sse",
+                ts_code: ts_code.to_string(),
+                trade_date,
+                summary: Some(summary),
+                points,
+                volume_ratio_points: Vec::new(),
+                volume_ratio_error: None,
+            })
+        }
+        IntradayVolumeSource::Szse => {
+            let (code, _) = source.market(ts_code)?;
+            if data["code"].as_str() != Some("0") || data["data"]["code"].as_str() != Some(code) {
+                return Err("深交所分时状态或标的不匹配".into());
+            }
+            let raw_date = data["datetime"]
+                .as_str()
+                .and_then(|s| s.get(..10))
+                .ok_or("深交所缺少日期")?;
+            let trade_date = chrono::NaiveDate::parse_from_str(raw_date, "%Y-%m-%d")
+                .map_err(|_| "深交所分时日期格式无效".to_string())?
+                .format("%Y%m%d")
+                .to_string();
+            let payload = &data["data"];
+            let mut points = Vec::new();
+            let mut cumulative_vol = 0.0f64;
+            let mut cumulative_amount = 0.0f64;
+            let mut high = f64::NEG_INFINITY;
+            let mut low = f64::INFINITY;
+            for row in payload["picupdata"]
+                .as_array()
+                .ok_or("深交所缺少分时序列")?
+            {
+                let raw_time = row[0].as_str().ok_or("深交所分时时间无效")?;
+                let hhmm = raw_time.replace(':', "");
+                if intraday_trading_minutes(&hhmm).is_none() {
+                    continue;
+                }
+                let price = number(&row[1])?;
+                if price <= 0.0 {
+                    continue;
+                }
+                let vol_hand = number(&row[5])?;
+                let amount = if row[6].is_null() {
+                    0.0
+                } else {
+                    number(&row[6])?
+                };
+                cumulative_vol += vol_hand;
+                cumulative_amount += amount;
+                high = high.max(price);
+                low = low.min(price);
+                let average_price = number(&row[2])
+                    .ok()
+                    .filter(|v| *v > 0.0)
+                    .or_else(|| {
+                        (cumulative_vol > 0.0 && cumulative_amount > 0.0)
+                            .then(|| cumulative_amount / (cumulative_vol * 100.0))
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    });
+                points.push(TencentIntradayPoint {
+                    time: format!("{}:{}", &hhmm[..2], &hhmm[2..4]),
+                    price,
+                    average_price,
+                    vol: vol_hand,
+                    amount,
+                    cumulative_vol,
+                    cumulative_amount,
+                });
+            }
+            let first = points.first().ok_or("深交所分时序列为空")?;
+            let last = points.last().ok_or("深交所分时序列为空")?;
+            let pre_close = number(&payload["close"]).unwrap_or(0.0);
+            let open = number(&payload["open"])
+                .ok()
+                .filter(|v| *v > 0.0)
+                .unwrap_or(first.price);
+            let high = number(&payload["high"])
+                .ok()
+                .filter(|v| *v > 0.0)
+                .unwrap_or(high);
+            let low = number(&payload["low"])
+                .ok()
+                .filter(|v| *v > 0.0)
+                .unwrap_or(low);
+            let change_pct = (pre_close > 0.0).then(|| (last.price / pre_close - 1.0) * 100.0);
+            let summary = TencentIntradaySummary {
+                name: payload["name"].as_str().unwrap_or_default().to_string(),
+                refreshed_at: Some(last.time.clone()),
+                latest_price: last.price,
+                pre_close,
+                open,
+                high,
+                low,
+                upper_limit: None,
+                lower_limit: None,
+                change_pct,
+                average_price: last.average_price,
+                total_vol: last.cumulative_vol,
+                total_amount: last.cumulative_amount,
+            };
+            Ok(TencentIntradayData {
+                source: "szse",
+                ts_code: ts_code.to_string(),
+                trade_date,
+                summary: Some(summary),
+                points,
+                volume_ratio_points: Vec::new(),
+                volume_ratio_error: None,
+            })
+        }
+        IntradayVolumeSource::Xueqiu => Err("雪球暂未接入分时图解析".into()),
+    }
+}
+
+/// 同步拉取同花顺 / 上交所 / 深交所当日分时原始 JSON。
+pub fn fetch_intraday_json_from_source(
+    http: &Client,
+    source: IntradayVolumeSource,
+    ts_code: &str,
+) -> Result<Value, String> {
+    let request = volume_ratio_request(source, ts_code)?;
+    response_json_for(source.label(), ts_code, request.http(http)?)
+}
+
+/// 同步拉取同花顺当日或指定历史交易日（`Some("YYYYMMDD")`）逐分钟分时数据。
+pub fn fetch_tonghuashun_intraday(
+    http: &Client,
+    ts_code: &str,
+    trade_date: Option<&str>,
+) -> Result<TencentIntradayData, String> {
+    let request = tonghuashun_intraday_request(ts_code, trade_date)?;
+    let data = response_json_for("同花顺", ts_code, request.http(http)?)?;
+    parse_tonghuashun_intraday_json(&data, ts_code)
+}
+
+/// 异步拉取同花顺当日或指定历史交易日（`Some("YYYYMMDD")`）逐分钟分时数据。
+pub async fn fetch_tonghuashun_intraday_async(
+    http: &reqwest::Client,
+    ts_code: &str,
+    trade_date: Option<&str>,
+) -> Result<TencentIntradayData, String> {
+    let request = tonghuashun_intraday_request(ts_code, trade_date)?;
+    let response = request
+        .http_async(http)?
+        .header(header::USER_AGENT, "Mozilla/5.0")
+        .send()
+        .await
+        .map_err(|e| format!("请求同花顺分时失败: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("同花顺分时 HTTP 错误; HTTP状态={};", status.as_u16()));
+    }
+    let data: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("解析同花顺分时 JSON 失败: {e}"))?;
+    parse_tonghuashun_intraday_json(&data, ts_code)
+}
+
 pub fn fetch_volume_ratio_from_source(
     http: &Client,
     source: IntradayVolumeSource,
@@ -322,7 +767,9 @@ pub fn fetch_volume_ratio_from_source(
     let data = match source {
         IntradayVolumeSource::Tonghuashun
         | IntradayVolumeSource::Sse
-        | IntradayVolumeSource::Szse => response_json(request.http(http)?)?,
+        | IntradayVolumeSource::Szse => {
+            response_json_for(source.label(), ts_code, request.http(http)?)?
+        }
         IntradayVolumeSource::Xueqiu => {
             // 只使用独立匿名会话。锁仅保护初始化/刷新，不串行化分时请求。
             static SESSION: OnceLock<Mutex<Option<(String, u64)>>> = OnceLock::new();
@@ -340,7 +787,7 @@ pub fn fetch_volume_ratio_from_source(
                             .get("https://xueqiu.com/hq")
                             .header(header::USER_AGENT, "Mozilla/5.0")
                             .send()
-                            .map_err(|e| format!("初始化雪球匿名会话失败: {e}"))?;
+                            .map_err(|e| format_intraday_request_error("雪球", ts_code, e))?;
                         if !response.status().is_success() {
                             return Err(format!(
                                 "雪球匿名会话 HTTP状态={};",
@@ -359,11 +806,15 @@ pub fn fetch_volume_ratio_from_source(
                     }
                     state.as_ref().unwrap().clone()
                 };
-                let response = response_json(request.http(http)?.header(header::COOKIE, cookies));
+                let response = response_json_for(
+                    "雪球",
+                    ts_code,
+                    request.http(http)?.header(header::COOKIE, cookies),
+                );
                 let rejected = match &response {
                     Ok(data) => data["error_code"].as_i64().is_some_and(|c| c != 0),
                     Err(error) => {
-                        error.contains("HTTP状态=401;") || error.contains("HTTP状态=403;")
+                        error.contains("HTTP状态=401") || error.contains("HTTP状态=403")
                     }
                 };
                 result = Some(response);
@@ -530,6 +981,103 @@ mod tests {
             };
             assert!(parse_volume_ratio_from_source(&json!({}), source, code, 2400.0).is_err());
         }
+    }
+
+    #[test]
+    fn tonghuashun_historical_intraday_request_and_parse() {
+        let req_today = tonghuashun_intraday_request("600519.SH", None).unwrap();
+        assert_eq!(req_today.body.as_ref().unwrap()["trade_date"], 0);
+        let req_hist = tonghuashun_intraday_request("600519.SH", Some("20250603")).unwrap();
+        assert_eq!(req_hist.body.as_ref().unwrap()["trade_date"], 20250603);
+        assert!(tonghuashun_intraday_request("600519.SH", Some("2025-06-03")).is_err());
+
+        let payload = json!({
+            "status_code": 0,
+            "data": {
+                "quote_data": [{
+                    "market": "17",
+                    "code": "600519",
+                    "base_price": 1500.0,
+                    "data_fields": ["1", "10", "13", "19"],
+                    "value": [
+                        [1748914200000_i64, 1510.0, 10000, 15100000.0],
+                        [1748914260000_i64, 1520.0, 30000, 45500000.0]
+                    ]
+                }]
+            }
+        });
+        let parsed = parse_tonghuashun_intraday_json(&payload, "600519.SH").unwrap();
+        assert_eq!(parsed.source, "tonghuashun");
+        assert_eq!(parsed.trade_date, "20250603");
+        assert_eq!(parsed.points.len(), 2);
+        assert_eq!(parsed.points[0].time, "09:30");
+        assert!((parsed.points[0].vol - 100.0).abs() < 1e-6);
+        assert!((parsed.points[1].vol - 200.0).abs() < 1e-6);
+        assert!((parsed.points[1].average_price.unwrap() - (45500000.0 / 30000.0)).abs() < 1e-6);
+        let summary = parsed.summary.unwrap();
+        assert!((summary.pre_close - 1500.0).abs() < 1e-6);
+        assert!((summary.open - 1510.0).abs() < 1e-6);
+        assert!((summary.high - 1520.0).abs() < 1e-6);
+        assert!((summary.low - 1510.0).abs() < 1e-6);
+        assert!((summary.total_vol - 300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_sse_and_szse_intraday_excluding_post_market() {
+        let sse = json!({
+            "code": "600000",
+            "prev_close": 10.41,
+            "highest": 10.60,
+            "lowest": 10.38,
+            "date": 20261221,
+            "line": [
+                [93000, 10.38, 212700, 10.38, 2207826, null, null],
+                [93100, 10.42, 495800, 10.4004, 5160830, null, null],
+                [153000, 10.50, 0, 10.50, 0, null, null]
+            ]
+        });
+        let parsed =
+            parse_intraday_from_source(&sse, IntradayVolumeSource::Sse, "600000.SH").unwrap();
+        assert_eq!(parsed.source, "sse");
+        assert_eq!(parsed.trade_date, "20261221");
+        assert_eq!(parsed.points.len(), 2);
+        assert_eq!(parsed.points[0].time, "09:30");
+        assert!((parsed.points[0].vol - 2127.0).abs() < 1e-6);
+        assert!((parsed.points[1].cumulative_vol - 7085.0).abs() < 1e-6);
+        assert!((parsed.points[1].average_price.unwrap() - 10.4004).abs() < 1e-6);
+        let summary = parsed.summary.unwrap();
+        assert!((summary.pre_close - 10.41).abs() < 1e-6);
+        assert!((summary.high - 10.60).abs() < 1e-6);
+
+        let szse = json!({
+            "code": "0",
+            "datetime": "2026-12-21 15:30",
+            "data": {
+                "code": "000001",
+                "name": "平安银行",
+                "close": "11.70",
+                "open": "11.73",
+                "high": "11.85",
+                "low": "11.70",
+                "picupdata": [
+                    ["09:30", "11.73", "11.73", "0.03", "0.26", 10708, 12560484.0],
+                    ["09:31", "11.74", "11.73", "0.04", "0.34", 26199, 30715871.0],
+                    ["15:30", "11.77", "11.79", "0.07", "0.60", 31, 36487.0]
+                ]
+            }
+        });
+        let parsed =
+            parse_intraday_from_source(&szse, IntradayVolumeSource::Szse, "000001.SZ").unwrap();
+        assert_eq!(parsed.source, "szse");
+        assert_eq!(parsed.trade_date, "20261221");
+        assert_eq!(parsed.points.len(), 2);
+        assert_eq!(parsed.points[0].time, "09:30");
+        assert!((parsed.points[0].vol - 10708.0).abs() < 1e-6);
+        assert!((parsed.points[1].cumulative_vol - 36907.0).abs() < 1e-6);
+        let summary = parsed.summary.unwrap();
+        assert_eq!(summary.name, "平安银行");
+        assert!((summary.pre_close - 11.70).abs() < 1e-6);
+        assert!((summary.high - 11.85).abs() < 1e-6);
     }
 
     #[test]

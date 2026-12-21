@@ -1503,7 +1503,16 @@ fn build_rows(
                 realtime_high: quote.map(|item| item.high),
                 realtime_low: quote.map(|item| item.low),
                 realtime_pre_close: quote.map(|item| item.pre_close),
-                realtime_avg_price: avg_price_map.get(&stock.ts_code).copied(),
+                realtime_avg_price: avg_price_map.get(&stock.ts_code).copied().or_else(|| {
+                    quote.and_then(|q| {
+                        (q.vol.is_finite()
+                            && q.vol > 0.0
+                            && q.amount.is_finite()
+                            && q.amount > 0.0)
+                            .then(|| q.amount / (q.vol * 100.0))
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    })
+                }),
                 realtime_change_pct: quote.and_then(|item| item.change_pct),
                 realtime_change_open_pct: quote.and_then(|quote: &SinaQuote| -> Option<f64> {
                     if quote.pre_close > 0.0 && quote.open.is_finite() && quote.price.is_finite() {
