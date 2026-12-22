@@ -354,6 +354,11 @@ export default function DownloadComputePage() {
           mergedMode
           sectionMode={activeTab === 'maintenance' ? 'maintenance' : 'compute'}
           statusRefreshSignal={rankingStatusRefreshSignal}
+          onMainTaskComplete={() => {
+            if (!dailyWorkflowRunningRef.current) {
+              void refreshDailyCompletion()
+            }
+          }}
         />
       </div>
     </div>

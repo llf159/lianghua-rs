@@ -49,7 +49,7 @@ pub const INTRADAY_REALTIME_FIELDS: &[ExpressionFieldDefinition] = &[
     },
     ExpressionFieldDefinition {
         name: RT_VIRTUAL_VOLUME,
-        description: "盘中虚拟成交量（手），按 A 股 U 型分时累计成交占比曲线与本地五日均量对半收缩外推全天；缺少本地五日均量时退化为纯 U 型分时占比外推，午休沿用 11:30 占比，收盘后等于当日真实成交量，开盘前及历史日为空。",
+        description: "盘中虚拟成交量（手），按 20 节点 A 股 U 型分时累计成交占比曲线与本地五日均量做时变对数收缩外推全天，触及涨跌停封板时对剩余成交量按 0.25 折扣；缺少本地五日均量时退化为纯 U 型分时占比外推，午休沿用 11:30 占比，收盘后等于当日真实成交量，开盘前及历史日为空。",
         example: "RT_VVOL / REF(V, 1) >= 1.5",
     },
     ExpressionFieldDefinition {

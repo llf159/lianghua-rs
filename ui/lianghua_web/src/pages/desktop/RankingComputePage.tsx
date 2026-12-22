@@ -298,6 +298,7 @@ type RankingComputePageProps = {
   mergedMode?: boolean
   sectionMode?: 'all' | 'compute' | 'maintenance'
   statusRefreshSignal?: number
+  onMainTaskComplete?: () => void
 }
 
 export type DailyRankingOutcome = {
@@ -314,7 +315,7 @@ export type RankingComputePageHandle = {
 }
 
 const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePageProps>(function RankingComputePage(
-  { mergedMode = false, sectionMode = 'all', statusRefreshSignal = 0 },
+  { mergedMode = false, sectionMode = 'all', statusRefreshSignal = 0, onMainTaskComplete },
   ref,
 ) {
   const showComputeSection = sectionMode === 'all' || sectionMode === 'compute'
@@ -1081,6 +1082,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     try {
       const scoreResult = await runRankingScoreCalculation(sourcePath, startDate, endDate, undefined, downloadId, taskGroupRef.current)
       setStatus(scoreResult.status)
+      onMainTaskComplete?.()
       const warningText = scoreResult.warnings?.length
         ? `\n\n提示：${scoreResult.warnings.join('\n')}`
         : ''
@@ -1121,6 +1123,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       } catch {
         // Keep the original error visible; a follow-up manual refresh can recover status.
       }
+      onMainTaskComplete?.()
       setFeedbackError('rank', `一键重算结果库失败: ${String(actionError)}`)
     } finally {
       setBusyAction('idle')
@@ -1282,6 +1285,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       const nextStatus = await getRankingComputeStatus(sourcePath)
       setStatus(nextStatus)
       applySimilarityActiveConfig(nextStatus.similarityActiveConfig, true)
+      onMainTaskComplete?.()
       setFeedbackNotice(
         'similarityRank',
         `走势相似排名计算完成：${result.resolvedTradeDate}，股票池 ${result.universeCount}，有效排名 ${result.rankedCount}，历史模板 ${result.evaluatedAnchorCount}，耗时 ${formatElapsedMs(result.elapsedMs ?? 0)}。`,

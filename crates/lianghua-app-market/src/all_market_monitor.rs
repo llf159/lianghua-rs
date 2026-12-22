@@ -23,7 +23,7 @@ use crate::{
     },
     data::{
         DataReader, RowData, ind_toml_path, load_stock_list, load_trade_date_list, result_db_path,
-        score_rule_path, source_db_path,
+        score_rule_path, similarity_db_path, source_db_path,
     },
     download::ind_calc::{IndsCache, cache_ind_build, calc_inds_into_rt_lossy},
     expr::{
@@ -89,6 +89,7 @@ struct RankContext {
 
 #[derive(Debug, Clone)]
 struct RankCacheEntry {
+    source_stamp: String,
     rank_date: String,
     ranks: Arc<HashMap<String, RankContext>>,
 }
@@ -637,6 +638,7 @@ fn load_rank_context(
         }
     }
     Ok(RankCacheEntry {
+        source_stamp: String::new(),
         rank_date,
         ranks: Arc::new(ranks),
     })
@@ -1292,7 +1294,7 @@ fn populate_template_runtime(
         );
     }
     if used.needs_virtual_vol() {
-        let cum_share = normalize_quote_time(&quote.time).and_then(|normalized| {
+        let elapsed_and_share = normalize_quote_time(&quote.time).and_then(|normalized| {
             let hour: u32 = normalized[0..2].parse().ok()?;
             let minute: u32 = normalized[3..5].parse().ok()?;
             let second: u32 = normalized[6..8].parse().ok()?;
@@ -1305,40 +1307,57 @@ fn populate_template_runtime(
                 34200..=41400 => ((seconds - 34200) as f64 / 60.0).max(1.0),
                 41401..46800 => 120.0,
                 46800..=54000 => 120.0 + (seconds - 46800) as f64 / 60.0,
-                _ => return Some(1.0),
+                _ => return Some((240.0, 1.0)),
             };
             let knots = [
-                (0.0, 0.000),
-                (1.0, 0.025),
-                (5.0, 0.083),
-                (15.0, 0.173),
-                (30.0, 0.272),
-                (60.0, 0.407),
-                (90.0, 0.516),
-                (120.0, 0.605),
-                (150.0, 0.715),
-                (180.0, 0.801),
-                (210.0, 0.878),
-                (240.0, 1.000),
+                (0.0, 0.0000),
+                (1.0, 0.0256),
+                (2.0, 0.0400),
+                (3.0, 0.0534),
+                (5.0, 0.0779),
+                (8.0, 0.1101),
+                (10.0, 0.1286),
+                (15.0, 0.1736),
+                (20.0, 0.2120),
+                (30.0, 0.2804),
+                (45.0, 0.3610),
+                (60.0, 0.4256),
+                (90.0, 0.5361),
+                (120.0, 0.6196),
+                (150.0, 0.7123),
+                (180.0, 0.7902),
+                (210.0, 0.8735),
+                (225.0, 0.9249),
+                (235.0, 0.9748),
+                (240.0, 1.0000),
             ];
             for pair in knots.windows(2) {
                 let (t0, w0) = pair[0];
                 let (t1, w1) = pair[1];
                 if elapsed_minutes <= t1 {
                     let frac = (elapsed_minutes - t0) / (t1 - t0);
-                    return Some(w0 + (w1 - w0) * frac);
+                    return Some((elapsed_minutes, w0 + (w1 - w0) * frac));
                 }
             }
-            Some(1.0)
+            Some((240.0, 1.0))
         });
-        let (virtual_vol, virtual_amount) = match cum_share {
-            Some(w) if quote.vol.is_finite() && quote.vol >= 0.0 => {
+        let (virtual_vol, virtual_amount) = match elapsed_and_share {
+            Some((elapsed, w)) if quote.vol.is_finite() && quote.vol >= 0.0 => {
                 let vvol = if w >= 1.0 || quote.vol == 0.0 {
                     quote.vol
-                } else if let Some(ma5) = average_volume.filter(|v| v.is_finite() && *v > 0.0) {
-                    quote.vol + (0.5 * (quote.vol / w) + 0.5 * ma5) * (1.0 - w)
                 } else {
-                    quote.vol / w
+                    let v_ext = quote.vol / w;
+                    let alpha = (0.30 + 0.40 * (elapsed / 240.0)).clamp(0.30, 0.70);
+                    let expected_rate = match average_volume.filter(|v| v.is_finite() && *v > 0.0) {
+                        Some(ma5) => v_ext.powf(alpha) * ma5.powf(1.0 - alpha),
+                        None => v_ext,
+                    };
+                    let zhang_pct = calc_zhang_pct(&row.ts_code, row.board.trim() == "ST") * 100.0;
+                    let limit_mult = match pct_chg {
+                        Some(p) if p.is_finite() && p.abs() >= zhang_pct => 0.25,
+                        _ => 1.0,
+                    };
+                    quote.vol + expected_rate * (1.0 - w) * limit_mult
                 };
                 let vamt = (quote.amount.is_finite() && quote.amount >= 0.0).then(|| {
                     if w >= 1.0 || quote.vol == 0.0 {
@@ -1547,7 +1566,15 @@ fn has_new_realtime_data(last_data_version: Option<&str>, data_version: Option<&
     match (last_data_version, data_version) {
         (_, None) => false,
         (None, Some(_)) => true,
-        (Some(last), Some(current)) => current > last,
+        (Some(last), Some(current)) => {
+            let (last_ts, last_rest) = last.split_once('|').unwrap_or((last, ""));
+            let (curr_ts, curr_rest) = current.split_once('|').unwrap_or((current, ""));
+            match curr_ts.cmp(last_ts) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => curr_rest != last_rest,
+            }
+        }
     }
 }
 
@@ -1781,9 +1808,26 @@ pub fn get_all_market_monitor_snapshot(
     }
     timings.volume_ratio_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
     stage_started = Instant::now();
+    let rank_source_stamp = {
+        let result_db = result_db_path(source_path);
+        let similarity_db = similarity_db_path(source_path);
+        let stamps = [
+            result_db.with_extension("db.wal"),
+            result_db,
+            similarity_db.with_extension("db.wal"),
+            similarity_db,
+            score_rule_path(source_path),
+        ]
+        .map(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|metadata| (metadata.modified().ok(), metadata.len()))
+        });
+        hash_to_hex(&stamps)
+    };
     let data_version = fetch_meta.refreshed_at.as_ref().map(|version| {
         format!(
-            "{version}|volume-ratio:{}",
+            "{version}|volume-ratio:{}|rank:{rank_source_stamp}",
             volume_ratios
                 .as_ref()
                 .map_or(0, |snapshot| snapshot.revision)
@@ -1846,7 +1890,10 @@ pub fn get_all_market_monitor_snapshot(
             let mut cache = rank_context_cache()
                 .lock()
                 .map_err(|_| "排名缓存锁已损坏".to_string())?;
-            if let Some(entry) = cache.get(&rank_cache_key) {
+            if let Some(entry) = cache
+                .get(&rank_cache_key)
+                .filter(|entry| entry.source_stamp == rank_source_stamp)
+            {
                 return Ok(entry.clone());
             }
             let mut rule_tags_map = HashMap::new();
@@ -1855,12 +1902,13 @@ pub fn get_all_market_monitor_snapshot(
                     rule_tags_map.insert(r.effective_id().to_string(), r.tags);
                 }
             }
-            let entry = load_rank_context(
+            let mut entry = load_rank_context(
                 &open_result_conn(source_path)?,
                 lookback_days,
                 &rule_tags_map,
                 quote_trade_date,
             )?;
+            entry.source_stamp = rank_source_stamp.clone();
             if !entry.rank_date.is_empty() {
                 cache.insert(rank_cache_key.clone(), entry.clone());
             }
@@ -2634,6 +2682,14 @@ mod tests {
         ));
         assert!(has_new_realtime_data(None, Some("20240603 09:31:00"),));
         assert!(!has_new_realtime_data(Some("20240603 09:31:00"), None));
+        assert!(has_new_realtime_data(
+            Some("20240603 15:00:00|volume-ratio:0|rank:ffffffff"),
+            Some("20240603 15:00:00|volume-ratio:0|rank:00000001"),
+        ));
+        assert!(!has_new_realtime_data(
+            Some("20240603 15:00:00|volume-ratio:0|rank:00000001"),
+            Some("20240603 15:00:00|volume-ratio:0|rank:00000001"),
+        ));
     }
 
     #[test]
@@ -2779,20 +2835,63 @@ mod tests {
             );
         }
 
-        // M6 (U型分时权重 + 5日均量对半收缩) 与无均量时 M2 (纯 U 型) 退化，及 RT_VVR/RT_RL/RT_MKT 核对
-        for (time, ma5, expected_vvol) in [
-            ("09:25:00", Some(2000.0), None),
-            ("10:00:00", Some(2000.0), Some(1000.0 + (0.5 * (1000.0 / 0.272) + 0.5 * 2000.0) * 0.728)),
-            ("10:00:00", None, Some(1000.0 / 0.272)),
-            ("12:00:00", Some(2000.0), Some(1000.0 + (0.5 * (1000.0 / 0.605) + 0.5 * 2000.0) * 0.395)),
-            ("14:00:00", Some(2000.0), Some(1000.0 + (0.5 * (1000.0 / 0.801) + 0.5 * 2000.0) * 0.199)),
-            ("15:00:03", Some(2000.0), Some(1000.0)),
+        // 20节点U型分时曲线 + 线性时变对数收缩 + 涨跌停封板折扣，及 RT_VVR/RT_RL/RT_MKT 核对
+        for (time, price, ma5, expected_vvol) in [
+            ("09:25:00", 9.9, Some(2000.0), None),
+            (
+                "10:00:00",
+                9.9,
+                Some(2000.0),
+                Some(
+                    1000.0
+                        + (1000.0_f64 / 0.2804).powf(0.35)
+                            * 2000.0_f64.powf(0.65)
+                            * (1.0 - 0.2804),
+                ),
+            ),
+            ("10:00:00", 9.9, None, Some(1000.0 / 0.2804)),
+            // 主板涨停封板（+10%）：剩余成交量按 0.25 折扣
+            (
+                "10:00:00",
+                11.0,
+                Some(2000.0),
+                Some(
+                    1000.0
+                        + (1000.0_f64 / 0.2804).powf(0.35)
+                            * 2000.0_f64.powf(0.65)
+                            * (1.0 - 0.2804)
+                            * 0.25,
+                ),
+            ),
+            (
+                "12:00:00",
+                9.9,
+                Some(2000.0),
+                Some(
+                    1000.0
+                        + (1000.0_f64 / 0.6196).powf(0.50)
+                            * 2000.0_f64.powf(0.50)
+                            * (1.0 - 0.6196),
+                ),
+            ),
+            (
+                "14:00:00",
+                9.9,
+                Some(2000.0),
+                Some(
+                    1000.0
+                        + (1000.0_f64 / 0.7902).powf(0.60)
+                            * 2000.0_f64.powf(0.40)
+                            * (1.0 - 0.7902),
+                ),
+            ),
+            ("15:00:03", 9.9, Some(2000.0), Some(1000.0)),
         ] {
             let mut quote = quotes["000001.SZ"].clone();
             quote.time = time.to_string();
             quote.pre_close = 10.0;
             quote.low = 9.7;
-            quote.price = 9.9;
+            quote.price = price;
             quote.vol = 1000.0;
             quote.amount = 1_200_000.0;
             let mut runtime = Runtime::default();
@@ -2811,7 +2910,10 @@ mod tests {
             };
             assert_eq!(get_last("V"), Some(1000.0));
             assert_eq!(get_last("AMOUNT"), Some(1_200_000.0));
-            assert!((get_last(RT_REBOUND_FROM_LOW_PCT).unwrap() - 2.0).abs() < 1e-6);
+            assert!(
+                (get_last(RT_REBOUND_FROM_LOW_PCT).unwrap() - ((price - 9.7) / 10.0 * 100.0)).abs()
+                    < 1e-6
+            );
             assert_eq!(get_last(RT_MARKET_AVG_PCT), Some(-0.8));
             assert_eq!(get_last(RT_MARKET_MEDIAN_PCT), Some(-0.6));
             let actual_vvol = get_last(RT_VIRTUAL_VOLUME);
