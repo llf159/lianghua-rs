@@ -14,13 +14,14 @@
 允许cargo fmt带来的对于其他无关文件的格式改动;不要过量测试,如果有需要测试,请缩小到最小范围;也别老测试,大概做完了再测试;
 
 将工程取舍记录到每个组件的AGENTS.md,首次设计不需要记录,大概率不会再改动的,比如bug修复也不要记录;只要记录日后难以在代码上理解的比如某个参数配置成多少,是为了平衡什么;没有就不写别什么都写;同时在开头提示其他agents要继续保持维护;
-工程记录格式: 问题+解决方案选择+解释
+工程记录格式（智能体精确理解版，去掉散文铺垫，保留精确标识符、参数、边界与失效/重估条件）：
+`- \`[ID]\` <问题/约束> -> <选择/实现> | <理由、代价与边界>`
 
 申请sudo用pkexec,如果因为缺少组件,缺少权限导致需要绕弯路一定提前说明,不要擅自绕路
 
 下载的时候先测试代理和直连(直连可能是tun的代理),或者查找镜像;如果tun下访问国内网站有问题请加入直连规则
 
-策略严禁上传云端
+策略严禁上传 GitHub 等公开远程代码仓库（私密策略与 `research/` 仅保留本地，不推送到远程公开仓库）
 
 当在一个新项目的时候把这段话加到项目agents.md
 
@@ -28,7 +29,7 @@
 
 说明书、研究方法和执行要求等文档必须维护成一份连贯的当前说明。在允许修改的范围内，收到新要求或纠正后，直接改写对应正文，并同步整理受影响的章节、入口和链接，删除失效、重复或冲突的说法；禁止只在末尾追加“补充要求”“纠偏”“最新口径”，或另建补充文件让读者自行拼接当前要求。例如，原来写A、现在要求B，就将原段改成B，不能保留A再追加“以后按B”。验收标准是：读者只读现行正文，就能完整理解现在要做什么、为什么、怎么做，不需要按时间顺序翻聊天、补丁或纠错记录。用户原话和历史实验过程可以单独留档，但不能代替更新现行说明。
 
-开展策略、评分或回测研究前，先读本地 `research/RESEARCH_STANDARD.md` 与 `research/RESEARCH_NOTES.md`；后者持续记录反复发生的配置、实现及统计口径问题。只对本轮新增链路做必要的最小核对，不扩展成反复的全库检查。
+开展策略、评分或回测研究前，先读本地 `research/STATE.toml`、`research/CAUSAL_KB.md` 与 `research/RESEARCH_STANDARD.md`，并按需用脚本检索 `research/EXPERIMENTS.jsonl`（历史长篇明细及早期引擎记录保留在 `research/RESEARCH_NOTES.md` 中按需查阅）。只对本轮新增链路做必要的最小核对，不扩展成反复的全库检查。用户随口举例或直觉线索只作可证伪的研究起点，须先以原生读数与历史行情核对，再定论；用户纠正盘面时回到对应日期走势定位原判断错在哪一步。
 
 根目录仅保留 README.md 与 AGENTS.md；公开使用说明集中到 docs/，由 README.md 链接。仅额外研究使用的独立脚本不得加入主工程 Git；软件本体的研究页面、后端模块、正式命令行入口及构建运行依赖必须继续跟踪，不得按名称含 research 或所在 bin 目录一概排除。研究报告、实验结果、候选参数和研究交接统一放在本地 research/，不得加入主工程 Git 或写入公开文档；research 独立仓库跟踪研究文档和脚本，数据等其他产物保留本地；组件 AGENTS.md 继续只记录必要的工程取舍。新增公开文档时按文件更新 .gitignore 白名单。
 
@@ -38,18 +39,11 @@
 
 ## 工程取舍
 
-- 问题：重复关联 workspace 根和已在成员列表中的 Tauri crate 会启动重复检查，手动编译与编辑器检查叠加也可能造成内存峰值；解决方案选择：rust-analyzer 只关联根 `Cargo.toml`，Cargo 并发数使用默认值，内存不足时按需以 `cargo check -j 1` 限制单次检查；解释：根工作区已包含 Tauri，无需重复关联；保留默认并发以利用可用 CPU，限制并发可降低内存占用，但会延长编译时间。
-
-- 问题：release 构建需要优先追求运行性能；解决方案选择：设置 `codegen-units = 1`，保留 `opt-level = 3` 和 fat LTO；解释：单个代码生成单元扩大 crate 内的优化范围，以更长的编译时间和更低的代码生成并行度为代价，实际性能收益取决于程序和负载。
-
-- 问题：开发构建优化计算和数据库桥接组件可以加快回测及写入，但会延长编译时间；解决方案选择：dev 默认不单独启用优化，运行耗时任务时按需临时调整，例如 `cargo --config 'profile.dev.package.lianghua-core.opt-level=3' build`，也可对 `lianghua-app-strategy`、`lianghua-backtest`、`lianghua-data`、`lianghua-download`、`lianghua-scoring` 或 `duckdb` 使用同样的配置；解释：日常开发优先缩短编译时间，临时优化仅影响指定包的 dev 构建；DuckDB 配置优化的是 Rust 桥接，不改变原生引擎或 release 配置。
-
-- 问题：dev 完整调试信息使 Tauri 及其依赖的构建产物庞大，链接耗时较长；解决方案选择：`profile.dev.debug = 1`；解释：保留回溯所需的行号等信息，减少类型和变量调试信息，以部分调试能力换取更小的产物和更快的构建；需要完整调试时可临时使用 `cargo --config 'profile.dev.debug=2' build`，release 配置不变。
-
-- 问题：rustc 1.99.1 在 release 优化 `lianghua-scoring` 时，64 MiB 编译器线程栈下于 LLVM 阶段崩溃；解决方案选择：Cargo 构建时强制设置 `RUST_MIN_STACK=268435456`（256 MiB）；解释：按 rustc 崩溃提示增大线程栈，相同编译参数下已能完成该组件编译；`force = true` 用于覆盖环境中已有的较小值，不改变 release 优化等级。Cargo 启动的程序也会继承该变量，可能影响其 Rust 新线程的默认栈大小；后续升级编译器可重新评估。
-
-- 问题：duckdb-rs 从引擎1.5起更换版本编码，普通 caret 约束会跨引擎版本升级，而本机系统动态库仍可能停留在旧版；解决方案选择：各组件统一使用 `~1.20001.0`（DuckDB 2.0.1），同步 Cargo.lock 与 CI 原生库，Linux 沿用新版绑定默认的匹配原生库下载，Android/Windows 保留 bundled；解释：只允许同引擎下的绑定补丁升级，避免 Rust 绑定和原生库版本错配；`DUCKDB_LIB_DIR` 会覆盖默认下载，手动指定时必须提供匹配的2.0.1库。2.0.1包含窗口算子内存受限挂起修复及规避部分Linux内核MADV_FREE错误清零的分配器修复；2.0能继续读写旧格式，但新建数据库默认采用2.0格式，旧引擎不能读取，跨设备共享新库时必须同步更新。
-
-- 问题：Reqwest 的未启用 HTTP/3 可选依赖在锁文件中也会引入较新的 quinn，并间接引入与应用 rand 0.9 不兼容的 rand 0.10；解决方案选择：锁定 quinn 0.11.9 和 quinn-proto 0.11.15，应用与通知插件统一使用 rand 0.9.5；解释：HTTP/3 当前未启用，这些版本只约束锁文件解析，不改变运行中的传输方式；后续全量更新依赖时检查锁文件，必要时依次执行 `cargo update -p quinn --precise 0.11.9` 和 `cargo update -p quinn-proto --precise 0.11.15`。
-
-- 问题：可编辑数值若直接以数字状态绑定输入框，清空时 `Number("")` 会变成 0 并立即回填，筹码策略确认延迟、研究统计参数和跟踪期限等输入无法正常删改；解决方案选择：编辑期间使用字符串草稿保留临时空值，提交或运行前再统一解析、校验并转换为领域数值，空值与 0 的语义必须明确区分；解释：用户需要能临时清空后重新输入，同时保存和计算仍只接受合法值，避免空输入被静默当成 0 或继续使用旧值。后续新增可编辑数值字段时沿用该模式。
+- `[RA_WORKSPACE]` 重复关联 workspace 根与成员 Tauri crate 引发重复检查与内存峰值 -> rust-analyzer 仅关联根 `Cargo.toml`，Cargo 保持默认并发，内存紧张时按需 `cargo check -j 1` | 根工作区已含 Tauri；限并发降峰值但拉长编译。
+- `[RELEASE_PERF]` release 优先运行性能 -> `codegen-units = 1`, `opt-level = 3`, fat LTO | 扩大单 crate 内优化范围，代价为编译时间加长、编译并行度下降。
+- `[DEV_OPT_ON_DEMAND]` dev 全量优化拖慢日常编译，不优化则回测/写库慢 -> dev 默认关闭额外优化，耗时任务按需传 `cargo --config 'profile.dev.package.<pkg>.opt-level=3' build`（适用 `lianghua-core` / `lianghua-app-strategy` / `lianghua-backtest` / `lianghua-data` / `lianghua-download` / `lianghua-scoring` / `duckdb`）| 仅影响指定包 dev 构建；`duckdb` 仅优化 Rust 桥接，不影响原生引擎与 release。
+- `[DEV_DEBUG_LEVEL]` dev 完整调试信息导致 Tauri 产物庞大、链接慢 -> `profile.dev.debug = 1` | 保留行号/回溯，精简类型与变量信息；需完整调试时临时传 `profile.dev.debug=2`，release 不变。
+- `[RUSTC_LLVM_STACK]` rustc 1.99.1 release 编译 `lianghua-scoring` 在 64 MiB 栈下于 LLVM 阶段崩溃 -> Cargo 配置 `RUST_MIN_STACK=268435456` (`force = true`, 256 MiB) | 覆盖外部较小栈值，不改优化等级；子进程会继承该环境变量并影响新线程默认栈；升级 rustc 后可重估。
+- `[DUCKDB_PIN_2_0_1]` duckdb-rs >=1.5 更换版本编码，caret 约束会跨引擎升级致与本机库错配 -> 各组件锁定 `~1.20001.0` (DuckDB 2.0.1)，Linux 用绑定默认匹配下载、Android/Windows 用 `bundled` | 仅允许同引擎补丁升级；`DUCKDB_LIB_DIR` 覆盖默认下载时须提供 2.0.1；含窗口算子 OOM 挂起及 Linux `MADV_FREE` 分配器修复；2.0 兼容读旧库但新建库默认 2.0 格式，跨设备需同步升级引擎。
+- `[QUINN_RAND_LOCK]` reqwest 未启用的 HTTP/3 可选依赖拉入新版 `quinn` 并间接引入与 `rand 0.9` 冲突的 `rand 0.10` -> 锁文件固定 `quinn 0.11.9`、`quinn-proto 0.11.15`，应用与通知插件统一 `rand 0.9.5` | 仅约束锁文件解析，不改传输层；全量 `cargo update` 后需核对并按需 `--precise` 回锁。
+- `[UI_NUM_DRAFT]` 数值输入框直接绑定数字状态时清空会触发 `Number("") -> 0` 回填 -> 编辑态用字符串草稿保留临时空值，提交/运行前统一解析校验并转领域数值，显式区分空值与 `0` | 保证可清空重输且后端仅收合法值；新增可编辑数值字段沿用此模式。
