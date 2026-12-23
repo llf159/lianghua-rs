@@ -45,3 +45,4 @@ research_runs_v1/
 /.tmp/
 
 !/docs/realtime-monitor.md
+!/docs/code-capabilities.md

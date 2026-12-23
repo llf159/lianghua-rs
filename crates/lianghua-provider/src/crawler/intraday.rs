@@ -142,75 +142,79 @@ pub fn parse_tencent_intraday_text(
     let wrapper = serde_json::from_value::<TencentIntradaySymbolWrapper>(symbol_value)
         .map_err(|e| format!("腾讯分时标的数据解析失败: {symbol}, {e}"))?;
     let trade_date = normalize_trade_date(&wrapper.data.date)?;
-    let points = (|rows: &[String]| -> Result<Vec<TencentIntradayPoint>, String> {
-        let mut points = Vec::with_capacity(rows.len());
-        let mut previous_vol = 0.0;
-        let mut previous_amount = 0.0;
-        let mut shares_per_volume_unit = None;
+    let (points, inferred_shares_per_volume_unit) =
+        (|rows: &[String]| -> Result<(Vec<TencentIntradayPoint>, Option<f64>), String> {
+            let mut points = Vec::with_capacity(rows.len());
+            let mut previous_vol = 0.0;
+            let mut previous_amount = 0.0;
+            let mut shares_per_volume_unit = None;
 
-        for row in rows {
-            let fields = row.split_whitespace().collect::<Vec<_>>();
-            if fields.len() < 4 {
-                return Err(format!("腾讯分时记录字段不足，期望至少 4 个字段: {row}"));
-            }
-
-            let time = (|raw: &str| -> Result<String, String> {
-                let trimmed = raw.trim();
-                if trimmed.len() != 4 || !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
-                    return Err(format!("腾讯分时时间格式错误: {raw}"));
+            for row in rows {
+                let fields = row.split_whitespace().collect::<Vec<_>>();
+                if fields.len() < 4 {
+                    return Err(format!("腾讯分时记录字段不足，期望至少 4 个字段: {row}"));
                 }
 
-                let hour = trimmed[0..2]
-                    .parse::<u8>()
-                    .map_err(|e| format!("腾讯分时时间小时解析失败: {raw}, {e}"))?;
-                let minute = trimmed[2..4]
-                    .parse::<u8>()
-                    .map_err(|e| format!("腾讯分时时间分钟解析失败: {raw}, {e}"))?;
-                if hour > 23 || minute > 59 {
-                    return Err(format!("腾讯分时时间超出范围: {raw}"));
+                let time = (|raw: &str| -> Result<String, String> {
+                    let trimmed = raw.trim();
+                    if trimmed.len() != 4 || !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+                        return Err(format!("腾讯分时时间格式错误: {raw}"));
+                    }
+
+                    let hour = trimmed[0..2]
+                        .parse::<u8>()
+                        .map_err(|e| format!("腾讯分时时间小时解析失败: {raw}, {e}"))?;
+                    let minute = trimmed[2..4]
+                        .parse::<u8>()
+                        .map_err(|e| format!("腾讯分时时间分钟解析失败: {raw}, {e}"))?;
+                    if hour > 23 || minute > 59 {
+                        return Err(format!("腾讯分时时间超出范围: {raw}"));
+                    }
+
+                    Ok(format!("{hour:02}:{minute:02}"))
+                })(fields[0])?;
+                if super::volume_ratio::intraday_trading_minutes(fields[0]).is_none() {
+                    continue;
+                }
+                let price = parse_non_negative_f64(fields[1], "price", row)?;
+                let cumulative_vol_raw = parse_non_negative_f64(fields[2], "cumulative_vol", row)?;
+                let cumulative_amount =
+                    parse_non_negative_f64(fields[3], "cumulative_amount", row)?;
+
+                if cumulative_vol_raw < previous_vol || cumulative_amount < previous_amount {
+                    return Err(format!("腾讯分时累计量额发生回退: {row}"));
                 }
 
-                Ok(format!("{hour:02}:{minute:02}"))
-            })(fields[0])?;
-            if super::volume_ratio::intraday_trading_minutes(fields[0]).is_none() {
-                continue;
-            }
-            let price = parse_non_negative_f64(fields[1], "price", row)?;
-            let cumulative_vol = parse_non_negative_f64(fields[2], "cumulative_vol", row)?;
-            let cumulative_amount = parse_non_negative_f64(fields[3], "cumulative_amount", row)?;
+                let vol_raw = cumulative_vol_raw - previous_vol;
+                let amount = cumulative_amount - previous_amount;
+                let (unit, average_price) = if cumulative_vol_raw > 0.0 {
+                    let unit = *shares_per_volume_unit.get_or_insert_with(|| {
+                        infer_shares_per_volume_unit(price, cumulative_vol_raw, cumulative_amount)
+                    });
+                    (unit, Some(cumulative_amount / (cumulative_vol_raw * unit)))
+                } else {
+                    (shares_per_volume_unit.unwrap_or(100.0), None)
+                };
+                let volume_to_hands = unit / 100.0;
 
-            if cumulative_vol < previous_vol || cumulative_amount < previous_amount {
-                return Err(format!("腾讯分时累计量额发生回退: {row}"));
-            }
-
-            let vol = cumulative_vol - previous_vol;
-            let amount = cumulative_amount - previous_amount;
-            let average_price = if cumulative_vol > 0.0 {
-                let unit = *shares_per_volume_unit.get_or_insert_with(|| {
-                    infer_shares_per_volume_unit(price, cumulative_vol, cumulative_amount)
+                points.push(TencentIntradayPoint {
+                    time,
+                    price,
+                    average_price,
+                    vol: vol_raw * volume_to_hands,
+                    amount,
+                    cumulative_vol: cumulative_vol_raw * volume_to_hands,
+                    cumulative_amount,
                 });
-                Some(cumulative_amount / (cumulative_vol * unit))
-            } else {
-                None
-            };
+                previous_vol = cumulative_vol_raw;
+                previous_amount = cumulative_amount;
+            }
 
-            points.push(TencentIntradayPoint {
-                time,
-                price,
-                average_price,
-                vol,
-                amount,
-                cumulative_vol,
-                cumulative_amount,
-            });
-            previous_vol = cumulative_vol;
-            previous_amount = cumulative_amount;
-        }
-
-        Ok(points)
-    })(&wrapper.data.data)?;
+            Ok((points, shares_per_volume_unit))
+        })(&wrapper.data.data)?;
     let summary = (|qt: &serde_json::Map<String, serde_json::Value>,
-                    symbol: &str|
+                    symbol: &str,
+                    fallback_shares_per_unit: Option<f64>|
      -> Result<Option<TencentIntradaySummary>, String> {
         let Some(fields_value) = qt.get(symbol) else {
             return Ok(None);
@@ -232,8 +236,15 @@ pub fn parse_tencent_intraday_text(
         let low = parse_f64_field(&fields, 34, "low")?;
         let upper_limit = parse_optional_f64_field(&fields, 47, "upper_limit")?;
         let lower_limit = parse_optional_f64_field(&fields, 48, "lower_limit")?;
-        let total_vol = parse_f64_field(&fields, 36, "volume_hand")?;
+        let raw_total_vol = parse_f64_field(&fields, 36, "volume_hand")?;
         let total_amount = parse_tencent_amount(&fields)?;
+        let summary_shares_per_unit =
+            if latest_price > 0.0 && raw_total_vol > 0.0 && total_amount > 0.0 {
+                infer_shares_per_volume_unit(latest_price, raw_total_vol, total_amount)
+            } else {
+                fallback_shares_per_unit.unwrap_or(100.0)
+            };
+        let total_vol = raw_total_vol * (summary_shares_per_unit / 100.0);
         let change_pct = parse_optional_f64_field(&fields, 32, "change_pct")?;
         let average_price = parse_optional_f64_field(&fields, 51, "average_price")?;
         let refreshed_at = fields.get(30).and_then(|raw| {
@@ -257,7 +268,7 @@ pub fn parse_tencent_intraday_text(
             total_vol,
             total_amount,
         }))
-    })(&wrapper.qt, &symbol)?;
+    })(&wrapper.qt, &symbol, inferred_shares_per_volume_unit)?;
 
     Ok(TencentIntradayData {
         source: "tencent",
@@ -420,8 +431,17 @@ mod tests {
     }
 
     #[test]
-    fn corrects_average_price_when_volume_is_reported_in_shares() {
-        let raw = r#"{
+    fn corrects_average_price_and_normalizes_volume_to_hands_when_reported_in_shares() {
+        let mut fields = vec![""; 58];
+        fields[1] = "康希诺";
+        fields[3] = "70.50";
+        fields[4] = "70.00";
+        fields[5] = "70.06";
+        fields[33] = "71.00";
+        fields[34] = "69.80";
+        fields[36] = "1600000";
+        fields[57] = "11250.0000";
+        let raw = serde_json::json!({
             "code": 0,
             "data": {
                 "sh688185": {
@@ -431,16 +451,24 @@ mod tests {
                             "0931 70.50 1600000 112500000.00"
                         ],
                         "date": "20260821"
-                    }
+                    },
+                    "qt": {"sh688185": fields}
                 }
             }
-        }"#;
-        let data = parse_tencent_intraday_text(raw, "688185.SH")
+        })
+        .to_string();
+        let data = parse_tencent_intraday_text(&raw, "688185.SH")
             .expect("share-volume payload should parse");
 
         assert_close(data.points[0].average_price.unwrap(), 70.060_000_205_804_37);
         assert_close(data.points[1].average_price.unwrap(), 70.3125);
-        assert_eq!(data.points[1].vol, 142305.0);
+        assert_close(data.points[0].vol, 14576.95);
+        assert_close(data.points[0].cumulative_vol, 14576.95);
+        assert_close(data.points[1].vol, 1423.05);
+        assert_close(data.points[1].cumulative_vol, 16000.0);
+        let summary = data.summary.expect("summary should exist");
+        assert_close(summary.total_vol, 16000.0);
+        assert_close(summary.total_amount, 112500000.0);
     }
 
     #[test]

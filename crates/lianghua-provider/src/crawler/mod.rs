@@ -374,8 +374,15 @@ fn parse_tencent_quote_text(raw: &str) -> Result<Vec<TencentQuote>, String> {
             let open = parse_f64_field(&fields, 5, "open")?;
             let high = parse_f64_field(&fields, 33, "high")?;
             let low = parse_f64_field(&fields, 34, "low")?;
-            let vol = parse_f64_field(&fields, 36, "volume_hand")?;
+            let raw_vol = parse_f64_field(&fields, 36, "volume_hand")?;
             let amount = parse_tencent_amount(&fields)?;
+            let is_index = fields.get(61).map(|v| v.trim()) == Some("ZS");
+            let vol = if !is_index && price > 0.0 && raw_vol > 0.0 && amount > 0.0 {
+                let shares_per_unit = intraday::infer_shares_per_volume_unit(price, raw_vol, amount);
+                raw_vol * (shares_per_unit / 100.0)
+            } else {
+                raw_vol
+            };
             let change_pct = parse_optional_f64_field(&fields, 32, "change_pct")?;
             let volume_ratio = parse_optional_f64_field(&fields, 49, "volume_ratio")?;
             let avg_price = parse_optional_f64_field(&fields, 51, "avg_price")?;
@@ -748,6 +755,31 @@ mod tests {
         let compatible = stock.clone().into_sina_quote();
         assert_eq!(compatible.ts_code, "000001.SZ");
         assert_eq!(compatible.amount, 1308133972.0);
+    }
+
+    #[test]
+    fn parse_tencent_quote_text_normalizes_star_market_share_volume_to_hands() {
+        let mut fields = vec![""; 62];
+        fields[1] = "中芯国际";
+        fields[3] = "111.60";
+        fields[4] = "114.00";
+        fields[5] = "115.60";
+        fields[30] = "20261223150000";
+        fields[32] = "-2.11";
+        fields[33] = "115.80";
+        fields[34] = "111.00";
+        fields[36] = "33122288";
+        fields[37] = "376227";
+        fields[49] = "1.10";
+        fields[51] = "113.59";
+        fields[57] = "376227.3196";
+        fields[61] = "GP-A";
+
+        let raw = format!(r#"v_sh688981="{}";"#, fields.join("~"));
+        let quotes = parse_tencent_quote_text(&raw).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert!((quotes[0].vol - 331222.88).abs() < 1e-6);
+        assert!((quotes[0].amount - 3762273196.0).abs() < 1e-6);
     }
 
     #[test]

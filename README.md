@@ -14,6 +14,7 @@
 - [坚果云 WebDAV 同步：配置、备份与故障排查](docs/cloud-sync.md)
 - [自定义指标：逐股、市场与横截面](docs/indicator-system.md)
 - [筹码生成与单股测试：四方偏好、年龄批次与行为归因](docs/chip-testing.md)
+- [代码能力与数据资产清单（Agent 快速索引）](docs/code-capabilities.md)
 
 ## 工程维护
 
