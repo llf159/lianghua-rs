@@ -861,6 +861,48 @@ export default function WatchObservePage() {
               </>
             ) : null}
           </div>
+          <div className="watch-observe-index-strip" aria-label="指数表现">
+            <span className="watch-observe-index-label">指数表现</span>
+            <div className="watch-observe-index-list">
+              {indexRows.length > 0 ? (
+                indexRows.map((indexRow) => {
+                  const hasLocalKline = Boolean(indexRow.dbTsCode);
+                  return (
+                    <button
+                      key={indexRow.tsCode}
+                      type="button"
+                      className={[
+                        "watch-observe-index-item",
+                        "is-clickable",
+                        activeIndexRow?.tsCode === indexRow.tsCode
+                          ? "is-active"
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
+                      title={
+                        hasLocalKline
+                          ? `点击用主图查看 ${indexRow.name} 本地K线`
+                          : `本地未下载，点击用主图拉取 ${indexRow.name} 在线日K`
+                      }
+                      onClick={() => setActiveIndexRow(indexRow)}
+                    >
+                      <span>{indexRow.name || indexRow.tsCode}</span>
+                      <strong
+                        className={getPercentClassName(indexRow.changePct)}
+                      >
+                        {formatPercent(indexRow.changePct)}
+                      </strong>
+                      <small>{formatNumber(indexRow.price)}</small>
+                    </button>
+                  );
+                })
+              ) : (
+                <div className="watch-observe-index-empty">等待指数行情</div>
+              )}
+            </div>
+          </div>
+
           <div className="watch-observe-table-toolbar-right">
             <button
               className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
@@ -940,47 +982,6 @@ export default function WatchObservePage() {
             >
               {refreshingRealtime ? "刷新实时中" : "刷新实时"}
             </button>
-          </div>
-        </div>
-
-        <div className="watch-observe-index-strip" aria-label="指数表现">
-          <span className="watch-observe-index-label">指数表现</span>
-          <div className="watch-observe-index-list">
-            {indexRows.length > 0 ? (
-              indexRows.map((indexRow) => {
-                const hasLocalKline = Boolean(indexRow.dbTsCode);
-                return (
-                  <button
-                    key={indexRow.tsCode}
-                    type="button"
-                    className={[
-                      "watch-observe-index-item",
-                      hasLocalKline ? "is-clickable" : "is-unavailable",
-                      activeIndexRow?.tsCode === indexRow.tsCode
-                        ? "is-active"
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    disabled={!hasLocalKline}
-                    title={
-                      hasLocalKline
-                        ? `点击用主图查看 ${indexRow.name} 本地K线`
-                        : `本地库暂无 ${indexRow.name} 日K数据`
-                    }
-                    onClick={() => setActiveIndexRow(indexRow)}
-                  >
-                    <span>{indexRow.name || indexRow.tsCode}</span>
-                    <strong className={getPercentClassName(indexRow.changePct)}>
-                      {formatPercent(indexRow.changePct)}
-                    </strong>
-                    <small>{formatNumber(indexRow.price)}</small>
-                  </button>
-                );
-              })
-            ) : (
-              <div className="watch-observe-index-empty">等待指数行情</div>
-            )}
           </div>
         </div>
 

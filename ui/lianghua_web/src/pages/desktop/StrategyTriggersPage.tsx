@@ -8,8 +8,10 @@ import {
 } from "../../apis/strategyTriggers";
 import {
   filterBoardItems,
+  filterConceptItems,
   formatConceptText,
   isStBoard,
+  splitConceptText,
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
 import {
@@ -310,6 +312,14 @@ export default function StrategyTriggersPage() {
   const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>(
     {},
   );
+  const [groupStatMode, setGroupStatMode] = useState<"concept" | "industry">(
+    "concept",
+  );
+  const [selectedGroupStat, setSelectedGroupStat] = useState<{
+    kind: "concept" | "industry";
+    name: string;
+  } | null>(null);
+  const [showAllGroupStats, setShowAllGroupStats] = useState(false);
 
   const loadRequestRef = useRef(0);
 
@@ -407,6 +417,7 @@ export default function StrategyTriggersPage() {
       boardFilter !== defaultBoardNow ||
       mvMinDraft.trim() ||
       mvMaxDraft.trim() ||
+      selectedGroupStat !== null ||
       activeAdvancedCount > 0,
   );
 
@@ -418,14 +429,14 @@ export default function StrategyTriggersPage() {
     return map;
   }, [data]);
 
-  // 基础筛选 + 默认排序（按策略配置顺序优先 -> 策略内推进分降序 -> 同日共振降序 -> 股票代码升序）
-  const baseFilteredRows = useMemo(() => {
+  // 基础筛选（不含顶部概念/行业点击统计筛选，用于生成统计条）
+  const preGroupFilteredRows = useMemo(() => {
     const rows = data?.rows ?? [];
     const minProg = parseOptionalNumber(minProgressDraft);
     const minHit = parseOptionalNumber(minHitCountDraft);
     const kw = keyword.trim().toLowerCase();
 
-    const filtered = rows.filter((row) => {
+    return rows.filter((row) => {
       if (excludeStBoard && isStBoard(row.board)) return false;
       if (boardFilter !== "全部" && row.board !== boardFilter) return false;
       if (!matchRange(row.totalMvYi, mvMinDraft, mvMaxDraft)) return false;
@@ -456,32 +467,13 @@ export default function StrategyTriggersPage() {
       }
       if (kw) {
         const hay =
-          `${row.tsCode} ${row.name} ${row.concept} ${row.ruleName}`.toLowerCase();
+          `${row.tsCode} ${row.name} ${row.industry ?? ""} ${row.concept} ${row.ruleName}`.toLowerCase();
         if (!hay.includes(kw)) return false;
       }
       return true;
     });
-
-    return [...filtered].sort((a, b) => {
-      const oa = ruleOrderMap.get(a.ruleId) ?? Number.MAX_SAFE_INTEGER;
-      const ob = ruleOrderMap.get(b.ruleId) ?? Number.MAX_SAFE_INTEGER;
-      if (oa !== ob) return oa - ob;
-      if (a.ruleId !== b.ruleId) return a.ruleId.localeCompare(b.ruleId);
-      const pa = toNumericVal(a.fields[PROGRESS_FIELD_KEY]);
-      const pb = toNumericVal(b.fields[PROGRESS_FIELD_KEY]);
-      if (pa !== null || pb !== null) {
-        if (pa === null) return 1;
-        if (pb === null) return -1;
-        if (pa !== pb) return pb - pa;
-      }
-      if (a.sameDayHitCount !== b.sameDayHitCount) {
-        return b.sameDayHitCount - a.sameDayHitCount;
-      }
-      return a.tsCode.localeCompare(b.tsCode);
-    });
   }, [
     data,
-    ruleOrderMap,
     excludeStBoard,
     boardFilter,
     mvMinDraft,
@@ -502,6 +494,96 @@ export default function StrategyTriggersPage() {
     fieldFilterOp,
     fieldFilterValDraft,
   ]);
+
+  // 概念 / 行业触发统计（按去重触发个股数降序，点击可筛选）
+  const groupStats = useMemo(() => {
+    const conceptMap = new Map<
+      string,
+      { stocks: Set<string>; hits: number }
+    >();
+    const industryMap = new Map<
+      string,
+      { stocks: Set<string>; hits: number }
+    >();
+    for (const row of preGroupFilteredRows) {
+      const concepts = filterConceptItems(
+        splitConceptText(row.concept),
+        excludedConcepts,
+      );
+      for (const name of new Set(concepts)) {
+        let entry = conceptMap.get(name);
+        if (!entry) {
+          entry = { stocks: new Set(), hits: 0 };
+          conceptMap.set(name, entry);
+        }
+        entry.stocks.add(row.tsCode);
+        entry.hits += 1;
+      }
+      const ind = row.industry?.trim();
+      if (ind) {
+        let entry = industryMap.get(ind);
+        if (!entry) {
+          entry = { stocks: new Set(), hits: 0 };
+          industryMap.set(ind, entry);
+        }
+        entry.stocks.add(row.tsCode);
+        entry.hits += 1;
+      }
+    }
+    const toSorted = (
+      map: Map<string, { stocks: Set<string>; hits: number }>,
+    ) =>
+      Array.from(map.entries())
+        .map(([name, item]) => ({
+          name,
+          stockCount: item.stocks.size,
+          hitCount: item.hits,
+        }))
+        .sort(
+          (a, b) =>
+            b.stockCount - a.stockCount ||
+            b.hitCount - a.hitCount ||
+            a.name.localeCompare(b.name, "zh-CN"),
+        );
+    return {
+      concept: toSorted(conceptMap),
+      industry: toSorted(industryMap),
+    };
+  }, [preGroupFilteredRows, excludedConcepts]);
+
+  // 基础筛选 + 顶部概念/行业点击筛选 + 默认排序
+  const baseFilteredRows = useMemo(() => {
+    const filtered = selectedGroupStat
+      ? preGroupFilteredRows.filter((row) => {
+          if (selectedGroupStat.kind === "industry") {
+            return (row.industry?.trim() ?? "") === selectedGroupStat.name;
+          }
+          const concepts = filterConceptItems(
+            splitConceptText(row.concept),
+            excludedConcepts,
+          );
+          return concepts.includes(selectedGroupStat.name);
+        })
+      : preGroupFilteredRows;
+
+    return [...filtered].sort((a, b) => {
+      const oa = ruleOrderMap.get(a.ruleId) ?? Number.MAX_SAFE_INTEGER;
+      const ob = ruleOrderMap.get(b.ruleId) ?? Number.MAX_SAFE_INTEGER;
+      if (oa !== ob) return oa - ob;
+      if (a.ruleId !== b.ruleId) return a.ruleId.localeCompare(b.ruleId);
+      const pa = toNumericVal(a.fields[PROGRESS_FIELD_KEY]);
+      const pb = toNumericVal(b.fields[PROGRESS_FIELD_KEY]);
+      if (pa !== null || pb !== null) {
+        if (pa === null) return 1;
+        if (pb === null) return -1;
+        if (pa !== pb) return pb - pa;
+      }
+      if (a.sameDayHitCount !== b.sameDayHitCount) {
+        return b.sameDayHitCount - a.sameDayHitCount;
+      }
+      return a.tsCode.localeCompare(b.tsCode);
+    });
+  }, [preGroupFilteredRows, selectedGroupStat, excludedConcepts, ruleOrderMap]);
 
   const sortDefinitions = useMemo<
     Record<string, SortDefinition<StrategyTriggerViewRow>>
@@ -610,6 +692,7 @@ export default function StrategyTriggersPage() {
     setCyqUMaxDraft("");
     setFieldFilterKey("");
     setFieldFilterValDraft("");
+    setSelectedGroupStat(null);
     setSortKey(null);
     setSortDirection(null);
   };
@@ -1357,6 +1440,96 @@ export default function StrategyTriggersPage() {
             <strong>{summary.resonantStocks}</strong>
           </div>
         </div>
+
+        {groupStats.concept.length > 0 || groupStats.industry.length > 0 ? (
+          <div className="triggers-group-stat-box">
+            <div className="triggers-group-stat-head">
+              <div className="triggers-group-stat-tabs" role="tablist" aria-label="概念行业统计维度">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={groupStatMode === "concept"}
+                  className={`triggers-group-stat-tab${groupStatMode === "concept" ? " is-active" : ""}`}
+                  onClick={() => {
+                    setGroupStatMode("concept");
+                    setShowAllGroupStats(false);
+                  }}
+                >
+                  概念触发统计 ({groupStats.concept.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={groupStatMode === "industry"}
+                  className={`triggers-group-stat-tab${groupStatMode === "industry" ? " is-active" : ""}`}
+                  onClick={() => {
+                    setGroupStatMode("industry");
+                    setShowAllGroupStats(false);
+                  }}
+                >
+                  行业触发统计 ({groupStats.industry.length})
+                </button>
+              </div>
+              <div className="triggers-group-stat-actions">
+                {selectedGroupStat ? (
+                  <button
+                    type="button"
+                    className="triggers-group-stat-clear"
+                    onClick={() => setSelectedGroupStat(null)}
+                  >
+                    已筛：{selectedGroupStat.kind === "concept" ? "概念" : "行业"} ·{" "}
+                    {selectedGroupStat.name} ×
+                  </button>
+                ) : (
+                  <span className="triggers-group-stat-hint">
+                    点击标签按去重触发股筛选
+                  </span>
+                )}
+                {groupStats[groupStatMode].length > 24 ? (
+                  <button
+                    type="button"
+                    className="triggers-secondary-btn triggers-group-stat-toggle"
+                    onClick={() => setShowAllGroupStats((prev) => !prev)}
+                  >
+                    {showAllGroupStats
+                      ? "收起"
+                      : `展开全部 (${groupStats[groupStatMode].length})`}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div className="triggers-group-stat-chips">
+              {(showAllGroupStats
+                ? groupStats[groupStatMode]
+                : groupStats[groupStatMode].slice(0, 24)
+              ).map((item) => {
+                const isSelected =
+                  selectedGroupStat?.kind === groupStatMode &&
+                  selectedGroupStat.name === item.name;
+                return (
+                  <button
+                    key={item.name}
+                    type="button"
+                    className={`triggers-group-stat-chip${isSelected ? " is-selected" : ""}`}
+                    title={`${item.name}：${item.stockCount} 只触发股（共 ${item.hitCount} 条触发），点击筛选`}
+                    onClick={() =>
+                      setSelectedGroupStat((prev) =>
+                        prev?.kind === groupStatMode && prev.name === item.name
+                          ? null
+                          : { kind: groupStatMode, name: item.name },
+                      )
+                    }
+                  >
+                    <span className="triggers-group-stat-name">{item.name}</span>
+                    <span className="triggers-group-stat-count">
+                      {item.stockCount}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
       </section>
 
       {!loading && sortedRows.length === 0 && !error ? (

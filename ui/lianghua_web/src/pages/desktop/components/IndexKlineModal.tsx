@@ -73,12 +73,6 @@ export default function IndexKlineModal({
     setError("");
     setData(null);
 
-    if (!sourcePath.trim()) {
-      setLoading(false);
-      setError("请先配置本地数据源目录");
-      return;
-    }
-
     void getIndexDetailKline({
       sourcePath: sourcePath.trim(),
       tsCode: indexRow.tsCode,
@@ -110,7 +104,7 @@ export default function IndexKlineModal({
     return null;
   }
 
-  const availableIndices = indexRows.filter((item) => Boolean(item.dbTsCode));
+  const availableIndices = indexRows;
 
   return createPortal(
     <div

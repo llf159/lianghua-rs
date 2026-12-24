@@ -8,6 +8,7 @@ export type MarketGroup = {
   weightedChange: number | null;
   median: number;
   rising: number;
+  triggerCount: number;
   amount: number;
   leader: AllMarketMonitorRow;
 };
@@ -94,6 +95,11 @@ export function summarizeGroups(
           ? changes[middle]
           : (changes[middle - 1] + changes[middle]) / 2,
       rising: changes.filter((value) => value > 0).length,
+      triggerCount: members.filter(
+        (row) =>
+          Array.isArray(row.strategy_triggers) &&
+          row.strategy_triggers.length > 0,
+      ).length,
       amount: members.reduce((sum, row) => sum + (row.realtime_amount ?? 0), 0),
       leader: members.reduce((best, row) =>
         row.realtime_change_pct! > best.realtime_change_pct! ? row : best,

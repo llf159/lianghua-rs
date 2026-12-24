@@ -9,7 +9,7 @@
 
 .intraday-group-table {
   width: 100%;
-  min-width: 420px;
+  min-width: 500px;
   border-collapse: separate;
   border-spacing: 0;
   font-variant-numeric: tabular-nums;
@@ -125,4 +125,37 @@
   padding: 24px 12px;
   color: var(--beta-muted, #7a8593);
   text-align: center;
+}
+
+.intraday-group-sort-btn {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.intraday-group-sort-btn:hover,
+.intraday-group-sort-btn.is-active {
+  color: var(--theme-orange-600, #ea580c);
+  font-weight: 600;
+}
+
+.intraday-group-trigger-badge {
+  display: inline-block;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fed7aa;
+}
+
+.intraday-group-trigger-zero {
+  color: var(--beta-muted, #94a3b8);
 }

@@ -100,16 +100,24 @@ pub fn fetch_ths_concept_html(
 }
 
 pub fn parse_ths_concept_names(html: &str) -> Result<Vec<String>, String> {
-    let table_html = {
-        let start = html.find(r#"<table class="gnContent">"#).ok_or_else(|| {
-            "未找到 gnContent 概念表格，可能遇到访问验证或页面结构变化".to_string()
-        })?;
-        let table_html = &html[start..];
-        let end = table_html
-            .find("</table>")
-            .ok_or_else(|| "概念表格缺少 </table> 结尾".to_string())?;
-
-        &table_html[..end]
+    let table_html = match html.find(r#"<table class="gnContent">"#) {
+        Some(start) => {
+            let table_html = &html[start..];
+            let end = table_html
+                .find("</table>")
+                .ok_or_else(|| "概念表格缺少 </table> 结尾".to_string())?;
+            &table_html[..end]
+        }
+        None => {
+            if let Some(concept_start) = html.find(r#"id="concept""#) {
+                let section = &html[concept_start..];
+                let section_end = section.find(r#"id="material""#).unwrap_or(section.len());
+                if section[..section_end].contains("暂没有概念内容信息") {
+                    return Ok(Vec::new());
+                }
+            }
+            return Err("未找到 gnContent 概念表格，可能遇到访问验证或页面结构变化".to_string());
+        }
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -328,6 +336,19 @@ mod tests {
             parse_ths_concept_text(html).unwrap(),
             "跨境支付(CIPS),高股息 精选,AI&算力 \"云'服务\""
         );
+    }
+
+    #[test]
+    fn accepts_explicit_empty_concept_page() {
+        let html = r#"<div class="m_box" id="concept" stat="concept_concept">
+            <div class="hd"><h2>常规概念</h2></div>
+            <div class="bd pr clearfix">
+                对不起，该股暂没有概念内容信息，我们将会尽快补充
+            </div>
+        </div>
+        <div class="m_box" id="material"></div>"#;
+
+        assert_eq!(parse_ths_concept_text(html).unwrap(), "");
     }
 
     #[test]

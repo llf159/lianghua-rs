@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::{
     crawler::{
+        fetch_tencent_daily_kline,
         intraday::{
             TencentIntradayData, fetch_tencent_intraday_text, normalize_eastmoney_intraday_text,
             parse_tencent_intraday_text,
@@ -1429,6 +1430,87 @@ fn resolve_local_index_db_code(
     Ok(None)
 }
 
+fn fetch_index_kline_via_crawler(
+    source_path: &str,
+    ts_code: &str,
+    window_days: usize,
+    watermark_name: Option<String>,
+) -> Result<(DetailKlinePayload, Option<String>), String> {
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("创建指数日K客户端失败: {e}"))?;
+    let bars = fetch_tencent_daily_kline(&http, ts_code, window_days.max(320))?;
+
+    let mut items = Vec::with_capacity(bars.len());
+    let mut row_data = RowData {
+        trade_dates: Vec::with_capacity(bars.len()),
+        cols: HashMap::new(),
+    };
+    for key in ["O", "H", "L", "C", "V", "AMOUNT", "TOR"] {
+        row_data
+            .cols
+            .insert(key.to_string(), Vec::with_capacity(bars.len()));
+    }
+    for bar in bars {
+        row_data.trade_dates.push(bar.trade_date.clone());
+        row_data.cols.get_mut("O").unwrap().push(Some(bar.open));
+        row_data.cols.get_mut("H").unwrap().push(Some(bar.high));
+        row_data.cols.get_mut("L").unwrap().push(Some(bar.low));
+        row_data.cols.get_mut("C").unwrap().push(Some(bar.close));
+        row_data.cols.get_mut("V").unwrap().push(Some(bar.vol));
+        row_data.cols.get_mut("AMOUNT").unwrap().push(bar.amount);
+        row_data.cols.get_mut("TOR").unwrap().push(bar.tor);
+        items.push(DetailKlineRow {
+            trade_date: bar.trade_date,
+            open: Some(bar.open),
+            high: Some(bar.high),
+            low: Some(bar.low),
+            close: Some(bar.close),
+            vol: Some(bar.vol),
+            virtual_vol: None,
+            amount: bar.amount,
+            tor: bar.tor,
+            is_realtime: None,
+            realtime_color_hint: None,
+            runtime_values: HashMap::new(),
+            indicators: HashMap::new(),
+        });
+    }
+
+    let mut notice = "本地库未下载该指数，已回退拉取腾讯在线日K".to_string();
+    let panels = match load_compiled_chart_indicator_config(source_path, None) {
+        Ok(compiled) => {
+            let panels = detail_kline_panels_from_compiled(&compiled);
+            match execute_chart_indicator_config(&compiled, row_data) {
+                Ok(execution) => {
+                    apply_chart_indicator_execution(&mut items, execution.values);
+                    Some(panels)
+                }
+                Err(indicator_err) => {
+                    notice.push_str(&format!("；部分指标暂不适用：{indicator_err}"));
+                    None
+                }
+            }
+        }
+        Err(_) => None,
+    };
+
+    Ok((
+        DetailKlinePayload {
+            items: Some(items),
+            panels,
+            default_window: Some(window_days as u32),
+            chart_height: Some(820),
+            watermark_name,
+            watermark_code: Some(split_ts_code(ts_code)),
+        },
+        Some(notice),
+    ))
+}
+
 pub fn get_index_detail_kline(
     source_path: String,
     ts_code: String,
@@ -1436,42 +1518,54 @@ pub fn get_index_detail_kline(
     chart_window_days: Option<u32>,
 ) -> Result<IndexDetailKlineData, String> {
     let normalized_ts_code = canonical_ts_code(&ts_code);
-    let source_conn = open_source_conn(&source_path)?;
-    let Some(db_ts_code) = resolve_local_index_db_code(&source_conn, &normalized_ts_code)? else {
-        let label = name
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| format!("{value}({normalized_ts_code})"))
-            .unwrap_or_else(|| normalized_ts_code.clone());
-        return Err(format!("本地库暂无 {label} 的指数日K数据"));
-    };
-
     let window_days = chart_window_days.unwrap_or(280) as usize;
     let watermark_name = name
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    let (mut kline, indicators_notice) = match query_kline_with_compiled_for_adj_type(
-        &source_conn,
-        &source_path,
-        &db_ts_code,
-        INDEX_ADJ_TYPE,
-        window_days,
-        watermark_name.clone(),
-        true,
-    ) {
-        Ok((payload, _)) => (payload, None),
-        Err(indicator_err) => {
-            let base = query_kline_base_for_adj_type(
-                &source_conn,
-                &db_ts_code,
-                INDEX_ADJ_TYPE,
-                window_days,
-                watermark_name,
-            )?;
-            (base, Some(format!("部分指标暂不适用于指数，已仅展示基础K线：{indicator_err}")))
+    let local_db_code = open_source_conn(&source_path)
+        .ok()
+        .and_then(|conn| {
+            resolve_local_index_db_code(&conn, &normalized_ts_code)
+                .ok()
+                .flatten()
+                .map(|db_code| (conn, db_code))
+        });
+
+    let (mut kline, indicators_notice) = if let Some((source_conn, db_ts_code)) = local_db_code {
+        match query_kline_with_compiled_for_adj_type(
+            &source_conn,
+            &source_path,
+            &db_ts_code,
+            INDEX_ADJ_TYPE,
+            window_days,
+            watermark_name.clone(),
+            true,
+        ) {
+            Ok((payload, _)) => (payload, None),
+            Err(indicator_err) => {
+                let base = query_kline_base_for_adj_type(
+                    &source_conn,
+                    &db_ts_code,
+                    INDEX_ADJ_TYPE,
+                    window_days,
+                    watermark_name,
+                )?;
+                (
+                    base,
+                    Some(format!(
+                        "部分指标暂不适用于指数，已仅展示基础K线：{indicator_err}"
+                    )),
+                )
+            }
         }
+    } else {
+        fetch_index_kline_via_crawler(
+            &source_path,
+            &normalized_ts_code,
+            window_days,
+            watermark_name,
+        )?
     };
 
     kline.watermark_code = Some(split_ts_code(&normalized_ts_code));
@@ -1481,7 +1575,7 @@ pub fn get_index_detail_kline(
         .and_then(|items| items.last())
         .map(|row| row.trade_date.clone())
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| format!("本地库暂无 {normalized_ts_code} 的指数日K数据"))?;
+        .ok_or_else(|| format!("未获取到 {normalized_ts_code} 的指数日K数据"))?;
 
     Ok(IndexDetailKlineData {
         resolved_ts_code: normalized_ts_code,

@@ -234,6 +234,121 @@
   min-width: 0;
 }
 
+.triggers-group-stat-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed #d8dee6;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.triggers-group-stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.triggers-group-stat-tabs {
+  display: inline-flex;
+  border: 1px solid #d0d8e2;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 2px;
+  gap: 2px;
+}
+
+.triggers-group-stat-tab {
+  border: 0;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.triggers-group-stat-tab.is-active {
+  background: var(--theme-orange-600);
+  color: #fff;
+}
+
+.triggers-group-stat-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.triggers-group-stat-hint {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.triggers-group-stat-clear {
+  border: 1px solid var(--theme-orange-500);
+  background: #fff7ed;
+  color: #9a3412;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.triggers-group-stat-toggle {
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.triggers-group-stat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.triggers-group-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #d6dee8;
+  background: #f8fafc;
+  color: #334155;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.triggers-group-stat-chip:hover {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+}
+
+.triggers-group-stat-chip.is-selected {
+  border-color: var(--theme-orange-600);
+  background: var(--theme-orange-600);
+  color: #fff;
+}
+
+.triggers-group-stat-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.triggers-group-stat-chip.is-selected .triggers-group-stat-count {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+
 .triggers-group-head {
   width: 100%;
   border: 0;

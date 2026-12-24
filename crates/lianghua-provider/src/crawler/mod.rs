@@ -890,6 +890,114 @@ pub fn fetch_xueqiu_quotes(
     Ok(all_quotes)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TencentDailyKlineBar {
+    pub trade_date: String,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub vol: f64,
+    pub amount: Option<f64>,
+    pub tor: Option<f64>,
+}
+
+fn parse_json_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    match value? {
+        serde_json::Value::Number(num) => num.as_f64().filter(|v| v.is_finite()),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn fetch_tencent_daily_kline(
+    http: &reqwest::blocking::Client,
+    ts_code: &str,
+    limit: usize,
+) -> Result<Vec<TencentDailyKlineBar>, String> {
+    let symbol = ts_code_to_tencent_code(ts_code)?;
+    let count = limit.clamp(30, 800);
+    let url = format!(
+        "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={symbol},day,,,{count},qfq"
+    );
+    let response = http
+        .get(&url)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("Referer", "https://gu.qq.com/")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
+        .send()
+        .map_err(|e| format!("请求腾讯日K接口失败({ts_code}): {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("腾讯日K接口返回异常状态({ts_code}): {status}"));
+    }
+    let body = response
+        .text()
+        .map_err(|e| format!("读取腾讯日K响应失败({ts_code}): {e}"))?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("解析腾讯日K JSON 失败({ts_code}): {e}"))?;
+    let symbol_node = payload
+        .get("data")
+        .and_then(|data| data.get(&symbol))
+        .ok_or_else(|| format!("腾讯日K响应缺少标的节点: {symbol}"))?;
+    let rows = symbol_node
+        .get("day")
+        .or_else(|| symbol_node.get("qfqday"))
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| format!("腾讯日K响应缺少日线数组: {symbol}"))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(fields) = row.as_array() else {
+            continue;
+        };
+        let Some(raw_date) = fields.first().and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let trade_date: String = raw_date.chars().filter(|ch| ch.is_ascii_digit()).collect();
+        if trade_date.len() != 8 {
+            continue;
+        }
+        let (Some(open), Some(close), Some(high), Some(low)) = (
+            parse_json_f64(fields.get(1)),
+            parse_json_f64(fields.get(2)),
+            parse_json_f64(fields.get(3)),
+            parse_json_f64(fields.get(4)),
+        ) else {
+            continue;
+        };
+        let vol = parse_json_f64(fields.get(5)).unwrap_or(0.0);
+        let tor = parse_json_f64(fields.get(7));
+        let amount = parse_json_f64(fields.get(8)).map(|wan| wan * 10.0);
+        out.push(TencentDailyKlineBar {
+            trade_date,
+            open,
+            high,
+            low,
+            close,
+            vol,
+            amount,
+            tor,
+        });
+    }
+
+    if out.is_empty() {
+        return Err(format!("腾讯日K接口未返回有效K线数据: {ts_code}"));
+    }
+
+    Ok(out)
+}
+
 pub fn default_realtime_index_ts_codes() -> Vec<String> {
     DEFAULT_REALTIME_INDEX_TS_CODES
         .iter()
