@@ -3539,9 +3539,9 @@ export default function AllMarketMonitorPage() {
                       onChange={(event) => setMixedQuotes(event.target.checked)}
                     />
                     <span className="all-market-setting-switch-text">
-                      <strong>腾讯 + 新浪分批并发</strong>
+                      <strong>多源分批并发（腾讯 / 新浪 / 东财 / 雪球）</strong>
                       <small>
-                        新浪量比按本地五日均量计算；关闭后使用全局行情源。
+                        四源轮询分摊请求并自动熔断补拉；量比按本地五日均量计算，关闭后使用全局行情源。
                       </small>
                     </span>
                   </label>

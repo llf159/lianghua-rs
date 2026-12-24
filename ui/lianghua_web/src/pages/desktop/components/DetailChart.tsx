@@ -2611,7 +2611,7 @@ function DetailChartPanel({
         const barWidth = Math.max(Math.min(step * 0.72, 18), 3);
 
         const barPaths = new Map<string, string[]>();
-        const virtualBarNodes: ReactElement[] = [];
+        const virtualBarNodes: ReactNode[] = [];
         items.forEach((row, itemIndex) => {
           const value = primaryBarKey
             ? getNumericField(row, primaryBarKey)
@@ -4065,7 +4065,7 @@ function DetailChart({
           }
         }
       }
-      if (realtimeVirtualDelta !== null && row.vol !== null) {
+      if (realtimeVirtualDelta !== null && typeof row.vol === "number") {
         row.virtual_vol = Math.max(row.vol, row.vol + realtimeVirtualDelta);
       }
       const previousClose =
