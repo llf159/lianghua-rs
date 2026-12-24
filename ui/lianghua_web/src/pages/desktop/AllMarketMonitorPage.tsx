@@ -166,6 +166,43 @@ type SortKey =
   | "realtime_change_open_pct"
   | "total_mv_yi";
 
+const NORMAL_MODE_COLUMN_OPTIONS = [
+  { key: "strategy_trigger", label: "触发场景" },
+  { key: "intraday_watch", label: "盘中观察" },
+  { key: "similarity_rank", label: "相似榜" },
+  { key: "return_5d_pct", label: "五日涨幅" },
+  { key: "realtime_change_pct", label: "涨幅" },
+  { key: "speed_pct", label: "涨速" },
+  { key: "realtime_vol_ratio", label: "量比" },
+  { key: "above_avg_price", label: "高于均线" },
+  { key: "realtime_change_open_pct", label: "实体涨幅" },
+  { key: "template_hits", label: "模板触发" },
+  { key: "total_mv_yi", label: "总市值" },
+  { key: "concept", label: "概念" },
+] as const;
+
+type NormalColumnKey = (typeof NORMAL_MODE_COLUMN_OPTIONS)[number]["key"];
+
+const NORMAL_VISIBLE_COLUMNS_STORAGE_KEY = "am_normal_visible_columns";
+const ALL_NORMAL_COLUMN_KEYS: NormalColumnKey[] =
+  NORMAL_MODE_COLUMN_OPTIONS.map((item) => item.key);
+const VALID_NORMAL_COLUMN_KEY_SET = new Set<string>(ALL_NORMAL_COLUMN_KEYS);
+
+function readStoredNormalVisibleColumns(): NormalColumnKey[] {
+  try {
+    const raw = localStorage.getItem(NORMAL_VISIBLE_COLUMNS_STORAGE_KEY);
+    if (raw === null) return ALL_NORMAL_COLUMN_KEYS;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return ALL_NORMAL_COLUMN_KEYS;
+    return parsed.filter(
+      (item): item is NormalColumnKey =>
+        typeof item === "string" && VALID_NORMAL_COLUMN_KEY_SET.has(item),
+    );
+  } catch {
+    return ALL_NORMAL_COLUMN_KEYS;
+  }
+}
+
 type PriceSnapshot = {
   capturedAt: number;
   prices: Record<string, number>;
@@ -854,6 +891,23 @@ export default function AllMarketMonitorPage() {
         : "全部";
     },
   );
+  const [normalVisibleColumns, setNormalVisibleColumns] = useState<
+    NormalColumnKey[]
+  >(() => readStoredNormalVisibleColumns());
+  const normalVisibleColumnSet = useMemo(
+    () => new Set<NormalColumnKey>(normalVisibleColumns),
+    [normalVisibleColumns],
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        NORMAL_VISIBLE_COLUMNS_STORAGE_KEY,
+        JSON.stringify(normalVisibleColumns),
+      );
+    } catch {
+      /* 存储不可用时仍允许本次设置 */
+    }
+  }, [normalVisibleColumns]);
   const volumeConditionsRef = useRef({
     volumeBodyMin,
     volumeBodyAbsolute,
@@ -2304,167 +2358,191 @@ export default function AllMarketMonitorPage() {
               </td>
               {!compactMode ? (
                 <>
-                  <td className="all-market-strategy-col all-market-basic-col">
-                    {triggerLabel ? (
-                      <span
-                        className={`all-market-trigger-pill ${getTriggerToneClass(row)}`}
-                        title={triggerTitle}
-                      >
-                        {triggerLabel}
-                      </span>
-                    ) : (
-                      "--"
-                    )}
-                  </td>
-                  <td
-                    className="all-market-intraday-watch-col all-market-basic-col"
-                    title={
-                      isFiniteNumber(row.max_intraday_watch)
-                        ? triggerTitle || "策略盘中观察得分"
-                        : "当前触发策略未配置 intraday_watch"
-                    }
-                  >
-                    {isFiniteNumber(row.max_intraday_watch)
-                      ? formatNumber(row.max_intraday_watch, 1)
-                      : "--"}
-                  </td>
-                  <td
-                    className={
-                      rankSimHighlighted
-                        ? "all-market-rank-cell all-market-basic-col is-highlight"
-                        : "all-market-rank-cell all-market-basic-col"
-                    }
-                  >
-                    {formatNumber(row.similarity_rank, 0)}
-                  </td>
-                  <td
-                    className={`all-market-basic-col ${getPercentClassName(
-                      row.return_5d_pct,
-                    )}`}
-                  >
-                    {formatPercent(row.return_5d_pct)}
-                  </td>
+                  {normalVisibleColumnSet.has("strategy_trigger") ? (
+                    <td className="all-market-strategy-col all-market-basic-col">
+                      {triggerLabel ? (
+                        <span
+                          className={`all-market-trigger-pill ${getTriggerToneClass(row)}`}
+                          title={triggerTitle}
+                        >
+                          {triggerLabel}
+                        </span>
+                      ) : (
+                        "--"
+                      )}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("intraday_watch") ? (
+                    <td
+                      className="all-market-intraday-watch-col all-market-basic-col"
+                      title={
+                        isFiniteNumber(row.max_intraday_watch)
+                          ? triggerTitle || "策略盘中观察得分"
+                          : "当前触发策略未配置 intraday_watch"
+                      }
+                    >
+                      {isFiniteNumber(row.max_intraday_watch)
+                        ? formatNumber(row.max_intraday_watch, 1)
+                        : "--"}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("similarity_rank") ? (
+                    <td
+                      className={
+                        rankSimHighlighted
+                          ? "all-market-rank-cell all-market-basic-col is-highlight"
+                          : "all-market-rank-cell all-market-basic-col"
+                      }
+                    >
+                      {formatNumber(row.similarity_rank, 0)}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("return_5d_pct") ? (
+                    <td
+                      className={`all-market-basic-col ${getPercentClassName(
+                        row.return_5d_pct,
+                      )}`}
+                    >
+                      {formatPercent(row.return_5d_pct)}
+                    </td>
+                  ) : null}
                   {showOtherSortColumn ? (
                     <td className="all-market-other-sort-col all-market-basic-col">
                       {formatNumber(row.other_sort_value)}
                     </td>
                   ) : null}
-                  <td
-                    className={`all-market-realtime-change-col ${getRealtimeChangeCellClassName(
-                      row.realtime_change_pct,
-                    )}`}
-                  >
-                    <span>{formatPercent(row.realtime_change_pct)}</span>
-                    {changePctNewHighTimes.has(row.ts_code) ? (
-                      <span
-                        className="all-market-record-high-badge"
-                        title="当前涨幅高于监控记录"
-                      >
-                        新高
-                      </span>
-                    ) : null}
-                  </td>
-                  <td
-                    className={`all-market-speed-col ${getPercentClassName(
-                      row.speed_pct,
-                    )}`}
-                  >
-                    {formatPercent(row.speed_pct)}
-                  </td>
-                  <td
-                    className={
-                      volumeRatioAlert
-                        ? "all-market-volume-col all-market-volume-ratio-cell is-alert"
-                        : "all-market-volume-col all-market-volume-ratio-cell"
-                    }
-                  >
-                    <span>{formatNumber(row.realtime_vol_ratio)}</span>
-                    {volumeRatioNewHighTimes.has(row.ts_code) ? (
-                      <span
-                        className="all-market-record-high-badge"
-                        title="量比突破开盘五分钟基准及日内已记录高点"
-                      >
-                        新高
-                      </span>
-                    ) : null}
-                  </td>
-                  <td
-                    className={
-                      isAboveAvgPrice(row)
-                        ? "all-market-above-avg-cell all-market-basic-col is-yes"
-                        : "all-market-above-avg-cell all-market-basic-col"
-                    }
-                    title={
-                      isFiniteNumber(row.realtime_avg_price)
-                        ? `日内均价 ${formatNumber(row.realtime_avg_price)}`
-                        : "日内均价 --"
-                    }
-                  >
-                    {formatAboveAvgPrice(row)}
-                  </td>
-                  <td
-                    className={`all-market-basic-col ${getPercentClassName(
-                      row.realtime_change_open_pct,
-                    )}`}
-                  >
-                    {formatPercent(row.realtime_change_open_pct)}
-                  </td>
-                  <td className="all-market-template-cell all-market-info-group-start all-market-template-col all-market-basic-col">
-                    {getTemplateHits(row).length > 0 ? (
-                      <>
-                        <button
-                          type="button"
-                          className="all-market-template-trigger-btn"
-                          title={getTemplateHits(row)
-                            .map((hit) => hit.template_name)
-                            .join("、")}
-                          onClick={() =>
-                            setOpenTemplateTsCode((value) =>
-                              value === row.ts_code ? null : row.ts_code,
-                            )
-                          }
+                  {normalVisibleColumnSet.has("realtime_change_pct") ? (
+                    <td
+                      className={`all-market-realtime-change-col ${getRealtimeChangeCellClassName(
+                        row.realtime_change_pct,
+                      )}`}
+                    >
+                      <span>{formatPercent(row.realtime_change_pct)}</span>
+                      {changePctNewHighTimes.has(row.ts_code) ? (
+                        <span
+                          className="all-market-record-high-badge"
+                          title="当前涨幅高于监控记录"
                         >
-                          {formatTemplateHitText(row)}
-                        </button>
-                        {openTemplateTsCode === row.ts_code ? (
-                          <div
-                            className="all-market-template-popover"
-                            role="dialog"
-                            onClick={(event) => event.stopPropagation()}
+                          新高
+                        </span>
+                      ) : null}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("speed_pct") ? (
+                    <td
+                      className={`all-market-speed-col ${getPercentClassName(
+                        row.speed_pct,
+                      )}`}
+                    >
+                      {formatPercent(row.speed_pct)}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("realtime_vol_ratio") ? (
+                    <td
+                      className={
+                        volumeRatioAlert
+                          ? "all-market-volume-col all-market-volume-ratio-cell is-alert"
+                          : "all-market-volume-col all-market-volume-ratio-cell"
+                      }
+                    >
+                      <span>{formatNumber(row.realtime_vol_ratio)}</span>
+                      {volumeRatioNewHighTimes.has(row.ts_code) ? (
+                        <span
+                          className="all-market-record-high-badge"
+                          title="量比突破开盘五分钟基准及日内已记录高点"
+                        >
+                          新高
+                        </span>
+                      ) : null}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("above_avg_price") ? (
+                    <td
+                      className={
+                        isAboveAvgPrice(row)
+                          ? "all-market-above-avg-cell all-market-basic-col is-yes"
+                          : "all-market-above-avg-cell all-market-basic-col"
+                      }
+                      title={
+                        isFiniteNumber(row.realtime_avg_price)
+                          ? `日内均价 ${formatNumber(row.realtime_avg_price)}`
+                          : "日内均价 --"
+                      }
+                    >
+                      {formatAboveAvgPrice(row)}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("realtime_change_open_pct") ? (
+                    <td
+                      className={`all-market-basic-col ${getPercentClassName(
+                        row.realtime_change_open_pct,
+                      )}`}
+                    >
+                      {formatPercent(row.realtime_change_open_pct)}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("template_hits") ? (
+                    <td className="all-market-template-cell all-market-info-group-start all-market-template-col all-market-basic-col">
+                      {getTemplateHits(row).length > 0 ? (
+                        <>
+                          <button
+                            type="button"
+                            className="all-market-template-trigger-btn"
+                            title={getTemplateHits(row)
+                              .map((hit) => hit.template_name)
+                              .join("、")}
+                            onClick={() =>
+                              setOpenTemplateTsCode((value) =>
+                                value === row.ts_code ? null : row.ts_code,
+                              )
+                            }
                           >
-                            <div className="all-market-template-popover-head">
-                              <strong>{row.name || row.ts_code}</strong>
-                              <button
-                                type="button"
-                                aria-label="关闭"
-                                onClick={() => setOpenTemplateTsCode(null)}
-                              >
-                                ×
-                              </button>
+                            {formatTemplateHitText(row)}
+                          </button>
+                          {openTemplateTsCode === row.ts_code ? (
+                            <div
+                              className="all-market-template-popover"
+                              role="dialog"
+                              onClick={(event) => event.stopPropagation()}
+                            >
+                              <div className="all-market-template-popover-head">
+                                <strong>{row.name || row.ts_code}</strong>
+                                <button
+                                  type="button"
+                                  aria-label="关闭"
+                                  onClick={() => setOpenTemplateTsCode(null)}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                              <ul>
+                                {getTemplateHits(row).map((hit) => (
+                                  <li key={hit.template_id}>
+                                    {hit.template_name || "未命名模板"}
+                                  </li>
+                                ))}
+                              </ul>
                             </div>
-                            <ul>
-                              {getTemplateHits(row).map((hit) => (
-                                <li key={hit.template_id}>
-                                  {hit.template_name || "未命名模板"}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        ) : null}
-                      </>
-                    ) : (
-                      "--"
-                    )}
-                  </td>
-                  <td className="all-market-mv-col all-market-basic-col">
-                    {formatNumber(row.total_mv_yi)}
-                  </td>
-                  <td
-                    className="all-market-concept-cell all-market-concept-col all-market-basic-col"
-                    title={conceptText}
-                  >
-                    {conceptText}
-                  </td>
+                          ) : null}
+                        </>
+                      ) : (
+                        "--"
+                      )}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("total_mv_yi") ? (
+                    <td className="all-market-mv-col all-market-basic-col">
+                      {formatNumber(row.total_mv_yi)}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("concept") ? (
+                    <td
+                      className="all-market-concept-cell all-market-concept-col all-market-basic-col"
+                      title={conceptText}
+                    >
+                      {conceptText}
+                    </td>
+                  ) : null}
                 </>
               ) : null}
               {compactMode ? (
@@ -2518,6 +2596,7 @@ export default function AllMarketMonitorPage() {
       volumeRatioNewHighTimes,
       openTemplateTsCode,
       compactMode,
+      normalVisibleColumnSet,
     ],
   );
 
@@ -2945,43 +3024,55 @@ export default function AllMarketMonitorPage() {
                     <th className="all-market-name-col" aria-sort="none">
                       名称
                     </th>
-                    <th
-                      className="all-market-strategy-col all-market-basic-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "strategy_trigger",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("触发场景", "strategy_trigger")}
-                    </th>
-                    <th
-                      className="all-market-intraday-watch-col all-market-basic-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "intraday_watch",
-                        sortDirection,
-                      )}
-                      title="由已触发策略各自配置的 intraday_watch 表达式在盘中实时计算；未配置的策略留空"
-                    >
-                      {renderSortHeader("盘中观察", "intraday_watch")}
-                    </th>
-                    <th
-                      className="all-market-basic-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "similarity_rank",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("相似榜", "similarity_rank")}
-                    </th>
-                    <th
-                      className="all-market-basic-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "return_5d_pct",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("五日涨幅", "return_5d_pct")}
-                    </th>
+                    {compactMode ||
+                    normalVisibleColumnSet.has("strategy_trigger") ? (
+                      <th
+                        className="all-market-strategy-col all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "strategy_trigger",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("触发场景", "strategy_trigger")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("intraday_watch") ? (
+                      <th
+                        className="all-market-intraday-watch-col all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "intraday_watch",
+                          sortDirection,
+                        )}
+                        title="由已触发策略各自配置的 intraday_watch 表达式在盘中实时计算；未配置的策略留空"
+                      >
+                        {renderSortHeader("盘中观察", "intraday_watch")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("similarity_rank") ? (
+                      <th
+                        className="all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "similarity_rank",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("相似榜", "similarity_rank")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("return_5d_pct") ? (
+                      <th
+                        className="all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "return_5d_pct",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("五日涨幅", "return_5d_pct")}
+                      </th>
+                    ) : null}
                     {showOtherSortColumn ? (
                       <th
                         className="all-market-other-sort-col all-market-basic-col"
@@ -2993,72 +3084,93 @@ export default function AllMarketMonitorPage() {
                         {renderSortHeader("其他", "other_sort_value")}
                       </th>
                     ) : null}
-                    <th
-                      className="all-market-realtime-group-start all-market-realtime-change-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "realtime_change_pct",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("涨幅", "realtime_change_pct")}
-                    </th>
-                    <th
-                      className="all-market-speed-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "speed_pct",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("涨速", "speed_pct")}
-                    </th>
-                    <th
-                      className="all-market-volume-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "realtime_vol_ratio",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("量比", "realtime_vol_ratio")}
-                    </th>
-                    <th
-                      className="all-market-basic-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "above_avg_price",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("高于均线", "above_avg_price")}
-                    </th>
-                    <th
-                      className="all-market-basic-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "realtime_change_open_pct",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("实体涨幅", "realtime_change_open_pct")}
-                    </th>
-                    <th
-                      className="all-market-info-group-start all-market-template-col all-market-basic-col"
-                      aria-sort="none"
-                    >
-                      模板触发
-                    </th>
-                    <th
-                      className="all-market-mv-col all-market-basic-col"
-                      aria-sort={getAriaSort(
-                        sortKey === "total_mv_yi",
-                        sortDirection,
-                      )}
-                    >
-                      {renderSortHeader("总市值", "total_mv_yi")}
-                    </th>
-                    <th
-                      className="all-market-concept-col all-market-basic-col"
-                      aria-sort="none"
-                    >
-                      概念
-                    </th>
+                    {compactMode ||
+                    normalVisibleColumnSet.has("realtime_change_pct") ? (
+                      <th
+                        className="all-market-realtime-group-start all-market-realtime-change-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "realtime_change_pct",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("涨幅", "realtime_change_pct")}
+                      </th>
+                    ) : null}
+                    {compactMode || normalVisibleColumnSet.has("speed_pct") ? (
+                      <th
+                        className="all-market-speed-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "speed_pct",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("涨速", "speed_pct")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("realtime_vol_ratio") ? (
+                      <th
+                        className="all-market-volume-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "realtime_vol_ratio",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("量比", "realtime_vol_ratio")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("above_avg_price") ? (
+                      <th
+                        className="all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "above_avg_price",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("高于均线", "above_avg_price")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("realtime_change_open_pct") ? (
+                      <th
+                        className="all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "realtime_change_open_pct",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("实体涨幅", "realtime_change_open_pct")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("template_hits") ? (
+                      <th
+                        className="all-market-info-group-start all-market-template-col all-market-basic-col"
+                        aria-sort="none"
+                      >
+                        模板触发
+                      </th>
+                    ) : null}
+                    {compactMode || normalVisibleColumnSet.has("total_mv_yi") ? (
+                      <th
+                        className="all-market-mv-col all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "total_mv_yi",
+                          sortDirection,
+                        )}
+                      >
+                        {renderSortHeader("总市值", "total_mv_yi")}
+                      </th>
+                    ) : null}
+                    {compactMode || normalVisibleColumnSet.has("concept") ? (
+                      <th
+                        className="all-market-concept-col all-market-basic-col"
+                        aria-sort="none"
+                      >
+                        概念
+                      </th>
+                    ) : null}
                   </tr>
                 </thead>
                 {tableBody}
@@ -3837,6 +3949,67 @@ export default function AllMarketMonitorPage() {
                       <strong>显示侧边名单</strong>
                     </span>
                   </label>
+                </div>
+
+                <div className="all-market-column-picker">
+                  <div className="all-market-column-picker-head">
+                    <span>常规模式显示列</span>
+                    <div className="all-market-column-picker-actions">
+                      <button
+                        type="button"
+                        className="all-market-column-picker-btn"
+                        disabled={
+                          normalVisibleColumns.length ===
+                          ALL_NORMAL_COLUMN_KEYS.length
+                        }
+                        onClick={() =>
+                          setNormalVisibleColumns(ALL_NORMAL_COLUMN_KEYS)
+                        }
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        className="all-market-column-picker-btn"
+                        disabled={normalVisibleColumns.length === 0}
+                        onClick={() => setNormalVisibleColumns([])}
+                      >
+                        全不选
+                      </button>
+                    </div>
+                  </div>
+                  <div className="all-market-column-picker-grid">
+                    {NORMAL_MODE_COLUMN_OPTIONS.map((col) => {
+                      const checked = normalVisibleColumnSet.has(col.key);
+                      return (
+                        <label
+                          key={col.key}
+                          className={`all-market-column-chip${checked ? " is-checked" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(event) => {
+                              const nextChecked = event.target.checked;
+                              setNormalVisibleColumns((current) => {
+                                if (nextChecked) {
+                                  return ALL_NORMAL_COLUMN_KEYS.filter(
+                                    (key) =>
+                                      key === col.key || current.includes(key),
+                                  );
+                                }
+                                return current.filter((key) => key !== col.key);
+                              });
+                            }}
+                          />
+                          <span>{col.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <small className="all-market-param-expression-hint">
+                    名称列固定显示；“其他”列随下方表达式自动显示；紧凑模式不受影响。
+                  </small>
                 </div>
 
                 <label className="settings-field all-market-param-expression">
