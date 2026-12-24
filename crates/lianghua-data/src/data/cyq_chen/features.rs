@@ -18,13 +18,13 @@ pub struct ChenChipFeatureState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) holder_ages: Option<super::ages::HolderAgeState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) main_cost_history: Vec<(String, f64)>,
+    pub(super) main_cost_history: Vec<(String, Option<f64>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) main_known_history: Vec<(String, f64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) main_recent20_total_history: Vec<(String, f64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) main_recent20_cost_history: Vec<(String, f64)>,
+    pub(super) main_recent20_cost_history: Vec<(String, Option<f64>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) retail_cost_history: Vec<(String, f64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -62,10 +62,18 @@ impl From<LegacyChenChipFeatureStateV1> for ChenChipFeatureState {
             observation_start_date: old.observation_start_date,
             buckets: old.buckets,
             holder_ages: old.holder_ages,
-            main_cost_history: old.main_cost_history,
+            main_cost_history: old
+                .main_cost_history
+                .into_iter()
+                .map(|(date, value)| (date, (value > 0.0).then_some(value)))
+                .collect(),
             main_known_history: old.main_known_history,
             main_recent20_total_history: old.main_recent20_total_history,
-            main_recent20_cost_history: old.main_recent20_cost_history,
+            main_recent20_cost_history: old
+                .main_recent20_cost_history
+                .into_iter()
+                .map(|(date, value)| (date, (value > 0.0).then_some(value)))
+                .collect(),
             retail_cost_history: Vec::new(),
             retail_profit_ratio_history: Vec::new(),
             retail_overhang20_history: Vec::new(),

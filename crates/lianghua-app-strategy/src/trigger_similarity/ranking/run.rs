@@ -4,6 +4,7 @@ use crate::trigger_similarity::ranking::samples::{
 use crate::trigger_similarity::ranking::store::{
     config_key, ensure_ranking_tables, load_active_config_record, load_data_signature,
     parse_active_config_key, parse_config_key, stable_content_signature,
+    stable_score_rule_signature,
 };
 use crate::trigger_similarity::*;
 
@@ -738,7 +739,7 @@ fn compute_strategy_trigger_similarity_ranking(
     let scope_signature = (|source_path: &str,
                             indicator_columns: &[String]|
      -> Result<String, String> {
-        let strategy_signature = stable_content_signature(&score_rule_path(source_path))?;
+        let strategy_signature = stable_score_rule_signature(&score_rule_path(source_path))?;
         let indicator_signature = stable_content_signature(&ind_toml_path(source_path))?;
         Ok(format!(
             "{SEMANTIC_DEFINITION_SIGNATURE_PREFIX}features=market-cap+code-board+indicator-families+market-levels|strategy={strategy_signature}|indicator={indicator_signature}|columns={}",

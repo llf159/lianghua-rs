@@ -2183,7 +2183,11 @@ bias = 0.4
         for (actual, expected) in full.iter().zip(&exact_full) {
             assert_close(actual.total_chips, 100.0);
             assert_close(actual.main_total, expected.main_total);
-            assert_close(actual.main_avg_cost, expected.main_avg_cost);
+            match (actual.main_avg_cost, expected.main_avg_cost) {
+                (Some(a), Some(b)) => assert_close(a, b),
+                (None, None) => {}
+                (a, b) => panic!("main_avg_cost mismatch: {a:?} vs {b:?}"),
+            }
             assert_eq!(
                 actual.holder_age_pcts.is_some(),
                 expected.holder_age_pcts.is_some()
@@ -2251,7 +2255,11 @@ bias = 0.4
         for (actual, expected) in resumed_point.iter().zip(&full[35..]) {
             assert_close(actual.total_chips, 100.0);
             assert_close(actual.main_total, expected.main_total);
-            assert_close(actual.main_avg_cost, expected.main_avg_cost);
+            match (actual.main_avg_cost, expected.main_avg_cost) {
+                (Some(a), Some(b)) => assert_close(a, b),
+                (None, None) => {}
+                (a, b) => panic!("main_avg_cost mismatch: {a:?} vs {b:?}"),
+            }
             assert_eq!(
                 actual.holder_age_pcts.is_some(),
                 expected.holder_age_pcts.is_some()
@@ -2667,7 +2675,11 @@ bias = 0.4
         assert_eq!(fast_snaps.len(), exact_snaps.len());
         for (a, b) in fast_snaps.iter().zip(&exact_snaps) {
             assert_close(a.main_total, b.main_total);
-            assert_close(a.main_avg_cost, b.main_avg_cost);
+            match (a.main_avg_cost, b.main_avg_cost) {
+                (Some(lv), Some(rv)) => assert_close(lv, rv),
+                (None, None) => {}
+                (lv, rv) => panic!("main_avg_cost mismatch: {lv:?} vs {rv:?}"),
+            }
             assert_close(a.total_profit_ratio, b.total_profit_ratio);
             let fa = a.flow.as_ref().unwrap();
             let fb = b.flow.as_ref().unwrap();

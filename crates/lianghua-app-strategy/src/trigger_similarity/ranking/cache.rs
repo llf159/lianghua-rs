@@ -1,6 +1,8 @@
 use super::*;
 use crate::trigger_similarity::channel::build_channel_fingerprint;
-use crate::trigger_similarity::ranking::store::stable_content_signature;
+use crate::trigger_similarity::ranking::store::{
+    stable_content_signature, stable_score_rule_signature,
+};
 use duckdb::{Connection, OptionalExt, params};
 use rayon::prelude::*;
 use std::path::Path;
@@ -281,7 +283,10 @@ fn input_signatures_dual(
     let chip_attached = chip_snapshot_table_attached(conn);
     let mut config_parts = Vec::with_capacity(4);
     config_parts.push(if chip_attached { "chip=1" } else { "chip=0" }.to_string());
-    for file in ["score_rule.toml", "ind.toml", "chip_change_rule.toml"] {
+    config_parts.push(stable_score_rule_signature(
+        &Path::new(source).join("score_rule.toml"),
+    )?);
+    for file in ["ind.toml", "chip_change_rule.toml"] {
         config_parts.push(stable_content_signature(&Path::new(source).join(file))?);
     }
     let config_tail = config_parts.join("|");

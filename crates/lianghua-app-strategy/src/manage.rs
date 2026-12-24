@@ -23,6 +23,7 @@ pub struct StrategyManageRuleItem {
     pub when: String,
     pub fields: BTreeMap<String, String>,
     pub intraday_watch: Option<String>,
+    pub watch_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +43,8 @@ pub struct StrategyManageRuleDraft {
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
     pub intraday_watch: Option<String>,
+    #[serde(default)]
+    pub watch_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +96,7 @@ fn build_page_data(cfg: &ScoreConfig, raw_toml: String) -> StrategyManagePageDat
             when: r.when.clone(),
             fields: r.fields.clone(),
             intraday_watch: r.intraday_watch.clone(),
+            watch_hint: r.watch_hint.clone(),
         })
         .collect();
     StrategyManagePageData { rules, raw_toml }
@@ -126,6 +130,10 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         .intraday_watch
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let watch_hint = draft
+        .watch_hint
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     ScoreRule {
         id,
         name: draft.name.trim().to_string(),
@@ -135,6 +143,7 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         when: draft.when.trim().to_string(),
         fields,
         intraday_watch,
+        watch_hint,
     }
 }
 

@@ -925,7 +925,9 @@ pub(crate) fn rank_compute_strategy_changed(
 
     let active_text = std::fs::read_to_string(&active_file_path)
         .map_err(|error| format!("读取当前生效策略失败: {error}"))?;
-    Ok(!snapshot_text.lines().eq(active_text.lines()))
+    let snapshot_calc = lianghua_data::data::strip_score_rule_non_calc_fields(&snapshot_text);
+    let active_calc = lianghua_data::data::strip_score_rule_non_calc_fields(&active_text);
+    Ok(!snapshot_calc.lines().eq(active_calc.lines()))
 }
 
 fn copy_import_file_to_appdata_inner(
@@ -1820,8 +1822,8 @@ pub async fn get_managed_strategy_backup_diff(
             })?;
             let (backup_text, active_text) = if normalized_backup_id == "rank-published" {
                 (
-                    strip_intraday_watch_for_rank_diff(&backup_text),
-                    strip_intraday_watch_for_rank_diff(&active_text),
+                    lianghua_data::data::strip_score_rule_non_calc_fields(&backup_text),
+                    lianghua_data::data::strip_score_rule_non_calc_fields(&active_text),
                 )
             } else {
                 (backup_text, active_text)
@@ -2343,49 +2345,17 @@ pub async fn export_managed_strategy_bundle(
     .map_err(|error| error.to_string())?
 }
 
-fn strip_intraday_watch_for_rank_diff(text: &str) -> String {
-    let mut out = Vec::new();
-    let mut multiline_delim: Option<&str> = None;
-
-    for line in text.lines() {
-        if let Some(delim) = multiline_delim {
-            if line.contains(delim) {
-                multiline_delim = None;
-            }
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("intraday_watch") {
-            let after_key = rest.trim_start();
-            if let Some(val) = after_key.strip_prefix('=') {
-                let val_trimmed = val.trim_start();
-                if let Some(after_open) = val_trimmed.strip_prefix("\"\"\"") {
-                    if !after_open.contains("\"\"\"") {
-                        multiline_delim = Some("\"\"\"");
-                    }
-                } else if let Some(after_open) = val_trimmed.strip_prefix("'''") {
-                    if !after_open.contains("'''") {
-                        multiline_delim = Some("'''");
-                    }
-                }
-                continue;
-            }
-        }
-        out.push(line);
-    }
-
-    out.join("\n")
-}
-
 #[cfg(test)]
 mod rank_diff_tests {
-    use super::strip_intraday_watch_for_rank_diff;
+    use lianghua_data::data::strip_score_rule_non_calc_fields;
 
     #[test]
-    fn rank_published_diff_ignores_intraday_watch_only_changes() {
+    fn rank_published_diff_ignores_non_calc_field_changes() {
         let before = r#"
 [[rule]]
 name = "新高无量"
+tags = ["趋势波段"]
+explain = "旧说明"
 when = "H >= HHV(H, 15)"
 intraday_watch = """
 W1 := RT_RL;
@@ -2395,9 +2365,12 @@ W2 := DIV(V, MAX(REF(MA(V, 20), 1), 1));
 [rule.fields]
 progress = "50.0"
 "#;
-        let after_watch_only = r#"
+        let after_non_calc_only = r#"
 [[rule]]
 name = "新高无量"
+watch_hint = "缩量不追高"
+tags = ["趋势波段", "稳健"]
+explain = "新说明"
 when = "H >= HHV(H, 15)"
 intraday_watch = """
 W1 := RT_RL;
@@ -2410,18 +2383,19 @@ progress = "50.0"
         let after_when_change = r#"
 [[rule]]
 name = "新高无量"
+watch_hint = "缩量不追高"
 when = "H >= HHV(H, 20)"
 intraday_watch = "35.0"
 [rule.fields]
 progress = "50.0"
 "#;
         assert_eq!(
-            strip_intraday_watch_for_rank_diff(before),
-            strip_intraday_watch_for_rank_diff(after_watch_only)
+            strip_score_rule_non_calc_fields(before),
+            strip_score_rule_non_calc_fields(after_non_calc_only)
         );
         assert_ne!(
-            strip_intraday_watch_for_rank_diff(before),
-            strip_intraday_watch_for_rank_diff(after_when_change)
+            strip_score_rule_non_calc_fields(before),
+            strip_score_rule_non_calc_fields(after_when_change)
         );
     }
 }

@@ -479,6 +479,7 @@ mod tests {
             when: "FREE_MV > 10 AND ZHANG > 0 AND TOTAL_MV_YI > 50".into(),
             fields: BTreeMap::from([("vol".to_string(), "V".to_string())]),
             intraday_watch: None,
+            watch_hint: None,
         }])
         .unwrap();
 

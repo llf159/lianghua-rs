@@ -33,7 +33,7 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_retail_total: Vec<f64>,
     snapshot_total_profit_ratio: Vec<f64>,
     snapshot_total_trapped_ratio: Vec<f64>,
-    snapshot_main_avg_cost: Vec<f64>,
+    snapshot_main_avg_cost: Float64Builder,
     snapshot_chip_peak_price: Vec<f64>,
     snapshot_percent_70_price_low: Vec<f64>,
     snapshot_percent_70_price_high: Vec<f64>,
@@ -41,8 +41,8 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_percent_90_price_low: Vec<f64>,
     snapshot_percent_90_price_high: Vec<f64>,
     snapshot_percent_90_concentration: Vec<f64>,
-    snapshot_main_profit_ratio: Vec<f64>,
-    snapshot_main_trapped_ratio: Vec<f64>,
+    snapshot_main_profit_ratio: Float64Builder,
+    snapshot_main_trapped_ratio: Float64Builder,
     snapshot_trap_coef: Float64Builder,
     snapshot_real_loss20: Float64Builder,
     snapshot_feature_version: Int32Builder,
@@ -91,7 +91,7 @@ impl CyqChenBatchBuilder {
             snapshot_retail_total: Vec::with_capacity(snapshot_capacity),
             snapshot_total_profit_ratio: Vec::with_capacity(snapshot_capacity),
             snapshot_total_trapped_ratio: Vec::with_capacity(snapshot_capacity),
-            snapshot_main_avg_cost: Vec::with_capacity(snapshot_capacity),
+            snapshot_main_avg_cost: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_chip_peak_price: Vec::with_capacity(snapshot_capacity),
             snapshot_percent_70_price_low: Vec::with_capacity(snapshot_capacity),
             snapshot_percent_70_price_high: Vec::with_capacity(snapshot_capacity),
@@ -99,8 +99,8 @@ impl CyqChenBatchBuilder {
             snapshot_percent_90_price_low: Vec::with_capacity(snapshot_capacity),
             snapshot_percent_90_price_high: Vec::with_capacity(snapshot_capacity),
             snapshot_percent_90_concentration: Vec::with_capacity(snapshot_capacity),
-            snapshot_main_profit_ratio: Vec::with_capacity(snapshot_capacity),
-            snapshot_main_trapped_ratio: Vec::with_capacity(snapshot_capacity),
+            snapshot_main_profit_ratio: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_main_trapped_ratio: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_trap_coef: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_real_loss20: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_feature_version: Int32Builder::with_capacity(snapshot_capacity),
@@ -144,7 +144,8 @@ impl CyqChenBatchBuilder {
             .push(snapshot.total_profit_ratio);
         self.snapshot_total_trapped_ratio
             .push(snapshot.total_trapped_ratio);
-        self.snapshot_main_avg_cost.push(snapshot.main_avg_cost);
+        self.snapshot_main_avg_cost
+            .append_option(snapshot.main_avg_cost);
         self.snapshot_chip_peak_price.push(snapshot.chip_peak_price);
         self.snapshot_percent_70_price_low
             .push(snapshot.percent_70.price_low);
@@ -159,9 +160,9 @@ impl CyqChenBatchBuilder {
         self.snapshot_percent_90_concentration
             .push(snapshot.percent_90.concentration);
         self.snapshot_main_profit_ratio
-            .push(snapshot.main_profit_ratio);
+            .append_option(snapshot.main_profit_ratio);
         self.snapshot_main_trapped_ratio
-            .push(snapshot.main_trapped_ratio);
+            .append_option(snapshot.main_trapped_ratio);
         self.snapshot_unknown_trapped
             .append_option(snapshot.unknown_trapped);
         self.snapshot_feature_days
@@ -245,7 +246,7 @@ impl CyqChenBatchBuilder {
                 Field::new("retail_total", DataType::Float64, false),
                 Field::new("total_profit_ratio", DataType::Float64, false),
                 Field::new("total_trapped_ratio", DataType::Float64, false),
-                Field::new("main_avg_cost", DataType::Float64, false),
+                Field::new("main_avg_cost", DataType::Float64, true),
                 Field::new("chip_peak_price", DataType::Float64, false),
                 Field::new("percent_70_price_low", DataType::Float64, false),
                 Field::new("percent_70_price_high", DataType::Float64, false),
@@ -253,8 +254,8 @@ impl CyqChenBatchBuilder {
                 Field::new("percent_90_price_low", DataType::Float64, false),
                 Field::new("percent_90_price_high", DataType::Float64, false),
                 Field::new("percent_90_concentration", DataType::Float64, false),
-                Field::new("main_profit_ratio", DataType::Float64, false),
-                Field::new("main_trapped_ratio", DataType::Float64, false),
+                Field::new("main_profit_ratio", DataType::Float64, true),
+                Field::new("main_trapped_ratio", DataType::Float64, true),
                 Field::new("trap_coef", DataType::Float64, true),
                 Field::new("real_loss20", DataType::Float64, true),
                 Field::new("feature_version", DataType::Int32, true),
@@ -286,7 +287,7 @@ impl CyqChenBatchBuilder {
                         Arc::new(Float64Array::from(self.snapshot_retail_total)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_total_profit_ratio)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_total_trapped_ratio)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.snapshot_main_avg_cost)) as ArrayRef,
+                        Arc::new(self.snapshot_main_avg_cost.finish()) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_chip_peak_price)) as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_percent_70_price_low))
                             as ArrayRef,
@@ -300,8 +301,8 @@ impl CyqChenBatchBuilder {
                             as ArrayRef,
                         Arc::new(Float64Array::from(self.snapshot_percent_90_concentration))
                             as ArrayRef,
-                        Arc::new(Float64Array::from(self.snapshot_main_profit_ratio)) as ArrayRef,
-                        Arc::new(Float64Array::from(self.snapshot_main_trapped_ratio)) as ArrayRef,
+                        Arc::new(self.snapshot_main_profit_ratio.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_main_trapped_ratio.finish()) as ArrayRef,
                         Arc::new(self.snapshot_trap_coef.finish()) as ArrayRef,
                         Arc::new(self.snapshot_real_loss20.finish()) as ArrayRef,
                         Arc::new(self.snapshot_feature_version.finish()) as ArrayRef,

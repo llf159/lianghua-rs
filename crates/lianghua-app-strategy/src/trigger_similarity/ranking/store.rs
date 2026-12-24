@@ -157,10 +157,26 @@ pub(super) fn stable_content_signature(path: &Path) -> Result<String, String> {
         }
         Err(error) => return Err(format!("读取配置文件失败 {}: {error}", path.display())),
     };
+    Ok(fnv1a_signature(&bytes))
+}
+
+pub(super) fn stable_score_rule_signature(path: &Path) -> Result<String, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok("missing".to_string());
+        }
+        Err(error) => return Err(format!("读取配置文件失败 {}: {error}", path.display())),
+    };
+    let stripped = crate::data::strip_score_rule_non_calc_fields(&text);
+    Ok(fnv1a_signature(stripped.as_bytes()))
+}
+
+fn fnv1a_signature(bytes: &[u8]) -> String {
     let hash = bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     });
-    Ok(format!("{}:{hash:016x}", bytes.len()))
+    format!("{}:{hash:016x}", bytes.len())
 }
 
 pub(super) fn parse_active_config_key(

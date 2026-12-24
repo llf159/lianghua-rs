@@ -3014,9 +3014,7 @@ function DetailChartPanel({
           typeof selectedCyqSnapshot.main_cost_gap === "number" &&
           Number.isFinite(selectedCyqSnapshot.main_cost_gap)
             ? selectedCyqSnapshot.main_cost_gap
-            : mainAvgCost !== null && selectedClose > 0
-              ? 100 * (selectedClose / mainAvgCost - 1)
-              : null;
+            : null;
         const upperCostBurden =
           typeof selectedCyqSnapshot.upper_cost_burden === "number" &&
           Number.isFinite(selectedCyqSnapshot.upper_cost_burden)

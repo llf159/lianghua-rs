@@ -400,30 +400,30 @@ pub(super) fn build_snapshot_with_bins(
     } else {
         1.0 - total_profit_ratio
     };
-    let main_profit_ratio = if main_known_total_raw <= EPS {
-        0.0
+    let main_profit_ratio = if main_known_total_raw >= 3.0 {
+        Some(finite_value(round_ratio(
+            main_profit_chips / main_known_total_raw,
+        ))?)
     } else {
-        main_profit_chips / main_known_total_raw
+        None
     };
-    let main_trapped_ratio = if main_known_total_raw <= EPS {
-        0.0
+    let main_trapped_ratio = main_profit_ratio
+        .map(|profit| finite_value(round_ratio(1.0 - profit)))
+        .transpose()?;
+    let main_avg_cost = if main_known_total_raw >= 3.0 {
+        Some(finite_value(main_weighted_cost / main_known_total_raw)?)
     } else {
-        1.0 - main_profit_ratio
-    };
-    let main_avg_cost = if main_known_total_raw <= EPS {
-        0.0
-    } else {
-        main_weighted_cost / main_known_total_raw
+        None
     };
     let main_known_total = origin_acc
         .map(|origin| finite_value((main_total - origin.initial_main).max(0.0)))
         .transpose()?;
-    let main_cost_gap =
-        if main_known_total_raw >= 3.0 && main_avg_cost > EPS && bar.close.is_finite() {
-            Some(finite_value(100.0 * (bar.close / main_avg_cost - 1.0))?)
-        } else {
-            None
-        };
+    let main_cost_gap = match main_avg_cost {
+        Some(cost) if cost > EPS && bar.close.is_finite() => {
+            Some(finite_value(100.0 * (bar.close / cost - 1.0))?)
+        }
+        _ => None,
+    };
     let upper_cost_burden = if close_valid {
         Some(finite_value(upper_burden)?)
     } else {
@@ -450,9 +450,9 @@ pub(super) fn build_snapshot_with_bins(
         total_chips: finite_value(total_chips)?,
         total_profit_ratio: finite_value(round_ratio(total_profit_ratio))?,
         total_trapped_ratio: finite_value(round_ratio(total_trapped_ratio))?,
-        main_profit_ratio: finite_value(round_ratio(main_profit_ratio))?,
-        main_trapped_ratio: finite_value(round_ratio(main_trapped_ratio))?,
-        main_avg_cost: finite_value(main_avg_cost)?,
+        main_profit_ratio,
+        main_trapped_ratio,
+        main_avg_cost,
         main_known_total,
         main_cost_gap,
         upper_cost_burden,

@@ -74,6 +74,60 @@ impl ChipInventoryLedger {
                 &mut self.main_cost_series,
             ),
             (
+                config.uses_main_recent20_history,
+                true,
+                "CYQ_MAIN_RECENT20_COST",
+                "cyq_main_recent20_cost",
+                &features.main_recent20_cost_history,
+                &mut self.main_recent20_cost_series,
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
+            if !use_series {
+                if let Some((_, val)) = history.last() {
+                    for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
+                        if let Some(v) = val {
+                            set_num_with_alias(runtime, key, alias, *v);
+                        } else {
+                            runtime.vars.remove(key);
+                            runtime.vars.remove(alias);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if series.is_empty() {
+                let required_len = features.observed_days.min(config.history_keep_days);
+                if history.len() < required_len
+                    || history.last().map(|(date, _)| date) != features.trade_date.as_ref()
+                {
+                    return Err(format!("{key}缺少连续历史，请从原模拟起点重建筹码"));
+                }
+                let values = history
+                    .iter()
+                    .map(|(date, value)| (date.as_str(), *value))
+                    .collect::<HashMap<_, _>>();
+                let mut restored = vec![None; bars.len()];
+                for i in 1..bars.len() {
+                    restored[i] = bars[i - 1]
+                        .as_ref()
+                        .and_then(|bar| values.get(bar.trade_date.as_str()).copied().flatten());
+                }
+                *series = Arc::new(restored);
+            }
+            for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
+                runtime.vars.remove(key);
+                runtime.vars.remove(alias);
+            }
+            Arc::make_mut(series)[index] = history.last().and_then(|(_, value)| *value);
+            for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
+                set_num_series_arc_with_alias(runtime, key, alias, Arc::clone(series));
+            }
+        }
+        for (enabled, use_series, key, alias, history, series) in [
+            (
                 config.uses_main_known_history,
                 true,
                 "CYQ_MAIN_KNOWN",
@@ -88,14 +142,6 @@ impl ChipInventoryLedger {
                 "cyq_main_recent20",
                 &features.main_recent20_total_history,
                 &mut self.main_recent20_total_series,
-            ),
-            (
-                config.uses_main_recent20_history,
-                true,
-                "CYQ_MAIN_RECENT20_COST",
-                "cyq_main_recent20_cost",
-                &features.main_recent20_cost_history,
-                &mut self.main_recent20_cost_series,
             ),
             (
                 config.uses_retail_cost_history,
@@ -382,6 +428,12 @@ impl ChipInventoryLedger {
                 history.drain(..excess);
             }
         };
+        let trim_opt_history = |history: &mut Vec<(String, Option<f64>)>| {
+            if history.len() > config.history_keep_days {
+                let excess = history.len() - config.history_keep_days;
+                history.drain(..excess);
+            }
+        };
         if config.uses_main_cost_history {
             let mut known_main = 0.0;
             let mut weighted_cost = 0.0;
@@ -393,15 +445,11 @@ impl ChipInventoryLedger {
                 known_main += known;
                 weighted_cost += bucket.price() * known;
             }
-            let cost = if known_main > EPS {
-                weighted_cost / known_main
-            } else {
-                0.0
-            };
+            let cost = (known_main >= 3.0).then(|| weighted_cost / known_main);
             features
                 .main_cost_history
                 .push((bar.trade_date.clone(), cost));
-            trim_history(&mut features.main_cost_history);
+            trim_opt_history(&mut features.main_cost_history);
         }
         if config.uses_main_known_history {
             let mut known = 0.0;
@@ -430,7 +478,7 @@ impl ChipInventoryLedger {
             features
                 .main_recent20_cost_history
                 .push((bar.trade_date.clone(), cost));
-            trim_history(&mut features.main_recent20_cost_history);
+            trim_opt_history(&mut features.main_recent20_cost_history);
         }
         let flow = ChenChipFlow {
             rule_sold,
@@ -571,9 +619,9 @@ bias=3.0
         assert!(!super::super::collect_chen_chip_runtime_keys(&config).contains("CYQ_MAC"));
         assert!(!super::super::collect_chen_chip_runtime_keys(&config).contains("CYQ_MAIN_KNOWN"));
         let mut row_clean = sample_row_data();
-        row_clean
-            .cols
-            .insert("TOR".into(), vec![Some(100.0); row_clean.trade_dates.len()]);
+        let mut tor = vec![Some(10.0); row_clean.trade_dates.len()];
+        tor[0] = Some(1.0);
+        row_clean.cols.insert("TOR".into(), tor);
         for key in ["O", "H", "L", "C"] {
             row_clean
                 .cols
@@ -608,13 +656,27 @@ bias=3.0
             serde_json::to_string(&full).unwrap(),
             serde_json::to_string(&clean).unwrap()
         );
-        // Day 0 and Day 1 lack a 2-day lagged CYQ_MAC; from Day 2 onward the lagged rule activates
-        // and raises main_bought above the 50/50 split on Day 0..1.
-        let day0_bought = full[0].flow.as_ref().unwrap().main_bought;
-        let day1_bought = full[1].flow.as_ref().unwrap().main_bought;
-        let day2_bought = full[2].flow.as_ref().unwrap().main_bought;
-        assert_close(day0_bought, day1_bought);
-        assert!(day2_bought > day1_bought + 1e-4);
+        // Day 0 has known main < 3%, so main_avg_cost/profit/trapped ratios and main_cost_gap are None.
+        // Day 1 builds known main >= 3%; from Day 3 onward two consecutive valid lagged CYQ_MAC
+        // values exist and raise main buy share above the 50/50 split on Day 0..2.
+        assert!(full[0].main_avg_cost.is_none());
+        assert!(full[0].main_profit_ratio.is_none());
+        assert!(full[0].main_trapped_ratio.is_none());
+        assert!(full[0].main_cost_gap.is_none());
+        assert!(full[1].main_avg_cost.unwrap() > 0.0);
+        assert_close(
+            full[1].main_profit_ratio.unwrap() + full[1].main_trapped_ratio.unwrap(),
+            1.0,
+        );
+        assert!(full[1].main_cost_gap.is_some());
+        let buy_share = |idx: usize| {
+            let flow = full[idx].flow.as_ref().unwrap();
+            flow.main_bought / (flow.main_bought + flow.retail_bought)
+        };
+        assert_close(buy_share(0), 0.5);
+        assert_close(buy_share(1), 0.5);
+        assert_close(buy_share(2), 0.5);
+        assert!(buy_share(3) > 0.5 + 1e-4);
         for snapshot in &full {
             assert_close(snapshot.total_chips, 100.0);
             assert_close(
@@ -651,7 +713,10 @@ bias=3.0
             .unwrap();
         for (expected, actual) in full[2..].iter().zip(tail) {
             assert_close(expected.main_total, actual.main_total);
-            assert_close(expected.main_avg_cost, actual.main_avg_cost);
+            assert_close(
+                expected.main_avg_cost.unwrap(),
+                actual.main_avg_cost.unwrap(),
+            );
         }
     }
 

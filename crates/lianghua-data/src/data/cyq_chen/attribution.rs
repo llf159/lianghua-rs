@@ -542,7 +542,11 @@ bias=1
             );
             for ((snapshot, expected), day) in snapshots.iter().zip(&plain).zip(&attribution.days) {
                 assert_close(snapshot.main_total, expected.main_total);
-                assert_close(snapshot.main_avg_cost, expected.main_avg_cost);
+                match (snapshot.main_avg_cost, expected.main_avg_cost) {
+                    (Some(a), Some(b)) => assert_close(a, b),
+                    (None, None) => {}
+                    (a, b) => panic!("main_avg_cost mismatch: {a:?} vs {b:?}"),
+                }
                 for holder in [ChipHolder::Main, ChipHolder::Retail] {
                     let sources = day
                         .sources

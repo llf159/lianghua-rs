@@ -167,7 +167,7 @@ type SortKey =
   | "total_mv_yi";
 
 const NORMAL_MODE_COLUMN_OPTIONS = [
-  { key: "strategy_trigger", label: "触发场景" },
+  { key: "strategy_trigger", label: "触发策略" },
   { key: "intraday_watch", label: "盘中观察" },
   { key: "similarity_rank", label: "相似榜" },
   { key: "return_5d_pct", label: "五日涨幅" },
@@ -484,26 +484,41 @@ function getTriggerToneClass(row: AllMarketMonitorRow) {
   return isPriorDayTrigger(row) ? `${tone} is-prior-day` : tone;
 }
 
-function formatStrategyTriggerLabel(row: AllMarketMonitorRow) {
+function getStrategyTriggerDisplay(row: AllMarketMonitorRow) {
   const triggers = getStrategyTriggers(row);
   const top = getTopStrategyTrigger(row);
-  if (!top) return "";
-  const topScene =
-    Array.isArray(top.tags) && top.tags.length > 0
-      ? top.tags.join("/")
-      : top.rule_name;
+  if (!top) return null;
   const maxProgress = isFiniteNumber(row.max_trigger_progress)
     ? row.max_trigger_progress
     : top.progress;
   const progText = isFiniteNumber(maxProgress)
     ? ` ${Math.round(maxProgress)}`
     : "";
-  const ageText =
-    isFiniteNumber(top.days_ago) && top.days_ago > 0
-      ? ` · 前${top.days_ago}日`
-      : "";
-  const extraText = triggers.length > 1 ? ` +${triggers.length - 1}` : "";
-  return `${topScene}${progText}${ageText}${extraText}`;
+  const primary = `${top.rule_name}${progText}`;
+  const subParts: string[] = [];
+  if (Array.isArray(top.tags) && top.tags.length > 0) {
+    subParts.push(top.tags.join("/"));
+  }
+  const watchHint = top.watch_hint?.trim();
+  if (watchHint) {
+    subParts.push(watchHint);
+  }
+  if (isFiniteNumber(top.days_ago) && top.days_ago > 0) {
+    subParts.push(`前${top.days_ago}日`);
+  }
+  if (triggers.length > 1) {
+    subParts.push(`+${triggers.length - 1}`);
+  }
+  return {
+    primary,
+    secondary: subParts.join(" · "),
+  };
+}
+
+function formatStrategyTriggerLabel(row: AllMarketMonitorRow) {
+  const info = getStrategyTriggerDisplay(row);
+  if (!info) return "";
+  return info.secondary ? `${info.primary} (${info.secondary})` : info.primary;
 }
 
 function formatStrategyTriggerTitle(row: AllMarketMonitorRow) {
@@ -2240,6 +2255,7 @@ export default function AllMarketMonitorPage() {
             row.concept ?? "",
             excludedConcepts,
           );
+          const triggerDisplay = getStrategyTriggerDisplay(row);
           const triggerLabel = formatStrategyTriggerLabel(row);
           const triggerTitle = formatStrategyTriggerTitle(row);
           const rankSimHighlighted = isRankHighlight(
@@ -2360,13 +2376,22 @@ export default function AllMarketMonitorPage() {
                 <>
                   {normalVisibleColumnSet.has("strategy_trigger") ? (
                     <td className="all-market-strategy-col all-market-basic-col">
-                      {triggerLabel ? (
-                        <span
-                          className={`all-market-trigger-pill ${getTriggerToneClass(row)}`}
+                      {triggerDisplay ? (
+                        <div
+                          className="all-market-trigger-cell"
                           title={triggerTitle}
                         >
-                          {triggerLabel}
-                        </span>
+                          <span
+                            className={`all-market-trigger-pill ${getTriggerToneClass(row)}`}
+                          >
+                            {triggerDisplay.primary}
+                          </span>
+                          {triggerDisplay.secondary ? (
+                            <span className="all-market-trigger-sub">
+                              {triggerDisplay.secondary}
+                            </span>
+                          ) : null}
+                        </div>
                       ) : (
                         "--"
                       )}
@@ -3033,7 +3058,7 @@ export default function AllMarketMonitorPage() {
                           sortDirection,
                         )}
                       >
-                        {renderSortHeader("触发场景", "strategy_trigger")}
+                        {renderSortHeader("触发策略", "strategy_trigger")}
                       </th>
                     ) : null}
                     {compactMode ||

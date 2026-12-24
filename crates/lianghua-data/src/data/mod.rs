@@ -1844,6 +1844,8 @@ pub struct ScoreRule {
     pub fields: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intraday_watch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_hint: Option<String>,
 }
 
 impl ScoreRule {
@@ -1854,6 +1856,54 @@ impl ScoreRule {
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| self.name.trim())
     }
+}
+
+/// 剥离 `score_rule.toml` 中不影响历史触发/推进分计算的纯展示或盘中字段
+///（`intraday_watch`、`watch_hint`、`explain`、`tags`），用于判定策略是否需要重算或阻断工作流。
+pub fn strip_score_rule_non_calc_fields(text: &str) -> String {
+    const NON_CALC_KEYS: [&str; 4] = ["intraday_watch", "watch_hint", "explain", "tags"];
+    let mut out = Vec::new();
+    let mut multiline_delim: Option<&str> = None;
+    let mut in_array = false;
+
+    for line in text.lines() {
+        if let Some(delim) = multiline_delim {
+            if line.contains(delim) {
+                multiline_delim = None;
+            }
+            continue;
+        }
+        if in_array {
+            if line.contains(']') {
+                in_array = false;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let matched_val = NON_CALC_KEYS.iter().find_map(|key| {
+            let rest = trimmed.strip_prefix(key)?;
+            let after_key = rest.trim_start();
+            after_key.strip_prefix('=')
+        });
+        if let Some(val) = matched_val {
+            let val_trimmed = val.trim_start();
+            if let Some(after_open) = val_trimmed.strip_prefix("\"\"\"") {
+                if !after_open.contains("\"\"\"") {
+                    multiline_delim = Some("\"\"\"");
+                }
+            } else if let Some(after_open) = val_trimmed.strip_prefix("'''") {
+                if !after_open.contains("'''") {
+                    multiline_delim = Some("'''");
+                }
+            } else if val_trimmed.starts_with('[') && !val_trimmed.contains(']') {
+                in_array = true;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+
+    out.join("\n")
 }
 
 impl ScoreConfig {

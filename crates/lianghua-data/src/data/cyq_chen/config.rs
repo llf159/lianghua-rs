@@ -1893,7 +1893,11 @@ bias = 0.7
             );
             for (resumed, expected) in tail.iter().zip(&full[3..]) {
                 assert_close(resumed.main_total, expected.main_total);
-                assert_close(resumed.main_avg_cost, expected.main_avg_cost);
+                match (resumed.main_avg_cost, expected.main_avg_cost) {
+                    (Some(a), Some(b)) => assert_close(a, b),
+                    (None, None) => {}
+                    (a, b) => panic!("main_avg_cost mismatch: {a:?} vs {b:?}"),
+                }
                 assert_close(resumed.total_chips, 100.0);
             }
         }

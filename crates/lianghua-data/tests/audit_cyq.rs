@@ -107,11 +107,15 @@ bias = 1.0
         assert!((snap.main_total - bin_main).abs() < 1e-8);
         assert!((snap.retail_total - bin_retail).abs() < 1e-8);
         assert!((snap.total_profit_ratio + snap.total_trapped_ratio - 1.0).abs() < 1e-8);
-        if snap.main_total > 1e-8 {
-            let expected_mac =
-                snap.bins.iter().map(|b| b.price * b.main_chip).sum::<f64>() / snap.main_total;
-            assert!((snap.main_avg_cost - expected_mac).abs() < 1e-6);
-            assert!((snap.main_profit_ratio + snap.main_trapped_ratio - 1.0).abs() < 1e-8);
+        match (snap.main_profit_ratio, snap.main_trapped_ratio) {
+            (Some(p), Some(t)) => {
+                assert!((p + t - 1.0).abs() < 1e-8);
+                assert!(snap.main_avg_cost.is_some());
+            }
+            (None, None) => {
+                assert!(snap.main_avg_cost.is_none());
+            }
+            (p, t) => panic!("main ratio nullability mismatch: {p:?} vs {t:?}"),
         }
         assert!(snap.percent_90.price_low <= snap.percent_70.price_low + 1e-9);
         assert!(snap.percent_70.price_low <= snap.percent_70.price_high + 1e-9);
@@ -161,7 +165,11 @@ bias = 1.0
     for (r, f) in resumed_snaps.iter().zip(full_snaps[2..].iter()) {
         assert_eq!(r.trade_date, f.trade_date);
         assert!((r.main_total - f.main_total).abs() < 1e-8);
-        assert!((r.main_avg_cost - f.main_avg_cost).abs() < 1e-8);
+        match (r.main_avg_cost, f.main_avg_cost) {
+            (Some(rv), Some(fv)) => assert!((rv - fv).abs() < 1e-8),
+            (None, None) => {}
+            (rv, fv) => panic!("main_avg_cost mismatch: {rv:?} vs {fv:?}"),
+        }
         assert!((r.total_profit_ratio - f.total_profit_ratio).abs() < 1e-8);
         assert!(
             (r.flow.as_ref().unwrap().main_bought - f.flow.as_ref().unwrap().main_bought).abs()

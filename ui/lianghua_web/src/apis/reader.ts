@@ -16,6 +16,7 @@ export type AllMarketStrategyTrigger = {
   rule_id: string;
   rule_name: string;
   tags?: string[];
+  watch_hint?: string | null;
   trade_date?: string;
   days_ago?: number;
   progress?: number | null;

@@ -277,9 +277,9 @@ pub struct ChenChipSnapshot {
     pub total_chips: f64,
     pub total_profit_ratio: f64,
     pub total_trapped_ratio: f64,
-    pub main_profit_ratio: f64,
-    pub main_trapped_ratio: f64,
-    pub main_avg_cost: f64,
+    pub main_profit_ratio: Option<f64>,
+    pub main_trapped_ratio: Option<f64>,
+    pub main_avg_cost: Option<f64>,
     pub main_known_total: Option<f64>,
     pub main_cost_gap: Option<f64>,
     pub upper_cost_burden: Option<f64>,
@@ -375,14 +375,24 @@ pub fn round_chen_chip_snapshot(snapshot: &mut ChenChipSnapshot) {
     } else {
         round_chen_chip_value(snapshot.total_trapped_ratio)
     };
-    let original_main_ratio_sum = snapshot.main_profit_ratio + snapshot.main_trapped_ratio;
-    snapshot.main_profit_ratio = round_chen_chip_value(snapshot.main_profit_ratio);
-    snapshot.main_trapped_ratio = if (original_main_ratio_sum - 1.0).abs() <= 1e-9 {
-        round_chen_chip_value(1.0 - snapshot.main_profit_ratio)
-    } else {
-        round_chen_chip_value(snapshot.main_trapped_ratio)
-    };
-    snapshot.main_avg_cost = round_chen_chip_value(snapshot.main_avg_cost);
+    match (snapshot.main_profit_ratio, snapshot.main_trapped_ratio) {
+        (Some(profit), Some(trapped)) => {
+            let original_main_ratio_sum = profit + trapped;
+            let rounded_profit = round_chen_chip_value(profit);
+            let rounded_trapped = if (original_main_ratio_sum - 1.0).abs() <= 1e-9 {
+                round_chen_chip_value(1.0 - rounded_profit)
+            } else {
+                round_chen_chip_value(trapped)
+            };
+            snapshot.main_profit_ratio = Some(rounded_profit);
+            snapshot.main_trapped_ratio = Some(rounded_trapped);
+        }
+        _ => {
+            snapshot.main_profit_ratio = snapshot.main_profit_ratio.map(round_chen_chip_value);
+            snapshot.main_trapped_ratio = snapshot.main_trapped_ratio.map(round_chen_chip_value);
+        }
+    }
+    snapshot.main_avg_cost = snapshot.main_avg_cost.map(round_chen_chip_value);
     snapshot.main_known_total = snapshot.main_known_total.map(round_chen_chip_value);
     snapshot.main_cost_gap = snapshot.main_cost_gap.map(round_chen_chip_value);
     snapshot.upper_cost_burden = snapshot.upper_cost_burden.map(round_chen_chip_value);
@@ -1115,14 +1125,14 @@ mod tests {
             snapshots[1].total_profit_ratio + snapshots[1].total_trapped_ratio,
             1.0,
         );
-        assert_close(
-            snapshots[1].main_profit_ratio + snapshots[1].main_trapped_ratio,
-            1.0,
-        );
-        assert!(snapshots[1].main_profit_ratio >= 0.0);
-        assert!(snapshots[1].main_profit_ratio <= 1.0);
-        assert!(snapshots[1].main_avg_cost >= snapshots[1].min_price);
-        assert!(snapshots[1].main_avg_cost <= snapshots[1].max_price);
+        let main_profit_ratio = snapshots[1].main_profit_ratio.unwrap();
+        let main_trapped_ratio = snapshots[1].main_trapped_ratio.unwrap();
+        let main_avg_cost = snapshots[1].main_avg_cost.unwrap();
+        assert_close(main_profit_ratio + main_trapped_ratio, 1.0);
+        assert!(main_profit_ratio >= 0.0);
+        assert!(main_profit_ratio <= 1.0);
+        assert!(main_avg_cost >= snapshots[1].min_price);
+        assert!(main_avg_cost <= snapshots[1].max_price);
         assert!(snapshots[1].chip_peak_price >= snapshots[1].min_price);
         assert!(snapshots[1].chip_peak_price <= snapshots[1].max_price);
         assert!(snapshots[1].percent_70.price_low <= snapshots[1].percent_70.price_high);

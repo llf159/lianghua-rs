@@ -572,8 +572,9 @@ impl HolderAgeState {
         )
     }
 
-    pub(super) fn recent_main_position(&self, day: usize, window: usize) -> (f64, f64) {
-        self.recent_holder_position(0, day, window)
+    pub(super) fn recent_main_position(&self, day: usize, window: usize) -> (f64, Option<f64>) {
+        let (quantity, cost) = self.recent_holder_position(0, day, window);
+        (quantity, (quantity >= 3.0).then_some(cost))
     }
 }
 
@@ -606,11 +607,11 @@ mod tests {
         };
         let (quantity, cost) = ages.recent_main_position(20, 20);
         assert_eq!(quantity, 19.0);
-        assert!((cost - 193.0 / 19.0).abs() < 1e-12);
+        assert!((cost.unwrap() - 193.0 / 19.0).abs() < 1e-12);
         let (quantity, cost) = ages.recent_main_position(21, 20);
         assert_eq!(quantity, 11.0);
-        assert!((cost - 113.0 / 11.0).abs() < 1e-12);
-        assert_eq!(ages.recent_main_position(40, 20), (0.0, 0.0));
+        assert!((cost.unwrap() - 113.0 / 11.0).abs() < 1e-12);
+        assert_eq!(ages.recent_main_position(40, 20), (0.0, None));
     }
 
     #[test]

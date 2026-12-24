@@ -74,6 +74,8 @@ pub struct AllMarketStrategyTrigger {
     pub rule_id: String,
     pub rule_name: String,
     pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_hint: Option<String>,
     pub trade_date: String,
     pub days_ago: usize,
     pub progress: Option<f64>,
@@ -429,6 +431,7 @@ fn load_rank_context(
     conn: &Connection,
     lookback_days: usize,
     rule_tags_map: &HashMap<String, Vec<String>>,
+    rule_watch_hints: &HashMap<String, String>,
     quote_trade_date: Option<&str>,
 ) -> Result<RankCacheEntry, String> {
     let lookback_days = lookback_days.clamp(1, 20);
@@ -530,6 +533,7 @@ fn load_rank_context(
                     .filter(|v| v.is_finite());
 
                 let tags = rule_tags_map.get(&rule_id).cloned().unwrap_or_default();
+                let watch_hint = rule_watch_hints.get(&rule_id).cloned();
                 let entry = ranks.entry(ts_code).or_default();
                 if let Some(existing) = entry
                     .strategy_triggers
@@ -547,6 +551,7 @@ fn load_rank_context(
                     if prefer_new {
                         existing.rule_name = rule_name;
                         existing.tags = tags;
+                        existing.watch_hint = watch_hint;
                         existing.trade_date = trade_date;
                         existing.days_ago = days_ago;
                         existing.progress = progress;
@@ -556,6 +561,7 @@ fn load_rank_context(
                         rule_id,
                         rule_name,
                         tags,
+                        watch_hint,
                         trade_date,
                         days_ago,
                         progress,
@@ -1924,15 +1930,26 @@ pub fn get_all_market_monitor_snapshot(
                 return Ok(entry.clone());
             }
             let mut rule_tags_map = HashMap::new();
+            let mut rule_watch_hints = HashMap::new();
             if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
                 for r in cfg.rule {
-                    rule_tags_map.insert(r.effective_id().to_string(), r.tags);
+                    let rid = r.effective_id().to_string();
+                    if let Some(hint) = r
+                        .watch_hint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        rule_watch_hints.insert(rid.clone(), hint.to_string());
+                    }
+                    rule_tags_map.insert(rid, r.tags);
                 }
             }
             let mut entry = load_rank_context(
                 &open_result_conn(source_path)?,
                 lookback_days,
                 &rule_tags_map,
+                &rule_watch_hints,
                 quote_trade_date,
             )?;
             entry.source_stamp = rank_source_stamp.clone();
@@ -2452,7 +2469,8 @@ mod tests {
     fn similarity_ranks_load_and_respect_algorithm_version() {
         let conn = Connection::open_in_memory().unwrap();
         let empty_tags = HashMap::new();
-        let empty = load_rank_context(&conn, 1, &empty_tags, None).unwrap();
+        let empty_hints = HashMap::new();
+        let empty = load_rank_context(&conn, 1, &empty_tags, &empty_hints, None).unwrap();
         assert!(empty.rank_date.is_empty());
         assert!(empty.ranks.is_empty());
 
@@ -2487,7 +2505,7 @@ mod tests {
             ("r1".to_string(), vec!["主升".to_string()]),
             ("r2".to_string(), vec!["洗盘".to_string()]),
         ]);
-        let context = load_rank_context(&conn, 1, &rule_tags, None).unwrap();
+        let context = load_rank_context(&conn, 1, &rule_tags, &empty_hints, None).unwrap();
         assert_eq!(context.rank_date, "20261013");
         assert_eq!(context.ranks["a"].strategy_triggers.len(), 2);
         assert_eq!(
@@ -2500,13 +2518,13 @@ mod tests {
         assert_eq!(context.ranks["a"].similarity_rank, Some(7));
         assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
 
-        let prior = load_rank_context(&conn, 1, &rule_tags, Some("20261013")).unwrap();
+        let prior = load_rank_context(&conn, 1, &rule_tags, &empty_hints, Some("20261013")).unwrap();
         assert_eq!(prior.rank_date, "20261012");
         assert_eq!(prior.ranks["a"].strategy_triggers.len(), 1);
         assert_eq!(prior.ranks["a"].strategy_triggers[0].rule_name, "旧日策略");
         assert_eq!(prior.ranks["a"].similarity_rank, Some(99));
 
-        let lookback = load_rank_context(&conn, 3, &rule_tags, None).unwrap();
+        let lookback = load_rank_context(&conn, 3, &rule_tags, &empty_hints, None).unwrap();
         assert_eq!(lookback.rank_date, "20261013");
         assert_eq!(lookback.ranks["a"].strategy_triggers.len(), 3);
         assert_eq!(
@@ -2530,7 +2548,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let stale = load_rank_context(&conn, 1, &rule_tags, None).unwrap();
+        let stale = load_rank_context(&conn, 1, &rule_tags, &empty_hints, None).unwrap();
         assert_eq!(stale.ranks["a"].similarity_rank, None);
         assert_eq!(stale.ranks["a"].strategy_triggers.len(), 2);
         assert!(!stale.ranks.contains_key("similarity_only"));
@@ -2730,6 +2748,7 @@ mod tests {
                     rule_id: "r1".to_string(),
                     rule_name: "新高无量".to_string(),
                     tags: vec!["主升".to_string()],
+                    watch_hint: None,
                     trade_date: "20240603".to_string(),
                     days_ago: 0,
                     progress: Some(82.0),

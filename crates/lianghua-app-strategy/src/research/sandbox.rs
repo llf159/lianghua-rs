@@ -384,6 +384,7 @@ pub fn run_opportunity_research(
             when: req.when_expr.clone(),
             fields: req.fields.clone(),
             intraday_watch: None,
+            watch_hint: None,
         };
         let cached = cache_rules(vec![draft_rule])?;
         let rule = &cached[0];
@@ -1517,7 +1518,7 @@ pub fn run_chip_stock_trace(req: ChipStockTraceRequest) -> Result<ChipStockTrace
             .into_iter()
             .filter_map(|s| {
                 s.trade_date
-                    .map(|td| (td, (s.main_known_total, Some(s.main_avg_cost))))
+                    .map(|td| (td, (s.main_known_total, s.main_avg_cost)))
             })
             .collect()
     } else {
@@ -1602,7 +1603,7 @@ pub fn run_chip_stock_trace(req: ChipStockTraceRequest) -> Result<ChipStockTrace
             cyq_q: snap.main_known_total,
             cyq_g: snap.main_cost_gap,
             cyq_u: snap.upper_cost_burden,
-            cyq_mac: (snap.main_avg_cost > 0.0).then_some(snap.main_avg_cost),
+            cyq_mac: snap.main_avg_cost,
             base_q,
             base_mac,
             main_net_buy,
