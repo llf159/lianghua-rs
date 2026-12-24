@@ -2158,6 +2158,13 @@
   vector-effect: non-scaling-stroke;
 }
 
+.details-chart-virtual-vol-bar {
+  fill-opacity: 0.14;
+  stroke-width: 1.1;
+  stroke-dasharray: 3 2;
+  vector-effect: non-scaling-stroke;
+}
+
 .details-chart-line-path {
   fill: none;
   stroke-width: 2.2;

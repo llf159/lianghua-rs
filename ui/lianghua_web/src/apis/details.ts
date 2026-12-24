@@ -119,6 +119,7 @@ export type DetailKlineRow = {
   low?: number | null
   close?: number | null
   vol?: number | null
+  virtual_vol?: number | null
   amount?: number | null
   tor?: number | null
   brick?: number | null

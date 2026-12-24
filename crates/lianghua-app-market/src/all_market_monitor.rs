@@ -536,7 +536,15 @@ fn load_rank_context(
                     .iter_mut()
                     .find(|item| item.rule_id == rule_id)
                 {
-                    if days_ago < existing.days_ago {
+                    let prefer_new = match (progress, existing.progress) {
+                        (Some(pn), Some(pe)) => {
+                            pn > pe || (pn == pe && days_ago < existing.days_ago)
+                        }
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => days_ago < existing.days_ago,
+                    };
+                    if prefer_new {
                         existing.rule_name = rule_name;
                         existing.tags = tags;
                         existing.trade_date = trade_date;
@@ -557,15 +565,14 @@ fn load_rank_context(
             }
             for ctx in ranks.values_mut() {
                 ctx.strategy_triggers.sort_by(|a, b| {
-                    a.days_ago
-                        .cmp(&b.days_ago)
-                        .then_with(|| match (a.progress, b.progress) {
-                            (Some(pa), Some(pb)) => pb.total_cmp(&pa),
-                            (Some(_), None) => std::cmp::Ordering::Less,
-                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => std::cmp::Ordering::Equal,
-                        })
-                        .then_with(|| a.rule_name.cmp(&b.rule_name))
+                    match (a.progress, b.progress) {
+                        (Some(pa), Some(pb)) => pb.total_cmp(&pa),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                    .then_with(|| a.days_ago.cmp(&b.days_ago))
+                    .then_with(|| a.rule_name.cmp(&b.rule_name))
                 });
                 ctx.max_trigger_progress = ctx
                     .strategy_triggers
@@ -1294,82 +1301,15 @@ fn populate_template_runtime(
         );
     }
     if used.needs_virtual_vol() {
-        let elapsed_and_share = normalize_quote_time(&quote.time).and_then(|normalized| {
-            let hour: u32 = normalized[0..2].parse().ok()?;
-            let minute: u32 = normalized[3..5].parse().ok()?;
-            let second: u32 = normalized[6..8].parse().ok()?;
-            if hour > 23 || minute > 59 || second > 59 {
-                return None;
-            }
-            let seconds = hour * 3600 + minute * 60 + second;
-            let elapsed_minutes = match seconds {
-                0..34200 => return None,
-                34200..=41400 => ((seconds - 34200) as f64 / 60.0).max(1.0),
-                41401..46800 => 120.0,
-                46800..=54000 => 120.0 + (seconds - 46800) as f64 / 60.0,
-                _ => return Some((240.0, 1.0)),
-            };
-            let knots = [
-                (0.0, 0.0000),
-                (1.0, 0.0256),
-                (2.0, 0.0400),
-                (3.0, 0.0534),
-                (5.0, 0.0779),
-                (8.0, 0.1101),
-                (10.0, 0.1286),
-                (15.0, 0.1736),
-                (20.0, 0.2120),
-                (30.0, 0.2804),
-                (45.0, 0.3610),
-                (60.0, 0.4256),
-                (90.0, 0.5361),
-                (120.0, 0.6196),
-                (150.0, 0.7123),
-                (180.0, 0.7902),
-                (210.0, 0.8735),
-                (225.0, 0.9249),
-                (235.0, 0.9748),
-                (240.0, 1.0000),
-            ];
-            for pair in knots.windows(2) {
-                let (t0, w0) = pair[0];
-                let (t1, w1) = pair[1];
-                if elapsed_minutes <= t1 {
-                    let frac = (elapsed_minutes - t0) / (t1 - t0);
-                    return Some((elapsed_minutes, w0 + (w1 - w0) * frac));
-                }
-            }
-            Some((240.0, 1.0))
-        });
-        let (virtual_vol, virtual_amount) = match elapsed_and_share {
-            Some((elapsed, w)) if quote.vol.is_finite() && quote.vol >= 0.0 => {
-                let vvol = if w >= 1.0 || quote.vol == 0.0 {
-                    quote.vol
-                } else {
-                    let v_ext = quote.vol / w;
-                    let alpha = (0.30 + 0.40 * (elapsed / 240.0)).clamp(0.30, 0.70);
-                    let expected_rate = match average_volume.filter(|v| v.is_finite() && *v > 0.0) {
-                        Some(ma5) => v_ext.powf(alpha) * ma5.powf(1.0 - alpha),
-                        None => v_ext,
-                    };
-                    let zhang_pct = calc_zhang_pct(&row.ts_code, row.board.trim() == "ST") * 100.0;
-                    let limit_mult = match pct_chg {
-                        Some(p) if p.is_finite() && p.abs() >= zhang_pct => 0.25,
-                        _ => 1.0,
-                    };
-                    quote.vol + expected_rate * (1.0 - w) * limit_mult
-                };
-                let vamt = (quote.amount.is_finite() && quote.amount >= 0.0).then(|| {
-                    if w >= 1.0 || quote.vol == 0.0 {
-                        quote.amount
-                    } else {
-                        quote.amount * (vvol / quote.vol)
-                    }
-                });
-                (Some(vvol), vamt)
-            }
-            _ => (None, None),
-        };
+        let (virtual_vol, virtual_amount) = estimate_realtime_virtual_volume(
+            &row.ts_code,
+            row.board.trim() == "ST",
+            &quote.time,
+            quote.vol,
+            quote.amount,
+            pct_chg,
+            average_volume,
+        );
         if used.rt_virtual_volume {
             insert_latest_rt_field(runtime, RT_VIRTUAL_VOLUME, virtual_vol, series_len);
         }
@@ -1400,6 +1340,93 @@ fn populate_template_runtime(
     }
 
     Ok(series_len)
+}
+
+pub fn estimate_realtime_virtual_volume(
+    ts_code: &str,
+    is_st: bool,
+    quote_time: &str,
+    vol: f64,
+    amount: f64,
+    pct_chg: Option<f64>,
+    average_volume: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let elapsed_and_share = normalize_quote_time(quote_time).and_then(|normalized| {
+        let hour: u32 = normalized[0..2].parse().ok()?;
+        let minute: u32 = normalized[3..5].parse().ok()?;
+        let second: u32 = normalized[6..8].parse().ok()?;
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let seconds = hour * 3600 + minute * 60 + second;
+        let elapsed_minutes = match seconds {
+            0..34200 => return None,
+            34200..=41400 => ((seconds - 34200) as f64 / 60.0).max(1.0),
+            41401..46800 => 120.0,
+            46800..=54000 => 120.0 + (seconds - 46800) as f64 / 60.0,
+            _ => return Some((240.0, 1.0)),
+        };
+        let knots = [
+            (0.0, 0.0000),
+            (1.0, 0.0256),
+            (2.0, 0.0400),
+            (3.0, 0.0534),
+            (5.0, 0.0779),
+            (8.0, 0.1101),
+            (10.0, 0.1286),
+            (15.0, 0.1736),
+            (20.0, 0.2120),
+            (30.0, 0.2804),
+            (45.0, 0.3610),
+            (60.0, 0.4256),
+            (90.0, 0.5361),
+            (120.0, 0.6196),
+            (150.0, 0.7123),
+            (180.0, 0.7902),
+            (210.0, 0.8735),
+            (225.0, 0.9249),
+            (235.0, 0.9748),
+            (240.0, 1.0000),
+        ];
+        for pair in knots.windows(2) {
+            let (t0, w0) = pair[0];
+            let (t1, w1) = pair[1];
+            if elapsed_minutes <= t1 {
+                let frac = (elapsed_minutes - t0) / (t1 - t0);
+                return Some((elapsed_minutes, w0 + (w1 - w0) * frac));
+            }
+        }
+        Some((240.0, 1.0))
+    });
+    match elapsed_and_share {
+        Some((elapsed, w)) if vol.is_finite() && vol >= 0.0 => {
+            let vvol = if w >= 1.0 || vol == 0.0 {
+                vol
+            } else {
+                let v_ext = vol / w;
+                let alpha = (0.30 + 0.40 * (elapsed / 240.0)).clamp(0.30, 0.70);
+                let expected_rate = match average_volume.filter(|v| v.is_finite() && *v > 0.0) {
+                    Some(ma5) => v_ext.powf(alpha) * ma5.powf(1.0 - alpha),
+                    None => v_ext,
+                };
+                let zhang_pct = calc_zhang_pct(ts_code, is_st) * 100.0;
+                let limit_mult = match pct_chg {
+                    Some(p) if p.is_finite() && p.abs() >= zhang_pct => 0.25,
+                    _ => 1.0,
+                };
+                vol + expected_rate * (1.0 - w) * limit_mult
+            };
+            let vamt = (amount.is_finite() && amount >= 0.0).then(|| {
+                if w >= 1.0 || vol == 0.0 {
+                    amount
+                } else {
+                    amount * (vvol / vol)
+                }
+            });
+            (Some(vvol), vamt)
+        }
+        _ => (None, None),
+    }
 }
 
 fn eval_other_sort_value(
@@ -2484,18 +2511,19 @@ mod tests {
         assert_eq!(lookback.ranks["a"].strategy_triggers.len(), 3);
         assert_eq!(
             lookback.ranks["a"].strategy_triggers[0].rule_name,
-            "新高无量"
-        );
-        assert_eq!(lookback.ranks["a"].strategy_triggers[0].days_ago, 0);
-        assert_eq!(
-            lookback.ranks["a"].strategy_triggers[2].rule_name,
             "旧日策略"
         );
-        assert_eq!(lookback.ranks["a"].strategy_triggers[2].days_ago, 1);
+        assert_eq!(lookback.ranks["a"].strategy_triggers[0].days_ago, 1);
         assert_eq!(
-            lookback.ranks["a"].strategy_triggers[2].trade_date,
+            lookback.ranks["a"].strategy_triggers[0].trade_date,
             "20261012"
         );
+        assert_eq!(
+            lookback.ranks["a"].strategy_triggers[1].rule_name,
+            "新高无量"
+        );
+        assert_eq!(lookback.ranks["a"].strategy_triggers[1].days_ago, 0);
+        assert_eq!(lookback.ranks["a"].max_trigger_progress, Some(90.0));
 
         conn.execute(
             "UPDATE similarity_db.strategy_trigger_similarity_active_config SET algorithm_version='old'",

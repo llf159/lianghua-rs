@@ -98,6 +98,8 @@ pub struct DetailKlineRow {
     pub low: Option<f64>,
     pub close: Option<f64>,
     pub vol: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_vol: Option<f64>,
     pub amount: Option<f64>,
     pub tor: Option<f64>,
     pub is_realtime: Option<bool>,
@@ -991,6 +993,7 @@ fn query_kline_rows(
             low,
             close,
             vol,
+            virtual_vol: None,
             amount,
             tor,
             is_realtime: None,
@@ -1184,30 +1187,47 @@ fn merge_realtime_kline(
     let Some(items) = kline.items.as_mut() else {
         return (kline, false);
     };
-    let Some(mut realtime_row) = (|quote: &crate::crawler::SinaQuote| -> Option<DetailKlineRow> {
-        let trade_date = normalize_quote_trade_date(&quote.date)?;
-        let realtime_color_hint = match quote.change_pct {
-            Some(value) if value > 0.0 => Some("up".to_string()),
-            Some(value) if value < 0.0 => Some("down".to_string()),
-            _ => Some("flat".to_string()),
-        };
-
-        Some(DetailKlineRow {
-            trade_date,
-            open: Some(quote.open),
-            high: Some(quote.high),
-            low: Some(quote.low),
-            close: Some(quote.price),
-            vol: Some(quote.vol),
-            amount: Some(quote.amount),
-            tor: None,
-            is_realtime: Some(true),
-            realtime_color_hint,
-            indicators: HashMap::new(),
-            runtime_values: HashMap::new(),
-        })
-    })(quote) else {
+    let Some(trade_date) = normalize_quote_trade_date(&quote.date) else {
         return (kline, false);
+    };
+    let recent_vols: Vec<f64> = items
+        .iter()
+        .rev()
+        .filter(|row| row.trade_date != trade_date)
+        .take(5)
+        .filter_map(|row| row.vol.filter(|v| v.is_finite() && *v > 0.0))
+        .collect();
+    let average_volume = (recent_vols.len() == 5).then(|| recent_vols.iter().sum::<f64>() / 5.0);
+    let is_st = quote.name.to_ascii_uppercase().contains("ST");
+    let (virtual_vol, _) =
+        lianghua_app_market::all_market_monitor::estimate_realtime_virtual_volume(
+            &quote.ts_code,
+            is_st,
+            &quote.time,
+            quote.vol,
+            quote.amount,
+            quote.change_pct,
+            average_volume,
+        );
+    let realtime_color_hint = match quote.change_pct {
+        Some(value) if value > 0.0 => Some("up".to_string()),
+        Some(value) if value < 0.0 => Some("down".to_string()),
+        _ => Some("flat".to_string()),
+    };
+    let mut realtime_row = DetailKlineRow {
+        trade_date,
+        open: Some(quote.open),
+        high: Some(quote.high),
+        low: Some(quote.low),
+        close: Some(quote.price),
+        vol: Some(quote.vol),
+        virtual_vol,
+        amount: Some(quote.amount),
+        tor: None,
+        is_realtime: Some(true),
+        realtime_color_hint,
+        indicators: HashMap::new(),
+        runtime_values: HashMap::new(),
     };
 
     if let Some(last_row) = items.last_mut() {
@@ -1217,6 +1237,7 @@ fn merge_realtime_kline(
             last_row.low = realtime_row.low;
             last_row.close = realtime_row.close;
             last_row.vol = realtime_row.vol;
+            last_row.virtual_vol = realtime_row.virtual_vol;
             last_row.amount = realtime_row.amount;
             last_row.is_realtime = realtime_row.is_realtime;
             realtime_row.realtime_color_hint = None;

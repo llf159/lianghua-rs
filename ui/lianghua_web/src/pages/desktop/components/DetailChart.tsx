@@ -1048,6 +1048,18 @@ function buildPanelDrawingTooltipRows(
       label: formatSeriesLabel(series.key, series),
       value: formatFieldValue(item[series.key]),
     });
+    if (
+      series.key === "vol" &&
+      item.is_realtime &&
+      typeof item.virtual_vol === "number" &&
+      Number.isFinite(item.virtual_vol) &&
+      item.virtual_vol > 0
+    ) {
+      rows.push({
+        label: "虚拟量",
+        value: formatFieldValue(item.virtual_vol),
+      });
+    }
   }
 
   return rows.filter((row) => row.value !== "--");
@@ -2149,6 +2161,29 @@ const DetailChartPanelHeader = memo(function DetailChartPanelHeader({
                 </strong>
               </span>
             ))}
+            {headerSeries.some((series) => series.key === "vol") &&
+            headerRuntimeRow?.is_realtime &&
+            typeof headerRuntimeRow.virtual_vol === "number" &&
+            Number.isFinite(headerRuntimeRow.virtual_vol) &&
+            headerRuntimeRow.virtual_vol > 0 ? (
+              <span
+                className="details-chart-panel-head-series-tag details-chart-virtual-vol-tag"
+                key={`${panel.key}-virtual_vol`}
+                style={{
+                  color: getRealtimeSeriesColor(
+                    headerRuntimeRow,
+                    CANDLE_REALTIME_UP_COLOR,
+                  ),
+                }}
+              >
+                <span className="details-chart-panel-head-series-label">
+                  虚拟量
+                </span>
+                <strong className="details-chart-panel-head-series-value">
+                  {formatFieldValue(headerRuntimeRow.virtual_vol)}
+                </strong>
+              </span>
+            ) : null}
           </div>
         ) : (
           <small>{seriesKeys.length > 0 ? seriesKeys.join(" / ") : "--"}</small>
@@ -2549,7 +2584,21 @@ function DetailChartPanel({
         (series) => series.kind === "line",
       );
       const baseValue = getSeriesBaseValue(primaryBarSeries);
-      domain = buildSeriesDomain(items, seriesKeys, [baseValue]);
+      const virtualVolExtras: number[] = [];
+      if (primaryBarKey === "vol") {
+        for (const row of items) {
+          if (row.is_realtime) {
+            const vvol = getNumericField(row, "virtual_vol");
+            if (vvol !== null && vvol > 0) {
+              virtualVolExtras.push(vvol);
+            }
+          }
+        }
+      }
+      domain = buildSeriesDomain(items, seriesKeys, [
+        baseValue,
+        ...virtualVolExtras,
+      ]);
       if (domain) {
         const currentDomain = domain;
         const yAt = (value: number) =>
@@ -2562,6 +2611,7 @@ function DetailChartPanel({
         const barWidth = Math.max(Math.min(step * 0.72, 18), 3);
 
         const barPaths = new Map<string, string[]>();
+        const virtualBarNodes: ReactElement[] = [];
         items.forEach((row, itemIndex) => {
           const value = primaryBarKey
             ? getNumericField(row, primaryBarKey)
@@ -2595,6 +2645,29 @@ function DetailChartPanel({
             resolvedColor,
             buildRoundedBarPath(x - barWidth / 2, y, barWidth, height, 1),
           );
+
+          if (primaryBarKey === "vol" && row.is_realtime) {
+            const virtualVol = getNumericField(row, "virtual_vol");
+            if (virtualVol !== null && virtualVol > value) {
+              const virtualY = yAt(virtualVol);
+              const virtualTop = Math.min(virtualY, y);
+              const virtualHeight = Math.max(y - virtualTop, 1);
+              virtualBarNodes.push(
+                <rect
+                  key={`virtual-vol-${row.trade_date}-${itemIndex}`}
+                  className="details-chart-virtual-vol-bar"
+                  x={x - barWidth / 2}
+                  y={virtualTop}
+                  width={barWidth}
+                  height={virtualHeight}
+                  rx={1}
+                  ry={1}
+                  fill={resolvedColor}
+                  stroke={resolvedColor}
+                />,
+              );
+            }
+          }
         });
         const overlayNodes = overlayLineSeries.map((series, index) =>
           renderChartSeriesLine(
@@ -2609,6 +2682,7 @@ function DetailChartPanel({
 
         annotationRenderData = buildAnnotationRenderData(yAt);
         svgContent = [
+          ...virtualBarNodes,
           ...renderChartPaths(barPaths, "details-chart-bar", "bar"),
           ...overlayNodes,
         ];
@@ -3963,10 +4037,12 @@ function DetailChart({
         high: null,
         low: null,
         vol: null,
+        virtual_vol: null,
         amount: null,
         tor: null,
         realtime_color_hint: null,
       };
+      let realtimeVirtualDelta: number | null = null;
       for (let index = start; index <= end; index += 1) {
         const daily = allChartItems[index];
         const high = getNumericField(daily, "high");
@@ -3977,6 +4053,20 @@ function DetailChart({
           const value = getNumericField(daily, key);
           if (value !== null) row[key] = (row[key] ?? 0) + value;
         }
+        if (daily.is_realtime) {
+          const dailyVol = getNumericField(daily, "vol");
+          const dailyVirtualVol = getNumericField(daily, "virtual_vol");
+          if (
+            dailyVol !== null &&
+            dailyVirtualVol !== null &&
+            dailyVirtualVol > 0
+          ) {
+            realtimeVirtualDelta = dailyVirtualVol - dailyVol;
+          }
+        }
+      }
+      if (realtimeVirtualDelta !== null && row.vol !== null) {
+        row.virtual_vol = Math.max(row.vol, row.vol + realtimeVirtualDelta);
       }
       const previousClose =
         start > 0 ? getNumericField(allChartItems[start - 1], "close") : null;

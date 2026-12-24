@@ -412,26 +412,54 @@ function getProgressToneClass(progress: number | null | undefined) {
   return "is-progress-low";
 }
 
+function getTopStrategyTrigger(row: AllMarketMonitorRow) {
+  const triggers = getStrategyTriggers(row);
+  if (triggers.length === 0) return null;
+  let best = triggers[0];
+  for (let i = 1; i < triggers.length; i += 1) {
+    const candidate = triggers[i];
+    const bestProg = isFiniteNumber(best.progress) ? best.progress : -Infinity;
+    const candProg = isFiniteNumber(candidate.progress)
+      ? candidate.progress
+      : -Infinity;
+    if (
+      candProg > bestProg ||
+      (candProg === bestProg &&
+        (candidate.days_ago ?? Infinity) < (best.days_ago ?? Infinity))
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 function isPriorDayTrigger(row: AllMarketMonitorRow) {
-  const top = getStrategyTriggers(row)[0];
+  const top = getTopStrategyTrigger(row);
   return isFiniteNumber(top?.days_ago) && top.days_ago > 0;
 }
 
 function getTriggerToneClass(row: AllMarketMonitorRow) {
-  const tone = getProgressToneClass(row.max_trigger_progress);
+  const top = getTopStrategyTrigger(row);
+  const progress = isFiniteNumber(row.max_trigger_progress)
+    ? row.max_trigger_progress
+    : top?.progress;
+  const tone = getProgressToneClass(progress);
   return isPriorDayTrigger(row) ? `${tone} is-prior-day` : tone;
 }
 
 function formatStrategyTriggerLabel(row: AllMarketMonitorRow) {
   const triggers = getStrategyTriggers(row);
-  if (triggers.length === 0) return "";
-  const top = triggers[0];
+  const top = getTopStrategyTrigger(row);
+  if (!top) return "";
   const topScene =
     Array.isArray(top.tags) && top.tags.length > 0
       ? top.tags.join("/")
       : top.rule_name;
-  const progText = isFiniteNumber(top.progress)
-    ? ` ${Math.round(top.progress)}`
+  const maxProgress = isFiniteNumber(row.max_trigger_progress)
+    ? row.max_trigger_progress
+    : top.progress;
+  const progText = isFiniteNumber(maxProgress)
+    ? ` ${Math.round(maxProgress)}`
     : "";
   const ageText =
     isFiniteNumber(top.days_ago) && top.days_ago > 0
@@ -1783,11 +1811,15 @@ export default function AllMarketMonitorPage() {
     const sortDefinitions = {
       strategy_trigger: {
         value: (row: DisplayRow) => {
-          const triggers = getStrategyTriggers(row);
-          if (triggers.length === 0) return null;
-          const top = triggers[0];
-          const recency = Math.max(0, 30 - (top.days_ago ?? 0)) * 1000;
-          return recency + (top.progress ?? 0);
+          const top = getTopStrategyTrigger(row);
+          if (!top) return null;
+          if (isFiniteNumber(row.max_trigger_progress)) {
+            return row.max_trigger_progress;
+          }
+          if (isFiniteNumber(top.progress)) {
+            return top.progress;
+          }
+          return -1;
         },
       },
       intraday_watch: { value: (row: DisplayRow) => row.max_intraday_watch },
@@ -3496,7 +3528,7 @@ export default function AllMarketMonitorPage() {
                       setTriggerLookbackDaysText(String(triggerLookbackDays))
                     }
                   />
-                  <small>1 为仅看最新触发日；同策略多次触发保留最近一次</small>
+                  <small>1 为仅看最新触发日；同策略多次触发保留最高推进分</small>
                 </label>
                 <div className="all-market-switch-group">
                   <label className="all-market-setting-switch">
