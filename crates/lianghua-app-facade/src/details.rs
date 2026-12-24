@@ -42,6 +42,7 @@ use lianghua_app_market::volume_ratio::load_volume_ratio_averages;
 use lianghua_app_shared::{canonical_ts_code, resolve_trade_date};
 
 const DEFAULT_ADJ_TYPE: &str = "qfq";
+const INDEX_ADJ_TYPE: &str = "ind";
 
 #[derive(Debug, Serialize)]
 pub struct DetailOverview {
@@ -252,6 +253,14 @@ pub struct StockDetailOverviewData {
 pub struct StockDetailKlineIndicatorsData {
     pub resolved_ts_code: String,
     pub kline: DetailKlinePayload,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IndexDetailKlineData {
+    pub resolved_ts_code: String,
+    pub resolved_trade_date: String,
+    pub kline: DetailKlinePayload,
+    pub indicators_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -817,8 +826,24 @@ fn query_kline_base(
     default_window_days: usize,
     watermark_name: Option<String>,
 ) -> Result<DetailKlinePayload, String> {
+    query_kline_base_for_adj_type(
+        source_conn,
+        ts_code,
+        DEFAULT_ADJ_TYPE,
+        default_window_days,
+        watermark_name,
+    )
+}
+
+fn query_kline_base_for_adj_type(
+    source_conn: &Connection,
+    ts_code: &str,
+    adj_type: &str,
+    default_window_days: usize,
+    watermark_name: Option<String>,
+) -> Result<DetailKlinePayload, String> {
     let db_columns = load_stock_data_columns(source_conn)?;
-    let (items, _) = query_kline_rows(source_conn, ts_code, &db_columns, &[])?;
+    let (items, _) = query_kline_rows(source_conn, ts_code, adj_type, &db_columns, &[])?;
 
     Ok(DetailKlinePayload {
         items: Some(items),
@@ -834,6 +859,26 @@ fn query_kline_with_compiled(
     source_conn: &Connection,
     source_path: &str,
     ts_code: &str,
+    default_window_days: usize,
+    watermark_name: Option<String>,
+    execute_indicators: bool,
+) -> Result<(DetailKlinePayload, CompiledChartIndicatorConfig), String> {
+    query_kline_with_compiled_for_adj_type(
+        source_conn,
+        source_path,
+        ts_code,
+        DEFAULT_ADJ_TYPE,
+        default_window_days,
+        watermark_name,
+        execute_indicators,
+    )
+}
+
+fn query_kline_with_compiled_for_adj_type(
+    source_conn: &Connection,
+    source_path: &str,
+    ts_code: &str,
+    adj_type: &str,
     default_window_days: usize,
     watermark_name: Option<String>,
     execute_indicators: bool,
@@ -859,8 +904,13 @@ fn query_kline_with_compiled(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let (mut items, mut row_data) =
-        query_kline_rows(source_conn, ts_code, &db_columns, &dependency_columns)?;
+    let (mut items, mut row_data) = query_kline_rows(
+        source_conn,
+        ts_code,
+        adj_type,
+        &db_columns,
+        &dependency_columns,
+    )?;
 
     if execute_indicators {
         inject_chart_indicator_extra_runtime_fields(
@@ -889,6 +939,7 @@ fn query_kline_with_compiled(
 fn query_kline_rows(
     source_conn: &Connection,
     ts_code: &str,
+    adj_type: &str,
     db_columns: &HashSet<String>,
     dependency_columns: &[String],
 ) -> Result<(Vec<DetailKlineRow>, RowData), String> {
@@ -924,7 +975,7 @@ fn query_kline_rows(
         .prepare(&query_sql)
         .map_err(|e| format!("预编译K线查询失败: {e}"))?;
     let mut rows = stmt
-        .query(params![ts_code, DEFAULT_ADJ_TYPE])
+        .query(params![ts_code, adj_type])
         .map_err(|e| format!("查询K线数据失败: {e}"))?;
 
     let mut items = Vec::new();
@@ -1335,6 +1386,108 @@ pub fn get_stock_detail_kline_indicators(
     Ok(StockDetailKlineIndicatorsData {
         resolved_ts_code: normalized_ts_code,
         kline,
+    })
+}
+
+fn resolve_local_index_db_code(
+    source_conn: &Connection,
+    ts_code: &str,
+) -> Result<Option<String>, String> {
+    let mut candidates = vec![ts_code];
+    match ts_code {
+        "000300.SH" => candidates.push("399300.SZ"),
+        "399300.SZ" => candidates.push("000300.SH"),
+        "000905.SH" => candidates.push("399905.SZ"),
+        "399905.SZ" => candidates.push("000905.SH"),
+        _ => {}
+    }
+
+    let mut stmt = source_conn
+        .prepare(
+            r#"
+            SELECT 1
+            FROM stock_data
+            WHERE ts_code = ? AND adj_type = ?
+            LIMIT 1
+            "#,
+        )
+        .map_err(|e| format!("预编译本地指数存在性查询失败: {e}"))?;
+
+    for candidate in candidates {
+        let mut rows = stmt
+            .query(params![candidate, INDEX_ADJ_TYPE])
+            .map_err(|e| format!("查询本地指数存在性失败: {e}"))?;
+        if rows
+            .next()
+            .map_err(|e| format!("读取本地指数存在性失败: {e}"))?
+            .is_some()
+        {
+            return Ok(Some(candidate.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
+pub fn get_index_detail_kline(
+    source_path: String,
+    ts_code: String,
+    name: Option<String>,
+    chart_window_days: Option<u32>,
+) -> Result<IndexDetailKlineData, String> {
+    let normalized_ts_code = canonical_ts_code(&ts_code);
+    let source_conn = open_source_conn(&source_path)?;
+    let Some(db_ts_code) = resolve_local_index_db_code(&source_conn, &normalized_ts_code)? else {
+        let label = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("{value}({normalized_ts_code})"))
+            .unwrap_or_else(|| normalized_ts_code.clone());
+        return Err(format!("本地库暂无 {label} 的指数日K数据"));
+    };
+
+    let window_days = chart_window_days.unwrap_or(280) as usize;
+    let watermark_name = name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let (mut kline, indicators_notice) = match query_kline_with_compiled_for_adj_type(
+        &source_conn,
+        &source_path,
+        &db_ts_code,
+        INDEX_ADJ_TYPE,
+        window_days,
+        watermark_name.clone(),
+        true,
+    ) {
+        Ok((payload, _)) => (payload, None),
+        Err(indicator_err) => {
+            let base = query_kline_base_for_adj_type(
+                &source_conn,
+                &db_ts_code,
+                INDEX_ADJ_TYPE,
+                window_days,
+                watermark_name,
+            )?;
+            (base, Some(format!("部分指标暂不适用于指数，已仅展示基础K线：{indicator_err}")))
+        }
+    };
+
+    kline.watermark_code = Some(split_ts_code(&normalized_ts_code));
+    let resolved_trade_date = kline
+        .items
+        .as_ref()
+        .and_then(|items| items.last())
+        .map(|row| row.trade_date.clone())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| format!("本地库暂无 {normalized_ts_code} 的指数日K数据"))?;
+
+    Ok(IndexDetailKlineData {
+        resolved_ts_code: normalized_ts_code,
+        resolved_trade_date,
+        kline,
+        indicators_notice,
     })
 }
 

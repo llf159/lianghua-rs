@@ -21,6 +21,16 @@ export type WatchObserveSnapshotData = {
   truncated: boolean;
 };
 
+export type WatchObserveIndexRow = {
+  tsCode: string;
+  dbTsCode: string | null;
+  name: string;
+  tradeDate: string | null;
+  price: number | null;
+  changePct: number | null;
+  amount: number | null;
+};
+
 export type WatchObserveInput = {
   tsCode: string;
   name?: string;
@@ -173,6 +183,18 @@ export async function listWatchObserveRows(sourcePath?: string | null) {
 
 export async function refreshWatchObserveRows(sourcePath?: string | null) {
   return refreshHydratedWatchObserveRows(sourcePath);
+}
+
+export async function listWatchObserveIndices(options?: {
+  sourcePath?: string | null;
+  realtime?: boolean;
+  realtimeProvider?: "sina" | "tencent" | "mixed";
+}) {
+  return invoke<WatchObserveIndexRow[]>("list_watch_observe_indices", {
+    sourcePath: resolveSourcePath(options?.sourcePath),
+    realtime: options?.realtime ?? false,
+    realtimeProvider: options?.realtimeProvider,
+  });
 }
 
 export async function upsertWatchObserveRow(

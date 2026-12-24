@@ -96,15 +96,16 @@ use {
         CyqChenStrategyFileExportResult, CyqChenStrategyPageData,
     },
     facade::details::{
+        get_index_detail_kline as core_get_index_detail_kline,
         get_stock_detail_cyq as core_get_stock_detail_cyq,
         get_stock_detail_intraday as core_get_stock_detail_intraday,
         get_stock_detail_kline_indicators as core_get_stock_detail_kline_indicators,
         get_stock_detail_overview as core_get_stock_detail_overview,
         get_stock_detail_page as core_get_stock_detail_page,
         get_stock_detail_prev_opportunities as core_get_stock_detail_prev_opportunities,
-        get_stock_detail_realtime as core_get_stock_detail_realtime, StockDetailCyqData,
-        StockDetailKlineIndicatorsData, StockDetailOverviewData, StockDetailPageData,
-        StockDetailPrevOpportunitiesData, StockDetailRealtimeData,
+        get_stock_detail_realtime as core_get_stock_detail_realtime, IndexDetailKlineData,
+        StockDetailCyqData, StockDetailKlineIndicatorsData, StockDetailOverviewData,
+        StockDetailPageData, StockDetailPrevOpportunitiesData, StockDetailRealtimeData,
     },
     market::all_market_monitor::{
         get_all_market_monitor_snapshot as core_get_all_market_monitor_snapshot,
@@ -122,12 +123,14 @@ use {
     },
     market::watch_observe::{
         hydrate_watch_observe_rows as core_hydrate_watch_observe_rows,
+        list_watch_observe_indices as core_list_watch_observe_indices,
         list_watch_observe_reference_dates as core_list_watch_observe_reference_dates,
         normalize_trade_date as core_normalize_watch_observe_trade_date,
         normalize_ts_code as core_normalize_watch_observe_ts_code,
         refresh_watch_observe_rows as core_refresh_watch_observe_rows,
         resolve_current_watch_date as core_resolve_current_watch_observe_date,
-        WatchObserveRow as CoreWatchObserveRow, WatchObserveSnapshotData, WatchObserveStoredRow,
+        WatchObserveIndexRow, WatchObserveRow as CoreWatchObserveRow, WatchObserveSnapshotData,
+        WatchObserveStoredRow,
     },
     strategy::manage::{
         check_strategy_manage_rule_draft as core_check_strategy_manage_rule_draft,
@@ -706,6 +709,23 @@ async fn get_stock_detail_kline_indicators(
             chart_window_days,
             watermark_name,
         )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn get_index_detail_kline(
+    source_path: String,
+    ts_code: String,
+    name: Option<String>,
+    chart_window_days: Option<u32>,
+) -> Result<IndexDetailKlineData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        core_get_index_detail_kline(source_path, ts_code, name, chart_window_days)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2074,6 +2094,26 @@ async fn refresh_watch_observe_rows(
     .map_err(|error| error.to_string())?
 }
 
+#[tauri::command]
+async fn list_watch_observe_indices(
+    source_path: Option<String>,
+    realtime: Option<bool>,
+    realtime_provider: Option<String>,
+) -> Result<Vec<WatchObserveIndexRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        core_list_watch_observe_indices(
+            source_path.as_deref(),
+            realtime.unwrap_or(false),
+            realtime_provider.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().setup(|app| {
@@ -2216,6 +2256,7 @@ pub fn run() {
             data_source_session::data_source_sessions,
             get_stock_detail_page,
             get_stock_detail_kline_indicators,
+            get_index_detail_kline,
             get_stock_detail_overview,
             get_stock_detail_company,
             get_stock_detail_prev_opportunities,
@@ -2272,6 +2313,7 @@ pub fn run() {
             run_expression_stock_pick,
             run_concept_stock_pick,
             list_watch_observe_reference_dates,
+            list_watch_observe_indices,
             list_watch_observe_rows,
             refresh_watch_observe_rows,
             resolve_watch_observe_watch_date,

@@ -9,14 +9,18 @@ import {
 } from "react";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
+  listWatchObserveIndices,
   listWatchObserveReferenceDates,
   listWatchObserveRows,
   refreshWatchObserveRows,
   removeWatchObserveRows,
   updateWatchObserveMarkedDate,
   updateWatchObserveTag,
+  type WatchObserveIndexRow,
   type WatchObserveRow,
 } from "../../apis/watchObserve";
+import IndexKlineModal from "./components/IndexKlineModal";
+import { readStoredRealtimeQuoteProvider } from "../../shared/realtimeSettings";
 import {
   formatConceptText,
   useConceptExclusions,
@@ -68,6 +72,7 @@ let cloudStartupHandled = false;
 
 type PersistedWatchObserveState = {
   rows: WatchObserveRow[];
+  indexRows: WatchObserveIndexRow[];
   sourcePath: string;
   dateOptions: string[];
   referenceTradeDate: string;
@@ -137,6 +142,7 @@ export default function WatchObservePage() {
               normalizeDateValue(row.markedDate || row.tradeDate || "") || null,
           }))
         : [],
+      indexRows: Array.isArray(parsed.indexRows) ? parsed.indexRows : [],
       sourcePath:
         typeof parsed.sourcePath === "string" ? parsed.sourcePath : "",
       dateOptions: Array.isArray(parsed.dateOptions)
@@ -211,6 +217,11 @@ export default function WatchObservePage() {
   const [rows, setRows] = useState<WatchObserveRow[]>(
     () => persistedState?.rows ?? [],
   );
+  const [indexRows, setIndexRows] = useState<WatchObserveIndexRow[]>(
+    () => persistedState?.indexRows ?? [],
+  );
+  const [activeIndexRow, setActiveIndexRow] =
+    useState<WatchObserveIndexRow | null>(null);
   const [sourcePath, setSourcePath] = useState(
     () => persistedState?.sourcePath ?? readStoredSourcePath(),
   );
@@ -312,6 +323,7 @@ export default function WatchObservePage() {
   useEffect(() => {
     writeJsonStorage(window.sessionStorage, WATCH_OBSERVE_STATE_KEY, {
       rows,
+      indexRows,
       sourcePath,
       dateOptions,
       referenceTradeDate,
@@ -321,6 +333,7 @@ export default function WatchObservePage() {
     } satisfies PersistedWatchObserveState);
   }, [
     dateOptions,
+    indexRows,
     referenceTradeDate,
     refreshedAt,
     refreshSummary,
@@ -397,11 +410,20 @@ export default function WatchObservePage() {
       }
       setError("");
       try {
-        const nextRows = await listWatchObserveRows(sourcePathTrimmed);
+        const [nextRows, nextIndices] = await Promise.all([
+          listWatchObserveRows(sourcePathTrimmed),
+          listWatchObserveIndices({
+            sourcePath: sourcePathTrimmed,
+            realtime: false,
+          }).catch(() => null),
+        ]);
         if (databaseLoadRequestRef.current !== requestId) {
           return;
         }
         applyDatabaseRows(nextRows);
+        if (nextIndices) {
+          setIndexRows(nextIndices);
+        }
       } catch (loadError) {
         if (databaseLoadRequestRef.current !== requestId) {
           return;
@@ -617,8 +639,19 @@ export default function WatchObservePage() {
     setError("");
     await waitForNextPaint();
     try {
-      const snapshot = await refreshWatchObserveRows(sourcePathTrimmed);
+      const realtimeProvider = readStoredRealtimeQuoteProvider();
+      const [snapshot, nextIndices] = await Promise.all([
+        refreshWatchObserveRows(sourcePathTrimmed),
+        listWatchObserveIndices({
+          sourcePath: sourcePathTrimmed,
+          realtime: true,
+          realtimeProvider,
+        }).catch(() => null),
+      ]);
       setRows(snapshot.rows);
+      if (nextIndices) {
+        setIndexRows(nextIndices);
+      }
       setViewMode("realtime");
       setRefreshedAt(snapshot.refreshedAt);
       setRefreshSummary(
@@ -899,7 +932,6 @@ export default function WatchObservePage() {
               type="button"
               disabled={
                 loading ||
-                rows.length === 0 ||
                 cloudBusy ||
                 refreshingRealtime ||
                 isDeleteMode
@@ -908,6 +940,47 @@ export default function WatchObservePage() {
             >
               {refreshingRealtime ? "刷新实时中" : "刷新实时"}
             </button>
+          </div>
+        </div>
+
+        <div className="watch-observe-index-strip" aria-label="指数表现">
+          <span className="watch-observe-index-label">指数表现</span>
+          <div className="watch-observe-index-list">
+            {indexRows.length > 0 ? (
+              indexRows.map((indexRow) => {
+                const hasLocalKline = Boolean(indexRow.dbTsCode);
+                return (
+                  <button
+                    key={indexRow.tsCode}
+                    type="button"
+                    className={[
+                      "watch-observe-index-item",
+                      hasLocalKline ? "is-clickable" : "is-unavailable",
+                      activeIndexRow?.tsCode === indexRow.tsCode
+                        ? "is-active"
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    disabled={!hasLocalKline}
+                    title={
+                      hasLocalKline
+                        ? `点击用主图查看 ${indexRow.name} 本地K线`
+                        : `本地库暂无 ${indexRow.name} 日K数据`
+                    }
+                    onClick={() => setActiveIndexRow(indexRow)}
+                  >
+                    <span>{indexRow.name || indexRow.tsCode}</span>
+                    <strong className={getPercentClassName(indexRow.changePct)}>
+                      {formatPercent(indexRow.changePct)}
+                    </strong>
+                    <small>{formatNumber(indexRow.price)}</small>
+                  </button>
+                );
+              })
+            ) : (
+              <div className="watch-observe-index-empty">等待指数行情</div>
+            )}
           </div>
         </div>
 
@@ -1416,6 +1489,16 @@ export default function WatchObservePage() {
             ) : null}
           </section>
         </div>
+      ) : null}
+
+      {activeIndexRow ? (
+        <IndexKlineModal
+          sourcePath={sourcePathTrimmed}
+          indexRow={activeIndexRow}
+          indexRows={indexRows}
+          onSelectIndex={setActiveIndexRow}
+          onClose={() => setActiveIndexRow(null)}
+        />
       ) : null}
     </div>
   );

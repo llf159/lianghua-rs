@@ -4,14 +4,52 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::{
+    crawler::{SinaQuote, default_realtime_index_ts_codes},
     data::load_trade_date_list,
-    realtime::{RealtimeFetchMeta, fetch_realtime_quote_map},
+    realtime::{
+        RealtimeFetchMeta, fetch_realtime_quote_map, fetch_realtime_quote_map_with_provider,
+        normalize_quote_trade_date,
+    },
 };
 use lianghua_app_shared::{build_concepts_map, build_latest_vol_map, build_name_map};
 
 pub use lianghua_app_shared::{normalize_trade_date, normalize_ts_code};
 
 const DEFAULT_ADJ_TYPE: &str = "qfq";
+const INDEX_ADJ_TYPE: &str = "ind";
+
+const WATCH_INDEX_SPECS: [(&str, &str, Option<&str>); 10] = [
+    ("000001.SH", "上证指数", None),
+    ("399001.SZ", "深证成指", None),
+    ("399006.SZ", "创业板指", None),
+    ("899050.BJ", "北证50", None),
+    ("000300.SH", "沪深300", Some("399300.SZ")),
+    ("000905.SH", "中证500", Some("399905.SZ")),
+    ("000852.SH", "中证1000", None),
+    ("000510.SH", "中证A500", None),
+    ("000688.SH", "科创50", None),
+    ("399673.SZ", "创业板50", None),
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchObserveIndexRow {
+    pub ts_code: String,
+    pub db_ts_code: Option<String>,
+    pub name: String,
+    pub trade_date: Option<String>,
+    pub price: Option<f64>,
+    pub change_pct: Option<f64>,
+    pub amount: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LocalIndexSnapshot {
+    trade_date: Option<String>,
+    price: Option<f64>,
+    change_pct: Option<f64>,
+    amount: Option<f64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -462,6 +500,179 @@ pub fn build_watch_observe_snapshot_data(
         fetched_count: fetch_meta.fetched_count,
         truncated: fetch_meta.truncated,
     })
+}
+
+fn query_local_index_snapshot_map(
+    source_conn: &Connection,
+    ts_codes: &[String],
+) -> Result<HashMap<String, LocalIndexSnapshot>, String> {
+    if ts_codes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", ts_codes.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = source_conn
+        .prepare(&format!(
+            r#"
+            SELECT
+                ts_code,
+                MAX(CASE WHEN row_num = 1 THEN trade_date END),
+                MAX(CASE WHEN row_num = 1 THEN close_value END),
+                MAX(CASE WHEN row_num = 2 THEN close_value END),
+                MAX(CASE WHEN row_num = 1 THEN pct_chg_value END),
+                MAX(CASE WHEN row_num = 1 THEN amount_value END)
+            FROM (
+                SELECT
+                    ts_code,
+                    trade_date,
+                    TRY_CAST(close AS DOUBLE) AS close_value,
+                    TRY_CAST(pct_chg AS DOUBLE) AS pct_chg_value,
+                    TRY_CAST(amount AS DOUBLE) AS amount_value,
+                    ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS row_num
+                FROM stock_data
+                WHERE adj_type = ?
+                  AND ts_code IN ({placeholders})
+            )
+            WHERE row_num <= 2
+            GROUP BY ts_code
+            "#
+        ))
+        .map_err(|e| format!("预编译本地指数行情查询失败: {e}"))?;
+
+    let mut params_vec = Vec::with_capacity(1 + ts_codes.len());
+    params_vec.push(INDEX_ADJ_TYPE.to_string());
+    params_vec.extend(ts_codes.iter().cloned());
+
+    let mut rows = stmt
+        .query(params_from_iter(params_vec.iter()))
+        .map_err(|e| format!("查询本地指数行情失败: {e}"))?;
+
+    let mut out = HashMap::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("读取本地指数行情失败: {e}"))?
+    {
+        let ts_code: String = row
+            .get(0)
+            .map_err(|e| format!("读取本地指数代码失败: {e}"))?;
+        let trade_date: Option<String> = row
+            .get(1)
+            .map_err(|e| format!("读取本地指数日期失败: {e}"))?;
+        let close1: Option<f64> = row
+            .get(2)
+            .map_err(|e| format!("读取本地指数收盘价失败: {e}"))?;
+        let close2: Option<f64> = row
+            .get(3)
+            .map_err(|e| format!("读取本地指数昨收价失败: {e}"))?;
+        let pct_chg: Option<f64> = row
+            .get(4)
+            .map_err(|e| format!("读取本地指数涨跌幅失败: {e}"))?;
+        let amount: Option<f64> = row
+            .get(5)
+            .map_err(|e| format!("读取本地指数成交额失败: {e}"))?;
+
+        let change_pct = pct_chg
+            .filter(|value| value.is_finite())
+            .or_else(|| calc_return_pct(close1, close2));
+
+        out.insert(
+            ts_code,
+            LocalIndexSnapshot {
+                trade_date: trade_date.and_then(|value| normalize_trade_date(&value)),
+                price: close1.filter(|value| value.is_finite()),
+                change_pct,
+                amount: amount.filter(|value| value.is_finite() && *value >= 0.0),
+            },
+        );
+    }
+    Ok(out)
+}
+
+pub fn list_watch_observe_indices(
+    source_path: Option<&str>,
+    realtime: bool,
+    realtime_provider: Option<&str>,
+) -> Result<Vec<WatchObserveIndexRow>, String> {
+    let mut query_codes = Vec::with_capacity(WATCH_INDEX_SPECS.len() + 2);
+    for (ts_code, _, alias) in WATCH_INDEX_SPECS {
+        query_codes.push(ts_code.to_string());
+        if let Some(alias_code) = alias {
+            query_codes.push(alias_code.to_string());
+        }
+    }
+
+    let local_map = source_path
+        .and_then(|path| open_source_conn(path).ok())
+        .and_then(|conn| query_local_index_snapshot_map(&conn, &query_codes).ok())
+        .unwrap_or_default();
+
+    let realtime_map: HashMap<String, SinaQuote> = if realtime {
+        let index_ts_codes = default_realtime_index_ts_codes();
+        let normalized_provider = match realtime_provider
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("mixed") => Some("sina"),
+            Some("sina" | "sinajs") => Some("sina"),
+            Some("tencent" | "qq" | "gtimg") => Some("tencent"),
+            _ => None,
+        };
+        fetch_realtime_quote_map_with_provider(&index_ts_codes, normalized_provider)
+            .map(|(quotes, _)| quotes)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut out = Vec::with_capacity(WATCH_INDEX_SPECS.len());
+    for (ts_code, default_name, alias) in WATCH_INDEX_SPECS {
+        let resolved_local = if let Some(snapshot) = local_map.get(ts_code) {
+            Some((ts_code.to_string(), snapshot))
+        } else if let Some(alias_code) = alias {
+            local_map
+                .get(alias_code)
+                .map(|snapshot| (alias_code.to_string(), snapshot))
+        } else {
+            None
+        };
+        let db_ts_code = resolved_local.as_ref().map(|(code, _)| code.clone());
+        let local_snapshot = resolved_local.map(|(_, snapshot)| snapshot);
+        let quote = realtime_map.get(ts_code);
+
+        let name = quote
+            .map(|item| item.name.trim())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(default_name)
+            .to_string();
+        let trade_date = quote
+            .and_then(|item| normalize_quote_trade_date(&item.date))
+            .or_else(|| local_snapshot.and_then(|item| item.trade_date.clone()));
+        let price = quote
+            .map(|item| item.price)
+            .filter(|value| value.is_finite())
+            .or_else(|| local_snapshot.and_then(|item| item.price));
+        let change_pct = quote
+            .and_then(|item| item.change_pct)
+            .filter(|value| value.is_finite())
+            .or_else(|| local_snapshot.and_then(|item| item.change_pct));
+        let amount = quote
+            .map(|item| item.amount)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .or_else(|| local_snapshot.and_then(|item| item.amount));
+
+        out.push(WatchObserveIndexRow {
+            ts_code: ts_code.to_string(),
+            db_ts_code,
+            name,
+            trade_date,
+            price,
+            change_pct,
+            amount,
+        });
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -374,6 +374,13 @@ export async function getStockDetailPage(query: StockDetailQuery) {
   return invoke<StockDetailPageData>('get_stock_detail_page', query)
 }
 
+export type IndexDetailKlineData = {
+  resolved_ts_code: string
+  resolved_trade_date: string
+  kline: DetailKlinePayload
+  indicators_notice?: string | null
+}
+
 export async function getStockDetailKlineIndicators(query: {
   sourcePath: string
   tsCode: string
@@ -384,6 +391,15 @@ export async function getStockDetailKlineIndicators(query: {
     'get_stock_detail_kline_indicators',
     query,
   )
+}
+
+export async function getIndexDetailKline(query: {
+  sourcePath: string
+  tsCode: string
+  name?: string
+  chartWindowDays?: number
+}) {
+  return invoke<IndexDetailKlineData>('get_index_detail_kline', query)
 }
 
 export async function getStockDetailOverview(query: {
