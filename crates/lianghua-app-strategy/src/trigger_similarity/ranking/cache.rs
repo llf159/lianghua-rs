@@ -1,28 +1,18 @@
 use super::*;
-use crate::trigger_similarity::channel::build_channel_fingerprint;
-use crate::trigger_similarity::ranking::store::{
-    stable_content_signature, stable_score_rule_signature,
-};
+use crate::trigger_similarity::ranking::store::stable_content_signature;
 use duckdb::{Connection, OptionalExt, params};
 use rayon::prelude::*;
 use std::path::Path;
 
-const BINARY_CACHE_MAGIC: &[u8; 4] = b"SFC1";
+const BINARY_CACHE_MAGIC: &[u8; 4] = b"SFC2";
 
 struct CachedSample {
-    trigger: TriggerFingerprint,
-    rule_names: Vec<(usize, String)>,
-    chip: ChannelFingerprint,
     price_volume: ChannelFingerprint,
     indicators: ChannelFingerprint,
-    trigger_count: usize,
     outcome: Outcome,
 }
 
 fn put_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-fn put_i32(buf: &mut Vec<u8>, v: i32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 fn put_f64(buf: &mut Vec<u8>, v: f64) {
@@ -70,34 +60,11 @@ fn put_channel(buf: &mut Vec<u8>, ch: &ChannelFingerprint) {
     buf.push(u8::from(ch.all_channels_nonzero));
 }
 
-fn encode_cached_sample(sample: &RankingSample, outcome: &Outcome, rules: &RuleCatalog) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(4096);
+fn encode_cached_sample(sample: &RankingSample, outcome: &Outcome) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(3072);
     buf.extend_from_slice(BINARY_CACHE_MAGIC);
-    let tr = &sample.fingerprint.trigger;
-    put_u32(&mut buf, tr.by_rule.len() as u32);
-    for (&rule_id, hits) in &tr.by_rule {
-        put_u32(&mut buf, rule_id as u32);
-        put_str(&mut buf, &rules.names[rule_id]);
-        put_u32(&mut buf, hits.len() as u32);
-        for hit in hits {
-            put_u32(&mut buf, hit.day_index as u32);
-            put_i32(&mut buf, hit.streak);
-        }
-    }
-    put_u32(&mut buf, tr.total_count.len() as u32);
-    for &v in &tr.total_count {
-        put_f64(&mut buf, v);
-    }
-    put_u32(&mut buf, tr.first_count.len() as u32);
-    for &v in &tr.first_count {
-        put_f64(&mut buf, v);
-    }
-    put_f64(&mut buf, tr.total_count_norm);
-    put_f64(&mut buf, tr.first_count_norm);
-    put_channel(&mut buf, &sample.fingerprint.chip);
     put_channel(&mut buf, &sample.fingerprint.price_volume);
     put_channel(&mut buf, &sample.fingerprint.indicators);
-    put_u32(&mut buf, sample.trigger_count as u32);
     put_str(&mut buf, &outcome.start_trade_date);
     put_str(&mut buf, &outcome.end_trade_date);
     put_f64(&mut buf, outcome.return_pct);
@@ -128,9 +95,6 @@ impl<'a> BinReader<'a> {
     }
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn i32(&mut self) -> Option<i32> {
-        Some(i32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
     fn f64(&mut self) -> Option<f64> {
         Some(f64::from_le_bytes(self.take(8)?.try_into().ok()?))
@@ -195,39 +159,8 @@ fn decode_cached_sample(bytes: &[u8]) -> Option<CachedSample> {
     if r.take(4)? != BINARY_CACHE_MAGIC {
         return None;
     }
-    let rule_count = r.u32()? as usize;
-    let mut by_rule = std::collections::BTreeMap::new();
-    let mut rule_names = Vec::with_capacity(rule_count);
-    for _ in 0..rule_count {
-        let old_id = r.u32()? as usize;
-        let name = r.string()?;
-        let hit_count = r.u32()? as usize;
-        let mut hits = Vec::with_capacity(hit_count);
-        for _ in 0..hit_count {
-            hits.push(RuleTriggerHit {
-                day_index: r.u32()? as usize,
-                streak: r.i32()?,
-            });
-        }
-        rule_names.push((old_id, name));
-        by_rule.insert(old_id, hits);
-    }
-    let tc_len = r.u32()? as usize;
-    let mut total_count = Vec::with_capacity(tc_len);
-    for _ in 0..tc_len {
-        total_count.push(r.f64()?);
-    }
-    let fc_len = r.u32()? as usize;
-    let mut first_count = Vec::with_capacity(fc_len);
-    for _ in 0..fc_len {
-        first_count.push(r.f64()?);
-    }
-    let total_count_norm = r.f64()?;
-    let first_count_norm = r.f64()?;
-    let chip = r.channel()?;
     let price_volume = r.channel()?;
     let indicators = r.channel()?;
-    let trigger_count = r.u32()? as usize;
     let outcome = Outcome {
         start_trade_date: r.string()?,
         end_trade_date: r.string()?,
@@ -242,36 +175,16 @@ fn decode_cached_sample(bytes: &[u8]) -> Option<CachedSample> {
         return None;
     }
     Some(CachedSample {
-        trigger: TriggerFingerprint {
-            by_rule,
-            total_count,
-            first_count,
-            total_count_norm,
-            first_count_norm,
-        },
-        rule_names,
-        chip,
         price_volume,
         indicators,
-        trigger_count,
         outcome,
     })
 }
 
-// 缓存独立于云端单日快照；不保存参考日相关的市场匹配和 IDF。
+// 缓存独立于云端单日快照，且在 v22 纯客观双通道下仅依赖行情库与 ind.toml。
 pub(super) struct FingerprintCache {
     db_path: std::path::PathBuf,
     conn: Option<(Connection, crate::data::bulk_write::BulkWriteSettings)>,
-}
-
-fn chip_snapshot_table_attached(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name = 'trigger_chip_db' AND table_name = 'cyq_chen_snapshot'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|count| count > 0)
-    .unwrap_or(false)
 }
 
 fn input_signatures_dual(
@@ -280,16 +193,7 @@ fn input_signatures_dual(
     prev_through: Option<&str>,
     target_date: &str,
 ) -> Result<(Option<String>, String), String> {
-    let chip_attached = chip_snapshot_table_attached(conn);
-    let mut config_parts = Vec::with_capacity(4);
-    config_parts.push(if chip_attached { "chip=1" } else { "chip=0" }.to_string());
-    config_parts.push(stable_score_rule_signature(
-        &Path::new(source).join("score_rule.toml"),
-    )?);
-    for file in ["ind.toml", "chip_change_rule.toml"] {
-        config_parts.push(stable_content_signature(&Path::new(source).join(file))?);
-    }
-    let config_tail = config_parts.join("|");
+    let ind_sig = stable_content_signature(&Path::new(source).join("ind.toml"))?;
 
     let (prev_market, curr_market): (Option<String>, String) = if let Some(prev) = prev_through {
         let (pc, px, cc, cx): (i64, String, i64, String) = conn
@@ -328,7 +232,7 @@ fn input_signatures_dual(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("校验指纹日历失败: {e}"))?;
     let curr_cal = dates.join(",");
-    let curr_sig = format!("cache-input-v6|{curr_market}|{curr_cal}|{config_tail}");
+    let curr_sig = format!("cache-input-v7|{curr_market}|{curr_cal}|{ind_sig}");
     let prev_sig = prev_through.map(|prev| {
         let prev_cal = dates
             .iter()
@@ -337,7 +241,7 @@ fn input_signatures_dual(
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "cache-input-v6|{}|{prev_cal}|{config_tail}",
+            "cache-input-v7|{}|{prev_cal}|{ind_sig}",
             prev_market.as_deref().unwrap_or("")
         )
     });
@@ -351,73 +255,55 @@ fn stock_input_signatures_dual(
 ) -> Result<(Option<HashMap<String, String>>, HashMap<String, String>), String> {
     let mut prev_stamps = prev_through.map(|_| HashMap::<String, String>::new());
     let mut curr_stamps = HashMap::<String, String>::new();
-    let mut tables = vec![
-        ("trigger_market_db.stock_data", "AND adj_type='qfq'"),
-        ("strategy_triggers", ""),
-    ];
-    if chip_snapshot_table_attached(conn) {
-        tables.push(("trigger_chip_db.cyq_chen_snapshot", "AND adj_type='qfq'"));
-    }
-    for (table, filter) in tables {
-        if let Some(prev) = prev_through {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT ts_code,
-                        COUNT(*) FILTER (WHERE trade_date <= ?),
-                        COALESCE(CAST(bit_xor(hash(s)) FILTER (WHERE trade_date <= ?) AS VARCHAR), '0'),
-                        COUNT(*),
-                        COALESCE(CAST(bit_xor(hash(s)) AS VARCHAR), '0')
-                     FROM {table} s
-                     WHERE trade_date <= ? {filter}
-                     GROUP BY ts_code"
+    if let Some(prev) = prev_through {
+        let mut stmt = conn
+            .prepare(
+                "SELECT ts_code,
+                    COUNT(*) FILTER (WHERE trade_date <= ?),
+                    COALESCE(CAST(bit_xor(hash(s)) FILTER (WHERE trade_date <= ?) AS VARCHAR), '0'),
+                    COUNT(*),
+                    COALESCE(CAST(bit_xor(hash(s)) AS VARCHAR), '0')
+                 FROM trigger_market_db.stock_data s
+                 WHERE trade_date <= ? AND adj_type='qfq'
+                 GROUP BY ts_code",
+            )
+            .map_err(|e| format!("预编译逐股指纹水位失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![prev, prev, target_date], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
-                .map_err(|e| format!("预编译逐股指纹水位失败: {e}"))?;
-            let rows = stmt
-                .query_map(params![prev, prev, target_date], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                })
-                .map_err(|e| format!("查询逐股指纹水位失败: {e}"))?;
-            let prev_map = prev_stamps.as_mut().unwrap();
-            for row in rows {
-                let (code, pc, px, cc, cx) = row.map_err(|e| e.to_string())?;
-                if pc > 0 {
-                    prev_map
-                        .entry(code.clone())
-                        .or_default()
-                        .push_str(&format!("|{table}={pc}:{px}"));
-                }
-                curr_stamps
-                    .entry(code)
-                    .or_default()
-                    .push_str(&format!("|{table}={cc}:{cx}"));
+            })
+            .map_err(|e| format!("查询逐股指纹水位失败: {e}"))?;
+        let prev_map = prev_stamps.as_mut().unwrap();
+        for row in rows {
+            let (code, pc, px, cc, cx) = row.map_err(|e| e.to_string())?;
+            if pc > 0 {
+                prev_map.insert(code.clone(), format!("{pc}:{px}"));
             }
-        } else {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT ts_code, concat(count(*), ':', coalesce(CAST(bit_xor(hash(s)) AS VARCHAR), '0'))
-                     FROM {table} s
-                     WHERE trade_date <= ? {filter}
-                     GROUP BY ts_code"
-                ))
-                .map_err(|e| format!("预编译逐股指纹水位失败: {e}"))?;
-            let rows = stmt
-                .query_map([target_date], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|e| format!("查询逐股指纹水位失败: {e}"))?;
-            for row in rows {
-                let (code, stamp) = row.map_err(|e| e.to_string())?;
-                curr_stamps
-                    .entry(code)
-                    .or_default()
-                    .push_str(&format!("|{table}={stamp}"));
-            }
+            curr_stamps.insert(code, format!("{cc}:{cx}"));
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT ts_code, concat(count(*), ':', coalesce(CAST(bit_xor(hash(s)) AS VARCHAR), '0'))
+                 FROM trigger_market_db.stock_data s
+                 WHERE trade_date <= ? AND adj_type='qfq'
+                 GROUP BY ts_code",
+            )
+            .map_err(|e| format!("预编译逐股指纹水位失败: {e}"))?;
+        let rows = stmt
+            .query_map([target_date], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("查询逐股指纹水位失败: {e}"))?;
+        for row in rows {
+            let (code, stamp) = row.map_err(|e| e.to_string())?;
+            curr_stamps.insert(code, stamp);
         }
     }
     Ok((prev_stamps, curr_stamps))
@@ -435,7 +321,6 @@ impl FingerprintCache {
         let mut conn =
             Connection::open(&db_path).map_err(|e| format!("打开历史指纹缓存失败: {e}"))?;
         let bulk = crate::data::bulk_write::BulkWriteSettings::apply(&conn)?;
-        // 兼容旧版 VARCHAR JSON 缓存表：检测到非 BLOB 列时自动重建。
         let payload_type: Option<String> = conn
             .query_row(
                 "SELECT data_type FROM information_schema.columns WHERE table_name = 'fingerprints' AND column_name = 'payload'",
@@ -591,7 +476,6 @@ impl FingerprintCache {
         tx.execute("DELETE FROM fingerprints f WHERE NOT EXISTS (SELECT 1 FROM wanted w WHERE w.ts_code=f.ts_code AND w.start_date=f.start_date AND w.end_date=f.end_date)", [])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
-        // 每批提交以限制内存；中断时 ready=false，下一轮放弃未认证缓存。
         Ok(Self {
             db_path,
             conn: Some((conn, bulk)),
@@ -601,8 +485,6 @@ impl FingerprintCache {
     pub fn load(
         &self,
         anchors: &mut Vec<Anchor>,
-        environment: &HashMap<String, Arc<ChannelFingerprint>>,
-        rules: &mut RuleCatalog,
         target_date: &str,
     ) -> Result<Vec<RankingSample>, String> {
         let Some(first) = anchors.first() else {
@@ -635,7 +517,7 @@ impl FingerprintCache {
         let mut samples = Vec::with_capacity(decoded.len());
         let mut reused = std::collections::HashSet::with_capacity(decoded.len());
         for (id, maybe_cached) in decoded {
-            let Some(mut cached) = maybe_cached else {
+            let Some(cached) = maybe_cached else {
                 continue;
             };
             if cached.outcome.end_trade_date.as_str() > target_date {
@@ -644,34 +526,13 @@ impl FingerprintCache {
             let Some(&anchor) = anchors_by_id.get(&id) else {
                 continue;
             };
-            let mut remapped = std::collections::BTreeMap::new();
-            let mut complete = true;
-            for (old_id, name) in cached.rule_names {
-                if let Some(hits) = cached.trigger.by_rule.remove(&old_id) {
-                    remapped.insert(rules.intern(name), hits);
-                } else {
-                    complete = false;
-                    break;
-                }
-            }
-            if !complete || !cached.trigger.by_rule.is_empty() {
-                continue;
-            }
-            cached.trigger.by_rule = remapped;
             let excess = cached.outcome.excess_return_pct.unwrap_or(0.0);
             samples.push(RankingSample {
                 anchor: anchor.clone(),
                 fingerprint: RankingFingerprint {
-                    trigger: cached.trigger,
-                    chip: cached.chip,
                     price_volume: cached.price_volume,
                     indicators: cached.indicators,
-                    market: environment
-                        .get(&anchor.end_trade_date)
-                        .cloned()
-                        .unwrap_or_else(|| Arc::new(build_channel_fingerprint(Vec::new()))),
                 },
-                trigger_count: cached.trigger_count,
                 outcome: Some(cached.outcome),
                 total_score: None,
                 original_rank: None,
@@ -689,12 +550,12 @@ impl FingerprintCache {
         Ok(samples)
     }
 
-    pub fn store(&mut self, samples: &[RankingSample], rules: &RuleCatalog) -> Result<(), String> {
+    pub fn store(&mut self, samples: &[RankingSample]) -> Result<(), String> {
         let encoded: Vec<(&Anchor, Vec<u8>)> = samples
             .par_iter()
             .filter_map(|sample| {
                 let outcome = sample.outcome.as_ref()?;
-                Some((&sample.anchor, encode_cached_sample(sample, outcome, rules)))
+                Some((&sample.anchor, encode_cached_sample(sample, outcome)))
             })
             .collect();
         if encoded.is_empty() {
@@ -771,6 +632,7 @@ impl FingerprintCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trigger_similarity::channel::build_channel_fingerprint;
 
     #[test]
     fn cache_reuses_appends_but_invalidates_revisions_and_interruption() {
@@ -787,37 +649,20 @@ mod tests {
         let input = Connection::open_in_memory().unwrap();
         input.execute_batch("ATTACH ':memory:' AS trigger_market_db;
             CREATE TABLE trigger_market_db.stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, close DOUBLE);
-            INSERT INTO trigger_market_db.stock_data VALUES ('A','20240101','qfq',10),('A','20240102','qfq',11),('A','20240103','qfq',12);
-            CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
-            INSERT INTO strategy_triggers VALUES ('A','20240101','背景','背景',1,'{}'),('A','20240102','规则','规则',1,'{}'),('A','20240103','背景','背景',1,'{}');").unwrap();
+            INSERT INTO trigger_market_db.stock_data VALUES ('A','20240101','qfq',10),('A','20240102','qfq',11),('A','20240103','qfq',12);").unwrap();
         let anchor = Anchor {
             id: 0,
             ts_code: "A".into(),
             start_trade_date: "20240101".into(),
             end_trade_date: "20240102".into(),
         };
-        let mut rules = RuleCatalog::default();
-        let rule_id = rules.intern("规则".into());
-        let trigger = crate::trigger_similarity::fingerprint::build_trigger_fingerprint(
-            &[RuleEvent {
-                rule_id,
-                trade_date: "20240102".into(),
-                streak: 3,
-            }],
-            &["20240101".into(), "20240102".into()],
-            2,
-        );
         let channel = build_channel_fingerprint(vec![Some(vec![1.0000000000000002, 3.1])]);
         let sample = RankingSample {
             anchor: anchor.clone(),
             fingerprint: RankingFingerprint {
-                trigger,
-                chip: channel.clone(),
                 price_volume: channel.clone(),
-                indicators: channel.clone(),
-                market: Arc::new(channel),
+                indicators: channel,
             },
-            trigger_count: 1,
             outcome: Some(Outcome {
                 start_trade_date: "20240103".into(),
                 end_trade_date: "20240103".into(),
@@ -839,33 +684,19 @@ mod tests {
         let anchors = vec![anchor, other.anchor.clone()];
         let mut cache =
             FingerprintCache::open(&input, source_path, "test", "20240103", &anchors).unwrap();
-        cache.store(&[sample.clone(), other], &rules).unwrap();
+        cache.store(&[sample.clone(), other]).unwrap();
         cache.finish().unwrap();
         input
             .execute_batch(
-                "INSERT INTO trigger_market_db.stock_data VALUES ('A','20240104','qfq',13);
-            INSERT INTO strategy_triggers VALUES ('A','20240104','新增','新增',2,'{}');",
+                "INSERT INTO trigger_market_db.stock_data VALUES ('A','20240104','qfq',13);",
             )
             .unwrap();
         let cache =
             FingerprintCache::open(&input, source_path, "test", "20240104", &anchors).unwrap();
-        let mut remapped_rules = RuleCatalog::default();
-        remapped_rules.intern("新增".into());
         let mut missing = anchors.clone();
-        let cached = cache
-            .load(
-                &mut missing,
-                &HashMap::new(),
-                &mut remapped_rules,
-                "20240104",
-            )
-            .unwrap();
+        let cached = cache.load(&mut missing, "20240104").unwrap();
         assert!(missing.is_empty());
         assert_eq!(cached.len(), 2);
-        assert_eq!(
-            cached[0].fingerprint.trigger.by_rule[&remapped_rules.ids["规则"]][0].streak,
-            3
-        );
         assert_eq!(
             cached[0].fingerprint.price_volume.normalized_values,
             sample.fingerprint.price_volume.normalized_values
@@ -879,24 +710,17 @@ mod tests {
         let mut cache =
             FingerprintCache::open(&input, source_path, "test", "20240104", &anchors).unwrap();
         let mut missing = anchors.clone();
-        let retained = cache
-            .load(&mut missing, &HashMap::new(), &mut rules, "20240104")
-            .unwrap();
+        let retained = cache.load(&mut missing, "20240104").unwrap();
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].anchor.ts_code, "B");
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].ts_code, "A");
-        cache.store(std::slice::from_ref(&sample), &rules).unwrap();
+        cache.store(std::slice::from_ref(&sample)).unwrap();
         drop(cache);
         let cache =
             FingerprintCache::open(&input, source_path, "test", "20240104", &anchors).unwrap();
         let mut missing = anchors;
-        assert!(
-            cache
-                .load(&mut missing, &HashMap::new(), &mut rules, "20240104")
-                .unwrap()
-                .is_empty()
-        );
+        assert!(cache.load(&mut missing, "20240104").unwrap().is_empty());
         cache.finish().unwrap();
         std::fs::remove_dir_all(source).unwrap();
     }

@@ -2,7 +2,6 @@ use crate::trigger_similarity::ranking::{
     ALGORITHM_VERSION, ActiveConfigRecord, StrategyTriggerSimilarityActiveConfig,
 };
 
-use crate::data::cyq_chen_db_path;
 use crate::data::source_db_path;
 use crate::data::stock_list_path;
 use duckdb::Connection;
@@ -17,20 +16,26 @@ pub(super) fn open_ranking_conn(source_path: &str) -> Result<Connection, String>
         .map_err(|e| format!("配置相似度查询资源失败: {e}"))?;
     let conn = Connection::open_in_memory_with_flags(config)
         .map_err(|e| format!("打开相似度查询连接失败: {e}"))?;
-    for (path, alias) in [
-        (crate::data::result_db_path(source_path), "trigger_score_db"),
-        (source_db_path(source_path), "trigger_market_db"),
-    ] {
-        let path = path.to_str().ok_or("相似度输入库路径不是有效UTF-8")?;
+    let market_path = source_db_path(source_path);
+    let market_path_str = market_path
+        .to_str()
+        .ok_or("相似度行情库路径不是有效UTF-8")?;
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS trigger_market_db (READ_ONLY)",
+        market_path_str.replace('\'', "''")
+    ))
+    .map_err(|e| format!("挂载相似度行情库失败: {e}"))?;
+    let score_path = crate::data::result_db_path(source_path);
+    if score_path.exists()
+        && let Some(score_path_str) = score_path.to_str()
+    {
         conn.execute_batch(&format!(
-            "ATTACH '{}' AS {alias} (READ_ONLY)",
-            path.replace('\'', "''")
+            "ATTACH '{}' AS trigger_score_db (READ_ONLY); \
+             CREATE TEMP VIEW strategy_triggers AS SELECT * FROM trigger_score_db.main.strategy_triggers",
+            score_path_str.replace('\'', "''")
         ))
-        .map_err(|e| format!("挂载相似度输入库失败: {e}"))?;
+        .map_err(|e| format!("挂载策略触发展示视图失败: {e}"))?;
     }
-    conn.execute_batch("CREATE TEMP VIEW strategy_triggers AS SELECT * FROM trigger_score_db.main.strategy_triggers")
-        .map_err(|e| format!("挂载策略触发输入表失败: {e}"))?;
-    crate::trigger_similarity::load::attach_chip_db_if_exists(&conn, source_path)?;
     crate::data::attach_similarity_db(&conn, source_path)?;
     Ok(conn)
 }
@@ -75,9 +80,9 @@ pub(super) fn file_stamp(path: &Path) -> Result<String, String> {
 }
 
 pub(super) fn load_data_signature(
-    conn: &Connection,
+    _conn: &Connection,
     source_path: &str,
-    resolved_trade_date: &str,
+    _resolved_trade_date: &str,
 ) -> Result<String, String> {
     let stock_stamp = file_stamp(&source_db_path(source_path))?;
     let stock_list_stamp = (|path: &Path| -> Result<String, String> {
@@ -87,66 +92,9 @@ pub(super) fn load_data_signature(
             Err(error) => Err(error),
         }
     })(&stock_list_path(source_path))?;
-    // 仅缓存完整内容核验的结果；数据库或 WAL 变化后仍重新计算内容签名。
-    // 缓存独立于云端结果库，不能随另一台设备的快照一起认证本机输入。
-    let score_path = crate::data::result_db_path(source_path);
-    let wal_path = score_path.with_extension("db.wal");
-    let score_file_stamp = file_stamp(&score_path)?;
-    let wal_stamp = if wal_path.exists() {
-        file_stamp(&wal_path)?
-    } else {
-        "missing".to_string()
-    };
-    let chip_path = cyq_chen_db_path(source_path);
-    let chip_stamp = if chip_path.exists() {
-        file_stamp(&chip_path)?
-    } else {
-        "missing".to_string()
-    };
-    let cache_key = format!(
-        "{ALGORITHM_VERSION}|date={resolved_trade_date}|stock={stock_stamp}|stock_list={stock_list_stamp}|score={score_file_stamp}|wal={wal_stamp}|chip={chip_stamp}"
-    );
-    let cache_path = Path::new(source_path).join(".strategy_similarity_signatures.json");
-    let mut cache: Vec<(String, String)> = fs::read(&cache_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    if let Some((_, signature)) = cache.iter().find(|(key, _)| key == &cache_key) {
-        return Ok(signature.clone());
-    }
-    let rule_stamp: String = conn
-        .query_row(
-            r#"
-            SELECT concat(
-                COUNT(*), ':', COALESCE(MAX(trade_date), ''), ':',
-                COUNT(DISTINCT rule_name), ':',
-                COALESCE(CAST(bit_xor(hash(concat_ws('|', ts_code, trade_date, rule_name, CAST(streak AS VARCHAR)))) AS VARCHAR), '0')
-            )
-            FROM strategy_triggers WHERE trade_date <= ?
-            "#,
-            params![resolved_trade_date],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("读取策略触发数据水位失败: {e}"))?;
-    let signature = format!(
-        "{ALGORITHM_VERSION}|stock={stock_stamp}|stock_list={stock_list_stamp}|chip={chip_stamp}|rule={rule_stamp}"
-    );
-    // 核验期间有写入就不保存缓存；下一次读取必须重新核验。
-    if file_stamp(&score_path)? == score_file_stamp
-        && (if wal_path.exists() {
-            file_stamp(&wal_path)?
-        } else {
-            "missing".to_string()
-        }) == wal_stamp
-    {
-        cache.push((cache_key, signature.clone()));
-        cache.drain(..cache.len().saturating_sub(32));
-        if let Ok(bytes) = serde_json::to_vec(&cache) {
-            // 缓存写入失败不阻止读取，损坏或并发覆盖只会导致下次重新扫描。
-            let _ = fs::write(cache_path, bytes);
-        }
-    }
-    Ok(signature)
+    Ok(format!(
+        "{ALGORITHM_VERSION}|stock={stock_stamp}|stock_list={stock_list_stamp}"
+    ))
 }
 
 pub(super) fn stable_content_signature(path: &Path) -> Result<String, String> {
@@ -158,18 +106,6 @@ pub(super) fn stable_content_signature(path: &Path) -> Result<String, String> {
         Err(error) => return Err(format!("读取配置文件失败 {}: {error}", path.display())),
     };
     Ok(fnv1a_signature(&bytes))
-}
-
-pub(super) fn stable_score_rule_signature(path: &Path) -> Result<String, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok("missing".to_string());
-        }
-        Err(error) => return Err(format!("读取配置文件失败 {}: {error}", path.display())),
-    };
-    let stripped = crate::data::strip_score_rule_non_calc_fields(&text);
-    Ok(fnv1a_signature(stripped.as_bytes()))
 }
 
 fn fnv1a_signature(bytes: &[u8]) -> String {

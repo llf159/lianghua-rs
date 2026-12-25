@@ -13,7 +13,7 @@ pub use page::get_strategy_trigger_similarity_page;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+
 pub(super) const DEFAULT_WINDOW_TRADE_DAYS: usize = 20;
 pub(super) const DEFAULT_POOL_SEGMENTS: usize = 5;
 pub(super) const DEFAULT_OUTCOME_TRADE_DAYS: usize = 10;
@@ -21,21 +21,14 @@ pub(super) const DEFAULT_LIMIT: usize = 30;
 pub(super) const MAX_POOL_SEGMENTS: usize = 12;
 pub(super) const MIN_SAMPLE_GAP_TRADE_DAYS: usize = 20;
 pub(super) const RECENT_CANDIDATE_ANCHORS: usize = 15_000;
-pub(super) const HISTORY_DIVERSITY_ANCHORS: usize = (50_000) - RECENT_CANDIDATE_ANCHORS;
+pub(super) const HISTORY_DIVERSITY_ANCHORS: usize = 50_000 - RECENT_CANDIDATE_ANCHORS;
 pub(super) const RATING_SAMPLE_LIMIT: usize = 30;
 pub(super) const RATING_MAX_PER_OUTCOME_WINDOW: usize = 3;
 pub(super) const ANCHOR_CHUNK_SIZE: usize = 8_192;
 pub(super) const SHRINKAGE_STRENGTH: f64 = 8.0;
 pub(super) const EPS: f64 = 1e-12;
-pub(super) const TRIGGER_SIMILARITY_WEIGHT: f64 = 0.20;
-pub(super) const CHIP_SIMILARITY_WEIGHT: f64 = 0.20;
-pub(super) const PRICE_VOLUME_SIMILARITY_WEIGHT: f64 = 0.20;
-pub(super) const INDICATOR_SIMILARITY_WEIGHT: f64 = 0.20;
-pub(super) const MARKET_SIMILARITY_WEIGHT: f64 = 0.20;
-pub(super) const TRIGGER_RULE_SET_WEIGHT: f64 = 0.45;
-pub(super) const TRIGGER_RULE_TIMING_WEIGHT: f64 = 0.35;
-pub(super) const TRIGGER_AGGREGATE_RHYTHM_WEIGHT: f64 = 0.20;
-pub(super) const TRIGGER_TIME_DECAY_DAYS: f64 = 3.0;
+pub(super) const PRICE_VOLUME_SIMILARITY_WEIGHT: f64 = 0.50;
+pub(super) const INDICATOR_SIMILARITY_WEIGHT: f64 = 0.50;
 pub(super) const KERNEL_NAMES: [&str; 8] = [
     "均匀核",
     "短期指数核（5-10日）",
@@ -132,51 +125,6 @@ pub(super) struct Anchor {
     end_trade_date: String,
 }
 
-#[derive(Default)]
-pub(super) struct RuleCatalog {
-    ids: HashMap<String, usize>,
-    names: Vec<String>,
-}
-
-impl RuleCatalog {
-    fn intern(&mut self, name: String) -> usize {
-        if let Some(&id) = self.ids.get(&name) {
-            return id;
-        }
-        let id = self.names.len();
-        self.names.push(name.clone());
-        self.ids.insert(name, id);
-        id
-    }
-
-    fn intern_str(&mut self, name: &str) -> usize {
-        if let Some(&id) = self.ids.get(name) {
-            return id;
-        }
-        let id = self.names.len();
-        let owned = name.to_string();
-        self.names.push(owned.clone());
-        self.ids.insert(owned, id);
-        id
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct RuleEvent {
-    rule_id: usize,
-    trade_date: String,
-    streak: i32,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ChipObservation {
-    #[allow(dead_code)]
-    trade_date: String,
-    q: Option<f64>,
-    g: Option<f64>,
-    u: Option<f64>,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct MarketObservation {
     trade_date: String,
@@ -242,47 +190,13 @@ pub(super) struct ChannelFingerprint {
 
 #[derive(Debug, Clone)]
 pub(super) struct EventFingerprint {
-    trigger: TriggerFingerprint,
-    chip: ChannelFingerprint,
     price_volume: ChannelFingerprint,
     indicators: ChannelFingerprint,
-    market: Arc<ChannelFingerprint>,
 }
 
 impl EventFingerprint {
     fn dimension(&self) -> usize {
-        self.trigger.dimension()
-            + self.chip.dimension
-            + self.price_volume.dimension
-            + self.indicators.dimension
-            + self.market.dimension
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub(super) struct RuleTriggerHit {
-    day_index: usize,
-    streak: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct TriggerFingerprint {
-    by_rule: std::collections::BTreeMap<usize, Vec<RuleTriggerHit>>,
-    total_count: Vec<f64>,
-    first_count: Vec<f64>,
-    total_count_norm: f64,
-    first_count_norm: f64,
-}
-
-impl TriggerFingerprint {
-    fn dimension(&self) -> usize {
-        self.total_count.len()
-            + self.first_count.len()
-            + self
-                .by_rule
-                .values()
-                .map(|hits| hits.len() * 2)
-                .sum::<usize>()
+        self.price_volume.dimension + self.indicators.dimension
     }
 }
 
@@ -290,7 +204,6 @@ impl TriggerFingerprint {
 pub(super) struct EventSample {
     anchor: Anchor,
     fingerprint: EventFingerprint,
-    trigger_count: usize,
     outcome: Option<Outcome>,
 }
 
@@ -298,10 +211,4 @@ pub(super) struct EventSample {
 pub(super) struct MarketSchema {
     columns: HashMap<String, String>,
     indicator_columns: Vec<String>,
-}
-
-#[derive(Debug, Default, Clone)]
-pub(super) struct MarketEnvironment {
-    by_date: HashMap<String, Vec<Option<f64>>>,
-    channel_count: usize,
 }

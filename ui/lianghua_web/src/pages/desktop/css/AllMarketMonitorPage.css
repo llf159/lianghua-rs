@@ -492,6 +492,32 @@
   line-height: 1.45;
 }
 
+.all-market-composite-weights {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid #e8edf3;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.all-market-composite-weights-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.all-market-composite-weights-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
 .all-market-switch-group {
   grid-column: 1 / -1;
   display: grid;
@@ -1161,8 +1187,13 @@
   width: 92px;
 }
 
-.all-market-table th:nth-child(2),
-.all-market-table td:nth-child(2),
+.all-market-table th.all-market-composite-col,
+.all-market-table td.all-market-composite-col {
+  width: 72px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .all-market-table th.all-market-strategy-col,
 .all-market-table td.all-market-strategy-col {
   width: auto;
@@ -1172,8 +1203,6 @@
   text-overflow: clip;
 }
 
-.all-market-table th:nth-child(3),
-.all-market-table td:nth-child(3),
 .all-market-table th.all-market-intraday-watch-col,
 .all-market-table td.all-market-intraday-watch-col {
   width: 88px;

@@ -21,7 +21,6 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
@@ -210,18 +209,14 @@ pub struct StrategyTriggerRankingPageData {
 
 #[derive(Debug, Clone)]
 pub(super) struct RankingFingerprint {
-    trigger: TriggerFingerprint,
-    chip: ChannelFingerprint,
     price_volume: ChannelFingerprint,
     indicators: ChannelFingerprint,
-    market: Arc<ChannelFingerprint>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct RankingSample {
     anchor: Anchor,
     fingerprint: RankingFingerprint,
-    trigger_count: usize,
     outcome: Option<Outcome>,
     total_score: Option<f64>,
     original_rank: Option<i64>,
@@ -234,103 +229,35 @@ pub(super) struct ScoredCandidate {
     candidate_index: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct CandidateRulePosting {
-    candidate_index: usize,
-    hit_count: usize,
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RankingPruneStats {
-    overlap_candidates: usize,
-    market_pruned: usize,
     price_evaluated: usize,
     price_pruned: usize,
-    chip_pruned: usize,
     indicator_evaluated: usize,
-    indicator_pruned: usize,
-    timing_evaluated: usize,
-    timing_pruned: usize,
     scored: usize,
 }
 
 #[derive(Default)]
 pub(super) struct RankingPruneCounters {
-    overlap_candidates: AtomicUsize,
-    market_pruned: AtomicUsize,
     price_evaluated: AtomicUsize,
     price_pruned: AtomicUsize,
-    chip_pruned: AtomicUsize,
     indicator_evaluated: AtomicUsize,
-    indicator_pruned: AtomicUsize,
-    timing_evaluated: AtomicUsize,
-    timing_pruned: AtomicUsize,
     scored: AtomicUsize,
 }
 
 #[derive(Default)]
 pub(super) struct RankingTargetScratch {
-    candidate_intersection_weights: Vec<f64>,
-    candidate_timing_upper_weights: Vec<f64>,
-    candidate_rule_set_similarities: Vec<f64>,
-    candidate_trigger_upper_bounds: Vec<f64>,
-    candidate_aggregate_similarities: Vec<f64>,
-    candidate_generations: Vec<u32>,
-    generation: u32,
-    candidate_indices: Vec<usize>,
-    candidate_upper_buckets: Vec<Vec<usize>>,
     heap: BinaryHeap<Reverse<ScoredCandidate>>,
     prune_stats: RankingPruneStats,
 }
 
 impl RankingTargetScratch {
-    fn prepare(&mut self, candidate_count: usize, candidate_limit: usize) {
-        self.candidate_intersection_weights
-            .resize(candidate_count, 0.0);
-        self.candidate_timing_upper_weights
-            .resize(candidate_count, 0.0);
-        self.candidate_rule_set_similarities
-            .resize(candidate_count, 0.0);
-        self.candidate_trigger_upper_bounds
-            .resize(candidate_count, 0.0);
-        self.candidate_aggregate_similarities
-            .resize(candidate_count, 0.0);
-        self.candidate_generations.resize(candidate_count, 0);
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.candidate_generations.fill(0);
-            self.generation = 1;
-        }
-        self.candidate_indices.clear();
-        if self.candidate_upper_buckets.is_empty() {
-            self.candidate_upper_buckets.resize_with(101, Vec::new);
-        } else {
-            for bucket in &mut self.candidate_upper_buckets {
-                bucket.clear();
-            }
-        }
+    fn prepare(&mut self, candidate_limit: usize) {
         self.prune_stats = RankingPruneStats::default();
         self.heap.clear();
         let required_capacity = candidate_limit + 1;
         if self.heap.capacity() < required_capacity {
             self.heap.reserve(required_capacity);
-        }
-    }
-
-    fn add_candidate_rule_weight(
-        &mut self,
-        candidate_index: usize,
-        weight: f64,
-        timing_upper: f64,
-    ) {
-        if self.candidate_generations[candidate_index] != self.generation {
-            self.candidate_generations[candidate_index] = self.generation;
-            self.candidate_intersection_weights[candidate_index] = weight;
-            self.candidate_timing_upper_weights[candidate_index] = weight * timing_upper;
-            self.candidate_indices.push(candidate_index);
-        } else {
-            self.candidate_intersection_weights[candidate_index] += weight;
-            self.candidate_timing_upper_weights[candidate_index] += weight * timing_upper;
         }
     }
 }
@@ -408,8 +335,6 @@ pub(super) fn now_epoch_seconds() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::trigger_similarity::ranking::RankingTargetScratch;
-
     #[test]
     fn ranking_progress_preserves_phase_time_and_rejects_stale_counts() {
         let _compute = crate::trigger_similarity::ranking::RANKING_COMPUTE_LOCK
@@ -454,29 +379,5 @@ mod tests {
             .unwrap()
             .lock()
             .unwrap() = None;
-    }
-
-    #[test]
-    fn target_scratch_reuses_storage_without_leaking_rule_weights() {
-        let mut scratch = RankingTargetScratch::default();
-        scratch.prepare(8, 4);
-        scratch.add_candidate_rule_weight(3, 1.5, 0.5);
-        scratch.add_candidate_rule_weight(3, 0.5, 1.0);
-        assert_eq!(scratch.candidate_indices, vec![3]);
-        assert_eq!(scratch.candidate_intersection_weights[3], 2.0);
-        assert_eq!(scratch.candidate_timing_upper_weights[3], 1.25);
-
-        let weights_capacity = scratch.candidate_intersection_weights.capacity();
-        let indices_capacity = scratch.candidate_indices.capacity();
-        scratch.prepare(8, 4);
-        scratch.add_candidate_rule_weight(3, 4.0, 0.25);
-        assert_eq!(scratch.candidate_indices, vec![3]);
-        assert_eq!(scratch.candidate_intersection_weights[3], 4.0);
-        assert_eq!(scratch.candidate_timing_upper_weights[3], 1.0);
-        assert_eq!(
-            scratch.candidate_intersection_weights.capacity(),
-            weights_capacity
-        );
-        assert_eq!(scratch.candidate_indices.capacity(), indices_capacity);
     }
 }

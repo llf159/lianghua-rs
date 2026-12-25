@@ -1,28 +1,25 @@
 use crate::trigger_similarity::fingerprint::{
-    TemporalKernelWeights, append_temporal_signature_f64, get_temporal_kernel_weights,
-    temporal_signature,
+    TemporalKernelWeights, append_temporal_signature_f64, temporal_signature,
 };
 use crate::trigger_similarity::{
-    CHIP_SIMILARITY_WEIGHT, ChannelFingerprint, ChipObservation, EPS, INDICATOR_SIMILARITY_WEIGHT,
-    KERNEL_NAMES, MARKET_SIMILARITY_WEIGHT, MarketEnvironment, MarketObservation,
-    PRICE_VOLUME_SIMILARITY_WEIGHT, TRIGGER_SIMILARITY_WEIGHT,
+    ChannelFingerprint, EPS, INDICATOR_SIMILARITY_WEIGHT, KERNEL_NAMES, MarketObservation,
+    PRICE_VOLUME_SIMILARITY_WEIGHT,
 };
-
-use std::collections::HashMap;
-use std::sync::Arc;
 pub(super) fn build_price_volume_channels(
     rows: &[MarketObservation],
     segments: usize,
-    market_categories: [f64; 5],
-) -> Vec<Option<Vec<f64>>> {
-    let mut channels = vec![Vec::new(); 13];
+) -> (Vec<Option<Vec<f64>>>, Vec<Option<[f64; 2]>>) {
+    let mut channels = vec![Vec::with_capacity(rows.len()); 10];
     let mut previous_close: Option<f64> = None;
+    let mut abs_pct_sum = 0.0;
+    let mut abs_pct_count = 0usize;
     for row in rows {
-        let normalized_market_cap =
-            crate::data::extras::estimate_market_cap(row.amount, row.turnover)
-                .map(|value| (value.log10() / 5.0).clamp(0.0, 1.0));
         channels[0].push(row.close.filter(|v| *v > 0.0).map(f64::ln));
         channels[1].push(row.pct_chg);
+        if let Some(p) = row.pct_chg.filter(|v| v.is_finite()) {
+            abs_pct_sum += p.abs();
+            abs_pct_count += 1;
+        }
         channels[2].push(match (row.open, row.close) {
             (Some(o), Some(c)) if o.abs() > EPS => Some((c / o - 1.0) * 100.0),
             _ => None,
@@ -36,19 +33,17 @@ pub(super) fn build_price_volume_channels(
             _ => None,
         });
         channels[5].push(row.vol.filter(|v| *v >= 0.0).map(|v| (1.0 + v).ln()));
-        channels[6].push(row.amount.filter(|v| *v >= 0.0).map(|v| (1.0 + v).ln()));
-        channels[7].push(row.turnover);
-        channels[8].push(match (row.net_flow, row.vol) {
+        channels[6].push(match (row.net_flow, row.vol) {
             (Some(f), Some(v)) if v.abs() > EPS => Some(f / v),
             _ => None,
         });
-        channels[9].push(match (previous_close, row.open) {
+        channels[7].push(match (previous_close, row.open) {
             (Some(previous), Some(open)) if previous.abs() > EPS && open.abs() > EPS => {
                 Some((open / previous - 1.0) * 100.0)
             }
             _ => None,
         });
-        channels[10].push(match (row.open, row.close, row.low, row.high) {
+        channels[8].push(match (row.open, row.close, row.low, row.high) {
             (Some(open), Some(close), Some(low), Some(high))
                 if (high - low).abs() > EPS && high >= open.max(close) =>
             {
@@ -56,7 +51,7 @@ pub(super) fn build_price_volume_channels(
             }
             _ => None,
         });
-        channels[11].push(match (row.open, row.close, row.low, row.high) {
+        channels[9].push(match (row.open, row.close, row.low, row.high) {
             (Some(open), Some(close), Some(low), Some(high))
                 if (high - low).abs() > EPS && low <= open.min(close) =>
             {
@@ -64,71 +59,40 @@ pub(super) fn build_price_volume_channels(
             }
             _ => None,
         });
-        channels[12].push(normalized_market_cap);
         previous_close = row.close.filter(|value| value.is_finite());
     }
     let standardize = [
-        true, false, false, false, false, true, true, false, false, false, false, false, false,
+        true, false, false, false, false, true, false, false, false, false,
     ];
-    let mut fingerprints = channels
+    let fingerprints = channels
         .iter()
         .zip(standardize)
         .map(|(series, standardize)| temporal_signature(series, segments, standardize))
         .collect::<Vec<_>>();
-    fingerprints.push(Some(market_categories.to_vec()));
-    fingerprints
-}
-
-pub(super) fn market_category_features(ts_code: &str, stock_name: Option<&str>) -> [f64; 5] {
-    let mut features = [0.0; 5];
-    let index = match crate::utils::utils::board_category(ts_code, stock_name) {
-        "主板" => Some(0),
-        "科创板" => Some(1),
-        "创业板" => Some(2),
-        "北交所" => Some(3),
-        "ST" => Some(4),
+    let c_start = rows
+        .first()
+        .and_then(|r| r.close)
+        .filter(|v| v.is_finite() && *v > EPS);
+    let c_end = rows
+        .last()
+        .and_then(|r| r.close)
+        .filter(|v| v.is_finite() && *v > EPS);
+    let state = match (c_start, c_end) {
+        (Some(cs), Some(ce)) if abs_pct_count > 0 => {
+            let ret20 = (ce / cs - 1.0) * 100.0;
+            let vol20 = abs_pct_sum / abs_pct_count as f64;
+            Some([ret20 / 15.0, (vol20 - 2.5) / 2.0])
+        }
         _ => None,
     };
-    if let Some(index) = index {
-        features[index] = 1.0;
-    }
-    features
+    (fingerprints, vec![state])
 }
 
-pub(super) fn build_chip_fingerprint(
-    rows: &[ChipObservation],
+pub(super) fn build_price_volume_fingerprint(
+    rows: &[MarketObservation],
     segments: usize,
 ) -> ChannelFingerprint {
-    if rows.is_empty() {
-        return build_channel_fingerprint(Vec::new());
-    }
-    let series_list = [
-        rows.iter().map(|row| row.q).collect::<Vec<_>>(),
-        rows.iter().map(|row| row.g).collect::<Vec<_>>(),
-        rows.iter().map(|row| row.u).collect::<Vec<_>>(),
-    ];
-    // 筹码三维（CYQ_Q / CYQ_G / CYQ_U）既比较窗口内演变形态，也按物理尺度保留绝对区间位置
-    // （如成本水下与浮盈区间的同一库存/套牢语义不同）。
-    let scales = [(15.0, 10.0), (0.0, 15.0), (50.0, 30.0)];
-    let mut channels = Vec::with_capacity(3);
-    let mut state_values = Vec::with_capacity(3);
-    for (series, (center, scale)) in series_list.iter().zip(scales) {
-        channels.push(temporal_signature(series, segments, true));
-        let finite = series
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect::<Vec<_>>();
-        let state = if finite.is_empty() {
-            None
-        } else {
-            let mean = finite.iter().sum::<f64>() / finite.len() as f64;
-            let latest = *finite.last().unwrap_or(&mean);
-            Some([(latest - center) / scale, (mean - center) / scale])
-        };
-        state_values.push(state);
-    }
+    let (channels, state_values) = build_price_volume_channels(rows, segments);
     let mut fingerprint = build_channel_fingerprint(channels);
     fingerprint.dimension += state_values.iter().flatten().count() * 2;
     fingerprint.has_vectors |= state_values.iter().any(Option::is_some);
@@ -136,16 +100,102 @@ pub(super) fn build_chip_fingerprint(
     fingerprint
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndicatorTransform {
+    Raw,
+    PriceDeviationFromSelf,
+    DivByClosePct,
+    RelStdToDuokongLong,
+    LogPositive,
+    ClampTen,
+}
+
+pub(super) fn indicator_transform_for_column(name: &str) -> IndicatorTransform {
+    match name.to_ascii_lowercase().as_str() {
+        "duokong_short" | "duokong_long" => IndicatorTransform::PriceDeviationFromSelf,
+        "diff" | "dea" | "dif_w" | "dea_w" | "dif_m" | "dea_m" => IndicatorTransform::DivByClosePct,
+        "c_sigma" => IndicatorTransform::RelStdToDuokongLong,
+        "vr" | "vr_20" => IndicatorTransform::LogPositive,
+        "mfv_r" | "lgv_r" => IndicatorTransform::ClampTen,
+        _ => IndicatorTransform::Raw,
+    }
+}
+
+pub(super) fn find_duokong_long_index(columns: &[String]) -> Option<usize> {
+    columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("duokong_long"))
+}
+
+#[inline]
+fn apply_indicator_transform(
+    transform: IndicatorTransform,
+    val: f64,
+    close: f64,
+    duokong_long: f64,
+) -> f64 {
+    if !val.is_finite() {
+        return f64::NAN;
+    }
+    match transform {
+        IndicatorTransform::Raw => val,
+        IndicatorTransform::PriceDeviationFromSelf => {
+            if close.is_finite() && val.abs() > EPS {
+                (close - val) / val * 100.0
+            } else {
+                f64::NAN
+            }
+        }
+        IndicatorTransform::DivByClosePct => {
+            if close.is_finite() && close.abs() > EPS {
+                val / close * 100.0
+            } else {
+                f64::NAN
+            }
+        }
+        IndicatorTransform::RelStdToDuokongLong => {
+            let denom = if duokong_long.is_finite() && duokong_long.abs() > EPS {
+                duokong_long
+            } else if close.is_finite() && close.abs() > EPS {
+                close
+            } else {
+                return f64::NAN;
+            };
+            (val - denom) / denom * 100.0
+        }
+        IndicatorTransform::LogPositive => {
+            if val > 0.0 {
+                val.max(1e-6).ln()
+            } else {
+                f64::NAN
+            }
+        }
+        IndicatorTransform::ClampTen => val.clamp(-10.0, 10.0),
+    }
+}
+
 pub(super) fn build_indicator_channels(
     rows: &[MarketObservation],
-    count: usize,
+    columns: &[String],
     segments: usize,
 ) -> Vec<Option<Vec<f64>>> {
-    (0..count)
-        .map(|index| {
+    let dkl_idx = find_duokong_long_index(columns);
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, col_name)| {
+            let transform = indicator_transform_for_column(col_name);
             let series = rows
                 .iter()
-                .map(|row| row.indicators.get(index).copied().flatten())
+                .map(|row| {
+                    let v = row.indicators.get(index).copied().flatten()?;
+                    let c = row.close.unwrap_or(f64::NAN);
+                    let dkl = dkl_idx
+                        .and_then(|idx| row.indicators.get(idx).copied().flatten())
+                        .unwrap_or(f64::NAN);
+                    let transformed = apply_indicator_transform(transform, v, c, dkl);
+                    transformed.is_finite().then_some(transformed)
+                })
                 .collect::<Vec<_>>();
             temporal_signature(&series, segments, false)
         })
@@ -153,24 +203,35 @@ pub(super) fn build_indicator_channels(
 }
 
 pub(super) fn indicator_channel_groups(columns: &[String]) -> Vec<u8> {
-    // 已知指标按经济含义归组，自定义字段作为一组；不让字段数量改变组间权重。
+    // v22 纯客观横向可比 4 语义组（兜底自定义归第 5 组）：
+    // 0: 中长周期位置（RSV_C30 / RSV_C90 / J_W / J_M）
+    // 1: 无量纲趋势偏离（DUOKONG / DIFF / DEA / DIF_W / DEA_W / DIF_M / DEA_M / C_SIGMA / MA / MACD）
+    // 2: 摆动与结构（K / D / J / RSI / BRICK / ER / BUPIAO）
+    // 3: 相对量能、相对资金流与波动率（VR / ATR / MFV_R / LGV_R / BOLL / STD）
+    // 4: 其他自定义无量纲字段
     columns
         .iter()
         .map(|name| {
-            let name = name.to_ascii_lowercase();
-            let family = name
+            let lower = name.to_ascii_lowercase();
+            match lower.as_str() {
+                "rsv_c30" | "rsv_c90" | "j_w" | "j_m" => return 0,
+                "duokong_short" | "duokong_long" | "diff" | "dea" | "dif_w" | "dea_w"
+                | "dif_m" | "dea_m" | "c_sigma" => return 1,
+                "brick" | "er" | "bupiao_short" | "bupiao_long" => return 2,
+                "mfv_r" | "lgv_r" => return 3,
+                _ => {}
+            }
+            let family = lower
                 .split(['_', '.', '('])
                 .next()
-                .unwrap_or(&name)
+                .unwrap_or(&lower)
                 .trim_end_matches(|c: char| c.is_ascii_digit());
             match family {
-                "ma" | "ema" | "sma" | "macd" | "dif" | "dea" | "trix" | "dmi" | "adx" => 0,
-                "kdj" | "k" | "d" | "j" | "rsi" | "wr" | "cci" | "bias" | "roc" | "mtm" => 1,
-                "atr" | "boll" | "std" | "stddev" | "hv" | "volatility" => 2,
-                "obv" | "vr" | "vma" | "volume" | "turnover" => 3,
-                "flow" | "moneyflow" | "netflow" | "mf" => 4,
-                "cyq" | "chip" | "winner" | "cost" => 5,
-                _ => 6,
+                "ma" | "ema" | "sma" | "macd" | "dif" | "dea" | "trix" | "dmi" | "adx" => 1,
+                "kdj" | "k" | "d" | "j" | "rsi" | "wr" | "cci" | "bias" | "roc" | "mtm" => 2,
+                "atr" | "boll" | "std" | "stddev" | "hv" | "volatility" | "obv" | "vr" | "vma"
+                | "volume" | "turnover" | "flow" | "moneyflow" | "netflow" | "mf" => 3,
+                _ => 4,
             }
         })
         .collect()
@@ -182,7 +243,7 @@ pub(super) fn build_indicator_fingerprint(
     segments: usize,
 ) -> ChannelFingerprint {
     let mut fingerprint =
-        build_channel_fingerprint(build_indicator_channels(rows, columns.len(), segments));
+        build_channel_fingerprint(build_indicator_channels(rows, columns, segments));
     fingerprint.channel_groups = indicator_channel_groups(columns);
     fingerprint
 }
@@ -248,26 +309,6 @@ impl ChannelBuilder {
         self.channel_offsets.push(self.normalized_values.len());
     }
 
-    fn push_raw_slice(&mut self, values: &[f64]) {
-        let start = self.normalized_values.len();
-        self.has_vectors = true;
-        self.dimension += values.len();
-        let norm = vector_norm(values);
-        if norm <= EPS {
-            self.channel_states.push(1);
-            self.all_channels_nonzero = false;
-            self.normalized_values
-                .extend(std::iter::repeat_n(0.0, values.len()));
-        } else {
-            self.channel_states.push(2);
-            let inv_norm = 1.0 / norm;
-            self.normalized_values
-                .extend(values.iter().map(|&v| v * inv_norm));
-        }
-        let _ = start;
-        self.channel_offsets.push(self.normalized_values.len());
-    }
-
     fn finish(
         self,
         channel_groups: Vec<u8>,
@@ -296,17 +337,14 @@ pub(super) fn build_price_volume_fingerprint_soa(
     close: &[f64],
     pct_chg: &[f64],
     vol: &[f64],
-    amount: &[f64],
-    turnover: &[f64],
     net_flow: &[f64],
     segments: usize,
-    market_categories: [f64; 5],
     weights: &TemporalKernelWeights,
     scratch: &mut Vec<f64>,
 ) -> ChannelFingerprint {
     let len = close.len();
     let sig_len = segments + KERNEL_NAMES.len() + 1;
-    let mut builder = ChannelBuilder::with_capacity(14, 13 * sig_len + 5);
+    let mut builder = ChannelBuilder::with_capacity(10, 10 * sig_len);
     scratch.resize(len, f64::NAN);
 
     // 0: ln(close), standardize=true
@@ -363,17 +401,7 @@ pub(super) fn build_price_volume_fingerprint_soa(
     }
     builder.push_temporal_f64(scratch, segments, true, weights);
 
-    // 6: ln(1 + amount), standardize=true
-    for i in 0..len {
-        let a = amount[i];
-        scratch[i] = if a >= 0.0 { (1.0 + a).ln() } else { f64::NAN };
-    }
-    builder.push_temporal_f64(scratch, segments, true, weights);
-
-    // 7: turnover
-    builder.push_temporal_f64(turnover, segments, false, weights);
-
-    // 8: net_flow / vol
+    // 6: net_flow / vol
     for i in 0..len {
         let f = net_flow[i];
         let v = vol[i];
@@ -385,7 +413,7 @@ pub(super) fn build_price_volume_fingerprint_soa(
     }
     builder.push_temporal_f64(scratch, segments, false, weights);
 
-    // 9: gap (open / prev_close - 1) * 100, 首日 prev_close 为 None
+    // 7: gap (open / prev_close - 1) * 100, 首日 prev_close 为 None
     let mut prev_close = f64::NAN;
     for i in 0..len {
         let o = open[i];
@@ -403,7 +431,7 @@ pub(super) fn build_price_volume_fingerprint_soa(
     }
     builder.push_temporal_f64(scratch, segments, false, weights);
 
-    // 10: upper shadow
+    // 8: upper shadow
     for i in 0..len {
         let o = open[i];
         let c = close[i];
@@ -424,7 +452,7 @@ pub(super) fn build_price_volume_fingerprint_soa(
     }
     builder.push_temporal_f64(scratch, segments, false, weights);
 
-    // 11: lower shadow
+    // 9: lower shadow
     for i in 0..len {
         let o = open[i];
         let c = close[i];
@@ -445,170 +473,64 @@ pub(super) fn build_price_volume_fingerprint_soa(
     }
     builder.push_temporal_f64(scratch, segments, false, weights);
 
-    // 12: normalized_market_cap
-    for i in 0..len {
-        let a = amount[i];
-        let t = turnover[i];
-        scratch[i] = crate::data::extras::estimate_market_cap(
-            a.is_finite().then_some(a),
-            t.is_finite().then_some(t),
-        )
-        .map(|value| (value.log10() / 5.0).clamp(0.0, 1.0))
-        .unwrap_or(f64::NAN);
-    }
-    builder.push_temporal_f64(scratch, segments, false, weights);
-
-    // 13: market categories
-    builder.push_raw_slice(&market_categories);
-    builder.finish(vec![0; 14], Vec::new())
-}
-
-pub(super) fn build_chip_fingerprint_soa(
-    q: &[f64],
-    g: &[f64],
-    u: &[f64],
-    segments: usize,
-) -> ChannelFingerprint {
-    if q.is_empty() {
-        return build_channel_fingerprint(Vec::new());
-    }
-    let weights = get_temporal_kernel_weights(q.len());
-    let sig_len = segments + KERNEL_NAMES.len() + 1;
-    let mut builder = ChannelBuilder::with_capacity(3, 3 * sig_len);
-    let scales = [(15.0, 10.0), (0.0, 15.0), (50.0, 30.0)];
-    let mut state_values = Vec::with_capacity(3);
-    for (series, (center, scale)) in [q, g, u].into_iter().zip(scales) {
-        builder.push_temporal_f64(series, segments, true, &weights);
-        let mut sum = 0.0;
-        let mut count = 0usize;
-        let mut latest = f64::NAN;
-        for &v in series {
-            if v.is_finite() {
-                sum += v;
-                count += 1;
-                latest = v;
-            }
+    let mut abs_pct_sum = 0.0;
+    let mut abs_pct_count = 0usize;
+    for &p in pct_chg {
+        if p.is_finite() {
+            abs_pct_sum += p.abs();
+            abs_pct_count += 1;
         }
-        let state = if count == 0 {
-            None
-        } else {
-            let mean = sum / count as f64;
-            Some([(latest - center) / scale, (mean - center) / scale])
-        };
-        state_values.push(state);
     }
-    builder.finish(vec![0; 3], state_values)
+    let state = if len > 0
+        && close[0].is_finite()
+        && close[0] > EPS
+        && close[len - 1].is_finite()
+        && close[len - 1] > EPS
+        && abs_pct_count > 0
+    {
+        let ret20 = (close[len - 1] / close[0] - 1.0) * 100.0;
+        let vol20 = abs_pct_sum / abs_pct_count as f64;
+        Some([ret20 / 15.0, (vol20 - 2.5) / 2.0])
+    } else {
+        None
+    };
+
+    builder.finish(vec![0; 10], vec![state])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_indicator_fingerprint_soa(
     indicators: &[Vec<f64>],
+    close: &[f64],
     start: usize,
     end: usize,
+    transforms: &[IndicatorTransform],
+    duokong_long_idx: Option<usize>,
     channel_groups: &[u8],
     segments: usize,
     weights: &TemporalKernelWeights,
+    scratch: &mut Vec<f64>,
 ) -> ChannelFingerprint {
     let count = indicators.len();
+    let len = end - start;
     let sig_len = segments + KERNEL_NAMES.len() + 1;
     let mut builder = ChannelBuilder::with_capacity(count, count * sig_len);
-    for series in indicators {
-        builder.push_temporal_f64(&series[start..end], segments, false, weights);
+    let close_slice = &close[start..end];
+    let dkl_slice = duokong_long_idx.map(|idx| &indicators[idx][start..end]);
+    for (series, &transform) in indicators.iter().zip(transforms) {
+        let src = &series[start..end];
+        if transform == IndicatorTransform::Raw {
+            builder.push_temporal_f64(src, segments, false, weights);
+        } else {
+            scratch.resize(len, f64::NAN);
+            for i in 0..len {
+                let dkl = dkl_slice.map_or(f64::NAN, |s| s[i]);
+                scratch[i] = apply_indicator_transform(transform, src[i], close_slice[i], dkl);
+            }
+            builder.push_temporal_f64(scratch, segments, false, weights);
+        }
     }
     builder.finish(channel_groups.to_vec(), Vec::new())
-}
-
-pub(super) fn build_environment_fingerprint_map(
-    environment: &MarketEnvironment,
-    all_trade_dates: &[String],
-    window_trade_days: usize,
-    segments: usize,
-) -> HashMap<String, ChannelFingerprint> {
-    all_trade_dates
-        .iter()
-        .enumerate()
-        .map(|(end_index, end_date)| {
-            let start_index = (end_index + 1).saturating_sub(window_trade_days);
-            (end_date.clone(), {
-                let window_dates = &all_trade_dates[start_index..=end_index];
-                let mut channels = Vec::with_capacity(environment.channel_count);
-                let mut state_values = Vec::with_capacity(environment.channel_count);
-                for index in 0..environment.channel_count {
-                    let series = window_dates
-                        .iter()
-                        .map(|date| {
-                            environment
-                                .by_date
-                                .get(date)
-                                .and_then(|values| values.get(index))
-                                .copied()
-                                .flatten()
-                        })
-                        .collect::<Vec<_>>();
-                    channels.push(temporal_signature(&series, segments, true));
-                    let values = series
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .filter(|value| {
-                            value.is_finite() && (!matches!(index, 2 | 6) || *value >= 0.0)
-                        })
-                        .map(|value| {
-                            if matches!(index, 2 | 6) {
-                                value.ln_1p()
-                            } else {
-                                value
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    let state = if values.len() < 2 {
-                        None
-                    } else {
-                        let mean = values.iter().sum::<f64>() / values.len() as f64;
-                        let std = (values
-                            .iter()
-                            .map(|value| (value - mean).powi(2))
-                            .sum::<f64>()
-                            / values.len() as f64)
-                            .sqrt();
-                        // 状态保留数值幅度，绝对涨跌与换手率用log1p压缩长尾，不做窗口归一化。
-                        // 成交额仍使用窗口之前的历史基线，避免长期市场扩容让绝对量额不可比。
-                        let (center, scale) = match index {
-                            3 => (0.5, 0.25),
-                            4 => (0.0, 0.1),
-                            5 => {
-                                let previous = all_trade_dates
-                                    [start_index.saturating_sub(252)..start_index]
-                                    .iter()
-                                    .filter_map(|date| {
-                                        environment
-                                            .by_date
-                                            .get(date)
-                                            .and_then(|values| values.get(index))
-                                            .copied()
-                                            .flatten()
-                                    })
-                                    .filter(|value| value.is_finite())
-                                    .collect::<Vec<_>>();
-                                if previous.is_empty() {
-                                    state_values.push(None);
-                                    continue;
-                                }
-                                (previous.iter().sum::<f64>() / previous.len() as f64, 1.0)
-                            }
-                            _ => (0.0, 1.0),
-                        };
-                        Some([(mean - center) / scale, std / scale])
-                    };
-                    state_values.push(state);
-                }
-                let mut fingerprint = build_channel_fingerprint(channels);
-                fingerprint.dimension += state_values.iter().flatten().count() * 2;
-                fingerprint.has_vectors |= state_values.iter().any(Option::is_some);
-                fingerprint.state_values = state_values;
-                fingerprint
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -793,15 +715,6 @@ pub(super) fn build_channel_fingerprint(vectors: Vec<Option<Vec<f64>>>) -> Chann
     }
 }
 
-pub(super) fn share_environment_fingerprints(
-    fingerprints: HashMap<String, ChannelFingerprint>,
-) -> HashMap<String, Arc<ChannelFingerprint>> {
-    fingerprints
-        .into_iter()
-        .map(|(trade_date, fingerprint)| (trade_date, Arc::new(fingerprint)))
-        .collect()
-}
-
 pub(super) fn cached_channel_similarity(
     target: &ChannelFingerprint,
     candidate: &ChannelFingerprint,
@@ -877,21 +790,12 @@ pub(super) fn cached_channel_similarity(
     })
 }
 
-pub(super) fn final_similarity(
-    trigger: Option<f64>,
-    chip: Option<f64>,
-    price: Option<f64>,
-    indicator: Option<f64>,
-    market: Option<f64>,
-) -> f64 {
+pub(super) fn final_similarity(price: Option<f64>, indicator: Option<f64>) -> f64 {
     let mut total = 0.0;
     let mut weight = 0.0;
     for (score, w) in [
-        (trigger, TRIGGER_SIMILARITY_WEIGHT),
-        (chip, CHIP_SIMILARITY_WEIGHT),
         (price, PRICE_VOLUME_SIMILARITY_WEIGHT),
         (indicator, INDICATOR_SIMILARITY_WEIGHT),
-        (market, MARKET_SIMILARITY_WEIGHT),
     ] {
         if let Some(score) = score {
             total += score * w;
@@ -1240,117 +1144,22 @@ impl PackedChannelMatrix {
 #[cfg(test)]
 mod tests {
     use crate::trigger_similarity::ANCHOR_CHUNK_SIZE;
-    use crate::trigger_similarity::CHIP_SIMILARITY_WEIGHT;
-    use crate::trigger_similarity::ChipObservation;
     use crate::trigger_similarity::INDICATOR_SIMILARITY_WEIGHT;
-    use crate::trigger_similarity::MARKET_SIMILARITY_WEIGHT;
     use crate::trigger_similarity::MarketObservation;
     use crate::trigger_similarity::PRICE_VOLUME_SIMILARITY_WEIGHT;
-    use crate::trigger_similarity::TRIGGER_SIMILARITY_WEIGHT;
     use crate::trigger_similarity::channel::build_channel_fingerprint;
-    use crate::trigger_similarity::channel::build_chip_fingerprint;
-    use crate::trigger_similarity::channel::build_environment_fingerprint_map;
     use crate::trigger_similarity::channel::build_price_volume_channels;
     use crate::trigger_similarity::channel::cached_channel_similarity;
     use crate::trigger_similarity::channel::cosine_similarity;
     use crate::trigger_similarity::channel::dot_product;
     use crate::trigger_similarity::channel::final_similarity;
-    use crate::trigger_similarity::channel::market_category_features;
     use crate::trigger_similarity::channel::scalar_dot_product;
-    use crate::trigger_similarity::channel::share_environment_fingerprints;
     use crate::trigger_similarity::load::load_all_trade_dates;
-    use crate::trigger_similarity::load::load_market_environment;
     use crate::trigger_similarity::load::load_market_schema;
     use crate::trigger_similarity::load::open_result_conn;
     use crate::trigger_similarity::ranking::samples::build_ranking_samples_for_chunk;
     use crate::trigger_similarity::ranking::samples::load_history_anchors;
     use crate::trigger_similarity::sample::load_benchmark_rows;
-
-    use std::collections::HashMap;
-
-    #[test]
-    fn market_fingerprints_retain_level_and_use_only_past_observations() {
-        let dates: Vec<String> = (1..=3).map(|day| format!("202401{day:02}")).collect();
-        let mut falling = crate::trigger_similarity::MarketEnvironment {
-            channel_count: 1,
-            by_date: dates
-                .iter()
-                .enumerate()
-                .map(|(index, date)| (date.clone(), vec![Some(index as f64 - 2.0)]))
-                .collect(),
-        };
-        let rising = crate::trigger_similarity::MarketEnvironment {
-            channel_count: 1,
-            by_date: dates
-                .iter()
-                .enumerate()
-                .map(|(index, date)| (date.clone(), vec![Some(index as f64)]))
-                .collect(),
-        };
-        let left = build_environment_fingerprint_map(&falling, &dates, 3, 2);
-        let right = build_environment_fingerprint_map(&rising, &dates, 3, 2);
-        assert_eq!(
-            left[&dates[2]].normalized_values,
-            right[&dates[2]].normalized_values
-        );
-        assert!(cached_channel_similarity(&left[&dates[2]], &right[&dates[2]]).unwrap() < 99.0);
-        falling.by_date.insert(dates[2].clone(), vec![Some(1000.0)]);
-        let revised = build_environment_fingerprint_map(&falling, &dates, 3, 2);
-        assert_eq!(
-            revised[&dates[1]].normalized_values,
-            left[&dates[1]].normalized_values
-        );
-        assert_eq!(
-            revised[&dates[1]].state_values,
-            left[&dates[1]].state_values
-        );
-    }
-
-    #[test]
-    fn market_states_distinguish_positive_levels_and_volatility() {
-        let dates = vec!["20240101".to_string(), "20240102".to_string()];
-        for (channel, low, high) in [(2, 1.0, 4.0), (3, 0.3, 0.7), (6, 3.0, 10.0)] {
-            let fingerprints = [low, (low + high) / 2.0, high].map(|level| {
-                let mut values = vec![None; 7];
-                values[channel] = Some(level);
-                let environment = crate::trigger_similarity::MarketEnvironment {
-                    channel_count: 7,
-                    by_date: dates
-                        .iter()
-                        .map(|date| (date.clone(), values.clone()))
-                        .collect(),
-                };
-                build_environment_fingerprint_map(&environment, &dates, 2, 2)
-                    .remove(&dates[1])
-                    .unwrap()
-            });
-            let equal = cached_channel_similarity(&fingerprints[0], &fingerprints[0]).unwrap();
-            let near = cached_channel_similarity(&fingerprints[0], &fingerprints[1]).unwrap();
-            let far = cached_channel_similarity(&fingerprints[0], &fingerprints[2]).unwrap();
-            assert_eq!(equal, 100.0);
-            assert!(
-                equal > near && near > far && far < 75.0,
-                "channel={channel}: {near}, {far}"
-            );
-        }
-        let fingerprints = [1.0, 3.0].map(|amplitude| {
-            let environment = crate::trigger_similarity::MarketEnvironment {
-                channel_count: 1,
-                by_date: HashMap::from([
-                    (dates[0].clone(), vec![Some(-amplitude)]),
-                    (dates[1].clone(), vec![Some(amplitude)]),
-                ]),
-            };
-            build_environment_fingerprint_map(&environment, &dates, 2, 2)
-                .remove(&dates[1])
-                .unwrap()
-        });
-        assert_eq!(
-            fingerprints[0].normalized_values,
-            fingerprints[1].normalized_values
-        );
-        assert!(cached_channel_similarity(&fingerprints[0], &fingerprints[1]).unwrap() < 75.0);
-    }
 
     #[test]
     fn duplicate_indicator_columns_do_not_change_family_weights() {
@@ -1476,60 +1285,61 @@ mod tests {
             row("20240102", 12.0, 12.2, 10.8, 11.0),
             row("20240103", 11.0, 15.0, 10.8, 12.0),
         ];
-        let channels = build_price_volume_channels(
-            &observations,
-            3,
-            market_category_features("688001.SH", Some("*ST 测试")),
-        );
+        let (channels, states) = build_price_volume_channels(&observations, 3);
 
-        let gap = channels[9].as_ref().expect("gap channel");
+        let gap = channels[7].as_ref().expect("gap channel");
         assert_eq!(gap[0], 0.0);
         assert!((gap[1] - 14.285714285714286).abs() < 1e-12);
         assert!((gap[2] - 0.0).abs() < 1e-12);
 
-        let upper_wick = channels[10].as_ref().expect("upper wick channel");
+        let upper_wick = channels[8].as_ref().expect("upper wick channel");
         assert!((upper_wick[1] - 0.14285714285714285).abs() < 1e-12);
         assert!((upper_wick[2] - 0.7142857142857143).abs() < 1e-12);
 
-        let lower_wick = channels[11].as_ref().expect("lower wick channel");
+        let lower_wick = channels[9].as_ref().expect("lower wick channel");
         assert!((lower_wick[1] - 0.14285714285714285).abs() < 1e-12);
         assert!((lower_wick[2] - 0.047619047619047616).abs() < 1e-12);
 
-        let market_cap = channels[12].as_ref().expect("market cap channel");
-        assert!(market_cap.iter().any(|value| *value > 0.0));
-        let mut large_observations = observations.clone();
-        for row in &mut large_observations {
-            row.amount = Some(100_000_000.0);
-        }
-        let large_market_cap = build_price_volume_channels(
-            &large_observations,
-            3,
-            market_category_features("688001.SH", Some("*ST 测试")),
-        )[12]
-            .clone()
-            .expect("large market cap channel");
-        assert!(cosine_similarity(market_cap, &large_market_cap) < 100.0);
-        let mut missing_observations = observations.clone();
-        for row in &mut missing_observations {
-            row.turnover = None;
-        }
-        assert!(
-            build_price_volume_channels(
-                &missing_observations,
-                3,
-                market_category_features("688001.SH", Some("*ST 测试")),
-            )[12]
-                .is_none()
-        );
-        assert_eq!(channels.len(), 14);
-        assert_eq!(
-            channels[13].as_deref(),
-            Some([0.0, 0.0, 0.0, 0.0, 1.0].as_slice())
-        );
-        let main_board = market_category_features("600000.SH", Some("浦发银行"));
-        let growth_board = market_category_features("300001.SZ", Some("特锐德"));
-        assert_eq!(cosine_similarity(&main_board, &main_board), 100.0);
-        assert_eq!(cosine_similarity(&main_board, &growth_board), 50.0);
+        assert_eq!(channels.len(), 10);
+        assert_eq!(states.len(), 1);
+        assert!(states[0].is_some());
+    }
+
+    #[test]
+    fn objective_indicator_transform_is_price_scale_invariant() {
+        let make = |scale: f64| {
+            [
+                ("20240101", 10.0, 9.5, 0.2, 10.2),
+                ("20240102", 10.5, 9.8, 0.3, 10.6),
+                ("20240103", 11.2, 10.1, 0.45, 11.0),
+            ]
+            .into_iter()
+            .map(|(d, c, dkl, diff, csig)| MarketObservation {
+                trade_date: d.to_string(),
+                open: Some(c * scale),
+                high: Some(c * 1.02 * scale),
+                low: Some(c * 0.98 * scale),
+                close: Some(c * scale),
+                pct_chg: Some(1.0),
+                vol: Some(100.0),
+                amount: Some(1000.0 * scale),
+                turnover: Some(2.0),
+                net_flow: Some(10.0),
+                indicators: vec![Some(dkl * scale), Some(diff * scale), Some(csig * scale)],
+            })
+            .collect::<Vec<_>>()
+        };
+        let cols = vec![
+            "DUOKONG_LONG".to_string(),
+            "DIFF".to_string(),
+            "C_SIGMA".to_string(),
+        ];
+        let low_price =
+            crate::trigger_similarity::channel::build_indicator_fingerprint(&make(1.0), &cols, 3);
+        let high_price =
+            crate::trigger_similarity::channel::build_indicator_fingerprint(&make(10.0), &cols, 3);
+        let sim = cached_channel_similarity(&low_price, &high_price).expect("similarity");
+        assert!((sim - 100.0).abs() < 1e-9, "expected 100.0, got {sim}");
     }
 
     #[test]
@@ -1541,40 +1351,10 @@ mod tests {
 
     #[test]
     fn calibrated_similarity_weights_sum_to_one_and_renormalize_missing_channels() {
-        let weight_sum = TRIGGER_SIMILARITY_WEIGHT
-            + CHIP_SIMILARITY_WEIGHT
-            + PRICE_VOLUME_SIMILARITY_WEIGHT
-            + INDICATOR_SIMILARITY_WEIGHT
-            + MARKET_SIMILARITY_WEIGHT;
+        let weight_sum = PRICE_VOLUME_SIMILARITY_WEIGHT + INDICATOR_SIMILARITY_WEIGHT;
         assert!((weight_sum - 1.0).abs() < 1e-12);
-        let expected = 100.0 * TRIGGER_SIMILARITY_WEIGHT
-            / (TRIGGER_SIMILARITY_WEIGHT + PRICE_VOLUME_SIMILARITY_WEIGHT);
-        assert!((final_similarity(Some(100.0), None, Some(0.0), None, None) - expected).abs() < 1e-9);
-        assert!((final_similarity(None, Some(80.0), Some(60.0), None, None) - 70.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn chip_fingerprint_distinguishes_3d_cost_gap_regimes() {
-        let make = |g_offset: f64| {
-            ["20240101", "20240102", "20240103"]
-                .iter()
-                .enumerate()
-                .map(|(i, d)| ChipObservation {
-                    trade_date: (*d).to_string(),
-                    q: Some(14.0 + i as f64 * 0.5),
-                    g: Some(g_offset + i as f64 * 1.0),
-                    u: Some(25.0 - i as f64 * 2.0),
-                })
-                .collect::<Vec<_>>()
-        };
-        let underwater = build_chip_fingerprint(&make(-10.0), 3);
-        let near_underwater = build_chip_fingerprint(&make(-8.0), 3);
-        let floating_profit = build_chip_fingerprint(&make(18.0), 3);
-        let self_sim = cached_channel_similarity(&underwater, &underwater).unwrap();
-        let near_sim = cached_channel_similarity(&underwater, &near_underwater).unwrap();
-        let far_sim = cached_channel_similarity(&underwater, &floating_profit).unwrap();
-        assert!((self_sim - 100.0).abs() < 1e-9);
-        assert!(self_sim > near_sim && near_sim > far_sim);
+        assert!((final_similarity(Some(80.0), Some(60.0)) - 70.0).abs() < 1e-9);
+        assert!((final_similarity(Some(80.0), None) - 80.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1603,12 +1383,6 @@ mod tests {
         let cutoff_date = all_trade_dates[all_trade_dates.len() - 1 - horizon].clone();
         let earliest_date = all_trade_dates[19].clone();
         let schema = load_market_schema(&conn).expect("load market schema");
-        let environment =
-            load_market_environment(&conn, &all_trade_dates[0], &target_date, &schema)
-                .expect("load environment");
-        let environment_fingerprints = share_environment_fingerprints(
-            build_environment_fingerprint_map(&environment, &all_trade_dates, 20, 5),
-        );
         let benchmark_rows =
             load_benchmark_rows(&conn, &all_trade_dates[0], &target_date, "000001.SH")
                 .expect("load benchmark");
@@ -1618,7 +1392,6 @@ mod tests {
         let anchor_count = anchors.len();
         let started = std::time::Instant::now();
         let mut built = 0;
-        let mut rule_catalog = crate::trigger_similarity::RuleCatalog::default();
         let mut anchor_iter = anchors.into_iter();
         loop {
             let chunk = anchor_iter
@@ -1632,8 +1405,6 @@ mod tests {
                 &conn,
                 chunk,
                 &schema,
-                &all_trade_dates,
-                &environment_fingerprints,
                 &benchmark_rows,
                 None,
                 5,
@@ -1641,7 +1412,6 @@ mod tests {
                 &target_date,
                 true,
                 None,
-                &mut rule_catalog,
             )
             .expect("build candidate fingerprints")
             .len();

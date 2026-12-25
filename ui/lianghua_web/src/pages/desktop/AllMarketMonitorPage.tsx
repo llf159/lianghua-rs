@@ -69,6 +69,7 @@ const PRICE_TICK_SIZE = 0.01;
 const DEFAULT_VOLUME_RATIO_THRESHOLD = 10;
 const DEFAULT_RANK_HIGHLIGHT_THRESHOLD = 300;
 const DEFAULT_TOP_LIMIT = 50;
+const DEFAULT_COMPOSITE_WEIGHT = 1;
 const SPEED_PERIOD_OPTIONS = [10, 30, 60] as const;
 
 const LS_KEY_SPEED_PERIOD = "am_speed_period";
@@ -77,6 +78,9 @@ const LS_KEY_SPEED_MIN_TICKS = "am_speed_min_ticks";
 const LS_KEY_VOLUME_RATIO_THRESHOLD = "am_volume_ratio_threshold";
 const LS_KEY_RANK_HIGHLIGHT_THRESHOLD = "am_rank_highlight_threshold";
 const LS_KEY_TOP_LIMIT = "am_top_limit";
+const LS_KEY_COMPOSITE_WEIGHT_TRIGGER = "am_composite_weight_trigger";
+const LS_KEY_COMPOSITE_WEIGHT_WATCH = "am_composite_weight_watch";
+const LS_KEY_COMPOSITE_WEIGHT_SIM = "am_composite_weight_sim";
 const LS_KEY_OTHER_SORT_EXPRESSION = "am_other_sort_expression";
 const LS_KEY_OTHER_SORT_DIRECTION = "am_other_sort_direction";
 const LS_KEY_COMPACT_MODE = "am_compact_mode";
@@ -151,6 +155,7 @@ function readStoredTemplates() {
 }
 
 type PrimarySortKey =
+  | "composite_score"
   | "other_sort_value"
   | "realtime_change_pct"
   | "speed_pct"
@@ -161,6 +166,7 @@ type HitPanelMode =
 type SpeedPeriod = (typeof SPEED_PERIOD_OPTIONS)[number];
 type BoardFilter = (typeof STOCK_PICK_BOARD_OPTIONS)[number] | "自选";
 type SortKey =
+  | "composite_score"
   | "strategy_trigger"
   | "intraday_watch"
   | "similarity_rank"
@@ -174,6 +180,7 @@ type SortKey =
   | "total_mv_yi";
 
 const NORMAL_MODE_COLUMN_OPTIONS = [
+  { key: "composite_score", label: "综合" },
   { key: "strategy_trigger", label: "触发策略" },
   { key: "intraday_watch", label: "盘中观察" },
   { key: "similarity_rank", label: "相似榜" },
@@ -222,8 +229,19 @@ type MonitorRefreshConfig = {
   triggerLookbackDays: number;
 };
 
+type CompositeScoreBreakdown = {
+  score: number | null;
+  triggerPct: number | null;
+  watchPct: number | null;
+  simPct: number | null;
+};
+
 type DisplayRow = AllMarketMonitorRow & {
   speed_pct?: number | null;
+  composite_score?: number | null;
+  composite_trigger_pct?: number | null;
+  composite_watch_pct?: number | null;
+  composite_sim_pct?: number | null;
 };
 
 type SpeedHitRecord = DisplayRow & {
@@ -271,6 +289,49 @@ function parseNonNegativeIntegerInput(value: string, fallback: number) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(0, Math.trunc(parsed));
+}
+
+function parseNonNegativeWeightInput(value: string, fallback: number) {
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return parsed;
+}
+
+function buildPercentileMap(
+  entries: Array<{ code: string; value: number }>,
+  higherIsBetter: boolean,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  const n = entries.length;
+  if (n === 0) return map;
+  entries.sort((a, b) => (higherIsBetter ? a.value - b.value : b.value - a.value));
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    while (j + 1 < n && entries[j + 1].value === entries[i].value) {
+      j += 1;
+    }
+    const pct = (((i + j) / 2 + 1) / n) * 100;
+    for (let k = i; k <= j; k += 1) {
+      map.set(entries[k].code, pct);
+    }
+    i = j + 1;
+  }
+  return map;
+}
+
+function formatCompositeScoreTitle(
+  row: DisplayRow,
+  weights: [number, number, number],
+) {
+  if (!isFiniteNumber(row.composite_score)) {
+    return "触发分、观察分与相似榜均缺失或对应权重为 0";
+  }
+  const fmtDim = (label: string, pct: number | null | undefined) =>
+    isFiniteNumber(pct) ? `${label}分位 ${pct.toFixed(1)}` : `${label} 缺失(计0)`;
+  return `综合 ${row.composite_score.toFixed(1)}（${fmtDim("触发", row.composite_trigger_pct)} · ${fmtDim("观察", row.composite_watch_pct)} · ${fmtDim("相似", row.composite_sim_pct)} · 权重 ${weights[0]}:${weights[1]}:${weights[2]}）`;
 }
 
 function withDefaultText(value: string, fallback: number) {
@@ -816,6 +877,31 @@ export default function AllMarketMonitorPage() {
   const [topLimitText, setTopLimitText] = useState(() =>
     String(readLocalStorageNumber(LS_KEY_TOP_LIMIT, DEFAULT_TOP_LIMIT)),
   );
+  const [compositeWeightTriggerText, setCompositeWeightTriggerText] = useState(
+    () =>
+      String(
+        readLocalStorageNumber(
+          LS_KEY_COMPOSITE_WEIGHT_TRIGGER,
+          DEFAULT_COMPOSITE_WEIGHT,
+        ),
+      ),
+  );
+  const [compositeWeightWatchText, setCompositeWeightWatchText] = useState(() =>
+    String(
+      readLocalStorageNumber(
+        LS_KEY_COMPOSITE_WEIGHT_WATCH,
+        DEFAULT_COMPOSITE_WEIGHT,
+      ),
+    ),
+  );
+  const [compositeWeightSimText, setCompositeWeightSimText] = useState(() =>
+    String(
+      readLocalStorageNumber(
+        LS_KEY_COMPOSITE_WEIGHT_SIM,
+        DEFAULT_COMPOSITE_WEIGHT,
+      ),
+    ),
+  );
   const [otherSortExpression, setOtherSortExpression] = useState(() =>
     readLocalStorageText(LS_KEY_OTHER_SORT_EXPRESSION),
   );
@@ -1049,10 +1135,34 @@ export default function AllMarketMonitorPage() {
     [templates],
   );
   const showOtherSortColumn = primarySortKey === "other_sort_value";
+  const showCompositeScoreColumn =
+    normalVisibleColumnSet.has("composite_score") ||
+    primarySortKey === "composite_score";
   const showHitPanel = sideListVisible;
   const topLimit = useMemo(
     () => parseNonNegativeIntegerInput(topLimitText, DEFAULT_TOP_LIMIT),
     [topLimitText],
+  );
+  const compositeWeights = useMemo<[number, number, number]>(
+    () => [
+      parseNonNegativeWeightInput(
+        compositeWeightTriggerText,
+        DEFAULT_COMPOSITE_WEIGHT,
+      ),
+      parseNonNegativeWeightInput(
+        compositeWeightWatchText,
+        DEFAULT_COMPOSITE_WEIGHT,
+      ),
+      parseNonNegativeWeightInput(
+        compositeWeightSimText,
+        DEFAULT_COMPOSITE_WEIGHT,
+      ),
+    ],
+    [
+      compositeWeightTriggerText,
+      compositeWeightWatchText,
+      compositeWeightSimText,
+    ],
   );
 
   useEffect(() => {
@@ -1183,6 +1293,25 @@ export default function AllMarketMonitorPage() {
       // localStorage unavailable
     }
   }, [topLimit]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        LS_KEY_COMPOSITE_WEIGHT_TRIGGER,
+        String(compositeWeights[0]),
+      );
+      localStorage.setItem(
+        LS_KEY_COMPOSITE_WEIGHT_WATCH,
+        String(compositeWeights[1]),
+      );
+      localStorage.setItem(
+        LS_KEY_COMPOSITE_WEIGHT_SIM,
+        String(compositeWeights[2]),
+      );
+    } catch {
+      // localStorage unavailable
+    }
+  }, [compositeWeights]);
 
   useEffect(() => {
     try {
@@ -1876,6 +2005,57 @@ export default function AllMarketMonitorPage() {
     [groupSelection, selectedGroup],
   );
 
+  const compositeScoreMap = useMemo(() => {
+    const [wTrigger, wWatch, wSim] = compositeWeights;
+    const wSum = wTrigger + wWatch + wSim;
+    const result = new Map<string, CompositeScoreBreakdown>();
+    if (wSum <= 0 || rows.length === 0) return result;
+
+    const triggerEntries: Array<{ code: string; value: number }> = [];
+    const watchEntries: Array<{ code: string; value: number }> = [];
+    const simEntries: Array<{ code: string; value: number }> = [];
+
+    for (const row of rows) {
+      const topTrigger = getTopStrategyTrigger(row);
+      const triggerVal = isFiniteNumber(row.max_trigger_progress)
+        ? row.max_trigger_progress
+        : topTrigger && isFiniteNumber(topTrigger.progress)
+          ? topTrigger.progress
+          : null;
+      if (triggerVal !== null) {
+        triggerEntries.push({ code: row.ts_code, value: triggerVal });
+      }
+      if (isFiniteNumber(row.max_intraday_watch)) {
+        watchEntries.push({ code: row.ts_code, value: row.max_intraday_watch });
+      }
+      if (isFiniteNumber(row.similarity_rank) && row.similarity_rank > 0) {
+        simEntries.push({ code: row.ts_code, value: row.similarity_rank });
+      }
+    }
+
+    const triggerPctMap = buildPercentileMap(triggerEntries, true);
+    const watchPctMap = buildPercentileMap(watchEntries, true);
+    const simPctMap = buildPercentileMap(simEntries, false);
+
+    for (const row of rows) {
+      const triggerPct = triggerPctMap.get(row.ts_code) ?? null;
+      const watchPct = watchPctMap.get(row.ts_code) ?? null;
+      const simPct = simPctMap.get(row.ts_code) ?? null;
+      const hasAnyWeighted =
+        (wTrigger > 0 && triggerPct !== null) ||
+        (wWatch > 0 && watchPct !== null) ||
+        (wSim > 0 && simPct !== null);
+      if (!hasAnyWeighted) continue;
+      const score =
+        ((triggerPct ?? 0) * wTrigger +
+          (watchPct ?? 0) * wWatch +
+          (simPct ?? 0) * wSim) /
+        wSum;
+      result.set(row.ts_code, { score, triggerPct, watchPct, simPct });
+    }
+    return result;
+  }, [rows, compositeWeights]);
+
   const displayRows = useMemo<DisplayRow[]>(() => {
     const filteredRows = rows
       .filter((row) => !searchStock || row.ts_code === searchStock.ts_code)
@@ -1894,12 +2074,20 @@ export default function AllMarketMonitorPage() {
           getStrategyTriggers(row).length > 0,
       )
       .filter((row) => !showTemplateHitsOnly || getTemplateHits(row).length > 0)
-      .map((row) => ({
-        ...row,
-        speed_pct: speedMap.get(row.ts_code) ?? null,
-      }));
+      .map((row) => {
+        const composite = compositeScoreMap.get(row.ts_code);
+        return {
+          ...row,
+          speed_pct: speedMap.get(row.ts_code) ?? null,
+          composite_score: composite?.score ?? null,
+          composite_trigger_pct: composite?.triggerPct ?? null,
+          composite_watch_pct: composite?.watchPct ?? null,
+          composite_sim_pct: composite?.simPct ?? null,
+        };
+      });
 
     const sortDefinitions = {
+      composite_score: { value: (row: DisplayRow) => row.composite_score },
       strategy_trigger: {
         value: (row: DisplayRow) => {
           const top = getTopStrategyTrigger(row);
@@ -1985,6 +2173,7 @@ export default function AllMarketMonitorPage() {
     return [...templateHitRows, ...normalRows].slice(0, topLimit);
   }, [
     boardFilter,
+    compositeScoreMap,
     strategyTriggeredOnly,
     watchlistCodeSet,
     groupCodes,
@@ -2281,6 +2470,10 @@ export default function AllMarketMonitorPage() {
           const triggerDisplay = getStrategyTriggerDisplay(row);
           const triggerLabel = formatStrategyTriggerLabel(row);
           const triggerTitle = formatStrategyTriggerTitle(row);
+          const compositeTitle = formatCompositeScoreTitle(
+            row,
+            compositeWeights,
+          );
           const rankSimHighlighted = isRankHighlight(
             row.similarity_rank,
             rankHighlightThreshold,
@@ -2314,6 +2507,14 @@ export default function AllMarketMonitorPage() {
                 </div>
                 {compactMode ? (
                   <div className="all-market-compact-primary-list">
+                    {isFiniteNumber(row.composite_score) ? (
+                      <span
+                        className="all-market-compact-item is-highlight"
+                        title={compositeTitle}
+                      >
+                        综合 {formatNumber(row.composite_score, 1)}
+                      </span>
+                    ) : null}
                     {triggerLabel ? (
                       <span
                         className={`all-market-compact-item ${getTriggerToneClass(row)}`}
@@ -2397,6 +2598,16 @@ export default function AllMarketMonitorPage() {
               </td>
               {!compactMode ? (
                 <>
+                  {showCompositeScoreColumn ? (
+                    <td
+                      className="all-market-composite-col all-market-basic-col"
+                      title={compositeTitle}
+                    >
+                      {isFiniteNumber(row.composite_score)
+                        ? formatNumber(row.composite_score, 1)
+                        : "--"}
+                    </td>
+                  ) : null}
                   {normalVisibleColumnSet.has("strategy_trigger") ? (
                     <td className="all-market-strategy-col all-market-basic-col">
                       {triggerDisplay ? (
@@ -2640,6 +2851,8 @@ export default function AllMarketMonitorPage() {
       sourcePathTrimmed,
       navigationItems,
       showOtherSortColumn,
+      showCompositeScoreColumn,
+      compositeWeights,
       changePctNewHighTimes,
       volumeRatioNewHighTimes,
       openTemplateTsCode,
@@ -2836,6 +3049,16 @@ export default function AllMarketMonitorPage() {
                   onClick={() => setPrimarySort("realtime_vol_ratio")}
                 >
                   量比
+                </button>
+                <button
+                  type="button"
+                  className={
+                    primarySortKey === "composite_score" ? "is-active" : ""
+                  }
+                  title="触发分、观察分、相似榜全市场百分位加权综合排序"
+                  onClick={() => setPrimarySort("composite_score")}
+                >
+                  综合
                 </button>
                 <button
                   type="button"
@@ -3136,6 +3359,7 @@ export default function AllMarketMonitorPage() {
                   <MobileSortBar
                     options={
                       [
+                        { key: "composite_score", label: "综合" },
                         { key: "realtime_change_pct", label: "涨幅" },
                         { key: "speed_pct", label: "涨速" },
                         { key: "realtime_vol_ratio", label: "量比" },
@@ -3238,6 +3462,17 @@ export default function AllMarketMonitorPage() {
                           code={`${row.ts_code} · ${formatMarketValueYi(row.total_mv_yi)}`}
                           badges={
                             <>
+                              {isFiniteNumber(row.composite_score) ? (
+                                <span
+                                  className="m-chip m-chip-accent"
+                                  title={formatCompositeScoreTitle(
+                                    row,
+                                    compositeWeights,
+                                  )}
+                                >
+                                  综合 {formatNumber(row.composite_score, 1)}
+                                </span>
+                              ) : null}
                               {triggerLabel ? (
                                 <span className="m-chip m-chip-accent">
                                   {triggerLabel}
@@ -3296,6 +3531,18 @@ export default function AllMarketMonitorPage() {
                     <th className="all-market-name-col" aria-sort="none">
                       名称
                     </th>
+                    {compactMode || showCompositeScoreColumn ? (
+                      <th
+                        className="all-market-composite-col all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "composite_score",
+                          sortDirection,
+                        )}
+                        title="触发分、观察分与相似榜全市场百分位(0~100)加权平均，缺项计 0 分"
+                      >
+                        {renderSortHeader("综合", "composite_score")}
+                      </th>
+                    ) : null}
                     {compactMode ||
                     normalVisibleColumnSet.has("strategy_trigger") ? (
                       <th
@@ -4197,6 +4444,70 @@ export default function AllMarketMonitorPage() {
                     <option value="desc">大数/是在前</option>
                   </select>
                 </label>
+
+                <div className="all-market-composite-weights">
+                  <div className="all-market-composite-weights-head">
+                    <span>综合排序权重（触发 / 观察 / 相似）</span>
+                    <button
+                      type="button"
+                      className="all-market-column-picker-btn"
+                      onClick={() => {
+                        setCompositeWeightTriggerText(
+                          String(DEFAULT_COMPOSITE_WEIGHT),
+                        );
+                        setCompositeWeightWatchText(
+                          String(DEFAULT_COMPOSITE_WEIGHT),
+                        );
+                        setCompositeWeightSimText(
+                          String(DEFAULT_COMPOSITE_WEIGHT),
+                        );
+                      }}
+                    >
+                      重置 1:1:1
+                    </button>
+                  </div>
+                  <div className="all-market-composite-weights-grid">
+                    <label className="settings-field">
+                      <span>触发分</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={compositeWeightTriggerText}
+                        onChange={(event) =>
+                          setCompositeWeightTriggerText(event.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="settings-field">
+                      <span>观察分</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={compositeWeightWatchText}
+                        onChange={(event) =>
+                          setCompositeWeightWatchText(event.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="settings-field">
+                      <span>相似榜</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={compositeWeightSimText}
+                        onChange={(event) =>
+                          setCompositeWeightSimText(event.target.value)
+                        }
+                      />
+                    </label>
+                  </div>
+                  <p className="settings-section-note">
+                    三项先在全市场有效样本内转为 0～100 百分位（相似榜名次越靠前分越高），缺项计 0 分，再按权重加权平均。
+                  </p>
+                </div>
 
                 <div className="all-market-switch-group">
                   <label className="all-market-setting-switch">

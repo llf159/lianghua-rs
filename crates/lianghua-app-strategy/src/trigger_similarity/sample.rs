@@ -1,32 +1,20 @@
 use crate::trigger_similarity::channel::{
-    build_channel_fingerprint, build_chip_fingerprint, build_indicator_fingerprint,
-    build_price_volume_channels, market_category_features,
+    build_indicator_fingerprint, build_price_volume_fingerprint,
 };
-use crate::trigger_similarity::fingerprint::build_trigger_fingerprint;
 use crate::trigger_similarity::load::{
-    StockMarketSeries, load_chip_rows, load_future_rows, load_market_rows, load_rule_rows,
+    StockMarketSeries, load_future_rows, load_market_rows,
 };
 use crate::trigger_similarity::{
-    Anchor, BenchmarkObservation, BoardMvDayBenchmark, ChannelFingerprint, EPS, EventFingerprint,
-    EventSample, FutureObservation, MarketObservation, MarketSchema, Outcome,
-    RATING_MAX_PER_OUTCOME_WINDOW, RATING_SAMPLE_LIMIT, RuleCatalog, RuleEvent, SHRINKAGE_STRENGTH,
-    StrategyTriggerSimilarityOutcomeSummary, StrategyTriggerSimilarityRow,
+    Anchor, BenchmarkObservation, BoardMvDayBenchmark, EPS, EventFingerprint, EventSample,
+    FutureObservation, MarketObservation, MarketSchema, Outcome, RATING_MAX_PER_OUTCOME_WINDOW,
+    RATING_SAMPLE_LIMIT, SHRINKAGE_STRENGTH, StrategyTriggerSimilarityOutcomeSummary,
+    StrategyTriggerSimilarityRow,
 };
 
 use duckdb::Connection;
 use duckdb::params;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::OnceLock;
-pub(super) fn window_dates_for_anchor<'a>(anchor: &Anchor, dates: &'a [String]) -> &'a [String] {
-    let start = dates.binary_search(&anchor.start_trade_date).unwrap_or(0);
-    let end = dates
-        .binary_search(&anchor.end_trade_date)
-        .map(|i| i + 1)
-        .unwrap_or(dates.len());
-    &dates[start.min(end)..end]
-}
 
 pub(super) fn is_wide_board_code(ts_code: &str) -> bool {
     ts_code.starts_with("30")
@@ -356,8 +344,6 @@ pub(super) fn load_benchmark_rows(
 #[derive(Clone, Copy)]
 pub(super) struct SampleBuildContext<'a> {
     pub(super) schema: &'a MarketSchema,
-    pub(super) all_trade_dates: &'a [String],
-    pub(super) environment_fingerprints: &'a HashMap<String, Arc<ChannelFingerprint>>,
     pub(super) benchmark_rows: &'a HashMap<String, BenchmarkObservation>,
     pub(super) pool_segments: usize,
     pub(super) outcome_trade_days: usize,
@@ -369,15 +355,8 @@ pub(super) fn build_samples_for_chunk(
     conn: &Connection,
     anchors: Vec<Anchor>,
     context: &SampleBuildContext<'_>,
-    rule_catalog: &mut RuleCatalog,
-    preloaded_rules: Option<HashMap<usize, Vec<RuleEvent>>>,
 ) -> Result<Vec<EventSample>, String> {
     let market_by_anchor = load_market_rows(conn, &anchors, context.schema)?;
-    let chip_by_anchor = load_chip_rows(conn, &anchors)?;
-    let rules_by_anchor = match preloaded_rules {
-        Some(rules) => rules,
-        None => load_rule_rows(conn, &anchors, rule_catalog)?,
-    };
     let future_by_anchor = if context.include_outcome {
         load_future_rows(
             conn,
@@ -398,39 +377,13 @@ pub(super) fn build_samples_for_chunk(
             {
                 return None;
             }
-            let rules = rules_by_anchor
-                .get(&anchor.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let chip_rows = chip_by_anchor
-                .get(&anchor.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let window_dates = window_dates_for_anchor(&anchor, context.all_trade_dates);
-            let trigger = build_trigger_fingerprint(rules, window_dates, context.pool_segments);
             let fingerprint = EventFingerprint {
-                trigger,
-                chip: build_chip_fingerprint(chip_rows, context.pool_segments),
-                price_volume: build_channel_fingerprint(build_price_volume_channels(
-                    market_rows,
-                    context.pool_segments,
-                    market_category_features(&anchor.ts_code, None),
-                )),
+                price_volume: build_price_volume_fingerprint(market_rows, context.pool_segments),
                 indicators: build_indicator_fingerprint(
                     market_rows,
                     &context.schema.indicator_columns,
                     context.pool_segments,
                 ),
-                market: context
-                    .environment_fingerprints
-                    .get(&anchor.end_trade_date)
-                    .cloned()
-                    .unwrap_or_else(|| -> Arc<ChannelFingerprint> {
-                        static EMPTY: OnceLock<Arc<ChannelFingerprint>> = OnceLock::new();
-                        Arc::clone(
-                            EMPTY.get_or_init(|| Arc::new(build_channel_fingerprint(Vec::new()))),
-                        )
-                    }),
             };
             let outcome = if context.include_outcome {
                 build_outcome(
@@ -452,7 +405,6 @@ pub(super) fn build_samples_for_chunk(
             }
             Some(EventSample {
                 fingerprint,
-                trigger_count: rules.len(),
                 outcome,
                 anchor,
             })

@@ -4,28 +4,21 @@ use super::*;
 #[cfg(test)]
 use crate::trigger_similarity::channel::indicator_channel_groups;
 use crate::trigger_similarity::channel::{
-    build_channel_fingerprint, build_chip_fingerprint_soa, build_indicator_fingerprint_soa,
-    build_price_volume_fingerprint_soa, market_category_features,
+    build_indicator_fingerprint_soa, build_price_volume_fingerprint_soa, find_duokong_long_index,
+    indicator_transform_for_column,
 };
-use crate::trigger_similarity::fingerprint::{
-    build_trigger_fingerprint, get_temporal_kernel_weights,
-};
-#[cfg(test)]
-use crate::trigger_similarity::load::has_chip_snapshot_table;
+use crate::trigger_similarity::fingerprint::get_temporal_kernel_weights;
 use crate::trigger_similarity::load::{
-    StockBatchRange, load_chip_series_arrow, load_market_series_arrow, load_rule_series_arrow,
-    prepare_stock_batch_table,
+    StockBatchRange, load_market_series_arrow, prepare_stock_batch_table,
 };
 use crate::trigger_similarity::sample::{
-    OutcomeSummarySample, build_outcome_from_series, summarize_outcomes, window_dates_for_anchor,
+    OutcomeSummarySample, build_outcome_from_series, summarize_outcomes,
 };
 use duckdb::Connection;
 use duckdb::params;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::OnceLock;
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -33,8 +26,6 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
     conn: &Connection,
     anchors: Vec<Anchor>,
     schema: &MarketSchema,
-    all_trade_dates: &[String],
-    environment_fingerprints: &HashMap<String, Arc<ChannelFingerprint>>,
     benchmark_rows: &HashMap<String, BenchmarkObservation>,
     board_mv_benchmarks: Option<&HashMap<String, BoardMvDayBenchmark>>,
     pool_segments: usize,
@@ -42,18 +33,13 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
     target_trade_date: &str,
     include_outcome: bool,
     progress: Option<(&str, usize, usize)>,
-    rule_catalog: &mut RuleCatalog,
 ) -> Result<Vec<RankingSample>, String> {
-    let has_chip_table = has_chip_snapshot_table(conn);
     let indicator_groups = indicator_channel_groups(&schema.indicator_columns);
     build_ranking_samples_for_stock_batch(
         conn,
         anchors,
         schema,
         &indicator_groups,
-        has_chip_table,
-        all_trade_dates,
-        environment_fingerprints,
         benchmark_rows,
         board_mv_benchmarks,
         pool_segments,
@@ -62,7 +48,6 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_chunk(
         include_outcome,
         None,
         progress,
-        rule_catalog,
     )
 }
 
@@ -72,9 +57,6 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
     anchors: Vec<Anchor>,
     schema: &MarketSchema,
     indicator_groups: &[u8],
-    has_chip_table: bool,
-    all_trade_dates: &[String],
-    environment_fingerprints: &HashMap<String, Arc<ChannelFingerprint>>,
     benchmark_rows: &HashMap<String, BenchmarkObservation>,
     board_mv_benchmarks: Option<&HashMap<String, BoardMvDayBenchmark>>,
     pool_segments: usize,
@@ -83,7 +65,6 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
     include_outcome: bool,
     uniform_date_range: Option<(&str, &str)>,
     progress: Option<(&str, usize, usize)>,
-    rule_catalog: &mut RuleCatalog,
 ) -> Result<Vec<RankingSample>, String> {
     if anchors.is_empty() {
         return Ok(Vec::new());
@@ -131,18 +112,14 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
     let market_by_stock = load_market_series_arrow(conn, schema, uniform_date_range)?;
     lianghua_model::task::checkpoint()?;
     if let Some((phase, completed, total)) = progress {
-        set_ranking_progress(phase, "正在读取本批股票的筹码三维窗口", completed, total);
-    }
-    let chip_by_stock = load_chip_series_arrow(conn, has_chip_table, uniform_date_range)?;
-    lianghua_model::task::checkpoint()?;
-    if let Some((phase, completed, total)) = progress {
-        set_ranking_progress(phase, "正在读取本批股票的策略触发窗口", completed, total);
-    }
-    let rules_by_stock = load_rule_series_arrow(conn, rule_catalog, uniform_date_range)?;
-    lianghua_model::task::checkpoint()?;
-    if let Some((phase, completed, total)) = progress {
         set_ranking_progress(phase, "正在构建本批股票的指纹", completed, total);
     }
+    let indicator_transforms = schema
+        .indicator_columns
+        .iter()
+        .map(|name| indicator_transform_for_column(name))
+        .collect::<Vec<_>>();
+    let duokong_long_idx = find_duokong_long_index(&schema.indicator_columns);
     Ok(anchors
         .into_par_iter()
         .map_init(Vec::<f64>::new, |scratch, anchor| {
@@ -180,36 +157,6 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
             {
                 return None;
             }
-            let rules = rules_by_stock
-                .get(&anchor.ts_code)
-                .map(|events| {
-                    let r_start = events.partition_point(|e| {
-                        e.trade_date.as_str() < anchor.start_trade_date.as_str()
-                    });
-                    let r_end = events.partition_point(|e| {
-                        e.trade_date.as_str() <= anchor.end_trade_date.as_str()
-                    });
-                    &events[r_start..r_end]
-                })
-                .unwrap_or(&[]);
-            let window_dates = window_dates_for_anchor(&anchor, all_trade_dates);
-            let trigger = build_trigger_fingerprint(rules, window_dates, pool_segments);
-            let chip = if let Some(chip_series) = chip_by_stock.get(&anchor.ts_code) {
-                let c_start = chip_series
-                    .trade_dates
-                    .partition_point(|d| d.as_str() < anchor.start_trade_date.as_str());
-                let c_end = chip_series
-                    .trade_dates
-                    .partition_point(|d| d.as_str() <= anchor.end_trade_date.as_str());
-                build_chip_fingerprint_soa(
-                    &chip_series.q[c_start..c_end],
-                    &chip_series.g[c_start..c_end],
-                    &chip_series.u[c_start..c_end],
-                    pool_segments,
-                )
-            } else {
-                build_channel_fingerprint(Vec::new())
-            };
             let weights = get_temporal_kernel_weights(end - start);
             let price_volume = build_price_volume_fingerprint_soa(
                 &series.open[start..end],
@@ -218,21 +165,22 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
                 &series.close[start..end],
                 &series.pct_chg[start..end],
                 &series.vol[start..end],
-                &series.amount[start..end],
-                &series.turnover[start..end],
                 &series.net_flow[start..end],
                 pool_segments,
-                market_category_features(&anchor.ts_code, None),
                 &weights,
                 scratch,
             );
             let indicators = build_indicator_fingerprint_soa(
                 &series.indicators,
+                &series.close,
                 start,
                 end,
+                &indicator_transforms,
+                duokong_long_idx,
                 indicator_groups,
                 pool_segments,
                 &weights,
+                scratch,
             );
             let template_class = outcome
                 .as_ref()
@@ -246,32 +194,14 @@ pub(in crate::trigger_similarity) fn build_ranking_samples_for_stock_batch(
                         0
                     }
                 });
-            let market = environment_fingerprints
-                .get(&anchor.end_trade_date)
-                .cloned()
-                .unwrap_or_else(|| -> Arc<ChannelFingerprint> {
-                    static EMPTY: OnceLock<Arc<ChannelFingerprint>> = OnceLock::new();
-                    Arc::clone(
-                        EMPTY.get_or_init(|| Arc::new(build_channel_fingerprint(Vec::new()))),
-                    )
-                });
-            if trigger.by_rule.is_empty()
-                && !chip.has_vectors
-                && !price_volume.has_vectors
-                && !indicators.has_vectors
-                && !market.has_vectors
-            {
+            if !price_volume.has_vectors && !indicators.has_vectors {
                 return None;
             }
             Some(RankingSample {
                 fingerprint: RankingFingerprint {
-                    trigger,
-                    chip,
                     price_volume,
                     indicators,
-                    market,
                 },
-                trigger_count: rules.len(),
                 outcome,
                 total_score: None,
                 original_rank: None,
@@ -538,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_builders_skip_unused_summary_and_preloaded_rule_queries() {
+    fn sample_builders_only_depend_on_market_data() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
         conn.execute_batch("ATTACH ':memory:' AS trigger_market_db;
             CREATE TABLE trigger_market_db.stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE);
@@ -546,9 +476,7 @@ mod tests {
             ('A', '20240101', 'qfq', 10, 12, 9, 11),
             ('A', '20240102', 'qfq', 11, 13, 10, 12),
             ('A', '20240103', 'qfq', 12, 14, 11, 13),
-            ('A', '20240104', 'qfq', 13, 15, 12, 14);
-            CREATE TABLE strategy_triggers(ts_code VARCHAR, trade_date VARCHAR, rule_id VARCHAR, rule_name VARCHAR, streak INTEGER, fields_json VARCHAR);
-            INSERT INTO strategy_triggers VALUES ('A', '20240103', '启动', '启动', 1, '{}');").unwrap();
+            ('A', '20240104', 'qfq', 13, 15, 12, 14);").unwrap();
         let schema = load_market_schema(&conn).unwrap();
         let dates = (1..=4)
             .map(|day| format!("202401{day:02}"))
@@ -566,14 +494,10 @@ mod tests {
                 close: 11.0,
             },
         )]);
-        let environment = HashMap::new();
-        let mut catalog = crate::trigger_similarity::RuleCatalog::default();
         let historical = build_ranking_samples_for_chunk(
             &conn,
             vec![anchor.clone()],
             &schema,
-            &dates,
-            &environment,
             &benchmark,
             None,
             2,
@@ -581,61 +505,28 @@ mod tests {
             &dates[3],
             true,
             None,
-            &mut catalog,
         )
         .unwrap();
         assert_eq!(historical.len(), 1);
         assert!(historical[0].total_score.is_none());
         assert!(historical[0].original_rank.is_none());
         assert!(historical[0].outcome.is_some());
-        let rules = crate::trigger_similarity::load::load_rule_rows(
-            &conn,
-            std::slice::from_ref(&anchor),
-            &mut catalog,
-        )
-        .unwrap();
         let context = crate::trigger_similarity::sample::SampleBuildContext {
             schema: &schema,
-            all_trade_dates: &dates,
-            environment_fingerprints: &environment,
             benchmark_rows: &benchmark,
             pool_segments: 2,
             outcome_trade_days: 1,
             target_trade_date: &dates[3],
             include_outcome: false,
         };
-        let original = crate::trigger_similarity::sample::build_samples_for_chunk(
-            &conn,
-            vec![anchor.clone()],
-            &context,
-            &mut catalog,
-            None,
-        )
-        .unwrap();
-        conn.execute_batch("DROP TABLE strategy_triggers").unwrap();
-        let reused = crate::trigger_similarity::sample::build_samples_for_chunk(
+        let row_samples = crate::trigger_similarity::sample::build_samples_for_chunk(
             &conn,
             vec![anchor],
             &context,
-            &mut catalog,
-            Some(rules),
         )
         .unwrap();
-        assert_eq!(reused.len(), 1);
-        assert_eq!(reused[0].trigger_count, original[0].trigger_count);
-        assert_eq!(
-            reused[0].fingerprint.dimension(),
-            original[0].fingerprint.dimension()
-        );
-        assert!(
-            (crate::trigger_similarity::fingerprint::trigger_fingerprint_similarity(
-                &reused[0].fingerprint.trigger,
-                &original[0].fingerprint.trigger,
-                &[]
-            ) - 100.0)
-                .abs()
-                < 1e-9
-        );
+        assert_eq!(row_samples.len(), 1);
+        assert!(row_samples[0].fingerprint.dimension() > 0);
     }
 
     #[test]
@@ -685,7 +576,7 @@ mod tests {
         let dates = (1..=10)
             .map(|day| format!("202401{day:02}"))
             .collect::<Vec<_>>();
-        let empty_channel = build_channel_fingerprint(Vec::new());
+        let empty_channel = crate::trigger_similarity::channel::build_channel_fingerprint(Vec::new());
         let mut candidates = (0..8)
             .map(|index| RankingSample {
                 anchor: Anchor {
@@ -695,13 +586,9 @@ mod tests {
                     end_trade_date: dates[index].clone(),
                 },
                 fingerprint: RankingFingerprint {
-                    trigger: build_trigger_fingerprint(&[], &dates, 2),
-                    chip: empty_channel.clone(),
                     price_volume: empty_channel.clone(),
                     indicators: empty_channel.clone(),
-                    market: Arc::new(empty_channel.clone()),
                 },
-                trigger_count: 1,
                 outcome: Some(Outcome {
                     start_trade_date: dates[index + 1].clone(),
                     end_trade_date: dates[index + 1].clone(),
@@ -832,7 +719,7 @@ mod tests {
         )
         .unwrap();
         let schema = load_market_schema(&conn).unwrap();
-        let dates: Vec<String> = vec![
+        let _dates: Vec<String> = vec![
             "20240101".into(),
             "20240102".into(),
             "20240103".into(),
@@ -884,15 +771,10 @@ mod tests {
                 },
             ),
         ]);
-        let environment = HashMap::new();
-        let mut catalog_new = crate::trigger_similarity::RuleCatalog::default();
-        let mut catalog_old = crate::trigger_similarity::RuleCatalog::default();
         let mut new_samples = build_ranking_samples_for_chunk(
             &conn,
             anchors.clone(),
             &schema,
-            &dates,
-            &environment,
             &benchmark,
             None,
             3,
@@ -900,27 +782,19 @@ mod tests {
             "20240108",
             true,
             None,
-            &mut catalog_new,
         )
         .unwrap();
         let context = crate::trigger_similarity::sample::SampleBuildContext {
             schema: &schema,
-            all_trade_dates: &dates,
-            environment_fingerprints: &environment,
             benchmark_rows: &benchmark,
             pool_segments: 3,
             outcome_trade_days: 2,
             target_trade_date: "20240108",
             include_outcome: true,
         };
-        let mut old_samples = crate::trigger_similarity::sample::build_samples_for_chunk(
-            &conn,
-            anchors,
-            &context,
-            &mut catalog_old,
-            None,
-        )
-        .unwrap();
+        let mut old_samples =
+            crate::trigger_similarity::sample::build_samples_for_chunk(&conn, anchors, &context)
+                .unwrap();
         new_samples.sort_by_key(|s| s.anchor.id);
         old_samples.sort_by_key(|s| s.anchor.id);
         assert_eq!(new_samples.len(), 2);
@@ -954,8 +828,6 @@ mod tests {
 
         for (n, o) in new_samples.iter().zip(&old_samples) {
             assert_eq!(n.anchor.id, o.anchor.id);
-            assert_eq!(n.trigger_count, o.trigger_count);
-            assert_channel_eq(&n.fingerprint.chip, &o.fingerprint.chip);
             assert_channel_eq(&n.fingerprint.price_volume, &o.fingerprint.price_volume);
             assert_channel_eq(&n.fingerprint.indicators, &o.fingerprint.indicators);
             let no = n.outcome.as_ref().unwrap();
