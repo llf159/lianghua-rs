@@ -376,9 +376,18 @@ function formatOpportunityGap(gap: number | null | undefined, isReferenceDate: b
     return "参考日";
   }
   if (typeof gap === "number" && Number.isFinite(gap) && gap > 0) {
-    return `T-${gap}`;
+    return `${gap}交易日前 · T-${gap}`;
   }
   return "";
+}
+
+function getOpportunityRecencyTone(gap: number | null | undefined, isReferenceDate: boolean) {
+  if (isReferenceDate || gap === 0) return "is-reference";
+  if (typeof gap === "number" && Number.isFinite(gap)) {
+    if (gap <= 5) return "is-recent";
+    if (gap <= 20) return "is-mid";
+  }
+  return "is-far";
 }
 
 function formatOpportunityFieldValue(
@@ -453,7 +462,21 @@ function PrevOpportunitiesSection({
     () => visibleDays.reduce((acc, day) => acc + day.items.length, 0),
     [visibleDays],
   );
-  const referenceDay = days.find((day) => day.trade_date === resolvedTradeDate);
+  const latestVisibleDay = visibleDays[0] ?? null;
+  const rulerWindow = 60;
+  const rulerDays = useMemo(
+    () =>
+      visibleDays.filter(
+        (day) =>
+          typeof day.gap_trading_days === "number" &&
+          Number.isFinite(day.gap_trading_days) &&
+          day.gap_trading_days >= 0 &&
+          day.gap_trading_days <= rulerWindow,
+      ),
+    [visibleDays],
+  );
+  const [showAllDays, setShowAllDays] = useState(false);
+  const displayDays = showAllDays ? visibleDays : visibleDays.slice(0, 12);
 
   const renderOpportunityItem = (item: DetailPrevOpportunityItem) => {
     const fieldEntries = Object.entries(item.fields ?? {})
@@ -498,28 +521,29 @@ function PrevOpportunitiesSection({
   return (
     <section className="details-card details-rank-card details-prev-opportunity-card">
       <div className="details-section-head details-prev-opportunity-head">
-        <div>
+        <div className="details-opp-title-row">
           <h3 className="details-subtitle">前日机会</h3>
-          <p className="details-note">
-            按参考日及之前触发时间轴展示策略推进，点击日期切换参考日
-          </p>
-        </div>
-        {!loading && !error && days.length > 0 ? (
-          <div className="details-opp-summary">
-            <span className="details-opp-summary-chip">
-              {visibleDays.length} 个触发日 · {totalHits} 次
-            </span>
-            {resolvedTradeDate !== "--" ? (
-              <span
-                className={`details-opp-summary-chip${referenceDay ? " is-hit" : " is-muted"}`}
-              >
-                {referenceDay
-                  ? `参考日命中 ${referenceDay.items.length} 项`
-                  : "参考日未触发"}
+          {!loading && !error && days.length > 0 ? (
+            <div className="details-opp-summary">
+              <span className="details-opp-summary-chip">
+                {visibleDays.length}日 · {totalHits}次
               </span>
-            ) : null}
-          </div>
-        ) : null}
+              {latestVisibleDay ? (
+                <span
+                  className={`details-opp-summary-chip ${getOpportunityRecencyTone(
+                    latestVisibleDay.gap_trading_days,
+                    latestVisibleDay.trade_date === resolvedTradeDate,
+                  )}`}
+                >
+                  {latestVisibleDay.trade_date === resolvedTradeDate ||
+                  latestVisibleDay.gap_trading_days === 0
+                    ? `参考日命中 ${latestVisibleDay.items.length} 项`
+                    : `最近 ${latestVisibleDay.gap_trading_days} 交易日前`}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       </div>
 
       {!loading && !error && ruleOptions.length > 1 ? (
@@ -532,7 +556,10 @@ function PrevOpportunitiesSection({
             type="button"
             className={activeRule === "" ? "is-active" : ""}
             aria-pressed={activeRule === ""}
-            onClick={() => setSelectedRule("")}
+            onClick={() => {
+              setSelectedRule("");
+              setShowAllDays(false);
+            }}
           >
             全部 ({days.reduce((acc, day) => acc + day.items.length, 0)})
           </button>
@@ -542,15 +569,59 @@ function PrevOpportunitiesSection({
               type="button"
               className={activeRule === option.name ? "is-active" : ""}
               aria-pressed={activeRule === option.name}
-              onClick={() =>
+              onClick={() => {
                 setSelectedRule((current) =>
                   current === option.name ? "" : option.name,
-                )
-              }
+                );
+                setShowAllDays(false);
+              }}
             >
               {option.name} ({option.count})
             </button>
           ))}
+        </div>
+      ) : null}
+
+      {!loading && !error && visibleDays.length > 0 ? (
+        <div className="details-opp-ruler" aria-label="近60交易日触发分布">
+          <div className="details-opp-ruler-head">
+            <span>近 {rulerWindow} 交易日触发分布</span>
+            <strong>{rulerDays.length} 个触发日</strong>
+          </div>
+          <div className="details-opp-ruler-track">
+            <span className="details-opp-ruler-tick" style={{ left: "0%" }} />
+            <span className="details-opp-ruler-tick" style={{ left: "50%" }} />
+            <span className="details-opp-ruler-tick" style={{ left: "83.33%" }} />
+            <span className="details-opp-ruler-tick" style={{ left: "91.67%" }} />
+            <span className="details-opp-ruler-tick is-end" style={{ left: "100%" }} />
+            {rulerDays.map((day) => {
+              const gap = day.gap_trading_days ?? 0;
+              const leftPct = Math.max(0, Math.min(100, ((rulerWindow - gap) / rulerWindow) * 100));
+              const isHot = day.items.length > 1 || day.items.some((item) => item.streak > 1);
+              const isRef = day.trade_date === resolvedTradeDate || gap === 0;
+              return (
+                <button
+                  key={`ruler-${day.trade_date}`}
+                  type="button"
+                  className={[
+                    "details-opp-ruler-dot",
+                    isRef ? "is-reference" : isHot ? "is-hot" : gap <= 5 ? "is-recent" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  style={{ left: `${leftPct}%` }}
+                  title={`${formatOpportunityDate(day.trade_date)}（${formatOpportunityGap(gap, isRef)}）：${day.items.map((item) => item.rule_name).join("、")}`}
+                  onClick={() => onSelectTradeDate(day.trade_date)}
+                />
+              );
+            })}
+          </div>
+          <div className="details-opp-ruler-labels tabular-nums">
+            <span>T-60</span>
+            <span>T-30</span>
+            <span>T-10</span>
+            <span>参考日</span>
+          </div>
         </div>
       ) : null}
 
@@ -567,55 +638,88 @@ function PrevOpportunitiesSection({
           </div>
         ) : (
           <div className="details-opp-timeline">
-            {visibleDays.map((day, index) => {
+            {displayDays.map((day, index) => {
               const isReferenceDate = day.trade_date === resolvedTradeDate;
               const gapLabel = formatOpportunityGap(
                 day.gap_trading_days,
                 isReferenceDate,
               );
-              const isLast = index === visibleDays.length - 1;
+              const recencyTone = getOpportunityRecencyTone(
+                day.gap_trading_days,
+                isReferenceDate,
+              );
+              const isLast = index === displayDays.length - 1;
+              const prevDay = index > 0 ? displayDays[index - 1] : null;
+              const intervalGap =
+                prevDay &&
+                typeof day.gap_trading_days === "number" &&
+                typeof prevDay.gap_trading_days === "number"
+                  ? day.gap_trading_days - prevDay.gap_trading_days
+                  : 0;
               return (
-                <div
-                  key={day.trade_date}
-                  className={[
-                    "details-opp-day",
-                    isReferenceDate ? "is-reference" : "",
-                    isLast ? "is-last" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectTradeDate(day.trade_date)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      onSelectTradeDate(day.trade_date);
-                    }
-                  }}
-                >
-                  <div className="details-opp-rail" aria-hidden="true">
-                    <span className="details-opp-dot" />
-                    {!isLast ? <span className="details-opp-line" /> : null}
-                  </div>
-                  <div className="details-opp-date-col">
-                    <strong className="details-opp-date">
-                      {formatOpportunityDate(day.trade_date)}
-                    </strong>
-                    {gapLabel ? (
-                      <span
-                        className={`details-opp-gap${isReferenceDate ? " is-reference" : ""}`}
-                      >
-                        {gapLabel}
+                <div className="details-opp-entry" key={day.trade_date}>
+                  {intervalGap >= 5 ? (
+                    <div className="details-opp-interval" aria-hidden="true">
+                      <span className="details-opp-interval-line" />
+                      <span className="details-opp-interval-label tabular-nums">
+                        相隔 {intervalGap} 交易日
                       </span>
-                    ) : null}
-                  </div>
-                  <div className="details-opp-items-col">
-                    {day.items.map(renderOpportunityItem)}
+                      <span className="details-opp-interval-line" />
+                    </div>
+                  ) : null}
+                  <div
+                    className={[
+                      "details-opp-day",
+                      isReferenceDate ? "is-reference" : "",
+                      recencyTone,
+                      isLast ? "is-last" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onSelectTradeDate(day.trade_date)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelectTradeDate(day.trade_date);
+                      }
+                    }}
+                  >
+                    <div className="details-opp-rail" aria-hidden="true">
+                      <span className="details-opp-dot" />
+                      {!isLast ? <span className="details-opp-line" /> : null}
+                    </div>
+                    <div className="details-opp-content">
+                      <div className="details-opp-date-col">
+                        <strong className="details-opp-date">
+                          {formatOpportunityDate(day.trade_date)}
+                        </strong>
+                        {gapLabel ? (
+                          <span className={`details-opp-gap ${recencyTone}`}>
+                            {gapLabel}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="details-opp-items-col">
+                        {day.items.map(renderOpportunityItem)}
+                      </div>
+                    </div>
                   </div>
                 </div>
               );
             })}
+            {visibleDays.length > 12 ? (
+              <button
+                type="button"
+                className="details-opp-more-btn"
+                onClick={() => setShowAllDays((v) => !v)}
+              >
+                {showAllDays
+                  ? "收起较早记录"
+                  : `展开全部 ${visibleDays.length} 个触发日`}
+              </button>
+            ) : null}
           </div>
         )}
       </div>

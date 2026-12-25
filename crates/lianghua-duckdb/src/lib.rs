@@ -1,16 +1,86 @@
 //! DuckDB API preserving native defaults without reserving or clamping memory.
 pub use duckdb::*;
+#[cfg(any(target_os = "windows", test))]
+mod windows_shared;
+#[cfg(any(target_os = "windows", test))]
+pub use windows_shared::strip_windows_verbatim_prefix;
+
 use std::{
     ops::{Deref, DerefMut},
     path::Path,
 };
+#[cfg(any(target_os = "windows", test))]
+use std::sync::Arc;
+
+#[cfg(not(any(target_os = "windows", test)))]
+pub fn strip_windows_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    path
+}
+
+#[derive(Default)]
+pub struct Config {
+    inner: duckdb::Config,
+    read_only: bool,
+}
+
+impl Config {
+    pub fn access_mode(mut self, mode: AccessMode) -> Result<Self> {
+        self.read_only = matches!(mode, AccessMode::ReadOnly);
+        self.inner = self.inner.access_mode(mode)?;
+        Ok(self)
+    }
+
+    pub fn threads(mut self, thread_num: i64) -> Result<Self> {
+        self.inner = self.inner.threads(thread_num)?;
+        Ok(self)
+    }
+
+    pub fn max_memory(mut self, memory: &str) -> Result<Self> {
+        self.inner = self.inner.max_memory(memory)?;
+        Ok(self)
+    }
+
+    pub fn with(mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Result<Self> {
+        if key.as_ref().eq_ignore_ascii_case("access_mode") {
+            self.read_only = value.as_ref().eq_ignore_ascii_case("read_only");
+        }
+        self.inner = self.inner.with(key, value)?;
+        Ok(self)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) fn into_inner(self) -> duckdb::Config {
+        self.inner
+    }
+}
 
 #[derive(Debug)]
 pub struct Connection {
     inner: duckdb::Connection,
+    #[cfg(any(target_os = "windows", test))]
+    _shared: Option<Arc<windows_shared::SharedHandle>>,
 }
 
 impl Connection {
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn from_parts(
+        inner: duckdb::Connection,
+        shared: Option<Arc<windows_shared::SharedHandle>>,
+    ) -> Self {
+        Self {
+            inner,
+            _shared: shared,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_handle(&self) -> Option<&Arc<windows_shared::SharedHandle>> {
+        self._shared.as_ref()
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_flags(path, Config::default())
     }
@@ -22,9 +92,16 @@ impl Connection {
     }
     pub fn open_with_flags(path: impl AsRef<Path>, config: Config) -> Result<Self> {
         // 完整透传 DuckDB 原生配置，避免人为压低内存上限。
-        let inner = duckdb::Connection::open_with_flags(&path, config)?;
+        #[cfg(target_os = "windows")]
+        let conn = windows_shared::SharedRegistry::global().open_with_flags(path.as_ref(), config)?;
+        #[cfg(not(target_os = "windows"))]
+        let conn = Self {
+            inner: duckdb::Connection::open_with_flags(&path, config.into_inner())?,
+            #[cfg(test)]
+            _shared: None,
+        };
         if std::env::var("LIANGHUA_RESOURCE_PROFILE").as_deref() == Ok("1") {
-            if let Ok((budget, threads)) = inner.query_row(
+            if let Ok((budget, threads)) = conn.inner.query_row(
                 "SELECT parse_formatted_bytes(current_setting('memory_limit'))::UBIGINT, current_setting('threads')::BIGINT",
                 [],
                 |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?)),
@@ -37,11 +114,13 @@ impl Connection {
                 );
             }
         }
-        Ok(Self { inner })
+        Ok(conn)
     }
     pub fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             inner: self.inner.try_clone()?,
+            #[cfg(any(target_os = "windows", test))]
+            _shared: self._shared.clone(),
         })
     }
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
@@ -108,13 +187,13 @@ mod tests {
     fn preserves_native_settings_and_does_not_reclamp_explicit_budgets() {
         for configured in [false, true] {
             let native = duckdb::Connection::open_in_memory_with_flags(if configured {
-                Config::default()
+                duckdb::Config::default()
                     .max_memory("64MB")
                     .unwrap()
                     .threads(1)
                     .unwrap()
             } else {
-                Config::default()
+                duckdb::Config::default()
             })
             .unwrap();
             let wrapped = Connection::open_in_memory_with_flags(if configured {

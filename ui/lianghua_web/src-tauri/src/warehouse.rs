@@ -146,7 +146,8 @@ fn warehouse_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn normalize_root(root: PathBuf) -> PathBuf {
-    std::fs::canonicalize(&root).unwrap_or(root)
+    let resolved = std::fs::canonicalize(&root).unwrap_or(root);
+    duckdb::strip_windows_verbatim_prefix(resolved)
 }
 
 fn configured_root(app: &tauri::AppHandle) -> Option<PathBuf> {

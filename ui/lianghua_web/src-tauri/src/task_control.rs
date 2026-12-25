@@ -70,7 +70,9 @@ async fn begin(
     lane: &'static str,
 ) -> Result<Arc<Session>, String> {
     validate_task_id(&id)?;
-    let source = fs::canonicalize(source).map_err(|e| e.to_string())?;
+    let source = duckdb::strip_windows_verbatim_prefix(
+        fs::canonicalize(source).map_err(|e| e.to_string())?,
+    );
     let (sender, receiver) = mpsc::channel();
     let session = Arc::new(Session {
         id: id.clone(),
@@ -262,7 +264,9 @@ pub async fn run_in_lane<T: Send + 'static>(
         let entry = entries.get(&group).ok_or("工作流已停止或不存在")?;
         if entry.session.id != group
             || entry.session.lane != lane
-            || fs::canonicalize(&source).map_err(|e| e.to_string())? != entry.session.source
+            || duckdb::strip_windows_verbatim_prefix(
+                fs::canonicalize(&source).map_err(|e| e.to_string())?,
+            ) != entry.session.source
         {
             return Err("工作流与任务数据目录不匹配".into());
         }
