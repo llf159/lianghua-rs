@@ -75,9 +75,16 @@
 
   .details-overlay-shell {
     border-radius: 0;
+    border: 0;
+  }
+
+  .details-overlay-toolbar {
+    padding: calc(var(--safe-top) + 8px) 12px 6px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .details-overlay-body {
-    padding: 0 10px 10px;
+    padding: 8px 10px calc(var(--safe-bottom) + 14px);
   }
 }

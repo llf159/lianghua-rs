@@ -563,16 +563,17 @@
   }
 
   .settings-modal-backdrop {
-    padding: 10px;
+    padding: calc(var(--safe-top) + 10px) 10px calc(var(--safe-bottom) + 10px);
   }
 
   .settings-modal {
-    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 20px);
   }
 }
 
 body .settings-db-table-wrap {
   max-height: calc(100vh - 300px) !important;
   overflow: auto !important;
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
 }

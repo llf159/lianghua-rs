@@ -13,6 +13,7 @@ import { readJsonStorage, readStoredSourcePath, writeJsonStorage } from "../../s
 import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
 import DragonTigerMarketPanel from "./components/DragonTigerMarketPanel";
 import MarketStatePanel from "./components/MarketStatePanel";
+import { CollapsibleFilterBar } from "../../shared/ResponsiveDataView";
 import "./css/SceneLayerBacktestPage.css";
 
 function formatDateLabel(value?: string | null) {
@@ -474,23 +475,26 @@ export default function MarketAnalysisPage() {
   return (
     <div className="scene-layer-page market-analysis-page">
       <section className="scene-layer-card market-analysis-filter-card">
-        <div className="market-analysis-filter-heading">
-          <div>
-            <h2 className="scene-layer-title">市场分析</h2>
-            <p className="scene-layer-caption">
-              汇总区间与当日的主题表现、板块资金净流入和个股涨幅；参考日默认取最新交易日。
-            </p>
-          </div>
-          <button
-            type="button"
-            className="scene-layer-primary-btn"
-            onClick={() => void onRunMarketAnalysis()}
-            disabled={loading || initializing}
-          >
-            {loading ? "分析中..." : "执行市场分析"}
-          </button>
-        </div>
-
+        <CollapsibleFilterBar
+          toggleLabel="分析参数"
+          summaryItems={[
+            `回看 ${lookbackPeriod || "20"} 日`,
+            referenceDateInput ? `参考日 ${referenceDateInput}` : "最新交易日",
+            selectedBoard || "全部板块",
+            `个股榜 ${stockRankLimit || "20"}`,
+            `子区间 ${subIntervalPeriod || "3"} 日`,
+          ]}
+          actions={
+            <button
+              type="button"
+              className="scene-layer-primary-btn"
+              onClick={() => void onRunMarketAnalysis()}
+              disabled={loading || initializing}
+            >
+              {loading ? "分析中..." : "执行分析"}
+            </button>
+          }
+        >
         <div className="scene-layer-form-grid scene-layer-form-grid-market market-analysis-primary-filters">
           <label className="scene-layer-field">
             <span>回看周期（交易日）</span>
@@ -568,6 +572,7 @@ export default function MarketAnalysisPage() {
             </select>
           </label>
         </div>
+        </CollapsibleFilterBar>
 
         {error ? <div className="scene-layer-error">{error}</div> : null}
       </section>

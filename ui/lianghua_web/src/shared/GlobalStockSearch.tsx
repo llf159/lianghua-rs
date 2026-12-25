@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ensureManagedSourcePath } from '../apis/managedSource'
@@ -17,7 +18,7 @@ const MAX_GLOBAL_STOCK_CANDIDATES = 10
 
 export default function GlobalStockSearch({ inline = false, inlineLabel, selectedStock, onSelect, onClear }: {
   inline?: boolean
-  inlineLabel?: string
+  inlineLabel?: ReactNode
   selectedStock?: StockLookupRow | null
   onSelect?: (row: StockLookupRow) => void
   onClear?: () => void

@@ -1,0 +1,220 @@
+/* Unified visual polish for phone, tablet, and desktop */
+
+.overview-card,
+.trigger-sim-card,
+.scene-layer-card,
+.watch-observe-card,
+.all-market-card,
+.details-card {
+  border-color: var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  background: var(--bg-surface);
+}
+
+.overview-read-btn,
+.scene-layer-primary-btn {
+  min-height: 34px;
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(234, 88, 12, 0.16);
+  transition: filter 0.14s ease, transform 0.08s ease;
+}
+
+.overview-read-btn:hover:not(:disabled),
+.scene-layer-primary-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.overview-read-btn:active:not(:disabled),
+.scene-layer-primary-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.overview-summary-item,
+.scene-layer-summary-item {
+  border-radius: var(--radius-sm);
+  border-color: var(--border-subtle);
+  background: var(--bg-subtle);
+}
+
+.overview-summary-item strong,
+.scene-layer-summary-item strong,
+table td,
+table th {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp tablet & desktop table headers */
+.overview-table th,
+.trigger-sim-table th,
+.watch-observe-table th,
+.all-market-table th {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+/* Tablet refinements (768px - 1199px) */
+@media (min-width: 768px) and (max-width: 1199px) {
+  .content {
+    padding: 12px 14px;
+  }
+
+  .overview-card,
+  .trigger-sim-card,
+  .scene-layer-card,
+  .watch-observe-card,
+  .all-market-card {
+    padding: 12px 14px;
+  }
+
+  .overview-form-grid,
+  .scene-layer-form-grid-market {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px 10px;
+  }
+}
+
+/* Phone refinements (<= 767px) */
+@media (max-width: 767px) {
+  .overview-page,
+  .trigger-sim-page,
+  .scene-layer-page,
+  .watch-observe-page,
+  .all-market-page {
+    gap: 10px;
+  }
+
+  .overview-card,
+  .trigger-sim-card,
+  .scene-layer-card {
+    padding: 10px 11px;
+  }
+
+  .overview-summary-item,
+  .scene-layer-summary-item {
+    padding: 8px 10px;
+  }
+
+  .overview-summary-item strong,
+  .scene-layer-summary-item strong {
+    font-size: 16px;
+  }
+
+  .triggers-card-head {
+    margin-bottom: 8px;
+  }
+
+  .triggers-head-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .triggers-view-tabs {
+    flex: 1 1 auto;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .triggers-view-tab {
+    text-align: center;
+    padding: 6px 8px;
+  }
+
+  .triggers-group-controls {
+    display: flex;
+    gap: 6px;
+  }
+
+  .triggers-secondary-btn {
+    min-height: 34px;
+    padding: 5px 10px;
+    font-size: 12.5px;
+  }
+
+  .scene-layer-form-grid-market {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+
+  /* Secondary pages: Download, Strategy, StockPick, DataImport, Settings */
+  .download-compute-page,
+  .data-download-page,
+  .ranking-compute-page,
+  .strategy-manage-page,
+  .rules-manage-page,
+  .stock-pick-page,
+  .data-import-page,
+  .data-viewer-page {
+    gap: 10px;
+  }
+
+  .download-compute-card,
+  .data-download-card,
+  .ranking-compute-card,
+  .strategy-manage-card,
+  .rules-manage-card,
+  .stock-pick-card,
+  .data-import-card,
+  .settings-card {
+    padding: 10px 11px !important;
+    border-radius: var(--radius-md) !important;
+    border-color: var(--border-subtle) !important;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .download-compute-header h2,
+  .data-download-title,
+  .ranking-compute-title,
+  .strategy-manage-title,
+  .rules-manage-title,
+  .stock-pick-title,
+  .data-import-title,
+  .settings-title {
+    display: none;
+  }
+
+  .download-compute-token-inline {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .download-compute-token-inline input {
+    flex: 1 1 140px;
+    min-width: 0;
+    width: auto !important;
+  }
+
+  .stock-pick-form-grid,
+  .stock-pick-form-grid-expression,
+  .stock-pick-form-grid-advanced,
+  .stock-pick-form-grid-advanced-core,
+  .stock-pick-form-grid-advanced-min-sample,
+  .stock-pick-form-grid-advanced-run,
+  .stock-pick-advanced-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+
+  .rules-manage-toolbar,
+  .strategy-manage-toolbar,
+  .settings-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .rules-manage-list,
+  .strategy-manage-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .rules-manage-item-explain,
+  .strategy-expression-preview,
+  pre,
+  code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}

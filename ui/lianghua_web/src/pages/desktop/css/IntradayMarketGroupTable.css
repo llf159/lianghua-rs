@@ -1,7 +1,8 @@
 .intraday-group-scroll {
   max-height: 222px;
   overflow: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
   touch-action: pan-x pan-y;
   scrollbar-width: thin;
   font-size: 13px;
@@ -158,4 +159,157 @@
 
 .intraday-group-trigger-zero {
   color: var(--beta-muted, #94a3b8);
+}
+
+.intraday-group-mobile {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.intraday-group-mobile .is-up {
+  color: var(--beta-up, #d84448);
+}
+
+.intraday-group-mobile .is-down {
+  color: var(--beta-down, #168467);
+}
+
+.intraday-group-mobile-sort {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-subtle, #f1f5f9);
+}
+
+.intraday-group-mobile-sort button {
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary, #475569);
+  padding: 6px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.intraday-group-mobile-sort button.is-active {
+  background: #fff;
+  color: var(--theme-orange-600, #ea580c);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.intraday-group-mobile-list {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+}
+
+.intraday-group-mobile-card {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  padding: 10px 11px;
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  border-radius: 10px;
+  background: #fff;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.intraday-group-mobile-card.is-selected {
+  border-color: var(--theme-orange-400, #fb923c);
+  background: var(--theme-orange-50, #fff7ed);
+}
+
+.intraday-group-mobile-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.intraday-group-mobile-name {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.intraday-group-mobile-name strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary, #0f172a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.intraday-group-mobile-changes {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.intraday-group-mobile-pct {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.intraday-group-mobile-subpct {
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+.intraday-group-mobile-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted, #64748b);
+}
+
+.intraday-group-mobile-breadth {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.intraday-group-mobile-breadth .intraday-group-breadth {
+  margin-right: 0;
+}
+
+.intraday-group-mobile-leader {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.intraday-group-mobile-leader > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary, #475569);
+}
+
+.intraday-group-mobile-leader > strong {
+  font-size: 12px;
+  font-weight: 600;
 }

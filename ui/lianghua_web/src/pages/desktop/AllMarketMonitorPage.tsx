@@ -43,6 +43,13 @@ import {
   writeStoredIntradayMonitorWatchlist,
 } from "../../shared/intradayMonitorWatchlist";
 import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
+import { useIsMobile } from "../../shared/useViewport";
+import {
+  MobileSortBar,
+  StockCard,
+  type MobileSortOption,
+  type StockCardMetric,
+} from "../../shared/ResponsiveDataView";
 import {
   TableSortButton,
   getAriaSort,
@@ -679,6 +686,13 @@ function MonitorClock() {
 }
 
 export default function AllMarketMonitorPage() {
+  const isMobile = useIsMobile();
+  const [mobileSection, setMobileSection] = useState<
+    "stocks" | "events" | "groups"
+  >("stocks");
+  const [mobileGroupKind, setMobileGroupKind] = useState<"concept" | "industry">(
+    "concept",
+  );
   const { excludedConcepts } = useConceptExclusions();
   const [sourcePath, setSourcePath] = useState("");
   const [enabled, setEnabled] = useState(false);
@@ -1800,13 +1814,21 @@ export default function AllMarketMonitorPage() {
     [excludedConcepts, sourcePathTrimmed],
   );
 
-  const selectMarketGroup = useCallback((group: MarketGroup) => {
-    setGroupSelection((previous) =>
-      previous?.name === group.name && previous.kind === group.kind
-        ? null
-        : { name: group.name, kind: group.kind },
-    );
-  }, []);
+  const selectMarketGroup = useCallback(
+    (group: MarketGroup) => {
+      setGroupSelection((previous) => {
+        const next =
+          previous?.name === group.name && previous.kind === group.kind
+            ? null
+            : { name: group.name, kind: group.kind };
+        if (isMobile && next) {
+          setMobileSection("stocks");
+        }
+        return next;
+      });
+    },
+    [isMobile],
+  );
 
   const marketGroups = useMemo(() => {
     const latestDate = rows.reduce(
@@ -2248,8 +2270,9 @@ export default function AllMarketMonitorPage() {
   }
 
   const tableBody = useMemo(
-    () => (
-      <tbody>
+    () =>
+      isMobile ? null : (
+        <tbody>
         {displayRows.map((row) => {
           const conceptText = formatConceptText(
             row.concept ?? "",
@@ -2622,6 +2645,7 @@ export default function AllMarketMonitorPage() {
       openTemplateTsCode,
       compactMode,
       normalVisibleColumnSet,
+      isMobile,
     ],
   );
 
@@ -2932,8 +2956,70 @@ export default function AllMarketMonitorPage() {
         ) : null}
       </section>
 
+      {isMobile ? (
+        <div
+          className="all-market-mobile-subtabs"
+          role="tablist"
+          aria-label="监控分区切换"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileSection === "stocks"}
+            className={mobileSection === "stocks" ? "is-active" : ""}
+            onClick={() => setMobileSection("stocks")}
+          >
+            行情 ({displayRows.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileSection === "events"}
+            className={mobileSection === "events" ? "is-active" : ""}
+            onClick={() => setMobileSection("events")}
+          >
+            异动 ({visibleEvents.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileSection === "groups"}
+            className={mobileSection === "groups" ? "is-active" : ""}
+            onClick={() => setMobileSection("groups")}
+          >
+            板块/行业
+          </button>
+        </div>
+      ) : null}
+
+      {!isMobile || mobileSection === "groups" ? (
       <div className="all-market-group-grid">
-        {(["concept", "industry"] as const).map((kind) => (
+        {isMobile ? (
+          <div className="all-market-mobile-group-tabs" role="tablist" aria-label="组合类型切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileGroupKind === "concept"}
+              className={mobileGroupKind === "concept" ? "is-active" : ""}
+              onClick={() => setMobileGroupKind("concept")}
+            >
+              当日板块 ({marketGroups.concept.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileGroupKind === "industry"}
+              className={mobileGroupKind === "industry" ? "is-active" : ""}
+              onClick={() => setMobileGroupKind("industry")}
+            >
+              行业组合 ({marketGroups.industry.length})
+            </button>
+          </div>
+        ) : null}
+        {(isMobile
+          ? ([mobileGroupKind] as const)
+          : (["concept", "industry"] as const)
+        ).map((kind) => (
           <section className="all-market-card all-market-group-card" key={kind}>
             <div className="all-market-group-head">
               <h3>
@@ -2955,6 +3041,7 @@ export default function AllMarketMonitorPage() {
           </section>
         ))}
       </div>
+      ) : null}
       {groupSelection ? (
         <div className="all-market-group-selection">
           <strong>{groupSelection.name}</strong>
@@ -2972,11 +3059,12 @@ export default function AllMarketMonitorPage() {
 
       <div
         className={
-          showHitPanel
+          showHitPanel && !isMobile
             ? "all-market-monitor-grid"
             : "all-market-monitor-grid is-hit-hidden"
         }
       >
+        {!isMobile || mobileSection === "stocks" ? (
         <section
           className={
             compactMode
@@ -3043,6 +3131,165 @@ export default function AllMarketMonitorPage() {
 
           <div className="all-market-table-wrap">
             {displayRows.length > 0 ? (
+              isMobile ? (
+                <div className="all-market-mobile-list">
+                  <MobileSortBar
+                    options={
+                      [
+                        { key: "realtime_change_pct", label: "涨幅" },
+                        { key: "speed_pct", label: "涨速" },
+                        { key: "realtime_vol_ratio", label: "量比" },
+                        { key: "similarity_rank", label: "相似榜" },
+                        { key: "return_5d_pct", label: "5日涨幅" },
+                        { key: "total_mv_yi", label: "总市值" },
+                      ] as readonly MobileSortOption<SortKey>[]
+                    }
+                    sortKey={sortKey}
+                    sortDirection={sortDirection}
+                    onToggle={toggleSort}
+                  />
+                  <div className="m-stock-card-list">
+                    {displayRows.map((row) => {
+                      const conceptText = formatConceptText(
+                        row.concept ?? "",
+                        excludedConcepts,
+                      );
+                      const triggerLabel = formatStrategyTriggerLabel(row);
+                      const triggerTitle = formatStrategyTriggerTitle(row);
+                      const templateHits = templateEnabled
+                        ? getTemplateHits(row)
+                        : [];
+                      const templateHit = templateHits.length > 0;
+                      const changeTone =
+                        isFiniteNumber(row.realtime_change_pct) &&
+                        row.realtime_change_pct !== 0
+                          ? row.realtime_change_pct > 0
+                            ? "up"
+                            : "down"
+                          : "flat";
+                      const openChangeTone =
+                        isFiniteNumber(row.realtime_change_open_pct) &&
+                        row.realtime_change_open_pct !== 0
+                          ? row.realtime_change_open_pct > 0
+                            ? "up"
+                            : "down"
+                          : "flat";
+                      const ret5Tone =
+                        isFiniteNumber(row.return_5d_pct) &&
+                        row.return_5d_pct !== 0
+                          ? row.return_5d_pct > 0
+                            ? "up"
+                            : "down"
+                          : "flat";
+                      const volAlert =
+                        isFiniteNumber(volumeRatioThreshold) &&
+                        isFiniteNumber(row.realtime_vol_ratio) &&
+                        row.realtime_vol_ratio > volumeRatioThreshold;
+
+                      const metrics: StockCardMetric[] = [
+                        {
+                          label: "量比",
+                          value: formatNumber(row.realtime_vol_ratio, 2),
+                          tone: volAlert ? "up" : "default",
+                        },
+                        {
+                          label: "实体",
+                          value: formatPercent(row.realtime_change_open_pct),
+                          tone: openChangeTone,
+                        },
+                        {
+                          label: "相似榜",
+                          value: formatNumber(row.similarity_rank, 0),
+                          tone: isRankHighlight(
+                            row.similarity_rank,
+                            rankHighlightThreshold,
+                          )
+                            ? "accent"
+                            : "default",
+                        },
+                        {
+                          label: "5日涨幅",
+                          value: formatPercent(row.return_5d_pct),
+                          tone: ret5Tone,
+                        },
+                      ];
+
+                      return (
+                        <StockCard
+                          key={row.ts_code}
+                          highlighted={templateHit}
+                          title={
+                            <DetailsLink
+                              tsCode={row.ts_code}
+                              tradeDate={
+                                rankDate ||
+                                row.realtime_trade_date ||
+                                undefined
+                              }
+                              sourcePath={sourcePathTrimmed || undefined}
+                              autoIntraday
+                              className="all-market-stock-link"
+                              title={`查看 ${row.name || row.ts_code} 详情`}
+                              navigationItems={navigationItems}
+                            >
+                              {row.name || "--"}
+                            </DetailsLink>
+                          }
+                          code={`${row.ts_code} · ${formatMarketValueYi(row.total_mv_yi)}`}
+                          badges={
+                            <>
+                              {triggerLabel ? (
+                                <span className="m-chip m-chip-accent">
+                                  {triggerLabel}
+                                </span>
+                              ) : null}
+                              {templateHit ? (
+                                <span className="m-chip m-chip-accent">
+                                  命中 {templateHits.length}
+                                </span>
+                              ) : null}
+                            </>
+                          }
+                          primaryValue={formatPercent(row.realtime_change_pct)}
+                          primarySub={`涨速 ${formatPercent(row.speed_pct)}`}
+                          primaryTone={changeTone}
+                          metrics={metrics}
+                          footer={
+                            <>
+                              <span className="m-chip">
+                                均线 {formatAboveAvgPrice(row)}
+                              </span>
+                              <span className="all-market-mobile-concept">
+                                {conceptText || "暂无概念"}
+                              </span>
+                            </>
+                          }
+                          extra={
+                            <div className="all-market-mobile-extra">
+                              {triggerTitle ? (
+                                <div>
+                                  <strong>策略触发：</strong>
+                                  {triggerTitle}
+                                </div>
+                              ) : null}
+                              {templateHit ? (
+                                <div>
+                                  <strong>模板命中：</strong>
+                                  {formatTemplateHitText(row)}
+                                </div>
+                              ) : null}
+                              <div>
+                                <strong>概念：</strong>
+                                {conceptText || "--"}
+                              </div>
+                            </div>
+                          }
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
               <table className="all-market-table">
                 <thead>
                   <tr>
@@ -3200,6 +3447,7 @@ export default function AllMarketMonitorPage() {
                 </thead>
                 {tableBody}
               </table>
+              )
             ) : (
               <div className="all-market-empty-state">
                 {showTemplateHitsOnly && rows.length > 0
@@ -3213,8 +3461,9 @@ export default function AllMarketMonitorPage() {
             )}
           </div>
         </section>
+        ) : null}
 
-        {showHitPanel ? (
+        {(isMobile ? mobileSection === "events" : showHitPanel) ? (
           <section className="all-market-card all-market-hit-card">
             <div className="all-market-hit-head">
               <div>
@@ -3676,9 +3925,9 @@ export default function AllMarketMonitorPage() {
                       onChange={(event) => setMixedQuotes(event.target.checked)}
                     />
                     <span className="all-market-setting-switch-text">
-                      <strong>多源分批并发（腾讯 / 新浪 / 东财 / 雪球）</strong>
+                      <strong>腾讯 + 新浪分批并发</strong>
                       <small>
-                        四源轮询分摊请求并自动熔断补拉；量比按本地五日均量计算，关闭后使用全局行情源。
+                        新浪量比按本地五日均量计算；关闭后使用全局行情源。
                       </small>
                     </span>
                   </label>

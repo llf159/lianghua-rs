@@ -43,6 +43,7 @@ const pages = {
     () => import("./pages/desktop/StrategyTriggerSimilarityPage"),
   ),
   WatchObserve: lazy(() => import("./pages/desktop/WatchObservePage")),
+  WatchSync: lazy(() => import("./pages/desktop/WatchSyncPage")),
 };
 
 type BackgroundLocationState = {
@@ -99,6 +100,7 @@ function AppRoutes() {
           <Route path="/" element={<PageDesktop />}>
             <Route index element={<Navigate to="/watch-observe" replace />} />
             <Route path="watch-observe" element={<pages.WatchObserve />} />
+            <Route path="watch-sync" element={<pages.WatchSync />} />
             <Route path="overview" element={<pages.RankingOverview />}>
               <Route index element={<Navigate to="/overview/triggers" replace />} />
               <Route path="triggers" element={<pages.StrategyTriggers />} />

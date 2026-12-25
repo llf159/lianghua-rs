@@ -11,7 +11,6 @@ pub const DEFAULT_MARKET_PANEL_TOML: &str = r#"version = 1
 title = "市场状态分析"
 delta_sessions = 5
 
-# 自由定义数值列（数量、key、表头均可修改；primary = true 的列作为摘要卡主值及默认变化基准）
 [[column]]
 key = "w20"
 label = "20日背景"
@@ -28,26 +27,25 @@ key = "w5"
 label = "5日短期"
 short_label = "5日"
 
-# 可选：自定义状态标签（按表达式求值，满足条件时显示在顶部；tone 支持 up / down / neutral）
-# [[tag]]
-# label = "10日普涨"
-# expr = "MKT_WIN_UP_SHARE10 >= 66.67"
-# tone = "up"
+[[column]]
+key = "d1"
+label = "当日"
+short_label = "当日"
 
 [[group]]
 key = "overall"
-title = "整体方向与参与"
-description = "全市场等权方向、推进效率与个股参与面"
+title = "整体方向与个股"
+description = "全市场等权收益、推进效率与个股中位数"
 
 [[group.metric]]
 key = "all_ret"
-label = "整体收益"
+label = "全市场等权收益"
 unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = true
 tone = "signed"
-values = { w20 = "MKT_ALL_RET20", w10 = "MKT_ALL_RET10", w5 = "MKT_ALL_RET5" }
+values = { w20 = "MKT_ALL_RET20", w10 = "MKT_ALL_RET10", w5 = "MKT_ALL_RET5", d1 = "MKT_ALL_DAY" }
 
 [[group.metric]]
 key = "all_eff"
@@ -57,52 +55,22 @@ delta_unit = ""
 precision = 2
 summary = true
 tone = "signed"
-values = { w20 = "MKT_ALL_EFF20", w10 = "MKT_D10", w5 = "MKT_ALL_EFF5" }
+values = { w10 = "MKT_D10" }
 
 [[group.metric]]
 key = "stock_med"
-label = "典型个股收益"
+label = "典型个股中位收益"
 unit = "%"
 delta_unit = "pp"
 precision = 2
-summary = false
-tone = "signed"
-values = { w20 = "MKT_WIN_MED20", w10 = "MKT_WIN_MED10" }
-
-[[group.metric]]
-key = "stock_up"
-label = "上涨股票比例"
-unit = "%"
-delta_unit = "pp"
-precision = 1
 summary = true
-tone = "neutral"
-values = { w20 = "MKT_WIN_UP_SHARE20", w10 = "MKT_WIN_UP_SHARE10" }
+tone = "signed"
+values = { w10 = "MKT_WIN_MED10" }
 
 [[group]]
 key = "size"
-title = "大小盘相对强弱"
-description = "小票(<100亿)与大票(>=500亿)各自及相对路径"
-
-[[group.metric]]
-key = "small_ret"
-label = "小票收益"
-unit = "%"
-delta_unit = "pp"
-precision = 2
-summary = false
-tone = "signed"
-values = { w20 = "MKT_SMALL_RET20", w10 = "MKT_SMALL_RET10", w5 = "MKT_SMALL_RET5" }
-
-[[group.metric]]
-key = "large_ret"
-label = "大票收益"
-unit = "%"
-delta_unit = "pp"
-precision = 2
-summary = false
-tone = "signed"
-values = { w20 = "MKT_LARGE_RET20", w10 = "MKT_LARGE_RET10", w5 = "MKT_LARGE_RET5" }
+title = "大小盘风格"
+description = "小票(<100亿)与大票(>=500亿)收益及相对推进"
 
 [[group.metric]]
 key = "size_rel_ret"
@@ -112,7 +80,7 @@ delta_unit = "pp"
 precision = 2
 summary = true
 tone = "signed"
-values = { w20 = "100 * ((1 + MKT_SMALL_RET20 / 100) / (1 + MKT_LARGE_RET20 / 100) - 1)", w10 = "100 * ((1 + MKT_SMALL_RET10 / 100) / (1 + MKT_LARGE_RET10 / 100) - 1)", w5 = "100 * ((1 + MKT_SMALL_RET5 / 100) / (1 + MKT_LARGE_RET5 / 100) - 1)" }
+values = { w10 = "100 * ((1 + MKT_SMALL_RET10 / 100) / (1 + MKT_LARGE_RET10 / 100) - 1)", w5 = "100 * ((1 + MKT_SMALL_RET5 / 100) / (1 + MKT_LARGE_RET5 / 100) - 1)", d1 = "100 * ((1 + MKT_SMALL_RET / 100) / (1 + MKT_LARGE_RET / 100) - 1)" }
 
 [[group.metric]]
 key = "size_rel_eff"
@@ -122,127 +90,52 @@ delta_unit = ""
 precision = 2
 summary = true
 tone = "signed"
-values = { w20 = "MKT_SIZE_EFF20", w10 = "MKT_SIZE_EFF10", w5 = "MKT_SIZE_EFF5" }
-
-[[group]]
-key = "leadership"
-title = "主线延续与扩散"
-description = "概念与行业相邻两段领先保留、原领先表现与上涨组面"
+values = { w10 = "MKT_SIZE_EFF10", w5 = "MKT_SIZE_EFF5" }
 
 [[group.metric]]
-key = "con_keep"
-label = "概念领先保留"
-unit = "%"
-delta_unit = "pp"
-precision = 1
-summary = true
-tone = "neutral"
-values = { w20 = "MKT_CON_LEAD_KEEP20", w10 = "MKT_CON_LEAD_KEEP10" }
-
-[[group.metric]]
-key = "con_former_ret"
-label = "概念原领先收益"
+key = "small_ret"
+label = "小票收益"
 unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = false
 tone = "signed"
-values = { w20 = "MKT_CON_FORMER_RET20", w10 = "MKT_CON_FORMER_RET10" }
+values = { w10 = "MKT_SMALL_RET10", w5 = "MKT_SMALL_RET5", d1 = "MKT_SMALL_RET" }
 
 [[group.metric]]
-key = "con_former_excess"
-label = "概念原领先超额"
-unit = "pp"
-delta_unit = "pp"
-precision = 2
-summary = false
-tone = "signed"
-values = { w20 = "MKT_CON_FORMER_EXCESS20", w10 = "MKT_CON_FORMER_EXCESS10" }
-
-[[group.metric]]
-key = "con_up"
-label = "概念上涨组比例"
-unit = "%"
-delta_unit = "pp"
-precision = 1
-summary = true
-tone = "neutral"
-values = { w20 = "MKT_CON_UP20", w10 = "MKT_CON_UP10" }
-
-[[group.metric]]
-key = "con_groups"
-label = "概念有效组数"
-unit = "组"
-delta_unit = "组"
-precision = 0
-summary = false
-tone = "neutral"
-values = { w20 = "MKT_CON_PAIR_GROUPS20", w10 = "MKT_CON_PAIR_GROUPS10" }
-
-[[group.metric]]
-key = "ind_keep"
-label = "行业领先保留"
-unit = "%"
-delta_unit = "pp"
-precision = 1
-summary = false
-tone = "neutral"
-values = { w20 = "MKT_IND_LEAD_KEEP20", w10 = "MKT_IND_LEAD_KEEP10" }
-
-[[group.metric]]
-key = "ind_former_ret"
-label = "行业原领先收益"
+key = "large_ret"
+label = "大票收益"
 unit = "%"
 delta_unit = "pp"
 precision = 2
 summary = false
 tone = "signed"
-values = { w20 = "MKT_IND_FORMER_RET20", w10 = "MKT_IND_FORMER_RET10" }
-
-[[group.metric]]
-key = "ind_former_excess"
-label = "行业原领先超额"
-unit = "pp"
-delta_unit = "pp"
-precision = 2
-summary = false
-tone = "signed"
-values = { w20 = "MKT_IND_FORMER_EXCESS20", w10 = "MKT_IND_FORMER_EXCESS10" }
-
-[[group.metric]]
-key = "ind_up"
-label = "行业上涨组比例"
-unit = "%"
-delta_unit = "pp"
-precision = 1
-summary = true
-tone = "neutral"
-values = { w20 = "MKT_IND_UP20", w10 = "MKT_IND_UP10" }
-
-[[group.metric]]
-key = "ind_groups"
-label = "行业有效组数"
-unit = "组"
-delta_unit = "组"
-precision = 0
-summary = false
-tone = "neutral"
-values = { w20 = "MKT_IND_PAIR_GROUPS20", w10 = "MKT_IND_PAIR_GROUPS10" }
+values = { w10 = "MKT_LARGE_RET10", w5 = "MKT_LARGE_RET5", d1 = "MKT_LARGE_RET" }
 
 [[group]]
 key = "activity"
-title = "活跃度与运行风险"
-description = "典型股票相对量能、整体路径最大回撤与日收益波动"
+title = "量能分化与风险"
+description = "相对量能、截面分化度、最大回撤与波动率"
 
 [[group.metric]]
 key = "amt_rel"
-label = "相对量能"
+label = "典型相对量能"
 unit = "倍"
 delta_unit = "倍"
 precision = 2
 summary = true
 tone = "neutral"
-values = { w20 = "MKT_AMT_REL20", w10 = "MKT_AMT_REL10", w5 = "MKT_AMT_REL5" }
+values = { w10 = "MKT_AMT_REL10", d1 = "MKT_AMT_REL_DAY" }
+
+[[group.metric]]
+key = "cs_disp"
+label = "截面收益分化度"
+unit = "pp"
+delta_unit = "pp"
+precision = 2
+summary = true
+tone = "neutral"
+values = { w10 = "MKT_CS_DISP10" }
 
 [[group.metric]]
 key = "all_dd"
@@ -256,13 +149,13 @@ values = { w20 = "MKT_ALL_DD20", w10 = "MKT_ALL_DD10" }
 
 [[group.metric]]
 key = "all_vol"
-label = "日收益标准差"
+label = "日收益波动率"
 unit = "pp"
 delta_unit = "pp"
 precision = 2
 summary = false
 tone = "neutral"
-values = { w20 = "MKT_ALL_VOL20", w10 = "MKT_ALL_VOL10" }
+values = { w20 = "MKT_ALL_VOL20" }
 "#;
 
 fn default_version() -> u32 {

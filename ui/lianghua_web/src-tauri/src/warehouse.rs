@@ -78,6 +78,12 @@ fn android_warehouse_method(method: &str, input: Option<&str>) -> Result<Option<
 }
 
 #[cfg(target_os = "android")]
+pub fn call_android_activity_json(method: &str, input: &str) -> Result<String, String> {
+    android_warehouse_method(method, Some(input))?
+        .ok_or_else(|| "Android 方法未返回结果".to_string())
+}
+
+#[cfg(target_os = "android")]
 fn android_storage_allowed() -> Result<bool, String> {
     Ok(android_warehouse_method("hasWarehouseStorageAccess", None)?.as_deref() == Some("true"))
 }

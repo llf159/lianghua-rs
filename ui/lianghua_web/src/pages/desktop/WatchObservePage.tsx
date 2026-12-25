@@ -39,6 +39,13 @@ import {
   type SortDefinition,
   useTableSort,
 } from "../../shared/tableSort";
+import { useIsMobile } from "../../shared/useViewport";
+import {
+  MobileSortBar,
+  StockCard,
+  type MobileSortOption,
+  type StockCardMetric,
+} from "../../shared/ResponsiveDataView";
 import {
   DEFAULT_DATE_OPTION,
   normalizeDateValue,
@@ -102,6 +109,13 @@ function formatRatio(value: number | null) {
   return value.toFixed(2);
 }
 
+function getPercentTone(value: number | null): "up" | "down" | "flat" {
+  if (value === null || !Number.isFinite(value) || value === 0) {
+    return "flat";
+  }
+  return value > 0 ? "up" : "down";
+}
+
 function getPercentClassName(value: number | null) {
   if (value === null || !Number.isFinite(value) || value === 0) {
     return "watch-observe-value-flat";
@@ -116,6 +130,7 @@ function waitForNextPaint() {
 }
 
 export default function WatchObservePage() {
+  const isMobile = useIsMobile();
   const { excludedConcepts } = useConceptExclusions();
   const persistedState = useMemo(() => {
     const parsed = readJsonStorage<Partial<PersistedWatchObserveState>>(
@@ -990,6 +1005,231 @@ export default function WatchObservePage() {
           <div className="watch-observe-empty">读取自选观察中...</div>
         ) : rows.length === 0 ? (
           <div className="watch-observe-empty">暂无自选观察数据。</div>
+        ) : isMobile ? (
+          <div className="watch-observe-mobile-list">
+            <MobileSortBar
+              options={
+                (viewMode === "realtime"
+                  ? [
+                      { key: "latestChangePct", label: "涨跌幅" },
+                      { key: "latestClose", label: "现价" },
+                      { key: "return3dPct", label: "3日涨幅" },
+                      { key: "volumeRatio", label: "量比" },
+                      { key: "postWatchReturnPct", label: "自选后" },
+                    ]
+                  : [
+                      { key: "latestChangePct", label: "涨跌幅" },
+                      { key: "latestClose", label: "最新价" },
+                      { key: "return3dPct", label: "3日涨幅" },
+                      { key: "postWatchReturnPct", label: "自选后" },
+                    ]) as readonly MobileSortOption<WatchObserveSortKey>[]
+              }
+              sortKey={sortKey}
+              sortDirection={sortDirection}
+              onToggle={toggleSort}
+            />
+
+            <div className="m-stock-card-list">
+              {displayRows.map((row, index) => {
+                const conceptText = formatConceptText(
+                  row.concept,
+                  excludedConcepts,
+                );
+                const watchDate = row.watchDate || "未记录";
+                const isGroupStart =
+                  index === 0 ||
+                  (displayRows[index - 1]?.watchDate || "未记录") !== watchDate;
+                const isPendingDelete = pendingDeleteTsCodes.includes(
+                  row.tsCode,
+                );
+
+                const metrics: StockCardMetric[] = [
+                  {
+                    label: "三日涨幅",
+                    value: formatPercent(row.return3dPct),
+                    tone: getPercentTone(row.return3dPct),
+                  },
+                  {
+                    label: "自选后涨幅",
+                    value: formatPercent(row.postWatchReturnPct),
+                    tone: getPercentTone(row.postWatchReturnPct),
+                  },
+                  viewMode === "realtime"
+                    ? {
+                        label: "量比*",
+                        value: formatRatio(row.volumeRatio),
+                      }
+                    : {
+                        label: "标记日期",
+                        value: row.markedDate || "--",
+                      },
+                ];
+
+                return (
+                  <Fragment key={row.tsCode}>
+                    {isGroupStart ? (
+                      <div className="watch-observe-mobile-group-head">
+                        <span>自选日期</span>
+                        <strong>{watchDate}</strong>
+                        <small>{watchDateCounts.get(watchDate) ?? 0} 只</small>
+                      </div>
+                    ) : null}
+                    <StockCard
+                      className={
+                        isPendingDelete ? "watch-observe-card-pending-delete" : ""
+                      }
+                      title={
+                        <DetailsLink
+                          className="watch-observe-stock-link"
+                          tsCode={splitTsCode(row.tsCode)}
+                          tradeDate={row.watchDate || undefined}
+                          sourcePath={sourcePathTrimmed}
+                          title={`查看 ${row.name || row.tsCode} 详情`}
+                          navigationItems={detailNavigationItems}
+                        >
+                          {row.name || "--"}
+                        </DetailsLink>
+                      }
+                      code={row.tsCode}
+                      badges={
+                        row.tag ? (
+                          <span className="m-chip m-chip-accent">{row.tag}</span>
+                        ) : null
+                      }
+                      primaryValue={formatNumber(row.latestClose)}
+                      primarySub={formatPercent(row.latestChangePct)}
+                      primaryTone={getPercentTone(row.latestChangePct)}
+                      metrics={metrics}
+                      footer={
+                        isDeleteMode ? (
+                          <button
+                            className={[
+                              "watch-observe-row-toggle",
+                              isPendingDelete ? "is-pending-delete" : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                            type="button"
+                            onClick={() => onTogglePendingDelete(row.tsCode)}
+                          >
+                            {isPendingDelete ? "+" : "-"}
+                          </button>
+                        ) : (
+                          <span className="watch-observe-mobile-concept-preview">
+                            {conceptText || "暂无概念"}
+                          </span>
+                        )
+                      }
+                      extra={
+                        isDeleteMode ? undefined : (
+                          <div className="watch-observe-mobile-extra">
+                            <div className="watch-observe-mobile-extra-row">
+                              <span>标记日期</span>
+                              {editingMarkedDateTsCode === row.tsCode ? (
+                                <div className="watch-observe-date-editor">
+                                  <select
+                                    className="watch-observe-date-select"
+                                    value={markedDateDraft}
+                                    onChange={(event) =>
+                                      setMarkedDateDraft(event.target.value)
+                                    }
+                                    autoFocus
+                                  >
+                                    {markedDateOptions.map((option) => (
+                                      <option key={option} value={option}>
+                                        {option}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <div className="watch-observe-date-actions">
+                                    <button
+                                      className="watch-observe-date-save"
+                                      type="button"
+                                      onClick={() =>
+                                        void onSaveMarkedDate(row.tsCode)
+                                      }
+                                    >
+                                      保存
+                                    </button>
+                                    <button
+                                      className="watch-observe-date-cancel"
+                                      type="button"
+                                      onClick={onCancelEditMarkedDate}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  className="watch-observe-date-edit"
+                                  type="button"
+                                  onClick={() => onStartEditMarkedDate(row)}
+                                >
+                                  {row.markedDate || "设置标记日"}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="watch-observe-mobile-extra-row">
+                              <span>标签</span>
+                              {editingTsCode === row.tsCode ? (
+                                <div className="watch-observe-tag-editor">
+                                  <input
+                                    className="watch-observe-tag-input"
+                                    type="text"
+                                    value={tagDraft}
+                                    onChange={(event) =>
+                                      setTagDraft(event.target.value)
+                                    }
+                                    placeholder="输入标签"
+                                    autoFocus
+                                  />
+                                  <div className="watch-observe-tag-actions">
+                                    <button
+                                      className="watch-observe-tag-save"
+                                      type="button"
+                                      onClick={() => void onSaveTag(row.tsCode)}
+                                    >
+                                      保存
+                                    </button>
+                                    <button
+                                      className="watch-observe-tag-cancel"
+                                      type="button"
+                                      onClick={onCancelEditTag}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  className={
+                                    row.tag
+                                      ? "watch-observe-tag-chip"
+                                      : "watch-observe-tag-add"
+                                  }
+                                  type="button"
+                                  onClick={() => onStartEditTag(row)}
+                                >
+                                  {row.tag || "添加标签"}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="watch-observe-mobile-extra-concept">
+                              <span>概念</span>
+                              <p>{conceptText || "--"}</p>
+                            </div>
+                          </div>
+                        )
+                      }
+                    />
+                  </Fragment>
+                );
+              })}
+            </div>
+          </div>
         ) : (
           <>
             <div

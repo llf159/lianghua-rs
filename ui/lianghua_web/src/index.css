@@ -1,21 +1,5 @@
-:root {
-  --theme-orange-50: #fff7ed;
-  --theme-orange-100: #ffedd5;
-  --theme-orange-200: #fed7aa;
-  --theme-orange-300: #fdba74;
-  --theme-orange-400: #fb923c;
-  --theme-orange-500: #f97316;
-  --theme-orange-600: #ea580c;
-  --theme-orange-700: #c2410c;
-  --theme-orange-800: #9a3412;
-  --theme-orange-ring: rgba(249, 115, 22, 0.22);
-  --theme-orange-shadow: rgba(234, 88, 12, 0.18);
-  --theme-orange-soft: rgba(249, 115, 22, 0.08);
-  --theme-orange-soft-strong: rgba(249, 115, 22, 0.12);
-  --theme-orange-soft-border: rgba(234, 88, 12, 0.14);
-  --theme-orange-gradient: linear-gradient(180deg, #fb923c 0%, #ea580c 100%);
-  --theme-orange-gradient-soft: linear-gradient(180deg, #ffffff 0%, #fff7ed 100%);
-}
+@import "./styles/tokens.css";
+@import "./styles/polish.css";
 
 * {
   box-sizing: border-box;
@@ -27,6 +11,15 @@ body,
 #root {
   margin: 0;
   height: 100%;
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 .table-sort-button {

@@ -23,6 +23,12 @@ import {
 } from '../../shared/stockLookup'
 import { normalizeTradeDates } from '../../shared/tradeDate'
 import StickyHorizontalTable from '../../shared/StickyHorizontalTable'
+import { useIsMobile } from '../../shared/useViewport'
+import {
+  CollapsibleFilterBar,
+  StockCard,
+  type StockCardMetric,
+} from '../../shared/ResponsiveDataView'
 import './css/StrategyTriggerSimilarityPage.css'
 import './css/OverviewScenePage.css'
 
@@ -51,6 +57,7 @@ function outcomeTone(value: number | null | undefined) {
 }
 
 export default function OverviewSimilarityRankingPage() {
+  const isMobile = useIsMobile()
   const [sourcePath, setSourcePath] = useState('')
   const [dateOptions, setDateOptions] = useState<string[]>([])
   const [tradeDate, setTradeDate] = useState('')
@@ -260,12 +267,48 @@ export default function OverviewSimilarityRankingPage() {
   return (
     <div className="trigger-sim-page trigger-sim-overview-page">
       <section className="trigger-sim-card trigger-sim-query-card">
-        <div className="trigger-sim-head">
-          <div>
-            <h2>走势相似排名</h2>
+        {!isMobile ? (
+          <div className="trigger-sim-head">
+            <div>
+              <h2>走势相似排名</h2>
+            </div>
+            <span>{sourcePath || '--'}</span>
           </div>
-          <span>{sourcePath || '--'}</span>
-        </div>
+        ) : null}
+        <CollapsibleFilterBar
+          toggleLabel="筛选条件"
+          activeCount={
+            (boardFilter !== '全部' ? 1 : 0) +
+            (targetTsCode ? 1 : 0) +
+            (totalMvMinInput.trim() || totalMvMaxInput.trim() ? 1 : 0)
+          }
+          summaryItems={[
+            `日期 ${data?.resolvedTradeDate || tradeDate || '--'}`,
+            boardFilter !== '全部' ? boardFilter : '全板块',
+            `前 ${limitInput || '100'} 名`,
+            targetTsCode ? `个股:${lookupInput || targetTsCode}` : null,
+          ]}
+          actions={
+            <>
+              <button
+                className="overview-read-btn"
+                type="button"
+                disabled={loading || !sourcePath || !tradeDate}
+                onClick={() => void onRead()}
+              >
+                {loading ? '读取中...' : '读取'}
+              </button>
+              <button
+                className="triggers-secondary-btn"
+                type="button"
+                disabled={loading || !sourcePath}
+                onClick={() => void onRead(true)}
+              >
+                最新
+              </button>
+            </>
+          }
+        >
         <div className="overview-form-grid">
           <label className="overview-field">
             <span>排名日期</span>
@@ -375,24 +418,7 @@ export default function OverviewSimilarityRankingPage() {
             />
           </label>
         </div>
-        <div className="overview-actions">
-          <button
-            className="overview-read-btn"
-            type="button"
-            disabled={loading || !sourcePath || !tradeDate}
-            onClick={() => void onRead()}
-          >
-            {loading ? '读取中...' : '读取排名'}
-          </button>
-          <button
-            className="overview-read-btn"
-            type="button"
-            disabled={loading || !sourcePath}
-            onClick={() => void onRead(true)}
-          >
-            读取最新榜单
-          </button>
-        </div>
+        </CollapsibleFilterBar>
         {error ? <div className="trigger-sim-error">{error}</div> : null}
       </section>
 
@@ -421,14 +447,126 @@ export default function OverviewSimilarityRankingPage() {
               {data.inputSignatureVerified ? '本地水位核验通过' : '已同步快照（本机历史不足，未复核水位）'}
             </span>
           </div>
-          <p className="trigger-sim-direction-note">
-            按评级近邻的「同板块同市值残差 + 0.5×MAE」经贝叶斯收缩后的风险调整分排序，同值时比较平均MFE。有效样本数至少8才排名；高分侧重残差与回撤平衡，低分可用于排雷证伪。
-          </p>
           <details className="trigger-sim-indicator-details">
-            <summary>计算耗时与样本口径</summary>
+            <summary>排序口径与耗时说明</summary>
+            <p>按评级近邻的「同板块同市值残差 + 0.5×MAE」经贝叶斯收缩后的风险调整分排序，同值时比较平均MFE（有效样本≥8）。</p>
             <p>收益从次日开盘到第 {data.outcomeTradeDays} 个交易日收盘，未扣交易成本；MFE / MAE 描述期间路径。超额分歧为近邻超额收益的加权标准差。</p>
             <p>{data.timings.map((timing) => `${timing.label} ${formatElapsed(timing.elapsedMs)}`).join(' · ')}</p>
           </details>
+          {isMobile ? (
+            <div className="m-stock-card-list">
+              {data.items.map((row) => {
+                const conceptText = formatConceptText(row.concept, excludedConcepts)
+                const recentTriggersText = (row.recentTriggers3d ?? []).join('、')
+                const successMatch = row.topMatches.find((match) => match.templateClass > 0)
+                const failureMatch = row.topMatches.find((match) => match.templateClass < 0)
+                const renderTemplateMatch = (
+                  label: string,
+                  match: typeof successMatch,
+                  role: 'success' | 'failure',
+                ) => match ? (
+                  <DetailsLink
+                    className="trigger-sim-stock-link trigger-sim-history-link"
+                    tsCode={match.tsCode}
+                    tradeDate={match.candidateEndTradeDate}
+                    intervalStartTradeDate={match.outcomeStartTradeDate}
+                    intervalEndTradeDate={match.outcomeEndTradeDate}
+                    sourcePath={sourcePath}
+                    evidenceSelection={{ groupId: row.tsCode, role }}
+                    evidenceNavigationItems={evidenceNavigationItems}
+                  >
+                    <strong>{label} {match.name || match.tsCode}</strong>
+                    <span>{match.candidateEndTradeDate} · 超额 {formatPercent(match.forwardExcessReturnPct)}</span>
+                  </DetailsLink>
+                ) : (
+                  <span>{label} --</span>
+                )
+
+                const signalTone =
+                  typeof row.predictionSignal === 'number' && Number.isFinite(row.predictionSignal) && row.predictionSignal !== 0
+                    ? row.predictionSignal > 0 ? 'up' : 'down'
+                    : 'flat'
+                const shrunkTone =
+                  typeof row.shrunkExcessReturnPct === 'number' && Number.isFinite(row.shrunkExcessReturnPct) && row.shrunkExcessReturnPct !== 0
+                    ? row.shrunkExcessReturnPct > 0 ? 'up' : 'down'
+                    : 'flat'
+
+                const metrics: StockCardMetric[] = [
+                  {
+                    label: '收缩超额',
+                    value: formatPercent(row.shrunkExcessReturnPct),
+                    tone: shrunkTone,
+                  },
+                  {
+                    label: '超额胜率',
+                    value: formatPercent(row.excessPositiveRate, 1),
+                  },
+                  {
+                    label: 'MFE/MAE',
+                    value: `${formatNumber(row.expectedMfePct, 1)}/${formatNumber(row.expectedMaePct, 1)}%`,
+                  },
+                  {
+                    label: '总市值',
+                    value: `${formatNumber(row.totalMvYi, 1)}亿`,
+                  },
+                ]
+
+                return (
+                  <StockCard
+                    key={row.tsCode}
+                    rank={row.rank ?? '--'}
+                    title={
+                      <DetailsLink
+                        className="trigger-sim-stock-link"
+                        tsCode={row.tsCode}
+                        tradeDate={data.resolvedTradeDate}
+                        sourcePath={sourcePath}
+                        evidenceSelection={{ groupId: row.tsCode, role: 'self' }}
+                        evidenceNavigationItems={evidenceNavigationItems}
+                      >
+                        {row.name || row.tsCode}
+                      </DetailsLink>
+                    }
+                    code={row.tsCode}
+                    primaryValue={formatNumber(row.rankingScore)}
+                    primarySub={`残差 ${formatPercent(row.predictionSignal, 2)}`}
+                    primaryTone={signalTone}
+                    metrics={metrics}
+                    footer={
+                      recentTriggersText ? (
+                        <span className="m-chip m-chip-accent">{recentTriggersText}</span>
+                      ) : (
+                        <span>匹配 {formatNumber(row.averageSimilarity)} / {formatNumber(row.bestSimilarity)}</span>
+                      )
+                    }
+                    extra={
+                      <div className="trigger-sim-mobile-extra">
+                        <div>
+                          <strong>收益 / 超额：</strong>
+                          {formatPercent(row.expectedReturnPct)} / {formatPercent(row.expectedExcessReturnPct)}
+                          {' · '}
+                          <strong>分歧：</strong>
+                          {formatPercent(row.diagnostics.excessReturnStdPct)}
+                        </div>
+                        <div>
+                          <strong>匹配度：</strong>
+                          均 {formatNumber(row.averageSimilarity)} / 最高 {formatNumber(row.bestSimilarity)}（近邻−背景 {formatNumber(row.diagnostics.similarityLift)}）
+                        </div>
+                        <div className="trigger-sim-mobile-matches">
+                          {renderTemplateMatch('跑赢', successMatch, 'success')}
+                          {renderTemplateMatch('跑输', failureMatch, 'failure')}
+                        </div>
+                        <div>
+                          <strong>概念：</strong>
+                          {conceptText || '--'}
+                        </div>
+                      </div>
+                    }
+                  />
+                )
+              })}
+            </div>
+          ) : (
           <StickyHorizontalTable
             scrollClassName="trigger-sim-ranking-scroll"
             stickyHeader={
@@ -521,6 +659,7 @@ export default function OverviewSimilarityRankingPage() {
               </tbody>
             </table>
           </StickyHorizontalTable>
+          )}
         </section>
       ) : (
         <section className="trigger-sim-card">

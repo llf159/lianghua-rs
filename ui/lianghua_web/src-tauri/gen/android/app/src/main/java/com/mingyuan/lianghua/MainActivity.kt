@@ -82,6 +82,10 @@ class MainActivity : TauriActivity() {
     return selected.path
   }
 
+  fun handleWatchCommand(inputJson: String): String {
+    return com.mingyuan.lianghua.watch.WatchController.handle(this, inputJson)
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)

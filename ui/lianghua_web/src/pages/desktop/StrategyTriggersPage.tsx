@@ -35,6 +35,14 @@ import {
   type SortDirection,
   useTableSort,
 } from "../../shared/tableSort";
+import { useIsMobile } from "../../shared/useViewport";
+import {
+  CollapsibleFilterBar,
+  MobileSortBar,
+  StockCard,
+  type MobileSortOption,
+  type StockCardMetric,
+} from "../../shared/ResponsiveDataView";
 import { normalizeTradeDates } from "../../shared/tradeDate";
 import "./css/OverviewScenePage.css";
 import "./css/StrategyTriggersPage.css";
@@ -257,6 +265,7 @@ function readInitialFilterState(): PersistedTriggersFilterState {
 }
 
 export default function StrategyTriggersPage() {
+  const isMobile = useIsMobile();
   const initialStateRef = useRef<PersistedTriggersFilterState | null>(null);
   if (initialStateRef.current === null) {
     initialStateRef.current = readInitialFilterState();
@@ -942,6 +951,158 @@ export default function StrategyTriggersPage() {
       </thead>
     );
 
+    if (isMobile) {
+      const mobileSortOptions: MobileSortOption<string>[] = [
+        ...(hasProgressField
+          ? [{ key: `field:${PROGRESS_FIELD_KEY}`, label: "推进分" }]
+          : []),
+        { key: "streak", label: "连续天数" },
+        { key: "sameDayHitCount", label: "同日共振" },
+        { key: "cyqQ", label: "主力已知" },
+        { key: "cyqG", label: "成本差" },
+        { key: "totalMvYi", label: "总市值" },
+      ];
+
+      return (
+        <div className="triggers-mobile-list">
+          <MobileSortBar
+            options={mobileSortOptions}
+            sortKey={sortKey}
+            sortDirection={sortDirection}
+            onToggle={toggleSort}
+          />
+          <div className="m-stock-card-list">
+            {rows.map((row, index) => {
+              const displayConcept = formatConceptText(
+                row.concept,
+                excludedConcepts,
+              );
+              const progressRaw = row.fields[PROGRESS_FIELD_KEY];
+              const metrics: StockCardMetric[] = [
+                {
+                  label: "主力已知",
+                  value: row.cyqQ != null ? `${row.cyqQ.toFixed(1)}%` : "--",
+                },
+                {
+                  label: "成本差",
+                  value:
+                    row.cyqG != null
+                      ? `${row.cyqG > 0 ? "+" : ""}${row.cyqG.toFixed(1)}%`
+                      : "--",
+                  tone:
+                    row.cyqG != null
+                      ? row.cyqG >= 0
+                        ? "up"
+                        : "down"
+                      : "default",
+                },
+                {
+                  label: "近端套牢",
+                  value: row.cyqU != null ? `${row.cyqU.toFixed(1)}%` : "--",
+                },
+                {
+                  label: "总市值",
+                  value:
+                    row.totalMvYi != null
+                      ? `${row.totalMvYi.toFixed(1)}亿`
+                      : "--",
+                },
+              ];
+
+              return (
+                <StockCard
+                  key={`${row.ruleId}-${row.tsCode}`}
+                  rank={index + 1}
+                  title={
+                    <DetailsLink
+                      tsCode={row.tsCode}
+                      tradeDate={row.tradeDate}
+                      sourcePath={sourcePath}
+                      navigationItems={navigationItems}
+                      className="overview-stock-link"
+                      title={`查看 ${row.name || row.tsCode} 详情`}
+                    >
+                      {row.name || row.tsCode}
+                    </DetailsLink>
+                  }
+                  code={`${row.tsCode}${row.board ? ` · ${row.board}` : ""}`}
+                  badges={
+                    <>
+                      {row.streak === 1 ? (
+                        <span className="triggers-badge-first">首次</span>
+                      ) : (
+                        <span className="triggers-badge-streak">
+                          {row.streak}天
+                        </span>
+                      )}
+                      {row.sameDayHitCount > 1 ? (
+                        <span className="triggers-badge-resonance">
+                          {row.sameDayHitCount}共振
+                        </span>
+                      ) : null}
+                    </>
+                  }
+                  primaryValue={
+                    hasProgressField ? renderProgressBadge(progressRaw) : undefined
+                  }
+                  primarySub={
+                    row.recentRules && row.recentRules.length > 0
+                      ? `+${row.recentRules.length}前置`
+                      : undefined
+                  }
+                  metrics={metrics}
+                  footer={
+                    <>
+                      {showRuleCol ? (
+                        <span className="m-chip m-chip-accent">
+                          {row.ruleName}
+                        </span>
+                      ) : null}
+                      {row.tags.slice(0, 2).map((t) => (
+                        <span key={t} className="triggers-tag-mini">
+                          {t}
+                        </span>
+                      ))}
+                    </>
+                  }
+                  extra={
+                    <div className="triggers-mobile-extra">
+                      {row.sameDayRules.length > 0 ? (
+                        <div>
+                          <strong>同日命中：</strong>
+                          {row.sameDayRules.join(" / ")}
+                        </div>
+                      ) : null}
+                      {row.recentRules && row.recentRules.length > 0 ? (
+                        <div>
+                          <strong>近10日前置：</strong>
+                          {row.recentRules.join("、")}
+                        </div>
+                      ) : null}
+                      {extraFieldKeys.length > 0 ? (
+                        <div className="triggers-mobile-extra-fields">
+                          {extraFieldKeys.map((k) => (
+                            <span key={k} className="m-chip">
+                              {formatFieldLabel(k)}:{" "}
+                              {renderExtraFieldCell(k, row.fields[k])}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div>
+                        <strong>概念：</strong>
+                        {displayConcept || "--"}
+                      </div>
+                    </div>
+                  }
+                />
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
     return (
       <StickyHorizontalTable
         scrollClassName="overview-table-scroll"
@@ -1119,6 +1280,47 @@ export default function StrategyTriggersPage() {
           </div>
         </div>
 
+        <CollapsibleFilterBar
+          toggleLabel="筛选条件"
+          activeCount={
+            activeAdvancedCount +
+            (boardFilter !== "全部" ? 1 : 0) +
+            (selectedTag !== "全部" ? 1 : 0) +
+            (selectedRuleId !== "全部" ? 1 : 0) +
+            (keyword.trim() ? 1 : 0) +
+            (firstOnly ? 1 : 0) +
+            (mvMinDraft.trim() || mvMaxDraft.trim() ? 1 : 0)
+          }
+          summaryItems={[
+            `交易日 ${data?.resolvedTradeDate || tradeDate || "--"}`,
+            boardFilter !== "全部" ? boardFilter : "全板块",
+            selectedTag !== "全部" ? `标签:${selectedTag}` : null,
+            selectedRuleId !== "全部" ? "已选策略" : null,
+            firstOnly ? "仅首触" : null,
+            keyword.trim() ? `搜:${keyword.trim()}` : null,
+          ]}
+          actions={
+            <>
+              <button
+                className="overview-read-btn"
+                type="button"
+                onClick={() => void loadData()}
+                disabled={loading || !sourcePath}
+              >
+                {loading ? "读取中..." : "刷新"}
+              </button>
+              {hasCustomFilter || sortKey !== null ? (
+                <button
+                  type="button"
+                  className="triggers-secondary-btn"
+                  onClick={resetAllFilters}
+                >
+                  重置
+                </button>
+              ) : null}
+            </>
+          }
+        >
         <div className="overview-form-grid">
           <label className="overview-field">
             <span>交易日</span>
@@ -1232,15 +1434,6 @@ export default function StrategyTriggersPage() {
         </div>
 
         <div className="overview-actions">
-          <button
-            className="overview-read-btn"
-            type="button"
-            onClick={() => void loadData()}
-            disabled={loading || !sourcePath}
-          >
-            {loading ? "读取中..." : "刷新"}
-          </button>
-
           <label className="triggers-check">
             <input
               type="checkbox"
@@ -1255,22 +1448,12 @@ export default function StrategyTriggersPage() {
             className={`triggers-secondary-btn${showMoreFilters || activeAdvancedCount > 0 ? " is-highlighted" : ""}`}
             onClick={() => setShowMoreFilters((prev) => !prev)}
           >
-            更多筛选{activeAdvancedCount > 0 ? ` (${activeAdvancedCount})` : ""}
+            高级筹码/共振筛选{activeAdvancedCount > 0 ? ` (${activeAdvancedCount})` : ""}
           </button>
-
-          {hasCustomFilter || sortKey !== null ? (
-            <button
-              type="button"
-              className="triggers-secondary-btn"
-              onClick={resetAllFilters}
-            >
-              重置筛选
-            </button>
-          ) : null}
 
           <span className="triggers-global-hint">
             {excludeStBoard ? "已按全局设置排除 ST" : "未开启全局排除 ST"}
-            {sortKey ? " · 表头排序已激活（再点可取消）" : ""}
+            {sortKey ? " · 表头排序已激活" : ""}
           </span>
         </div>
 
@@ -1402,6 +1585,7 @@ export default function StrategyTriggersPage() {
             ) : null}
           </div>
         ) : null}
+        </CollapsibleFilterBar>
 
         {error ? <div className="overview-error">{error}</div> : null}
       </section>
@@ -1441,36 +1625,42 @@ export default function StrategyTriggersPage() {
           </div>
         </div>
 
-        {groupStats.concept.length > 0 || groupStats.industry.length > 0 ? (
-          <div className="triggers-group-stat-box">
-            <div className="triggers-group-stat-head">
-              <div className="triggers-group-stat-tabs" role="tablist" aria-label="概念行业统计维度">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={groupStatMode === "concept"}
-                  className={`triggers-group-stat-tab${groupStatMode === "concept" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setGroupStatMode("concept");
-                    setShowAllGroupStats(false);
-                  }}
-                >
-                  概念触发统计 ({groupStats.concept.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={groupStatMode === "industry"}
-                  className={`triggers-group-stat-tab${groupStatMode === "industry" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setGroupStatMode("industry");
-                    setShowAllGroupStats(false);
-                  }}
-                >
-                  行业触发统计 ({groupStats.industry.length})
-                </button>
-              </div>
-              <div className="triggers-group-stat-actions">
+        {groupStats.concept.length > 0 || groupStats.industry.length > 0 ? (() => {
+          const activeStats = groupStats[groupStatMode];
+          const previewLimit = isMobile ? 8 : 18;
+          const visibleStats = showAllGroupStats
+            ? activeStats
+            : activeStats.slice(0, previewLimit);
+          const maxStockCount = activeStats[0]?.stockCount || 1;
+          return (
+            <div className="triggers-group-stat-box">
+              <div className="triggers-group-stat-head">
+                <div className="triggers-group-stat-tabs" role="tablist" aria-label="概念行业统计维度">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={groupStatMode === "concept"}
+                    className={`triggers-group-stat-tab${groupStatMode === "concept" ? " is-active" : ""}`}
+                    onClick={() => {
+                      setGroupStatMode("concept");
+                      setShowAllGroupStats(false);
+                    }}
+                  >
+                    概念统计 ({groupStats.concept.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={groupStatMode === "industry"}
+                    className={`triggers-group-stat-tab${groupStatMode === "industry" ? " is-active" : ""}`}
+                    onClick={() => {
+                      setGroupStatMode("industry");
+                      setShowAllGroupStats(false);
+                    }}
+                  >
+                    行业统计 ({groupStats.industry.length})
+                  </button>
+                </div>
                 {selectedGroupStat ? (
                   <button
                     type="button"
@@ -1480,56 +1670,58 @@ export default function StrategyTriggersPage() {
                     已筛：{selectedGroupStat.kind === "concept" ? "概念" : "行业"} ·{" "}
                     {selectedGroupStat.name} ×
                   </button>
-                ) : (
-                  <span className="triggers-group-stat-hint">
-                    点击标签按去重触发股筛选
-                  </span>
-                )}
-                {groupStats[groupStatMode].length > 24 ? (
-                  <button
-                    type="button"
-                    className="triggers-secondary-btn triggers-group-stat-toggle"
-                    onClick={() => setShowAllGroupStats((prev) => !prev)}
-                  >
-                    {showAllGroupStats
-                      ? "收起"
-                      : `展开全部 (${groupStats[groupStatMode].length})`}
-                  </button>
                 ) : null}
               </div>
+
+              <div className="triggers-group-stat-chips">
+                {visibleStats.map((item, idx) => {
+                  const isSelected =
+                    selectedGroupStat?.kind === groupStatMode &&
+                    selectedGroupStat.name === item.name;
+                  const pct = Math.max(8, Math.round((item.stockCount / maxStockCount) * 100));
+                  return (
+                    <button
+                      key={item.name}
+                      type="button"
+                      className={`triggers-group-stat-chip${isSelected ? " is-selected" : ""}`}
+                      title={`${item.name}：${item.stockCount} 只触发股（共 ${item.hitCount} 条触发），点击筛选`}
+                      onClick={() =>
+                        setSelectedGroupStat((prev) =>
+                          prev?.kind === groupStatMode && prev.name === item.name
+                            ? null
+                            : { kind: groupStatMode, name: item.name },
+                        )
+                      }
+                    >
+                      <span
+                        className="triggers-group-stat-bar"
+                        style={{ width: `${pct}%` }}
+                        aria-hidden="true"
+                      />
+                      <span className="triggers-group-stat-rank">{idx + 1}</span>
+                      <span className="triggers-group-stat-name">{item.name}</span>
+                      <span className="triggers-group-stat-count">
+                        {item.stockCount}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activeStats.length > previewLimit ? (
+                <button
+                  type="button"
+                  className="triggers-group-stat-more"
+                  onClick={() => setShowAllGroupStats((prev) => !prev)}
+                >
+                  {showAllGroupStats
+                    ? "收起列表"
+                    : `展开全部 ${activeStats.length} 项`}
+                </button>
+              ) : null}
             </div>
-            <div className="triggers-group-stat-chips">
-              {(showAllGroupStats
-                ? groupStats[groupStatMode]
-                : groupStats[groupStatMode].slice(0, 24)
-              ).map((item) => {
-                const isSelected =
-                  selectedGroupStat?.kind === groupStatMode &&
-                  selectedGroupStat.name === item.name;
-                return (
-                  <button
-                    key={item.name}
-                    type="button"
-                    className={`triggers-group-stat-chip${isSelected ? " is-selected" : ""}`}
-                    title={`${item.name}：${item.stockCount} 只触发股（共 ${item.hitCount} 条触发），点击筛选`}
-                    onClick={() =>
-                      setSelectedGroupStat((prev) =>
-                        prev?.kind === groupStatMode && prev.name === item.name
-                          ? null
-                          : { kind: groupStatMode, name: item.name },
-                      )
-                    }
-                  >
-                    <span className="triggers-group-stat-name">{item.name}</span>
-                    <span className="triggers-group-stat-count">
-                      {item.stockCount}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
+          );
+        })() : null}
       </section>
 
       {!loading && sortedRows.length === 0 && !error ? (

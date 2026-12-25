@@ -764,7 +764,7 @@
 
 .mi-search-input {
   flex: 1;
-  min-width: 240px;
+  min-width: min(100%, 220px);
   border: 1px solid #cbd5e1;
   border-radius: 8px;
   padding: 7px 10px;
@@ -773,7 +773,7 @@
 
 .mi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
   gap: 10px;
 }
 
@@ -841,4 +841,49 @@
   font-size: 12.5px;
   box-sizing: border-box;
   resize: vertical;
+}
+
+.msp-table-wrap {
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+}
+
+@media (max-width: 767px) {
+  .msp-card {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .msp-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .msp-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    width: 100%;
+  }
+
+  .msp-btn {
+    width: 100%;
+    text-align: center;
+    padding: 6px 6px;
+  }
+
+  .msp-summary-grid,
+  .msp-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .msp-axis-card {
+    padding: 10px 11px;
+  }
+
+  .msp-col-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }

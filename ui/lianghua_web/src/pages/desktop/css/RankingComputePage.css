@@ -262,7 +262,8 @@
 .ranking-compute-strategy-diff-body {
   max-height: 560px;
   overflow: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
 }
 
 .ranking-compute-strategy-diff-row {

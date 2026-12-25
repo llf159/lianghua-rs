@@ -5,6 +5,7 @@ import {
   tone,
   type MarketGroup,
 } from "../../../shared/intradayMarketGroups";
+import { useIsMobile } from "../../../shared/useViewport";
 import "../css/IntradayMarketGroupTable.css";
 
 type GroupSortKey = "change" | "weightedChange" | "triggerCount";
@@ -18,6 +19,7 @@ function IntradayMarketGroupTable({
   selection: { name: string; kind: MarketGroup["kind"] } | null;
   onSelect: (group: MarketGroup) => void;
 }) {
+  const isMobile = useIsMobile();
   const [visibleCount, setVisibleCount] = useState(20);
   const [sortKey, setSortKey] = useState<GroupSortKey>("change");
 
@@ -40,6 +42,106 @@ function IntradayMarketGroupTable({
   const toggleSort = (key: GroupSortKey) => {
     setSortKey((prev) => (prev === key ? "change" : key));
   };
+
+  if (isMobile) {
+    return (
+      <div className="intraday-group-mobile">
+        <div className="intraday-group-mobile-sort" role="group" aria-label="排序方式">
+          <button
+            type="button"
+            className={sortKey === "change" ? "is-active" : ""}
+            onClick={() => setSortKey("change")}
+          >
+            等权涨幅{sortKey === "change" ? " ↓" : ""}
+          </button>
+          <button
+            type="button"
+            className={sortKey === "weightedChange" ? "is-active" : ""}
+            onClick={() => toggleSort("weightedChange")}
+          >
+            加权涨幅{sortKey === "weightedChange" ? " ↓" : ""}
+          </button>
+          <button
+            type="button"
+            className={sortKey === "triggerCount" ? "is-active" : ""}
+            onClick={() => toggleSort("triggerCount")}
+          >
+            机会触发{sortKey === "triggerCount" ? " ↓" : ""}
+          </button>
+        </div>
+
+        {sortedGroups.length === 0 ? (
+          <div className="intraday-group-empty">等待有效行情与分类信息</div>
+        ) : (
+          <div className="intraday-group-mobile-list">
+            {sortedGroups.slice(0, visibleCount).map((group, index) => {
+              const selected =
+                selection?.name === group.name && selection.kind === group.kind;
+              const risingPct =
+                group.rows.length > 0
+                  ? (group.rising / group.rows.length) * 100
+                  : 0;
+              return (
+                <button
+                  key={group.name}
+                  type="button"
+                  className={`intraday-group-mobile-card${selected ? " is-selected" : ""}`}
+                  onClick={() => onSelect(group)}
+                  aria-pressed={selected}
+                >
+                  <div className="intraday-group-mobile-top">
+                    <div className="intraday-group-mobile-name">
+                      <span className="intraday-group-position">{index + 1}</span>
+                      <strong>{group.name}</strong>
+                    </div>
+                    <div className="intraday-group-mobile-changes">
+                      <span className={`intraday-group-mobile-pct ${tone(group.change)}`}>
+                        {percent(group.change)}
+                      </span>
+                      <span className={`intraday-group-mobile-subpct ${tone(group.weightedChange)}`}>
+                        加权 {percent(group.weightedChange)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="intraday-group-mobile-bottom">
+                    <div className="intraday-group-mobile-breadth">
+                      <span className="intraday-group-breadth">
+                        <span style={{ width: `${risingPct}%` }} />
+                      </span>
+                      <span>
+                        {group.rising}/{group.rows.length}
+                      </span>
+                      {group.triggerCount > 0 ? (
+                        <span className="intraday-group-trigger-badge">
+                          触发 {group.triggerCount}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="intraday-group-mobile-leader">
+                      <span>{group.leader.name}</span>
+                      <strong className={tone(group.leader.realtime_change_pct)}>
+                        {percent(group.leader.realtime_change_pct)}
+                      </strong>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {sortedGroups.length > visibleCount ? (
+          <button
+            type="button"
+            className="intraday-group-more"
+            onClick={() => setVisibleCount((count) => count + 20)}
+          >
+            已显示 {visibleCount} / {sortedGroups.length} 个 · 查看更多
+          </button>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div className="intraday-group-scroll">

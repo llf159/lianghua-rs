@@ -14,9 +14,9 @@ use serde::Serialize;
 
 use crate::{
     crawler::{
-        SinaQuote, TencentQuote, fetch_eastmoney_quotes, fetch_sina_quotes,
-        fetch_sina_quotes_async, fetch_sina_quotes_parallel, fetch_tencent_quotes,
-        fetch_tencent_quotes_async, fetch_tencent_quotes_parallel, fetch_xueqiu_quotes,
+        SinaQuote, TencentQuote, fetch_sina_quotes, fetch_sina_quotes_async,
+        fetch_sina_quotes_parallel, fetch_tencent_quotes, fetch_tencent_quotes_async,
+        fetch_tencent_quotes_parallel,
     },
     data::load_stock_list,
 };
@@ -458,34 +458,16 @@ fn sina_monitor_quote(quote: SinaQuote) -> TencentQuote {
     }
 }
 
-#[derive(Clone, Copy)]
-enum MonitorQuoteSource {
-    Tencent = 0,
-    Sina = 1,
-    Eastmoney = 2,
-    Xueqiu = 3,
-}
-
-const MONITOR_QUOTE_SOURCES: [MonitorQuoteSource; 4] = [
-    MonitorQuoteSource::Tencent,
-    MonitorQuoteSource::Sina,
-    MonitorQuoteSource::Eastmoney,
-    MonitorQuoteSource::Xueqiu,
-];
-
 fn fetch_monitor_batch(
     http: &Client,
     codes: &[String],
-    source: MonitorQuoteSource,
+    tencent: bool,
 ) -> Result<Vec<TencentQuote>, String> {
-    match source {
-        MonitorQuoteSource::Tencent => {
-            fetch_tencent_quotes(http, codes, TENCENT_REALTIME_BATCH_CAP)
-        }
-        MonitorQuoteSource::Sina => fetch_sina_quotes(http, codes, REALTIME_BATCH_CAP)
-            .map(|quotes| quotes.into_iter().map(sina_monitor_quote).collect()),
-        MonitorQuoteSource::Eastmoney => fetch_eastmoney_quotes(http, codes, REALTIME_BATCH_CAP),
-        MonitorQuoteSource::Xueqiu => fetch_xueqiu_quotes(http, codes, REALTIME_BATCH_CAP),
+    if tencent {
+        fetch_tencent_quotes(http, codes, TENCENT_REALTIME_BATCH_CAP)
+    } else {
+        fetch_sina_quotes(http, codes, REALTIME_BATCH_CAP)
+            .map(|quotes| quotes.into_iter().map(sina_monitor_quote).collect())
     }
 }
 
@@ -499,57 +481,62 @@ pub fn fetch_all_market_mixed_realtime_quote_map_for_codes(
                 .num_threads(16)
                 .thread_name(|index| format!("monitor-quote-{index}"))
                 .build()
-                .map_err(|error| format!("创建多源行情线程池失败: {error}"))?;
+                .map_err(|error| format!("创建双源行情线程池失败: {error}"))?;
             let http = Client::builder()
                 .no_proxy()
                 .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
                 .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
                 .build()
-                .map_err(|error| format!("创建多源行情客户端失败: {error}"))?;
+                .map_err(|error| format!("创建双源行情客户端失败: {error}"))?;
             Ok((pool, http))
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    let failed_sources: [AtomicBool; 4] = std::array::from_fn(|_| AtomicBool::new(false));
+    let failed_sources = [AtomicBool::new(false), AtomicBool::new(false)];
     let results = pool.install(|| {
         ts_codes
             .par_chunks(REALTIME_BATCH_CAP)
             .enumerate()
             .map(|(index, codes)| {
-                let mut quotes = Vec::with_capacity(codes.len());
-                let mut remaining: Vec<String> = codes.to_vec();
-                let mut last_error: Option<String> = None;
-
-                for offset in 0..MONITOR_QUOTE_SOURCES.len() {
-                    if remaining.is_empty() {
-                        break;
+                if failed_sources
+                    .iter()
+                    .all(|failed| failed.load(Ordering::Relaxed))
+                {
+                    return Err("两个行情源本轮均请求失败，保留上一轮行情".into());
+                }
+                let mut tencent = index % 2 == 0;
+                if failed_sources[usize::from(tencent)].load(Ordering::Relaxed) {
+                    tencent = !tencent;
+                }
+                let (mut quotes, primary_failed) = match fetch_monitor_batch(http, codes, tencent) {
+                    Ok(quotes) => (quotes, false),
+                    Err(_) => {
+                        failed_sources[usize::from(tencent)].store(true, Ordering::Relaxed);
+                        (Vec::new(), true)
                     }
-                    let source_idx = (index + offset) % MONITOR_QUOTE_SOURCES.len();
-                    if failed_sources[source_idx].load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let source = MONITOR_QUOTE_SOURCES[source_idx];
-                    match fetch_monitor_batch(http, &remaining, source) {
-                        Ok(batch) => {
-                            let mut received = HashSet::with_capacity(batch.len());
-                            for quote in batch {
-                                received.insert(quote.ts_code.clone());
-                                quotes.push(quote);
-                            }
-                            remaining.retain(|code| !received.contains(code));
+                };
+                let received: HashSet<_> =
+                    quotes.iter().map(|quote| quote.ts_code.as_str()).collect();
+                let missing = codes
+                    .iter()
+                    .filter(|code| !received.contains(code.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !missing.is_empty()
+                    && !failed_sources[usize::from(!tencent)].load(Ordering::Relaxed)
+                {
+                    match fetch_monitor_batch(http, &missing, !tencent) {
+                        Ok(fallback) => quotes.extend(fallback),
+                        Err(error) if primary_failed => {
+                            return Err(format!("双源行情请求均失败: {error}"));
                         }
-                        Err(error) => {
-                            failed_sources[source_idx].store(true, Ordering::Relaxed);
-                            last_error = Some(error);
+                        Err(_) => {
+                            failed_sources[usize::from(!tencent)].store(true, Ordering::Relaxed);
                         }
                     }
                 }
-
-                if quotes.is_empty() {
-                    return Err(match last_error {
-                        Some(error) => format!("多源行情请求均失败: {error}"),
-                        None => "所有行情源本轮均请求失败，保留上一轮行情".into(),
-                    });
+                if primary_failed && quotes.is_empty() {
+                    return Err("两个行情源本轮均请求失败，保留上一轮行情".into());
                 }
                 Ok(quotes)
             })
@@ -558,7 +545,7 @@ pub fn fetch_all_market_mixed_realtime_quote_map_for_codes(
     let (quote_map, _) =
         build_tencent_realtime_quote_map_result(ts_codes, results.into_iter().flatten().collect());
     if !ts_codes.is_empty() && quote_map.is_empty() {
-        return Err("多源行情返回空数据，保留上一轮行情".into());
+        return Err("双源行情返回空数据，保留上一轮行情".into());
     }
     let fetch_meta = build_tencent_realtime_fetch_meta(ts_codes, &quote_map);
     Ok((quote_map, fetch_meta))

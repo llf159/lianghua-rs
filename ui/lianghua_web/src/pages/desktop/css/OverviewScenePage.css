@@ -550,15 +550,52 @@
 
 @media (max-width: 760px) {
   .overview-form-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
 
   .overview-summary-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
 
   .overview-actions {
-    flex-direction: column;
-    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 8px;
   }
+
+  .overview-card {
+    padding: 10px;
+  }
+
+  .overview-error {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}
+
+.overview-mobile-subtabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.overview-mobile-subtab {
+  text-align: center;
+  text-decoration: none;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.overview-mobile-subtab.is-active {
+  background: var(--theme-orange-600);
+  color: #fff;
 }

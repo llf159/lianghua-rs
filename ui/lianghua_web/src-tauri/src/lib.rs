@@ -5,6 +5,9 @@ mod managed_source_bridge;
 mod research_bridge;
 mod task_control;
 mod warehouse;
+mod watch_bridge;
+#[cfg(target_os = "android")]
+mod watch_market;
 
 use std::{
     fs,
@@ -2326,7 +2329,8 @@ pub fn run() {
             research_bridge::run_cross_day_matrix,
             research_bridge::get_research_sample_kline,
             research_bridge::save_research_preset,
-            research_bridge::delete_research_preset
+            research_bridge::delete_research_preset,
+            watch_bridge::watch_command
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
