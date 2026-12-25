@@ -773,9 +773,7 @@ export default function DetailsPage({
   const [detailIntradayLoading, setDetailIntradayLoading] = useState(false);
   const [detailIntradayError, setDetailIntradayError] = useState("");
   const [detailIntradayVisible, setDetailIntradayVisible] = useState(
-    () =>
-      searchParams.get("autoIntraday") === "1" ||
-      searchParams.get("autoRealtime") === "1",
+    () => searchParams.get("autoIntraday") === "1",
   );
   const [detailRealtimeLoading, setDetailRealtimeLoading] = useState(false);
   const [detailRealtimeNotice, setDetailRealtimeNotice] = useState("");
@@ -826,9 +824,8 @@ export default function DetailsPage({
   const routeIntervalEndTradeDate =
     searchParams.get("intervalEndTradeDate")?.trim() ?? "";
   const routeSourcePath = searchParams.get("sourcePath")?.trim() ?? "";
-  const routeAutoIntraday =
-    searchParams.get("autoIntraday") === "1" ||
-    searchParams.get("autoRealtime") === "1";
+  const routeAutoIntraday = searchParams.get("autoIntraday") === "1";
+  const routeAutoRealtime = searchParams.get("autoRealtime") === "1";
   const routeIntervalRestore = useMemo(
     () =>
       normalizeIntervalRestoreRequest(
@@ -899,6 +896,7 @@ export default function DetailsPage({
       nextTsCode: string,
       force = false,
       nextSourcePath = sourcePathTrimmed,
+      alsoRefreshRealtime = true,
     ) => {
       const normalizedTsCode = nextTsCode.trim();
       const normalizedSourcePath = nextSourcePath.trim();
@@ -933,16 +931,22 @@ export default function DetailsPage({
       detailIntradayRequestIdRef.current = requestId;
       detailIntradayRequestKeyRef.current = intradayLoadKey;
       const realtimeRequestKey = intradayLoadKey;
-      detailRealtimeRequestKeyRef.current = realtimeRequestKey;
+      if (alsoRefreshRealtime) {
+        detailRealtimeRequestKeyRef.current = realtimeRequestKey;
+      }
       if (detailIntradayLoadedKeyRef.current !== intradayLoadKey) {
         detailIntradayLoadedKeyRef.current = "";
         setDetailIntradayData(null);
-        setDetailRealtimeData(null);
+        if (alsoRefreshRealtime) {
+          setDetailRealtimeData(null);
+        }
       }
       setDetailIntradayLoading(true);
       setDetailIntradayError("");
-      setDetailRealtimeLoading(true);
-      setDetailRealtimeNotice("");
+      if (alsoRefreshRealtime) {
+        setDetailRealtimeLoading(true);
+        setDetailRealtimeNotice("");
+      }
       try {
         const pending = getStockDetailIntraday({
           sourcePath: normalizedSourcePath,
@@ -953,28 +957,30 @@ export default function DetailsPage({
         if (detailIntradayRequestIdRef.current !== requestId) return null;
         detailIntradayLoadedKeyRef.current = intradayLoadKey;
         setDetailIntradayData(intraday);
-        void (async () => {
-          await waitForNextPaint();
-          if (detailIntradayRequestIdRef.current !== requestId) return;
-          setDetailRealtimeLoading(true);
-          try {
-            const realtime = await getStockDetailRealtime({
-              sourcePath: normalizedSourcePath,
-              tsCode: normalizedTsCode,
-              chartWindowDays: DETAIL_CHART_WINDOW_DAYS,
-              realtimeProvider: readStoredRealtimeQuoteProvider(),
-            });
+        if (alsoRefreshRealtime) {
+          void (async () => {
+            await waitForNextPaint();
             if (detailIntradayRequestIdRef.current !== requestId) return;
-            setDetailRealtimeData(realtime);
-            setDetailRealtimeNotice("");
-          } catch (error) {
-            if (detailIntradayRequestIdRef.current === requestId)
-              setDetailRealtimeNotice(`刷新实时日K失败: ${String(error)}`);
-          } finally {
-            if (detailIntradayRequestIdRef.current === requestId)
-              setDetailRealtimeLoading(false);
-          }
-        })();
+            setDetailRealtimeLoading(true);
+            try {
+              const realtime = await getStockDetailRealtime({
+                sourcePath: normalizedSourcePath,
+                tsCode: normalizedTsCode,
+                chartWindowDays: DETAIL_CHART_WINDOW_DAYS,
+                realtimeProvider: readStoredRealtimeQuoteProvider(),
+              });
+              if (detailIntradayRequestIdRef.current !== requestId) return;
+              setDetailRealtimeData(realtime);
+              setDetailRealtimeNotice("");
+            } catch (error) {
+              if (detailIntradayRequestIdRef.current === requestId)
+                setDetailRealtimeNotice(`刷新实时日K失败: ${String(error)}`);
+            } finally {
+              if (detailIntradayRequestIdRef.current === requestId)
+                setDetailRealtimeLoading(false);
+            }
+          })();
+        }
         return intraday;
       } catch (error) {
         if (detailIntradayRequestIdRef.current !== requestId) {
@@ -988,7 +994,10 @@ export default function DetailsPage({
           detailIntradayRequestKeyRef.current = "";
           detailIntradayPendingRef.current = null;
           setDetailIntradayLoading(false);
-          if (detailRealtimeRequestKeyRef.current === realtimeRequestKey) {
+          if (
+            alsoRefreshRealtime &&
+            detailRealtimeRequestKeyRef.current === realtimeRequestKey
+          ) {
             setDetailRealtimeLoading(false);
           }
         }
@@ -1042,7 +1051,7 @@ export default function DetailsPage({
         }
 
         setDetailData(detail);
-        if (!routeAutoIntraday) {
+        if (!routeAutoIntraday && !routeAutoRealtime) {
           setDetailRealtimeData(null);
           setDetailRealtimeNotice("");
         }
@@ -1055,6 +1064,47 @@ export default function DetailsPage({
           detail.resolved_ts_code?.trim() || nextNormalizedCode;
         const resolvedDate =
           detail.resolved_trade_date?.trim() || nextTradeDate.trim();
+        if (routeAutoRealtime && !routeAutoIntraday) {
+          const realtimeKey = [nextSourcePath, resolvedCode].join("|");
+          detailRealtimeRequestKeyRef.current = realtimeKey;
+          setDetailRealtimeData(null);
+          setDetailRealtimeLoading(true);
+          setDetailRealtimeNotice("");
+          void (async () => {
+            try {
+              const realtime = await getStockDetailRealtime({
+                sourcePath: nextSourcePath,
+                tsCode: resolvedCode,
+                chartWindowDays: DETAIL_CHART_WINDOW_DAYS,
+                realtimeProvider: readStoredRealtimeQuoteProvider(),
+                preferMonitorCache: true,
+              });
+              if (
+                detailRequestIdRef.current !== requestId ||
+                detailRealtimeRequestKeyRef.current !== realtimeKey
+              ) {
+                return;
+              }
+              setDetailRealtimeData(realtime);
+              setDetailRealtimeNotice("");
+            } catch (error) {
+              if (
+                detailRequestIdRef.current === requestId &&
+                detailRealtimeRequestKeyRef.current === realtimeKey
+              ) {
+                setDetailRealtimeNotice(`刷新实时日K失败: ${String(error)}`);
+              }
+            } finally {
+              if (
+                detailRequestIdRef.current === requestId &&
+                detailRealtimeRequestKeyRef.current === realtimeKey
+              ) {
+                setDetailRealtimeLoading(false);
+              }
+            }
+          })();
+          void loadDetailIntraday(resolvedCode, false, nextSourcePath, false);
+        }
         void (async () => {
           await waitForNextPaint();
           if (detailRequestIdRef.current !== requestId || resolvedDate === "") {
@@ -1135,7 +1185,7 @@ export default function DetailsPage({
         }
       }
     },
-    [routeAutoIntraday, loadDetailIntraday],
+    [routeAutoIntraday, routeAutoRealtime, loadDetailIntraday],
   );
 
   useEffect(() => {
@@ -1517,7 +1567,7 @@ export default function DetailsPage({
   }, [detailRealtimeLoading]);
 
   useEffect(() => {
-    if (routeAutoIntraday) return;
+    if (routeAutoIntraday || routeAutoRealtime) return;
     setDetailRealtimeData(null);
     setDetailRealtimeLoading(false);
     setDetailRealtimeNotice("");
@@ -1526,6 +1576,7 @@ export default function DetailsPage({
     detailData?.resolved_trade_date,
     detailData?.resolved_ts_code,
     routeAutoIntraday,
+    routeAutoRealtime,
   ]);
 
   useEffect(() => {
@@ -2108,7 +2159,7 @@ export default function DetailsPage({
             return;
           }
           setDetailIntradayVisible(true);
-          void loadDetailIntraday(resolvedTsCode, true, sourcePathTrimmed);
+          void loadDetailIntraday(resolvedTsCode, false, sourcePathTrimmed);
         }}
         onRefresh={() => {
           void loadDetailIntraday(resolvedTsCode, true);

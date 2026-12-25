@@ -427,6 +427,7 @@ export async function getStockDetailRealtime(query: {
   tsCode: string
   chartWindowDays?: number
   realtimeProvider?: 'sina' | 'tencent'
+  preferMonitorCache?: boolean
 }) {
   return invoke<StockDetailRealtimeData>('get_stock_detail_realtime', query)
 }

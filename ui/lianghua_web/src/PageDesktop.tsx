@@ -89,8 +89,6 @@ export default function PageDesktop() {
 
   const navContent = (
     <nav className="menu-wrap">
-      <div className="menu-section-label">日常看盘</div>
-
       <NavLink
         to="/watch-observe"
         onClick={closeDrawer}
@@ -162,8 +160,6 @@ export default function PageDesktop() {
       >
         GT5 手表看盘
       </NavLink>
-
-      <div className="menu-section-label">选股与研究</div>
 
       <div className="menu-group">
         <button
@@ -238,8 +234,6 @@ export default function PageDesktop() {
           </div>
         ) : null}
       </div>
-
-      <div className="menu-section-label">策略与数据</div>
 
       <div className="menu-group">
         <button

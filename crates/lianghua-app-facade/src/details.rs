@@ -2332,12 +2332,21 @@ pub fn get_stock_detail_realtime(
     ts_code: String,
     chart_window_days: Option<u32>,
     realtime_provider: Option<String>,
+    prefer_monitor_cache: Option<bool>,
 ) -> Result<StockDetailRealtimeData, String> {
     let normalized_ts_code = canonical_ts_code(&ts_code);
-    let (quote_map, fetch_meta) = fetch_realtime_quote_map_with_provider(
-        std::slice::from_ref(&normalized_ts_code),
-        realtime_provider.as_deref(),
-    )?;
+    let (quote_map, fetch_meta) = if prefer_monitor_cache == Some(true)
+        && let Some((quote, meta)) =
+            lianghua_app_market::all_market_monitor::lookup_latest_monitor_quote(
+                &normalized_ts_code,
+            ) {
+        (HashMap::from([(normalized_ts_code.clone(), quote)]), meta)
+    } else {
+        fetch_realtime_quote_map_with_provider(
+            std::slice::from_ref(&normalized_ts_code),
+            realtime_provider.as_deref(),
+        )?
+    };
     build_stock_detail_realtime_from_quote_map(
         source_path,
         normalized_ts_code,

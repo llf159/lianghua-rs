@@ -239,6 +239,20 @@ static OTHER_SORT_DAILY_VALUE_CACHE: OnceLock<
     Mutex<HashMap<String, Arc<HashMap<String, Option<f64>>>>>,
 > = OnceLock::new();
 static SCORE_WATCH_CACHE: OnceLock<Mutex<HashMap<String, ScoreWatchCacheEntry>>> = OnceLock::new();
+static LATEST_MONITOR_QUOTES: OnceLock<
+    Mutex<Option<(Instant, HashMap<String, SinaQuote>, RealtimeFetchMeta)>>,
+> = OnceLock::new();
+
+pub fn lookup_latest_monitor_quote(ts_code: &str) -> Option<(SinaQuote, RealtimeFetchMeta)> {
+    let cache = LATEST_MONITOR_QUOTES.get()?;
+    let guard = cache.lock().ok()?;
+    let (captured_at, quotes, meta) = guard.as_ref()?;
+    if captured_at.elapsed() > std::time::Duration::from_secs(30) {
+        return None;
+    }
+    let quote = quotes.get(ts_code)?.clone();
+    Some((quote, meta.clone()))
+}
 
 struct ScoreWatchCacheEntry {
     stamp: Option<(Option<std::time::SystemTime>, u64)>,
@@ -1787,6 +1801,12 @@ pub fn get_all_market_monitor_snapshot(
         )
     });
     let (quotes, mut volume_ratio_map, avg_price_map, fetch_meta) = quotes_result?;
+    if let Ok(mut guard) = LATEST_MONITOR_QUOTES
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = Some((Instant::now(), quotes.clone(), fetch_meta.clone()));
+    }
     timings.quotes_ms = quotes_ms;
     timings.indices_ms = indices_ms;
     stage_started = Instant::now();

@@ -287,10 +287,54 @@ pub struct IndicatorManageItem {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IndicatorDbColumnInfo {
+    pub name: String,
+    pub column_type: String,
+    pub is_base: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndicatorDbDiffItem {
+    pub name: String,
+    pub scope: crate::data::IndicatorScope,
+    pub in_toml: bool,
+    pub in_db: bool,
+    pub db_storage: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndicatorDbCompare {
+    pub db_exists: bool,
+    pub db_path: String,
+    pub stock_data_table_exists: bool,
+    pub stock_data_columns: Vec<IndicatorDbColumnInfo>,
+    pub panel_table_exists: bool,
+    pub panel_signature_matches: Option<bool>,
+    pub panel_dirty_from: Option<String>,
+    pub panel_session_count: usize,
+    pub panel_min_trade_date: Option<String>,
+    pub panel_max_trade_date: Option<String>,
+    pub has_diff: bool,
+    pub synced_count: usize,
+    pub missing_in_db_count: usize,
+    pub extra_in_db_count: usize,
+    pub changed_count: usize,
+    pub summary: String,
+    pub error: Option<String>,
+    pub items: Vec<IndicatorDbDiffItem>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IndicatorManagePageData {
     pub exists: bool,
     pub file_path: String,
     pub items: Vec<IndicatorManageItem>,
+    pub db_compare: IndicatorDbCompare,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -2592,27 +2636,414 @@ pub fn get_indicator_manage_page(source_path: &str) -> Result<IndicatorManagePag
     let path = ind_toml_path(trimmed);
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("读取指标配置失败: path={}, err={e}", path.display()))?;
-    let items = if content.trim().is_empty() {
+    let defs = if content.trim().is_empty() {
         Vec::new()
     } else {
         IndsData::parse_from_text(&content)?
-            .into_iter()
-            .enumerate()
-            .map(|(index, item)| IndicatorManageItem {
-                index,
-                scope: item.scope,
-                name: item.name,
-                expr: item.expr,
-                prec: item.prec,
-            })
-            .collect()
     };
+    let items = defs
+        .iter()
+        .enumerate()
+        .map(|(index, item)| IndicatorManageItem {
+            index,
+            scope: item.scope,
+            name: item.name.clone(),
+            expr: item.expr.clone(),
+            prec: item.prec,
+        })
+        .collect();
+    let db_compare = build_indicator_db_compare(trimmed, &defs);
 
     Ok(IndicatorManagePageData {
         exists: true,
         file_path: path.display().to_string(),
         items,
+        db_compare,
     })
+}
+
+fn build_indicator_db_compare(
+    source_path: &str,
+    defs: &[crate::data::IndData],
+) -> IndicatorDbCompare {
+    use crate::data::{IndicatorScope, STOCK_DATA_KEY_COLUMN_DEFS, STOCK_DATA_RUNTIME_FIELDS};
+
+    let db_path_buf = source_db_path(source_path);
+    let db_path = db_path_buf.display().to_string();
+    let mut compare = IndicatorDbCompare {
+        db_exists: db_path_buf.exists(),
+        db_path: db_path.clone(),
+        stock_data_table_exists: false,
+        stock_data_columns: Vec::new(),
+        panel_table_exists: false,
+        panel_signature_matches: None,
+        panel_dirty_from: None,
+        panel_session_count: 0,
+        panel_min_trade_date: None,
+        panel_max_trade_date: None,
+        has_diff: false,
+        synced_count: 0,
+        missing_in_db_count: 0,
+        extra_in_db_count: 0,
+        changed_count: 0,
+        summary: String::new(),
+        error: None,
+        items: Vec::new(),
+    };
+
+    if !compare.db_exists {
+        for def in defs {
+            let db_storage = match def.scope {
+                IndicatorScope::Stock => format!("stock_data.{}", def.name),
+                IndicatorScope::Market => "indicator_panel_values (ts_code='')".to_string(),
+                IndicatorScope::CrossSection => {
+                    "indicator_panel_values (ts_code=股票代码)".to_string()
+                }
+            };
+            compare.items.push(IndicatorDbDiffItem {
+                name: def.name.clone(),
+                scope: def.scope,
+                in_toml: true,
+                in_db: false,
+                db_storage,
+                status: "missing_in_db".to_string(),
+                detail: "stock_data.db 尚未创建".to_string(),
+            });
+        }
+        compare.missing_in_db_count = compare.items.len();
+        compare.has_diff = !compare.items.is_empty();
+        compare.summary = if compare.items.is_empty() {
+            "stock_data.db 尚未创建，ind.toml 暂无指标".to_string()
+        } else {
+            format!(
+                "stock_data.db 尚未创建，{} 项指标尚未落库",
+                compare.items.len()
+            )
+        };
+        return compare;
+    }
+
+    let Some(db_path_str) = db_path_buf.to_str() else {
+        compare.error = Some("stock_data.db 路径不是有效 UTF-8".to_string());
+        compare.summary = "读取数据库结构失败".to_string();
+        return compare;
+    };
+
+    let conn = match crate::data::open_db_readonly(db_path_str) {
+        Ok(conn) => conn,
+        Err(err) => {
+            compare.error = Some(format!("打开 stock_data.db 失败: {err}"));
+            compare.summary = "读取数据库结构失败".to_string();
+            return compare;
+        }
+    };
+
+    // 1. 读取 stock_data 表结构（含基础列与逐股指标列）
+    let stock_table_exists = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_name = 'stock_data'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    compare.stock_data_table_exists = stock_table_exists;
+
+    let mut db_stock_ind_cols: Vec<String> = Vec::new();
+    if stock_table_exists {
+        if let Ok(mut stmt) = conn.prepare("DESCRIBE stock_data") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let col_name: String = row.get(0).unwrap_or_default();
+                    let col_type: String = row.get(1).unwrap_or_default();
+                    let is_base = STOCK_DATA_KEY_COLUMN_DEFS
+                        .iter()
+                        .any(|(c, _)| col_name.eq_ignore_ascii_case(c))
+                        || STOCK_DATA_RUNTIME_FIELDS
+                            .iter()
+                            .any(|f| col_name.eq_ignore_ascii_case(f.db_column));
+                    if !is_base {
+                        db_stock_ind_cols.push(col_name.clone());
+                    }
+                    compare.stock_data_columns.push(IndicatorDbColumnInfo {
+                        name: col_name,
+                        column_type: col_type,
+                        is_base,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. 读取 indicator_panel_* 表结构、签名与实际已落库指标
+    let panel_table_exists = crate::data::panel::has_values(&conn).unwrap_or(false);
+    compare.panel_table_exists = panel_table_exists;
+
+    let mut saved_defs_map: HashMap<String, crate::data::IndData> = HashMap::new();
+    let mut db_panel_map: HashMap<String, (String, bool, bool)> = HashMap::new();
+    let has_panel_defs = defs.iter().any(|d| d.scope != IndicatorScope::Stock);
+
+    if panel_table_exists {
+        if let Ok((version, saved_sig, dirty_from)) = conn.query_row(
+            "SELECT version, signature, dirty_from FROM indicator_panel_state WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        ) {
+            compare.panel_dirty_from = dirty_from;
+            if let Some(saved_defs) = crate::data::panel::parse_signature_definitions(&saved_sig) {
+                for def in saved_defs {
+                    saved_defs_map.insert(def.name.to_ascii_uppercase(), def);
+                }
+            }
+            if let Ok(expected_sig) = crate::data::panel::config_signature(source_path, defs) {
+                compare.panel_signature_matches = Some(
+                    version == 1
+                        && crate::data::panel::signature_matches(&saved_sig, &expected_sig),
+                );
+            }
+        }
+
+        if let Ok((count, min_date, max_date)) = conn.query_row(
+            "SELECT COUNT(*), MIN(trade_date), MAX(trade_date) FROM indicator_panel_sessions",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        ) {
+            compare.panel_session_count = count.max(0) as usize;
+            compare.panel_min_trade_date = min_date;
+            compare.panel_max_trade_date = max_date;
+        }
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT name, BOOL_OR(ts_code = ''), BOOL_OR(ts_code <> '') FROM indicator_panel_values GROUP BY name ORDER BY name",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let name: String = row.get(0).unwrap_or_default();
+                    let has_market: bool = row.get(1).unwrap_or(false);
+                    let has_cross: bool = row.get(2).unwrap_or(false);
+                    db_panel_map.insert(
+                        name.to_ascii_uppercase(),
+                        (name, has_market, has_cross),
+                    );
+                }
+            }
+        }
+    } else if has_panel_defs {
+        compare.panel_signature_matches = Some(false);
+    }
+
+    // 3. 逐项对比 ind.toml 与库
+    let mut matched_stock_cols = std::collections::HashSet::new();
+    let mut matched_panel_names = std::collections::HashSet::new();
+
+    for def in defs {
+        let key = def.name.to_ascii_uppercase();
+        match def.scope {
+            IndicatorScope::Stock => {
+                if let Some(actual_col) = db_stock_ind_cols
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(&def.name))
+                {
+                    matched_stock_cols.insert(actual_col.to_ascii_uppercase());
+                    compare.items.push(IndicatorDbDiffItem {
+                        name: def.name.clone(),
+                        scope: IndicatorScope::Stock,
+                        in_toml: true,
+                        in_db: true,
+                        db_storage: format!("stock_data.{actual_col}"),
+                        status: "synced".to_string(),
+                        detail: "stock_data 存在对应列".to_string(),
+                    });
+                } else {
+                    compare.items.push(IndicatorDbDiffItem {
+                        name: def.name.clone(),
+                        scope: IndicatorScope::Stock,
+                        in_toml: true,
+                        in_db: false,
+                        db_storage: format!("stock_data.{}", def.name),
+                        status: "missing_in_db".to_string(),
+                        detail: if stock_table_exists {
+                            "stock_data 缺少该列，需执行「补算指标列」".to_string()
+                        } else {
+                            "stock_data 表尚未创建".to_string()
+                        },
+                    });
+                }
+            }
+            IndicatorScope::Market | IndicatorScope::CrossSection => {
+                let db_storage = if def.scope == IndicatorScope::Market {
+                    "indicator_panel_values (ts_code='')".to_string()
+                } else {
+                    "indicator_panel_values (ts_code=股票代码)".to_string()
+                };
+                if let Some((_, has_market, has_cross)) = db_panel_map.get(&key) {
+                    matched_panel_names.insert(key.clone());
+                    let granularity_ok = match def.scope {
+                        IndicatorScope::Market => *has_market && !*has_cross,
+                        IndicatorScope::CrossSection => *has_cross && !*has_market,
+                        IndicatorScope::Stock => false,
+                    };
+                    let mut diffs = Vec::new();
+                    if !granularity_ok {
+                        diffs.push("库中 ts_code 粒度与当前范围不一致".to_string());
+                    }
+                    if let Some(saved_def) = saved_defs_map.get(&key) {
+                        if saved_def.scope != def.scope {
+                            diffs.push(format!(
+                                "范围变化（{:?} -> {:?}）",
+                                saved_def.scope, def.scope
+                            ));
+                        }
+                        if saved_def.expr.trim() != def.expr.trim() {
+                            diffs.push("表达式已变更".to_string());
+                        }
+                        if saved_def.prec != def.prec {
+                            diffs.push(format!("精度变化（{} -> {}）", saved_def.prec, def.prec));
+                        }
+                    } else if compare.panel_signature_matches == Some(false) {
+                        diffs.push("面板签名与当前 ind.toml 不一致".to_string());
+                    }
+
+                    if !diffs.is_empty() {
+                        compare.items.push(IndicatorDbDiffItem {
+                            name: def.name.clone(),
+                            scope: def.scope,
+                            in_toml: true,
+                            in_db: true,
+                            db_storage,
+                            status: "definition_changed".to_string(),
+                            detail: format!("{}，需重算市场/横截面指标", diffs.join("；")),
+                        });
+                    } else {
+                        compare.items.push(IndicatorDbDiffItem {
+                            name: def.name.clone(),
+                            scope: def.scope,
+                            in_toml: true,
+                            in_db: true,
+                            db_storage,
+                            status: "synced".to_string(),
+                            detail: if compare.panel_dirty_from.is_some() {
+                                "定义一致（存在待刷新交易日）".to_string()
+                            } else {
+                                "定义与库一致".to_string()
+                            },
+                        });
+                    }
+                } else {
+                    compare.items.push(IndicatorDbDiffItem {
+                        name: def.name.clone(),
+                        scope: def.scope,
+                        in_toml: true,
+                        in_db: false,
+                        db_storage,
+                        status: "missing_in_db".to_string(),
+                        detail: if panel_table_exists {
+                            "indicator_panel_values 中无该指标数据，需重算市场/横截面指标"
+                                .to_string()
+                        } else {
+                            "indicator_panel_values 表尚未创建，需重算市场/横截面指标".to_string()
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. 库中多余项：stock_data 残留列 & indicator_panel_values 残留指标
+    for col in &db_stock_ind_cols {
+        if !matched_stock_cols.contains(&col.to_ascii_uppercase()) {
+            compare.items.push(IndicatorDbDiffItem {
+                name: col.clone(),
+                scope: IndicatorScope::Stock,
+                in_toml: false,
+                in_db: true,
+                db_storage: format!("stock_data.{col}"),
+                status: "extra_in_db".to_string(),
+                detail: "ind.toml 中无此逐股指标，stock_data 中为残留列".to_string(),
+            });
+        }
+    }
+
+    let mut extra_panels = db_panel_map
+        .iter()
+        .filter(|(k, _)| !matched_panel_names.contains(*k))
+        .map(|(_, v)| v.clone())
+        .collect::<Vec<_>>();
+    extra_panels.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, has_market, has_cross) in extra_panels {
+        let scope = if has_market && !has_cross {
+            IndicatorScope::Market
+        } else {
+            IndicatorScope::CrossSection
+        };
+        let db_storage = if has_market && !has_cross {
+            "indicator_panel_values (ts_code='')".to_string()
+        } else if has_cross && !has_market {
+            "indicator_panel_values (ts_code=股票代码)".to_string()
+        } else {
+            "indicator_panel_values (混合 ts_code)".to_string()
+        };
+        compare.items.push(IndicatorDbDiffItem {
+            name,
+            scope,
+            in_toml: false,
+            in_db: true,
+            db_storage,
+            status: "extra_in_db".to_string(),
+            detail: "ind.toml 中已无此面板指标，库中为残留数据".to_string(),
+        });
+    }
+
+    for item in &compare.items {
+        match item.status.as_str() {
+            "synced" => compare.synced_count += 1,
+            "missing_in_db" => compare.missing_in_db_count += 1,
+            "extra_in_db" => compare.extra_in_db_count += 1,
+            "definition_changed" => compare.changed_count += 1,
+            _ => {}
+        }
+    }
+
+    compare.has_diff = compare.missing_in_db_count > 0
+        || compare.extra_in_db_count > 0
+        || compare.changed_count > 0
+        || compare.panel_signature_matches == Some(false)
+        || compare.panel_dirty_from.is_some();
+
+    if !compare.has_diff {
+        compare.summary = format!("ind.toml 与数据库完全一致（共 {} 项）", compare.synced_count);
+    } else {
+        let mut parts = Vec::new();
+        if compare.missing_in_db_count > 0 {
+            parts.push(format!("库中缺失 {} 项", compare.missing_in_db_count));
+        }
+        if compare.changed_count > 0 {
+            parts.push(format!("定义变更 {} 项", compare.changed_count));
+        }
+        if compare.extra_in_db_count > 0 {
+            parts.push(format!("库中多余 {} 项", compare.extra_in_db_count));
+        }
+        if compare.panel_signature_matches == Some(false) && compare.changed_count == 0 {
+            parts.push("面板签名不一致".to_string());
+        }
+        if let Some(dirty) = &compare.panel_dirty_from {
+            parts.push(format!("面板待刷新起点 {dirty}"));
+        }
+        compare.summary = format!("存在差异：{}", parts.join("，"));
+    }
+
+    compare
 }
 
 fn ensure_default_indicator_manage_file(source_path: &str) -> Result<(), String> {
@@ -3016,6 +3447,108 @@ mod tests {
         assert!(page.exists);
         assert!(!page.items.is_empty());
         assert!(cache_ind_build(source_path).is_ok());
+
+        let _ = remove_dir_all(source_dir);
+    }
+
+    #[test]
+    fn indicator_db_compare_detects_missing_extra_and_changed() {
+        let source_dir = temp_dir_path("lianghua_indicator_db_compare");
+        create_dir_all(&source_dir).expect("create temp dir");
+        let source_path = source_dir.to_str().expect("utf8 path");
+
+        fs::write(
+            ind_toml_path(source_path),
+            r#"version = 1
+
+[[ind]]
+scope = "stock"
+name = "J"
+expr = "C"
+prec = 2
+
+[[ind]]
+scope = "stock"
+name = "NEW_STK"
+expr = "C / O"
+prec = 4
+
+[[ind]]
+scope = "market"
+name = "MKT_A"
+expr = "CS_MEAN(PCT_CHG, 1)"
+prec = 4
+
+[[ind]]
+scope = "cross_section"
+name = "CS_NEW"
+expr = "CS_RANK(PCT_CHG)"
+prec = 4
+"#,
+        )
+        .expect("write ind.toml");
+
+        crate::data::download_data::init_stock_data_db(
+            source_db_path(source_path).to_str().expect("utf8 db path"),
+        )
+        .expect("init stock_data.db");
+        let conn = Connection::open(source_db_path(source_path)).expect("open db");
+        conn.execute_batch(
+            r#"
+            ALTER TABLE stock_data ADD COLUMN "J" DOUBLE;
+            ALTER TABLE stock_data ADD COLUMN "OLD_STK" DOUBLE;
+            CREATE TABLE indicator_panel_values(name VARCHAR, ts_code VARCHAR, trade_date VARCHAR, value DOUBLE);
+            CREATE TABLE indicator_panel_sessions(trade_date VARCHAR PRIMARY KEY);
+            CREATE TABLE indicator_panel_state(id INTEGER PRIMARY KEY, version INTEGER, signature VARCHAR, dirty_from VARCHAR);
+            INSERT INTO indicator_panel_sessions VALUES ('20250102'), ('20250103');
+            INSERT INTO indicator_panel_values VALUES
+              ('MKT_A', '', '20250102', 1.2),
+              ('MKT_OLD', '', '20250102', 0.5);
+            "#,
+        )
+        .expect("seed db");
+        let old_sig = crate::data::panel::config_signature(
+            source_path,
+            &[crate::data::IndData {
+                scope: crate::data::IndicatorScope::Market,
+                name: "MKT_A".to_string(),
+                expr: "CS_MEDIAN(PCT_CHG, 1)".to_string(),
+                prec: 4,
+            }],
+        )
+        .expect("old sig");
+        conn.execute(
+            "INSERT INTO indicator_panel_state VALUES (1, 1, ?, NULL)",
+            params![old_sig],
+        )
+        .expect("insert panel state");
+        drop(conn);
+
+        let page = get_indicator_manage_page(source_path).expect("get page");
+        let cmp = &page.db_compare;
+        assert!(cmp.db_exists);
+        assert!(cmp.stock_data_table_exists);
+        assert!(cmp.panel_table_exists);
+        assert_eq!(cmp.panel_signature_matches, Some(false));
+        assert_eq!(cmp.panel_session_count, 2);
+        assert!(cmp.has_diff);
+        assert_eq!(cmp.synced_count, 1);
+        assert_eq!(cmp.missing_in_db_count, 2);
+        assert_eq!(cmp.changed_count, 1);
+        assert_eq!(cmp.extra_in_db_count, 2);
+
+        let status_of = |name: &str| {
+            cmp.items
+                .iter()
+                .find(|it| it.name == name)
+                .map(|it| it.status.as_str())
+        };
+        assert_eq!(status_of("J"), Some("synced"));
+        assert_eq!(status_of("NEW_STK"), Some("missing_in_db"));
+        assert_eq!(status_of("OLD_STK"), Some("extra_in_db"));
+        assert_eq!(status_of("MKT_A"), Some("definition_changed"));
+        assert_eq!(status_of("CS_NEW"), Some("missing_in_db"));
+        assert_eq!(status_of("MKT_OLD"), Some("extra_in_db"));
 
         let _ = remove_dir_all(source_dir);
     }

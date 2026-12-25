@@ -235,6 +235,10 @@ export default function WatchObservePage() {
   const [indexRows, setIndexRows] = useState<WatchObserveIndexRow[]>(
     () => persistedState?.indexRows ?? [],
   );
+  const visibleIndexRows = useMemo(
+    () => indexRows.filter((row) => Boolean(row.dbTsCode)),
+    [indexRows],
+  );
   const [activeIndexRow, setActiveIndexRow] =
     useState<WatchObserveIndexRow | null>(null);
   const [sourcePath, setSourcePath] = useState(
@@ -818,106 +822,6 @@ export default function WatchObservePage() {
             <h2 className="watch-observe-title">自选观察</h2>
             <div className="watch-observe-tip">{topStatusText}</div>
           </div>
-        </div>
-        <div className="watch-observe-table-toolbar">
-          <div className="watch-observe-table-toolbar-left">
-            <label className="watch-observe-filter-field">
-              <span>参考日</span>
-              <select
-                value={referenceTradeDate}
-                onChange={(event) => setReferenceTradeDate(event.target.value)}
-                disabled={
-                  cloudBusy ||
-                  dateOptionsLoading ||
-                  dateOptions.length === 0 ||
-                  refreshingRealtime
-                }
-              >
-                {dateOptions.length === 0 ? (
-                  <option value="">
-                    {dateOptionsLoading ? "读取中..." : "暂无可选日期"}
-                  </option>
-                ) : null}
-                {dateOptions.map((option) => (
-                  <option key={option} value={option}>
-                    {option}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            {viewMode === "realtime" ? (
-              <button
-                className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
-                type="button"
-                disabled={cloudBusy || isDeleteMode}
-                onClick={() => void onRestoreDatabase()}
-              >
-                恢复数据库
-              </button>
-            ) : null}
-
-            {isDeleteMode ? (
-              <>
-                <button
-                  className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
-                  type="button"
-                  onClick={onCancelDeleteMode}
-                >
-                  取消
-                </button>
-                <button
-                  className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
-                  type="button"
-                  onClick={onSaveDeleteChanges}
-                >
-                  保存
-                </button>
-              </>
-            ) : null}
-          </div>
-          <div className="watch-observe-index-strip" aria-label="指数表现">
-            <span className="watch-observe-index-label">指数表现</span>
-            <div className="watch-observe-index-list">
-              {indexRows.length > 0 ? (
-                indexRows.map((indexRow) => {
-                  const hasLocalKline = Boolean(indexRow.dbTsCode);
-                  return (
-                    <button
-                      key={indexRow.tsCode}
-                      type="button"
-                      className={[
-                        "watch-observe-index-item",
-                        "is-clickable",
-                        activeIndexRow?.tsCode === indexRow.tsCode
-                          ? "is-active"
-                          : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      title={
-                        hasLocalKline
-                          ? `点击用主图查看 ${indexRow.name} 本地K线`
-                          : `本地未下载，点击用主图拉取 ${indexRow.name} 在线日K`
-                      }
-                      onClick={() => setActiveIndexRow(indexRow)}
-                    >
-                      <span>{indexRow.name || indexRow.tsCode}</span>
-                      <strong
-                        className={getPercentClassName(indexRow.changePct)}
-                      >
-                        {formatPercent(indexRow.changePct)}
-                      </strong>
-                      <small>{formatNumber(indexRow.price)}</small>
-                    </button>
-                  );
-                })
-              ) : (
-                <div className="watch-observe-index-empty">等待指数行情</div>
-              )}
-            </div>
-          </div>
-
           <div className="watch-observe-table-toolbar-right">
             <button
               className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
@@ -997,6 +901,98 @@ export default function WatchObservePage() {
             >
               {refreshingRealtime ? "刷新实时中" : "刷新实时"}
             </button>
+          </div>
+        </div>
+        <div className="watch-observe-table-toolbar">
+          <div className="watch-observe-table-toolbar-left">
+            <label className="watch-observe-filter-field">
+              <span>参考日</span>
+              <select
+                value={referenceTradeDate}
+                onChange={(event) => setReferenceTradeDate(event.target.value)}
+                disabled={
+                  cloudBusy ||
+                  dateOptionsLoading ||
+                  dateOptions.length === 0 ||
+                  refreshingRealtime
+                }
+              >
+                {dateOptions.length === 0 ? (
+                  <option value="">
+                    {dateOptionsLoading ? "读取中..." : "暂无可选日期"}
+                  </option>
+                ) : null}
+                {dateOptions.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {viewMode === "realtime" ? (
+              <button
+                className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
+                type="button"
+                disabled={cloudBusy || isDeleteMode}
+                onClick={() => void onRestoreDatabase()}
+              >
+                恢复数据库
+              </button>
+            ) : null}
+
+            {isDeleteMode ? (
+              <>
+                <button
+                  className="watch-observe-toolbar-btn watch-observe-toolbar-btn-secondary"
+                  type="button"
+                  onClick={onCancelDeleteMode}
+                >
+                  取消
+                </button>
+                <button
+                  className="watch-observe-toolbar-btn watch-observe-toolbar-btn-danger"
+                  type="button"
+                  onClick={onSaveDeleteChanges}
+                >
+                  保存
+                </button>
+              </>
+            ) : null}
+          </div>
+          <div className="watch-observe-index-strip" aria-label="指数表现">
+            <span className="watch-observe-index-label">指数表现</span>
+            <div className="watch-observe-index-list">
+              {visibleIndexRows.length > 0 ? (
+                visibleIndexRows.map((indexRow) => (
+                  <button
+                    key={indexRow.tsCode}
+                    type="button"
+                    className={[
+                      "watch-observe-index-item",
+                      "is-clickable",
+                      activeIndexRow?.tsCode === indexRow.tsCode
+                        ? "is-active"
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    title={`点击用主图查看 ${indexRow.name} 本地K线`}
+                    onClick={() => setActiveIndexRow(indexRow)}
+                  >
+                    <span>{indexRow.name || indexRow.tsCode}</span>
+                    <strong
+                      className={getPercentClassName(indexRow.changePct)}
+                    >
+                      {formatPercent(indexRow.changePct)}
+                    </strong>
+                    <small>{formatNumber(indexRow.price)}</small>
+                  </button>
+                ))
+              ) : (
+                <div className="watch-observe-index-empty">暂无库中指数</div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1736,7 +1732,7 @@ export default function WatchObservePage() {
         <IndexKlineModal
           sourcePath={sourcePathTrimmed}
           indexRow={activeIndexRow}
-          indexRows={indexRows}
+          indexRows={visibleIndexRows}
           onSelectIndex={setActiveIndexRow}
           onClose={() => setActiveIndexRow(null)}
         />

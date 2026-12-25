@@ -17,10 +17,12 @@ import {
   saveIndicatorManagePage,
   type DataDownloadProgress,
   type DataDownloadRunResult,
+  type IndicatorDbCompare,
   type IndicatorManageDraft,
   type IndicatorManageItem,
   type IndicatorManagePageData,
 } from '../../apis/dataDownload'
+import IndicatorDbComparePanel from './components/IndicatorDbComparePanel'
 import {
   getRankingComputeStatus,
   previewRankingScoreCalculationWarnings,
@@ -365,6 +367,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
   const [indicatorModalOpen, setIndicatorModalOpen] = useState(false)
   const [indicatorItems, setIndicatorItems] = useState<IndicatorManageItem[]>([])
+  const [indicatorDbCompare, setIndicatorDbCompare] = useState<IndicatorDbCompare | null>(null)
   const [indicatorFilePath, setIndicatorFilePath] = useState('')
   const [indicatorExists, setIndicatorExists] = useState(false)
   const [indicatorLoading, setIndicatorLoading] = useState(false)
@@ -585,6 +588,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
   function applyIndicatorPage(page: IndicatorManagePageData) {
     setIndicatorItems(page.items)
+    setIndicatorDbCompare(page.dbCompare)
     setIndicatorFilePath(page.filePath)
     setIndicatorExists(page.exists)
   }
@@ -961,6 +965,29 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     }
   }, [])
 
+  async function refreshIndicatorCompare(targetSourcePath = sourcePath) {
+    if (!targetSourcePath) {
+      return
+    }
+    setIndicatorLoading(true)
+    try {
+      const page = await getIndicatorManagePage(targetSourcePath)
+      applyIndicatorPage(page)
+    } catch {
+      // 静默忽略后台对比刷新失败，弹窗内打开时会显式报错
+    } finally {
+      setIndicatorLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!showMaintenanceSection || !sourcePath) {
+      return
+    }
+    void refreshIndicatorCompare(sourcePath)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showMaintenanceSection, sourcePath])
+
   async function openIndicatorManager() {
     if (!sourcePath) {
       setFeedbackError('indicatorTask', '当前数据目录为空，请先到数据管理页确认目录。')
@@ -1017,6 +1044,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         setFeedbackNotice('indicatorTask', `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}。`)
       }
       await loadStatus({ preserveNotice: true })
+      void refreshIndicatorCompare(sourcePath)
     } catch (runError) {
       setFeedbackError('indicatorTask', `执行指标列维护失败: ${String(runError)}`)
       if (String(runError).includes('任务已停止')) {
@@ -2221,6 +2249,13 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           : null}
 
         {renderCardFeedback('indicatorTask')}
+
+        <IndicatorDbComparePanel
+          compare={indicatorDbCompare}
+          loading={indicatorLoading}
+          defaultExpanded={false}
+          onRefresh={() => void refreshIndicatorCompare(sourcePath)}
+        />
       </section>
 
       <details className="download-compute-collapsible">
@@ -2342,6 +2377,13 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
                   <span>J 用于排名同分排序，不能删。</span>
                   <span>ER 默认用于回测区间变动统计，可按需删除。</span>
                 </div>
+
+                <IndicatorDbComparePanel
+                  compare={indicatorDbCompare}
+                  loading={indicatorLoading}
+                  defaultExpanded
+                  onRefresh={() => void openIndicatorManager()}
+                />
 
                 <div className="data-download-indicator-toolbar">
                   <button

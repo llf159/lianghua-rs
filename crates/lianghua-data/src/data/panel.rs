@@ -242,9 +242,11 @@ pub fn config_signature(_source: &str, definitions: &[IndData]) -> Result<String
     serde_json::to_string(&("panel-v2", definitions)).map_err(|e| e.to_string())
 }
 
-pub fn signature_matches(saved: &str, expected: &str) -> bool {
-    if saved == expected {
-        return true;
+pub fn parse_signature_definitions(saved: &str) -> Option<Vec<IndData>> {
+    if let Ok((tag, defs)) = serde_json::from_str::<(String, Vec<IndData>)>(saved)
+        && tag == "panel-v2"
+    {
+        return Some(defs);
     }
     if let Ok((tag, old_defs, _groups)) = serde_json::from_str::<(
         String,
@@ -252,6 +254,17 @@ pub fn signature_matches(saved: &str, expected: &str) -> bool {
         BTreeMap<String, BTreeMap<String, String>>,
     )>(saved)
         && tag == "panel-v2-groups-v1"
+    {
+        return Some(old_defs);
+    }
+    None
+}
+
+pub fn signature_matches(saved: &str, expected: &str) -> bool {
+    if saved == expected {
+        return true;
+    }
+    if let Some(old_defs) = parse_signature_definitions(saved)
         && let Ok(unpacked) = serde_json::to_string(&("panel-v2", old_defs))
     {
         return unpacked == expected;

@@ -1,0 +1,310 @@
+import { useMemo, useState } from 'react'
+import type { IndicatorDbCompare, IndicatorDbDiffItem } from '../../../apis/dataDownload'
+import '../css/IndicatorDbComparePanel.css'
+
+type FilterMode = 'all' | 'diff' | 'market' | 'cross_section' | 'stock'
+
+type IndicatorDbComparePanelProps = {
+  compare: IndicatorDbCompare | null
+  loading?: boolean
+  defaultExpanded?: boolean
+  defaultFilter?: FilterMode
+  onRefresh?: () => void
+}
+
+function formatScope(scope: IndicatorDbDiffItem['scope']) {
+  if (scope === 'market') return '市场'
+  if (scope === 'cross_section') return '横截面'
+  return '逐股'
+}
+
+function formatStatusLabel(status: string) {
+  if (status === 'synced') return '已对齐'
+  if (status === 'missing_in_db') return '库中缺失'
+  if (status === 'extra_in_db') return '库中多余'
+  if (status === 'definition_changed') return '定义已变'
+  return status
+}
+
+function formatDateRange(minDate: string | null, maxDate: string | null) {
+  if (!minDate && !maxDate) return '无'
+  return `${minDate ?? '--'} ~ ${maxDate ?? '--'}`
+}
+
+export default function IndicatorDbComparePanel({
+  compare,
+  loading = false,
+  defaultExpanded = true,
+  defaultFilter = 'all',
+  onRefresh,
+}: IndicatorDbComparePanelProps) {
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const [showSchema, setShowSchema] = useState(false)
+  const [filterMode, setFilterMode] = useState<FilterMode>(defaultFilter)
+
+  const baseColumns = useMemo(
+    () => (compare?.stockDataColumns ?? []).filter((col) => col.isBase),
+    [compare],
+  )
+  const indicatorColumns = useMemo(
+    () => (compare?.stockDataColumns ?? []).filter((col) => !col.isBase),
+    [compare],
+  )
+
+  const diffCount =
+    (compare?.missingInDbCount ?? 0) +
+    (compare?.extraInDbCount ?? 0) +
+    (compare?.changedCount ?? 0)
+
+  const filteredItems = useMemo(() => {
+    const items = compare?.items ?? []
+    return items.filter((item) => {
+      if (filterMode === 'diff') return item.status !== 'synced'
+      if (filterMode === 'market') return item.scope === 'market'
+      if (filterMode === 'cross_section') return item.scope === 'cross_section'
+      if (filterMode === 'stock') return item.scope === 'stock'
+      return true
+    })
+  }, [compare, filterMode])
+
+  if (!compare) {
+    return (
+      <div className="ind-cmp-panel">
+        <div className="ind-cmp-head">
+          <div className="ind-cmp-title-group">
+            <strong>ind.toml 与数据库结构对比</strong>
+            <span className="ind-cmp-muted">
+              {loading ? '正在读取数据库结构...' : '暂无对比数据'}
+            </span>
+          </div>
+          {onRefresh ? (
+            <button
+              type="button"
+              className="ind-cmp-btn"
+              disabled={loading}
+              onClick={onRefresh}
+            >
+              {loading ? '刷新中...' : '刷新对比'}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    )
+  }
+
+  const badgeClass = compare.error
+    ? 'ind-cmp-badge is-error'
+    : compare.hasDiff
+      ? 'ind-cmp-badge is-warn'
+      : 'ind-cmp-badge is-ok'
+  const badgeText = compare.error
+    ? '读取失败'
+    : compare.hasDiff
+      ? '存在差异'
+      : '完全一致'
+
+  return (
+    <div className="ind-cmp-panel">
+      <div className="ind-cmp-head">
+        <div className="ind-cmp-title-group">
+          <strong>ind.toml 与数据库结构对比</strong>
+          <span className={badgeClass}>{badgeText}</span>
+          <span className="ind-cmp-summary">{compare.summary}</span>
+        </div>
+        <div className="ind-cmp-actions">
+          <button
+            type="button"
+            className="ind-cmp-btn"
+            onClick={() => setShowSchema((v) => !v)}
+          >
+            {showSchema ? '收起库表结构' : '查看库表结构'}
+          </button>
+          <button
+            type="button"
+            className="ind-cmp-btn"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? '收起对比明细' : `展开对比明细 (${compare.items.length})`}
+          </button>
+          {onRefresh ? (
+            <button
+              type="button"
+              className="ind-cmp-btn"
+              disabled={loading}
+              onClick={onRefresh}
+            >
+              {loading ? '刷新中...' : '刷新'}
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {compare.error ? (
+        <div className="ind-cmp-error">{compare.error}</div>
+      ) : null}
+
+      <div className="ind-cmp-struct-grid">
+        <div className="ind-cmp-struct-card">
+          <div className="ind-cmp-struct-title">
+            <span>逐股指标表 · stock_data</span>
+            <span className={compare.stockDataTableExists ? 'ind-cmp-pill is-ok' : 'ind-cmp-pill is-warn'}>
+              {compare.stockDataTableExists ? '已建表' : '未建表'}
+            </span>
+          </div>
+          <div className="ind-cmp-struct-meta">
+            <span>基础列 {baseColumns.length} 个</span>
+            <span>逐股指标列 {indicatorColumns.length} 个</span>
+          </div>
+          <div className="ind-cmp-col-chips">
+            {indicatorColumns.length === 0 ? (
+              <span className="ind-cmp-muted">库中暂无逐股指标列</span>
+            ) : (
+              indicatorColumns.map((col) => (
+                <code key={col.name} className="ind-cmp-chip" title={col.columnType}>
+                  {col.name}
+                </code>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="ind-cmp-struct-card">
+          <div className="ind-cmp-struct-title">
+            <span>市场/横截面面板表 · indicator_panel_values</span>
+            <span className={compare.panelTableExists ? 'ind-cmp-pill is-ok' : 'ind-cmp-pill is-warn'}>
+              {compare.panelTableExists ? '已建表' : '未建表'}
+            </span>
+          </div>
+          <div className="ind-cmp-struct-meta">
+            <span>
+              签名：
+              {compare.panelSignatureMatches === true
+                ? '与 ind.toml 一致'
+                : compare.panelSignatureMatches === false
+                  ? '与 ind.toml 不一致'
+                  : '无记录'}
+            </span>
+            <span>交易日：{compare.panelSessionCount} 天</span>
+            <span>区间：{formatDateRange(compare.panelMinTradeDate, compare.panelMaxTradeDate)}</span>
+            {compare.panelDirtyFrom ? (
+              <span className="ind-cmp-warn-text">待刷新起点：{compare.panelDirtyFrom}</span>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {showSchema ? (
+        <div className="ind-cmp-schema-box">
+          <div className="ind-cmp-schema-path">数据库路径：{compare.dbPath}</div>
+          <div className="ind-cmp-schema-row">
+            <strong>stock_data 基础列（{baseColumns.length}）：</strong>
+            <div className="ind-cmp-col-chips">
+              {baseColumns.map((col) => (
+                <code key={col.name} className="ind-cmp-chip is-base">
+                  {col.name}: {col.columnType}
+                </code>
+              ))}
+            </div>
+          </div>
+          <div className="ind-cmp-schema-row">
+            <strong>stock_data 指标列（{indicatorColumns.length}）：</strong>
+            <div className="ind-cmp-col-chips">
+              {indicatorColumns.length === 0 ? (
+                <span className="ind-cmp-muted">无</span>
+              ) : (
+                indicatorColumns.map((col) => (
+                  <code key={col.name} className="ind-cmp-chip">
+                    {col.name}: {col.columnType}
+                  </code>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {expanded ? (
+        <div className="ind-cmp-table-section">
+          <div className="ind-cmp-filter-row">
+            <div className="ind-cmp-filter-tabs">
+              {(
+                [
+                  ['all', `全部 (${compare.items.length})`],
+                  ['diff', `仅差异 (${diffCount})`],
+                  ['market', '市场'],
+                  ['cross_section', '横截面'],
+                  ['stock', '逐股'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`ind-cmp-tab${filterMode === mode ? ' is-active' : ''}`}
+                  onClick={() => setFilterMode(mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="ind-cmp-counts">
+              <span className="is-ok">已对齐 {compare.syncedCount}</span>
+              <span className={compare.missingInDbCount > 0 ? 'is-warn' : ''}>
+                库缺失 {compare.missingInDbCount}
+              </span>
+              <span className={compare.changedCount > 0 ? 'is-warn' : ''}>
+                定义变 {compare.changedCount}
+              </span>
+              <span className={compare.extraInDbCount > 0 ? 'is-warn' : ''}>
+                库多余 {compare.extraInDbCount}
+              </span>
+            </div>
+          </div>
+
+          {filteredItems.length === 0 ? (
+            <div className="ind-cmp-empty">当前筛选条件下无记录。</div>
+          ) : (
+            <div className="ind-cmp-table-scroll">
+              <table className="ind-cmp-table">
+                <thead>
+                  <tr>
+                    <th>指标名</th>
+                    <th>范围</th>
+                    <th>ind.toml</th>
+                    <th>数据库</th>
+                    <th>库存储位置</th>
+                    <th>状态</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredItems.map((item) => (
+                    <tr
+                      key={`${item.scope}-${item.name}-${item.dbStorage}`}
+                      className={item.status === 'synced' ? '' : 'is-diff-row'}
+                    >
+                      <td>
+                        <code>{item.name}</code>
+                      </td>
+                      <td>{formatScope(item.scope)}</td>
+                      <td>{item.inToml ? '有' : '无'}</td>
+                      <td>{item.inDb ? '有' : '无'}</td>
+                      <td>
+                        <code className="ind-cmp-storage">{item.dbStorage}</code>
+                      </td>
+                      <td>
+                        <span className={`ind-cmp-status is-${item.status}`}>
+                          {formatStatusLabel(item.status)}
+                        </span>
+                      </td>
+                      <td>{item.detail}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  )
+}

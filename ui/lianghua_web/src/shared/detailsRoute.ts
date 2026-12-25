@@ -7,6 +7,7 @@ export type DetailsRouteInput = {
   intervalEndTradeDate?: string | null
   sourcePath?: string | null
   autoIntraday?: boolean | null
+  autoRealtime?: boolean | null
 }
 
 export function buildLinkedDetailsPath({
@@ -16,6 +17,7 @@ export function buildLinkedDetailsPath({
   intervalEndTradeDate,
   sourcePath,
   autoIntraday,
+  autoRealtime,
 }: DetailsRouteInput) {
   const code = sanitizeCodeInput(splitTsCode(tsCode))
   if (code === '') {
@@ -43,6 +45,10 @@ export function buildLinkedDetailsPath({
 
   if (autoIntraday) {
     params.set('autoIntraday', '1')
+  }
+
+  if (autoRealtime) {
+    params.set('autoRealtime', '1')
   }
 
   return `/details-linked?${params.toString()}`

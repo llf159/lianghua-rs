@@ -25,6 +25,7 @@ export default function DetailsLink({
   intervalEndTradeDate,
   sourcePath,
   autoIntraday,
+  autoRealtime,
   children,
   className,
   title,
@@ -54,6 +55,7 @@ export default function DetailsLink({
         intervalEndTradeDate,
         sourcePath,
         autoIntraday,
+        autoRealtime,
       })}
       state={
         {

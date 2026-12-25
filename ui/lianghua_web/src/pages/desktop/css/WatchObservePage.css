@@ -24,6 +24,7 @@
   gap: 10px;
   flex-wrap: wrap;
   margin-bottom: 10px;
+  padding-right: 48px;
 }
 
 .watch-observe-tip {
@@ -446,9 +447,8 @@ body .watch-observe-table-wrap {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 0 12px;
+  padding: 0 0 0 12px;
   border-left: 1px solid #dbe4ef;
-  border-right: 1px solid #dbe4ef;
 }
 
 .watch-observe-index-label {
@@ -675,6 +675,7 @@ body .watch-observe-table-wrap {
 
   .watch-observe-section-head {
     margin-bottom: 8px;
+    padding-right: 0;
   }
 
   .watch-observe-title {

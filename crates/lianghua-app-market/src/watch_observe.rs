@@ -636,8 +636,10 @@ pub fn list_watch_observe_indices(
         } else {
             None
         };
-        let db_ts_code = resolved_local.as_ref().map(|(code, _)| code.clone());
-        let local_snapshot = resolved_local.map(|(_, snapshot)| snapshot);
+        let Some((db_code, local_snapshot)) = resolved_local else {
+            continue;
+        };
+        let db_ts_code = Some(db_code);
         let quote = realtime_map.get(ts_code);
 
         let name = quote
@@ -647,19 +649,19 @@ pub fn list_watch_observe_indices(
             .to_string();
         let trade_date = quote
             .and_then(|item| normalize_quote_trade_date(&item.date))
-            .or_else(|| local_snapshot.and_then(|item| item.trade_date.clone()));
+            .or_else(|| local_snapshot.trade_date.clone());
         let price = quote
             .map(|item| item.price)
             .filter(|value| value.is_finite())
-            .or_else(|| local_snapshot.and_then(|item| item.price));
+            .or(local_snapshot.price);
         let change_pct = quote
             .and_then(|item| item.change_pct)
             .filter(|value| value.is_finite())
-            .or_else(|| local_snapshot.and_then(|item| item.change_pct));
+            .or(local_snapshot.change_pct);
         let amount = quote
             .map(|item| item.amount)
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .or_else(|| local_snapshot.and_then(|item| item.amount));
+            .or(local_snapshot.amount);
 
         out.push(WatchObserveIndexRow {
             ts_code: ts_code.to_string(),

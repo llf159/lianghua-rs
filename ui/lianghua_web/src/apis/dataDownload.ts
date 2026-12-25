@@ -262,10 +262,54 @@ export type IndicatorManageDraft = {
   prec: number
 }
 
+export type IndicatorDbColumnInfo = {
+  name: string
+  columnType: string
+  isBase: boolean
+}
+
+export type IndicatorDbDiffStatus =
+  | 'synced'
+  | 'missing_in_db'
+  | 'extra_in_db'
+  | 'definition_changed'
+
+export type IndicatorDbDiffItem = {
+  name: string
+  scope: 'stock' | 'market' | 'cross_section'
+  inToml: boolean
+  inDb: boolean
+  dbStorage: string
+  status: IndicatorDbDiffStatus | string
+  detail: string
+}
+
+export type IndicatorDbCompare = {
+  dbExists: boolean
+  dbPath: string
+  stockDataTableExists: boolean
+  stockDataColumns: IndicatorDbColumnInfo[]
+  panelTableExists: boolean
+  panelSignatureMatches: boolean | null
+  panelDirtyFrom: string | null
+  panelSessionCount: number
+  panelMinTradeDate: string | null
+  panelMaxTradeDate: string | null
+  hasDiff: boolean
+  syncedCount: number
+  missingInDbCount: number
+  extraInDbCount: number
+  changedCount: number
+  summary: string
+  error: string | null
+  items: IndicatorDbDiffItem[]
+}
+
 export type IndicatorManagePageData = {
   exists: boolean
   filePath: string
   items: IndicatorManageItem[]
+  dbCompare: IndicatorDbCompare
 }
 
 export async function getDataDownloadStatus(sourcePath: string) {

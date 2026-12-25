@@ -805,12 +805,19 @@ async fn get_stock_detail_realtime(
     ts_code: String,
     chart_window_days: Option<u32>,
     realtime_provider: Option<String>,
+    prefer_monitor_cache: Option<bool>,
 ) -> Result<StockDetailRealtimeData, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        core_get_stock_detail_realtime(source_path, ts_code, chart_window_days, realtime_provider)
+        core_get_stock_detail_realtime(
+            source_path,
+            ts_code,
+            chart_window_days,
+            realtime_provider,
+            prefer_monitor_cache,
+        )
     })
     .await
     .map_err(|error| error.to_string())?

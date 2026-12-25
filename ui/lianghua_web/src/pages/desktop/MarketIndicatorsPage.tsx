@@ -4,11 +4,13 @@ import {
   getIndicatorManagePage,
   runPanelIndicatorsRebuild,
   saveIndicatorManagePage,
+  type IndicatorDbCompare,
   type IndicatorManageDraft,
   type IndicatorManageItem,
 } from "../../apis/dataDownload";
 import { readStoredSourcePath } from "../../shared/storage";
 import ConfirmDialog from "../../shared/ConfirmDialog";
+import IndicatorDbComparePanel from "./components/IndicatorDbComparePanel";
 import MarketStatePanel from "./components/MarketStatePanel";
 import MarketPanelConfigEditor from "./components/MarketPanelConfigEditor";
 import StrategySyntaxGuideModal from "./components/StrategySyntaxGuideModal";
@@ -37,6 +39,7 @@ export default function MarketIndicatorsPage() {
 
   const [filePath, setFilePath] = useState("");
   const [items, setItems] = useState<IndicatorManageItem[]>([]);
+  const [dbCompare, setDbCompare] = useState<IndicatorDbCompare | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
@@ -76,6 +79,7 @@ export default function MarketIndicatorsPage() {
       const page = await getIndicatorManagePage(trimmed);
       setFilePath(page.filePath);
       setItems(page.items);
+      setDbCompare(page.dbCompare);
     } catch (err) {
       setError(`读取 ind.toml 失败: ${String(err)}`);
     } finally {
@@ -98,6 +102,19 @@ export default function MarketIndicatorsPage() {
     }
     return { market, crossSection, stock, total: items.length };
   }, [items]);
+
+  const dbDiffByKey = useMemo(() => {
+    const map = new Map<string, { status: string; detail: string }>();
+    for (const item of dbCompare?.items ?? []) {
+      if (item.inToml) {
+        map.set(`${item.scope}:${item.name.toUpperCase()}`, {
+          status: item.status,
+          detail: item.detail,
+        });
+      }
+    }
+    return map;
+  }, [dbCompare]);
 
   const filteredItems = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -122,6 +139,7 @@ export default function MarketIndicatorsPage() {
       const saved = await saveIndicatorManagePage(trimmed, nextDrafts);
       setFilePath(saved.filePath);
       setItems(saved.items);
+      setDbCompare(saved.dbCompare);
       setEditorDraft(null);
       setNotice(successMsg);
     } catch (err) {
@@ -219,6 +237,7 @@ export default function MarketIndicatorsPage() {
         `市场与横截面指标重算完成：更新 ${result.summary.successCount} 个交易日（耗时 ${(result.elapsedMs / 1000).toFixed(1)}s）。`,
       );
       setPanelRefreshToken((n) => n + 1);
+      void loadIndicators();
     } catch (err) {
       setError(`重算市场与横截面指标失败: ${String(err)}`);
     } finally {
@@ -280,6 +299,13 @@ export default function MarketIndicatorsPage() {
               </strong>
             </div>
           </div>
+
+          <IndicatorDbComparePanel
+            compare={dbCompare}
+            loading={loading}
+            defaultExpanded={false}
+            onRefresh={() => void loadIndicators()}
+          />
 
           <div className="mi-filter-bar">
             <div className="msp-mode-tabs">
@@ -429,11 +455,33 @@ export default function MarketIndicatorsPage() {
             <div className="msp-editor-loading">当前筛选条件下暂无指标。</div>
           ) : (
             <div className="mi-grid">
-              {filteredItems.map((item) => (
+              {filteredItems.map((item) => {
+                const diffInfo = dbDiffByKey.get(
+                  `${item.scope}:${item.name.toUpperCase()}`,
+                );
+                const statusLabel =
+                  diffInfo?.status === "synced"
+                    ? "已对齐"
+                    : diffInfo?.status === "missing_in_db"
+                      ? "库中缺失"
+                      : diffInfo?.status === "definition_changed"
+                        ? "定义已变"
+                        : null;
+                return (
                 <article key={item.name} className="mi-ind-card">
                   <div className="mi-ind-head">
                     <div>
-                      <div className="mi-ind-name">{item.name}</div>
+                      <div className="mi-ind-name" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>{item.name}</span>
+                        {statusLabel && diffInfo ? (
+                          <span
+                            className={`ind-cmp-status is-${diffInfo.status}`}
+                            title={diffInfo.detail}
+                          >
+                            {statusLabel}
+                          </span>
+                        ) : null}
+                      </div>
                       <div className="mi-ind-meta">
                         {formatScopeLabel(item.scope)} · 精度 {item.prec}
                       </div>
@@ -483,7 +531,8 @@ export default function MarketIndicatorsPage() {
                   </div>
                   <pre className="mi-ind-expr">{item.expr}</pre>
                 </article>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
