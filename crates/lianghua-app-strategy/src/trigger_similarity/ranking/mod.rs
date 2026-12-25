@@ -9,6 +9,7 @@ mod test_support;
 pub use page::get_strategy_trigger_similarity_ranking_page;
 pub use run::{
     recompute_strategy_trigger_similarity_samples, run_strategy_trigger_similarity_ranking,
+    run_strategy_trigger_similarity_ranking_range,
 };
 pub use store::get_strategy_trigger_similarity_active_config;
 
@@ -32,6 +33,8 @@ pub(super) const SEMANTIC_DEFINITION_SIGNATURE_PREFIX: &str = "definitions-v2|";
 pub(super) static RANKING_COMPUTE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 pub(super) static RANKING_PROGRESS: OnceLock<Mutex<Option<StrategyTriggerRankingProgress>>> =
     OnceLock::new();
+pub(super) static RANKING_BATCH_CONTEXT: OnceLock<Mutex<Option<(usize, usize, String)>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,27 +45,59 @@ pub struct StrategyTriggerRankingProgress {
     pub total: usize,
     pub started_at_epoch_seconds: i64,
     pub phase_started_at_epoch_seconds: i64,
+    pub batch_current_day: usize,
+    pub batch_total_days: usize,
+    pub current_trade_date: Option<String>,
+}
+
+pub(super) fn set_ranking_batch_context(current_day: usize, total_days: usize, trade_date: &str) {
+    *RANKING_BATCH_CONTEXT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("相似排行榜批次上下文锁被污染") =
+        Some((current_day, total_days, trade_date.to_string()));
+}
+
+pub(super) fn clear_ranking_batch_context() {
+    *RANKING_BATCH_CONTEXT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("相似排行榜批次上下文锁被污染") = None;
 }
 
 pub(super) fn set_ranking_progress(phase: &str, message: &str, completed: usize, total: usize) {
+    let batch_ctx = RANKING_BATCH_CONTEXT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("相似排行榜批次上下文锁被污染")
+        .clone();
+    let (batch_current_day, batch_total_days, current_trade_date) = match batch_ctx {
+        Some((curr, tot, date)) => (curr, tot, Some(date)),
+        None => (1, 1, None),
+    };
     let mut progress = RANKING_PROGRESS
         .get_or_init(|| Mutex::new(None))
         .lock()
         .expect("相似排行榜进度锁被污染");
     if progress.as_ref().is_some_and(|item| {
-        item.phase == phase && item.total == total && completed < item.completed
+        item.phase == phase
+            && item.total == total
+            && item.batch_current_day == batch_current_day
+            && completed < item.completed
     }) {
         return;
     }
     let now = now_epoch_seconds();
-    let phase_changed = progress.as_ref().is_none_or(|item| item.phase != phase);
+    let phase_changed = progress.as_ref().is_none_or(|item| {
+        item.phase != phase || item.batch_current_day != batch_current_day
+    });
     let started_at_epoch_seconds = progress
         .as_ref()
         .map(|item| item.started_at_epoch_seconds)
         .unwrap_or(now);
     let phase_started_at_epoch_seconds = progress
         .as_ref()
-        .filter(|item| item.phase == phase)
+        .filter(|item| item.phase == phase && item.batch_current_day == batch_current_day)
         .map(|item| item.phase_started_at_epoch_seconds)
         .unwrap_or(now);
     *progress = Some(StrategyTriggerRankingProgress {
@@ -72,10 +107,15 @@ pub(super) fn set_ranking_progress(phase: &str, message: &str, completed: usize,
         total,
         started_at_epoch_seconds,
         phase_started_at_epoch_seconds,
+        batch_current_day,
+        batch_total_days,
+        current_trade_date,
     });
     drop(progress);
     if phase_changed {
-        log::info!("相似榜进入阶段 {phase}: {message}, completed={completed}, total={total}");
+        log::info!(
+            "相似榜进入阶段 {phase} ({batch_current_day}/{batch_total_days}): {message}, completed={completed}, total={total}"
+        );
     }
 }
 
@@ -114,12 +154,6 @@ pub struct RankingDiagnostics {
     pub similarity_lift: Option<f64>,
     pub excess_return_std_pct: Option<f64>,
     pub outcome_period_count: usize,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct RankingEvidence {
-    pub matches: Vec<StrategyTriggerRankingMatch>,
-    pub diagnostics: RankingDiagnostics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +239,22 @@ pub struct StrategyTriggerRankingPageData {
     pub elapsed_ms: Option<u64>,
     pub timings: Vec<StrategyTriggerRankingTiming>,
     pub items: Vec<StrategyTriggerRankingRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyTriggerRankingBatchResult {
+    pub start_date: String,
+    pub end_date: String,
+    pub first_computed_date: String,
+    pub last_computed_date: String,
+    pub computed_days: usize,
+    pub skipped_early_days: usize,
+    pub last_universe_count: usize,
+    pub last_ranked_count: usize,
+    pub last_evaluated_anchor_count: usize,
+    pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +402,9 @@ mod tests {
                 total: 64,
                 started_at_epoch_seconds: 1,
                 phase_started_at_epoch_seconds: 2,
+                batch_current_day: 1,
+                batch_total_days: 1,
+                current_trade_date: None,
             },
         );
         crate::trigger_similarity::ranking::set_ranking_progress("ranking", "精排", 16, 64);

@@ -181,7 +181,9 @@ use {
             get_strategy_trigger_similarity_ranking_page as core_get_strategy_trigger_similarity_ranking_page,
             get_strategy_trigger_similarity_ranking_progress as core_get_strategy_trigger_similarity_ranking_progress,
             run_strategy_trigger_similarity_ranking as core_run_strategy_trigger_similarity_ranking,
-            StrategyTriggerRankingPageData, StrategyTriggerRankingProgress,
+            run_strategy_trigger_similarity_ranking_range as core_run_strategy_trigger_similarity_ranking_range,
+            StrategyTriggerRankingBatchResult, StrategyTriggerRankingPageData,
+            StrategyTriggerRankingProgress,
         },
         StrategyTriggerSimilarityPageData,
     },
@@ -961,6 +963,47 @@ async fn run_strategy_trigger_similarity_ranking(
                 exclude_st_board,
                 total_mv_min,
                 total_mv_max,
+                sample_gap_trade_days,
+            )
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn run_strategy_trigger_similarity_ranking_range(
+    app: tauri::AppHandle,
+    task_id: Option<String>,
+    task_group: Option<String>,
+    source_path: String,
+    start_date: String,
+    end_date: String,
+    window_trade_days: Option<u32>,
+    pool_segments: Option<u32>,
+    outcome_trade_days: Option<u32>,
+    benchmark_index_code: Option<String>,
+    sample_gap_trade_days: Option<u32>,
+) -> Result<StrategyTriggerRankingBatchResult, String> {
+    let _display_sleep_inhibitor = SimilarityDisplaySleepInhibitor::acquire();
+    crate::task_control::run(
+        app.clone(),
+        task_id.unwrap_or_else(|| {
+            format!(
+                "similarity-batch-{}",
+                chrono::Utc::now().timestamp_millis()
+            )
+        }),
+        source_path.clone(),
+        task_group,
+        move || {
+            core_run_strategy_trigger_similarity_ranking_range(
+                source_path,
+                start_date,
+                end_date,
+                window_trade_days,
+                pool_segments,
+                outcome_trade_days,
+                benchmark_index_code,
                 sample_gap_trade_days,
             )
         },
@@ -2278,6 +2321,7 @@ pub fn run() {
             get_strategy_trigger_similarity_ranking_page,
             get_strategy_trigger_similarity_ranking_progress,
             run_strategy_trigger_similarity_ranking,
+            run_strategy_trigger_similarity_ranking_range,
             get_market_analysis,
             get_market_state_panel,
             get_market_panel_config,

@@ -651,6 +651,7 @@ pub(super) fn vector_norm(values: &[f64]) -> f64 {
     dot_product(values, values).sqrt()
 }
 
+#[cfg(test)]
 pub(super) fn cosine_similarity_with_norms(
     left: &[f64],
     right: &[f64],

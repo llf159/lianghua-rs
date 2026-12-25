@@ -1,10 +1,10 @@
 use crate::trigger_similarity::ranking::store::{
-    config_key, get_strategy_trigger_similarity_active_config, load_data_signature,
-    parse_config_key, table_exists,
+    config_key, get_strategy_trigger_similarity_active_config, has_legacy_top_matches_json,
+    load_data_signature, parse_config_key, table_exists,
 };
 use crate::trigger_similarity::ranking::{
-    ALGORITHM_VERSION, RankingEvidence, RankingMeta, StrategyTriggerRankingPageData,
-    StrategyTriggerRankingRow,
+    ALGORITHM_VERSION, RankingDiagnostics, RankingMeta, StrategyTriggerRankingMatch,
+    StrategyTriggerRankingPageData, StrategyTriggerRankingRow,
 };
 use crate::trigger_similarity::*;
 
@@ -239,11 +239,15 @@ pub fn get_strategy_trigger_similarity_ranking_page(
         .map_or(meta.is_none(), |config| {
             config.algorithm_version == ALGORITHM_VERSION
         });
-    let is_fresh = version_matches
+    let legacy_schema = has_legacy_top_matches_json(&conn)?;
+    let is_fresh = !legacy_schema
+        && version_matches
         && meta.as_ref().is_some_and(|value| {
             !input_signature_verified || value.data_signature == current_signature
         });
-    let stale_reason = if !version_matches {
+    let stale_reason = if legacy_schema {
+        Some("相似榜表结构已升级为扁平列，请重新计算后使用".to_string())
+    } else if !version_matches {
         Some("相似榜算法已升级，请重新计算后使用".to_string())
     } else {
         match &meta {
@@ -274,7 +278,12 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                        effective_sample_count, expected_return_pct, expected_excess_return_pct,
                        shrunk_excess_return_pct, excess_positive_rate, expected_mfe_pct,
                        expected_mae_pct, average_similarity, best_similarity, trigger_count,
-                       top_matches_json
+                       diag_status, diag_background_p90, diag_similarity_lift,
+                       diag_excess_return_std_pct, diag_outcome_period_count,
+                       pos_ts_code, pos_name, pos_candidate_end_date, pos_outcome_start_date,
+                       pos_outcome_end_date, pos_similarity_score, pos_forward_excess_return_pct,
+                       neg_ts_code, neg_name, neg_candidate_end_date, neg_outcome_start_date,
+                       neg_outcome_end_date, neg_similarity_score, neg_forward_excess_return_pct
                 FROM strategy_trigger_similarity_rank
                 WHERE trade_date=? AND config_key=?
                   AND (
@@ -326,10 +335,58 @@ pub fn get_strategy_trigger_similarity_ranking_page(
             let mut out = Vec::new();
             while let Some(row) = rows.next().map_err(|e| format!("读取相似排行失败: {e}"))?
             {
-                let matches_json: String =
-                    row.get(21).map_err(|e| format!("读取相似事件失败: {e}"))?;
-                let evidence: RankingEvidence = serde_json::from_str(&matches_json)
-                    .map_err(|e| format!("读取相似榜证据失败，请重算: {e}"))?;
+                let diagnostics = RankingDiagnostics {
+                    status: row.get(21).map_err(|e| format!("读取诊断状态失败: {e}"))?,
+                    background_similarity_p90: row
+                        .get(22)
+                        .map_err(|e| format!("读取背景分位失败: {e}"))?,
+                    similarity_lift: row.get(23).map_err(|e| format!("读取匹配提升失败: {e}"))?,
+                    excess_return_std_pct: row
+                        .get(24)
+                        .map_err(|e| format!("读取超额分歧失败: {e}"))?,
+                    outcome_period_count: row
+                        .get::<_, i64>(25)
+                        .map_err(|e| format!("读取后验期数失败: {e}"))?
+                        .max(0) as usize,
+                };
+                let mut top_matches = Vec::with_capacity(2);
+                for (base_idx, template_class) in [(26usize, 1i8), (33usize, -1i8)] {
+                    if let Some(match_ts_code) = row
+                        .get::<_, Option<String>>(base_idx)
+                        .map_err(|e| format!("读取代表案例代码失败: {e}"))?
+                    {
+                        top_matches.push(StrategyTriggerRankingMatch {
+                            ts_code: match_ts_code,
+                            name: row
+                                .get(base_idx + 1)
+                                .map_err(|e| format!("读取代表案例名称失败: {e}"))?,
+                            candidate_start_trade_date: String::new(),
+                            candidate_end_trade_date: row
+                                .get::<_, Option<String>>(base_idx + 2)
+                                .map_err(|e| format!("读取代表案例结束日失败: {e}"))?
+                                .unwrap_or_default(),
+                            outcome_start_trade_date: row
+                                .get::<_, Option<String>>(base_idx + 3)
+                                .map_err(|e| format!("读取代表案例后验起日失败: {e}"))?
+                                .unwrap_or_default(),
+                            outcome_end_trade_date: row
+                                .get::<_, Option<String>>(base_idx + 4)
+                                .map_err(|e| format!("读取代表案例后验止日失败: {e}"))?
+                                .unwrap_or_default(),
+                            template_class,
+                            similarity_score: row
+                                .get::<_, Option<f64>>(base_idx + 5)
+                                .map_err(|e| format!("读取代表案例相似度失败: {e}"))?
+                                .unwrap_or(0.0),
+                            forward_excess_return_pct: row
+                                .get(base_idx + 6)
+                                .map_err(|e| format!("读取代表案例超额失败: {e}"))?,
+                            mfe_pct: 0.0,
+                            peak_close_return_pct: None,
+                            mae_pct: 0.0,
+                        });
+                    }
+                }
                 out.push(StrategyTriggerRankingRow {
                     rank: row
                         .get::<_, Option<i64>>(0)
@@ -343,7 +400,7 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                     original_score: row.get(5).map_err(|e| format!("读取原始分失败: {e}"))?,
                     original_rank: row.get(6).map_err(|e| format!("读取原始排名失败: {e}"))?,
                     recent_triggers_3d: row
-                        .get::<_, Option<String>>(22)
+                        .get::<_, Option<String>>(40)
                         .map_err(|e| format!("读取三日内触发策略失败: {e}"))?
                         .map(|joined| {
                             joined
@@ -388,8 +445,8 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                         .map_err(|e| format!("读取触发数失败: {e}"))?
                         .max(0) as usize,
                     total_mv_yi: None,
-                    top_matches: evidence.matches,
-                    diagnostics: evidence.diagnostics,
+                    top_matches,
+                    diagnostics,
                 });
             }
             Ok(out)

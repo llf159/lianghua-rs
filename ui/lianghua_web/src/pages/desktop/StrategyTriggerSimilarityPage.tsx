@@ -24,6 +24,7 @@ import {
 } from '../../shared/conceptExclusions'
 import { sanitizeCodeInput, splitTsCode, stdTsCode } from '../../shared/stockCode'
 import { normalizeTradeDates, pickDateValue } from '../../shared/tradeDate'
+import TradeDateCalendarPicker from '../../shared/TradeDateCalendarPicker'
 import './css/StrategyTriggerSimilarityPage.css'
 
 const MAX_STOCK_NAME_CANDIDATES = 12
@@ -381,20 +382,14 @@ export default function StrategyTriggerSimilarityPage() {
         <div className="trigger-sim-form-grid">
           <label className="trigger-sim-field">
             <span>目标参考日</span>
-            <select
+            <TradeDateCalendarPicker
               value={tradeDateInput}
-              onChange={(event) => setTradeDateInput(event.target.value)}
-              disabled={initLoading || tradeDateOptions.length === 0}
-            >
-              {tradeDateOptions.length === 0 ? (
-                <option value="">{initLoading ? '读取日期中...' : '暂无可选日期'}</option>
-              ) : null}
-              {tradeDateOptions.map((option) => (
-                <option key={option} value={option}>
-                  {option}
-                </option>
-              ))}
-            </select>
+              availableDates={tradeDateOptions}
+              disabled={initLoading}
+              placeholder={initLoading ? '读取日期中...' : '暂无可选日期'}
+              ariaLabel="目标参考日"
+              onChange={(nextDate) => setTradeDateInput(nextDate)}
+            />
           </label>
 
           <label className="trigger-sim-field trigger-sim-field-stock">
@@ -705,10 +700,10 @@ export default function StrategyTriggerSimilarityPage() {
         <section className="trigger-sim-card trigger-sim-experience-card">
           <div className="trigger-sim-result-head">
             <div>
-              <h3>相似事件经验</h3>
+              <h3>相似窗口经验</h3>
               <p>
-                仅使用 {data.historicalCutoffDate} 以前触发、且已完整走完 {data.outcomeTradeDays}{' '}
-                个交易日的历史事件
+                采用纯客观双通道（量价 50% + 指标 50%），仅使用 {data.historicalCutoffDate} 以前且已完整走完 {data.outcomeTradeDays}{' '}
+                个交易日的全市场历史窗口
               </p>
             </div>
             <span>
@@ -807,7 +802,7 @@ export default function StrategyTriggerSimilarityPage() {
             <h3>相似列表</h3>
             <p>
               {data
-                ? `${data.target.name || data.resolvedTsCode} · ${data.target.triggerCount} 次触发 · ${data.target.startTradeDate} 至 ${data.target.endTradeDate}`
+                ? `${data.target.name || data.resolvedTsCode} · ${data.target.startTradeDate} 至 ${data.target.endTradeDate}`
                 : '输入参考日和股票后查询'}
             </p>
           </div>
@@ -821,7 +816,7 @@ export default function StrategyTriggerSimilarityPage() {
         {!data ? (
           <div className="trigger-sim-empty">暂无查询结果</div>
         ) : data.items.length === 0 ? (
-          <div className="trigger-sim-empty">没有找到具备完整量价窗口和后验的历史触发事件</div>
+          <div className="trigger-sim-empty">没有找到具备完整量价窗口和后验的历史样本</div>
         ) : (
           <div className="trigger-sim-table-wrap">
             <table className="trigger-sim-table">
@@ -832,15 +827,11 @@ export default function StrategyTriggerSimilarityPage() {
                   <th>行业</th>
                   <th>概念</th>
                   <th>综合相似</th>
-                  <th>触发</th>
-                  <th>筹码三维</th>
                   <th>量价</th>
                   <th>指标</th>
-                  <th>市场</th>
                   <th>后验收益</th>
                   <th>后验超额</th>
                   <th>MFE / MAE</th>
-                  <th>规则</th>
                 </tr>
               </thead>
               <tbody>
@@ -873,11 +864,8 @@ export default function StrategyTriggerSimilarityPage() {
                         {conceptText}
                       </td>
                       <td>{formatNumber(row.similarityScore, 1)}</td>
-                      <td>{formatNumber(row.triggerSimilarity, 1)}</td>
-                      <td>{formatNumber(row.chipSimilarity, 1)}</td>
                       <td>{formatNumber(row.priceVolumeSimilarity, 1)}</td>
                       <td>{formatNumber(row.indicatorSimilarity, 1)}</td>
-                      <td>{formatNumber(row.marketSimilarity, 1)}</td>
                       <td className={outcomeTone(row.forwardReturnPct)}>
                         {formatPercent(row.forwardReturnPct)}
                         <span className="trigger-sim-date-separator">
@@ -892,12 +880,6 @@ export default function StrategyTriggerSimilarityPage() {
                         <span className="trigger-sim-date-separator is-negative">
                           {formatPercent(row.maePct)}
                         </span>
-                      </td>
-                      <td
-                        className="trigger-sim-rules-cell"
-                        title={row.matchedRuleNames.join('、')}
-                      >
-                        {row.matchedRuleCount} / {row.candidateTriggerCount}
                       </td>
                     </tr>
                   )

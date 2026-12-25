@@ -1,3 +1,4 @@
+import TradeDateCalendarPicker from "../../shared/TradeDateCalendarPicker";
 import {
   type IntervalRestoreRequest,
   formatFieldValue,
@@ -2043,10 +2044,13 @@ export default function DetailsPage({
           <div className="details-form-grid">
             <label className="details-field">
               <span>参考日</span>
-              <select
+              <TradeDateCalendarPicker
                 value={tradeDateInput}
-                onChange={(event) => {
-                  const nextTradeDate = event.target.value;
+                availableDates={dateOptions}
+                disabled={dateOptionsLoading}
+                placeholder={dateOptionsLoading ? "读取日期中..." : "暂无可选日期"}
+                ariaLabel="参考日"
+                onChange={(nextTradeDate) => {
                   setTradeDateInput(nextTradeDate);
 
                   const nextTargetCode =
@@ -2060,19 +2064,7 @@ export default function DetailsPage({
                     );
                   }
                 }}
-                disabled={dateOptionsLoading || dateOptions.length === 0}
-              >
-                {dateOptions.length === 0 ? (
-                  <option value="">
-                    {dateOptionsLoading ? "读取日期中..." : "暂无可选日期"}
-                  </option>
-                ) : null}
-                {dateOptions.map((option) => (
-                  <option key={option} value={option}>
-                    {option}
-                  </option>
-                ))}
-              </select>
+              />
             </label>
 
             <label className="details-field details-field-span-2">

@@ -64,6 +64,8 @@ export type RankingComputeStatus = {
   cyqChenRebuildErrors: Array<{ tsCode: string; error: string }>
   suggestedStartDate: string | null
   suggestedEndDate: string | null
+  suggestedSimilarityStartDate: string | null
+  suggestedSimilarityEndDate: string | null
   pendingRankingRebuilds: Array<{ component: string; startDate: string; endDate: string }>
 }
 

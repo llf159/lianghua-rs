@@ -24,9 +24,10 @@ use duckdb::params;
 use lianghua_app_shared::build_concepts_map;
 use lianghua_app_shared::build_industry_map;
 use lianghua_app_shared::build_name_map;
+use lianghua_app_shared::normalize_trade_date;
 
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -95,54 +96,75 @@ pub fn recompute_strategy_trigger_similarity_samples(
     .map(|result| result.1)
 }
 
-fn compute_strategy_trigger_similarity_ranking(
-    source_path: String,
-    trade_date: Option<String>,
+struct BatchSharedContext {
+    all_trade_dates: Vec<String>,
+    schema: MarketSchema,
+    indicator_groups: Vec<u8>,
+    benchmark_rows: HashMap<String, BenchmarkObservation>,
+    board_mv_benchmarks: HashMap<String, BoardMvDayBenchmark>,
+    name_map: HashMap<String, String>,
+    industry_map: HashMap<String, String>,
+    concept_map: HashMap<String, String>,
+    initial_signature: String,
+    scope_signature: String,
+    config_key: String,
+    cache_key: String,
+    window_trade_days: usize,
+    pool_segments: usize,
+    outcome_trade_days: usize,
+    sample_gap_trade_days: usize,
+    candidate_gap_trade_days: usize,
+    benchmark_index_code: String,
+    shared_prep_ms: u64,
+}
+
+struct DayComputeResult {
+    universe_count: usize,
+    ranked_count: usize,
+    evaluated_anchor_count: usize,
+    sample_rows: Vec<StrategyTriggerRankingRow>,
+}
+
+type AnchorKey = (String, String, String);
+
+struct BatchCandidatePool {
+    samples: HashMap<AnchorKey, RankingSample>,
+    newly_built_keys: HashSet<AnchorKey>,
+    last_anchors: Vec<Anchor>,
+    last_trade_date: Option<String>,
+}
+
+impl BatchCandidatePool {
+    fn new() -> Self {
+        Self {
+            samples: HashMap::new(),
+            newly_built_keys: HashSet::new(),
+            last_anchors: Vec::new(),
+            last_trade_date: None,
+        }
+    }
+
+    fn key_of(anchor: &Anchor) -> AnchorKey {
+        (
+            anchor.ts_code.clone(),
+            anchor.start_trade_date.clone(),
+            anchor.end_trade_date.clone(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_batch_shared_context(
+    conn: &Connection,
+    source_path: &str,
+    max_trade_date: &str,
     window_trade_days: Option<u32>,
     pool_segments: Option<u32>,
     outcome_trade_days: Option<u32>,
     benchmark_index_code: Option<String>,
-    limit: Option<u32>,
-    board: Option<String>,
-    exclude_st_board: Option<bool>,
-    total_mv_min: Option<f64>,
-    total_mv_max: Option<f64>,
     sample_gap_trade_days: Option<u32>,
-    sample_codes: Option<&[String]>,
-) -> Result<
-    (
-        Option<StrategyTriggerRankingPageData>,
-        Vec<StrategyTriggerRankingRow>,
-    ),
-    String,
-> {
-    let _guard = RANKING_COMPUTE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .try_lock()
-        .map_err(|_| "全市场相似排行榜正在计算，请等待当前任务完成".to_string())?;
-    let started = Instant::now();
-    if sample_codes.is_none() {
-        *RANKING_PROGRESS
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .expect("相似排行榜进度锁被污染") = None;
-    }
-    let set_ranking_progress = |phase: &str, message: &str, completed: usize, total: usize| {
-        if sample_codes.is_none() {
-            super::set_ranking_progress(phase, message, completed, total);
-        }
-    };
-    set_ranking_progress("prepare", "读取行情、策略触发和市场环境", 0, 0);
-    let source_path = source_path.trim().to_string();
-    if source_path.is_empty() {
-        return Err("source_path 不能为空".to_string());
-    }
-    if sample_codes.is_none() {
-        crate::data::download_state::ensure_stock_data_ready_for_derived(&source_path)?;
-    }
-    let mut conn = open_ranking_conn(&source_path)?;
-    let resolved_trade_date = resolve_existing_trade_date(&conn, trade_date)?;
-    let active_config = get_strategy_trigger_similarity_active_config(&conn)?;
+) -> Result<BatchSharedContext, String> {
+    let active_config = get_strategy_trigger_similarity_active_config(conn)?;
     let window_trade_days = window_trade_days
         .map(|v| v as usize)
         .filter(|v| *v >= 3)
@@ -182,15 +204,353 @@ fn compute_strategy_trigger_similarity_ranking(
                 .as_ref()
                 .map(|config| config.benchmark_index_code.as_str())
         }))?;
-    let initial_signature = load_data_signature(&conn, &source_path, &resolved_trade_date)?;
-    let mut timings = Vec::new();
-
+    let initial_signature = load_data_signature(conn, source_path, max_trade_date)?;
     let phase = Instant::now();
-    let all_trade_dates = load_all_trade_dates(&conn)?;
-    let target_index = all_trade_dates
-        .binary_search(&resolved_trade_date)
-        .map_err(|_| format!("参考日不在评分交易日中: {resolved_trade_date}"))?;
+    let all_trade_dates = load_all_trade_dates(conn)?;
     let candidate_gap_trade_days = outcome_trade_days.max(sample_gap_trade_days);
+    let schema = load_market_schema(conn)?;
+    let first_date = all_trade_dates
+        .first()
+        .map(String::as_str)
+        .unwrap_or(max_trade_date);
+    let benchmark_rows =
+        load_benchmark_rows(conn, first_date, max_trade_date, &benchmark_index_code)?;
+    let board_mv_benchmarks = load_board_mv_benchmarks(
+        conn,
+        first_date,
+        max_trade_date,
+        outcome_trade_days,
+        &schema,
+    )?;
+    let name_map = build_name_map(source_path).unwrap_or_default();
+    let industry_map = build_industry_map(source_path).unwrap_or_default();
+    let concept_map = build_concepts_map(source_path).unwrap_or_default();
+    let indicator_groups = indicator_channel_groups(&schema.indicator_columns);
+    let key = config_key(
+        window_trade_days,
+        pool_segments,
+        outcome_trade_days,
+        sample_gap_trade_days,
+        &benchmark_index_code,
+    );
+    let cache_key = format!("{key}|{}", schema.indicator_columns.join(","));
+    let indicator_signature = stable_content_signature(&ind_toml_path(source_path))?;
+    let scope_signature = format!(
+        "{SEMANTIC_DEFINITION_SIGNATURE_PREFIX}features=v22-objective-pv-ind|indicator={indicator_signature}|columns={}",
+        schema.indicator_columns.join("\u{1f}")
+    );
+    Ok(BatchSharedContext {
+        all_trade_dates,
+        schema,
+        indicator_groups,
+        benchmark_rows,
+        board_mv_benchmarks,
+        name_map,
+        industry_map,
+        concept_map,
+        initial_signature,
+        scope_signature,
+        config_key: key,
+        cache_key,
+        window_trade_days,
+        pool_segments,
+        outcome_trade_days,
+        sample_gap_trade_days,
+        candidate_gap_trade_days,
+        benchmark_index_code,
+        shared_prep_ms: elapsed_ms(phase),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_strategy_trigger_similarity_ranking_range(
+    source_path: String,
+    start_date: String,
+    end_date: String,
+    window_trade_days: Option<u32>,
+    pool_segments: Option<u32>,
+    outcome_trade_days: Option<u32>,
+    benchmark_index_code: Option<String>,
+    sample_gap_trade_days: Option<u32>,
+) -> Result<StrategyTriggerRankingBatchResult, String> {
+    let _guard = RANKING_COMPUTE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .try_lock()
+        .map_err(|_| "全市场相似排行榜正在计算，请等待当前任务完成".to_string())?;
+    let started = Instant::now();
+    *RANKING_PROGRESS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("相似排行榜进度锁被污染") = None;
+    clear_ranking_batch_context();
+    struct BatchContextGuard;
+    impl Drop for BatchContextGuard {
+        fn drop(&mut self) {
+            clear_ranking_batch_context();
+        }
+    }
+    let _batch_ctx_guard = BatchContextGuard;
+
+    let source_path = source_path.trim().to_string();
+    if source_path.is_empty() {
+        return Err("source_path 不能为空".to_string());
+    }
+    let normalized_start = normalize_trade_date(&start_date)
+        .ok_or_else(|| "开始日期格式无效，应为 YYYYMMDD 或 YYYY-MM-DD".to_string())?;
+    let normalized_end = normalize_trade_date(&end_date)
+        .ok_or_else(|| "结束日期格式无效，应为 YYYYMMDD 或 YYYY-MM-DD".to_string())?;
+    if normalized_start > normalized_end {
+        return Err("开始日期不能晚于结束日期".to_string());
+    }
+    super::set_ranking_progress("prepare", "准备批量行情基准与横截面", 0, 0);
+    crate::data::download_state::ensure_stock_data_ready_for_derived(&source_path)?;
+
+    let mut conn = open_ranking_conn(&source_path)?;
+    let all_dates_preview = load_all_trade_dates(&conn)?;
+    let selected_dates: Vec<(usize, String)> = all_dates_preview
+        .iter()
+        .enumerate()
+        .filter(|(_, date)| {
+            date.as_str() >= normalized_start.as_str() && date.as_str() <= normalized_end.as_str()
+        })
+        .map(|(idx, date)| (idx, date.clone()))
+        .collect();
+    if selected_dates.is_empty() {
+        return Err(format!(
+            "区间 {normalized_start} 至 {normalized_end} 内没有可用行情交易日"
+        ));
+    }
+    let max_selected_date = selected_dates.last().unwrap().1.clone();
+    let shared = prepare_batch_shared_context(
+        &conn,
+        &source_path,
+        &max_selected_date,
+        window_trade_days,
+        pool_segments,
+        outcome_trade_days,
+        benchmark_index_code,
+        sample_gap_trade_days,
+    )?;
+
+    let mut run_dates = Vec::with_capacity(selected_dates.len());
+    let mut skipped_early_days = 0usize;
+    for (idx, date) in selected_dates {
+        if idx < shared.candidate_gap_trade_days {
+            skipped_early_days += 1;
+        } else {
+            run_dates.push(date);
+        }
+    }
+    if run_dates.is_empty() {
+        return Err(format!(
+            "区间 {normalized_start} 至 {normalized_end} 内所有交易日前均不足 {} 个交易日，无法隔离最近样本",
+            shared.candidate_gap_trade_days
+        ));
+    }
+
+    let total_days = run_dates.len();
+    let mut warnings = Vec::new();
+    if skipped_early_days > 0 {
+        warnings.push(format!(
+            "区间开头有 {skipped_early_days} 个交易日前置历史不足 {} 日，已自动跳过，实际从 {} 开始计算。",
+            shared.candidate_gap_trade_days,
+            run_dates[0]
+        ));
+    }
+
+    let mut last_result = DayComputeResult {
+        universe_count: 0,
+        ranked_count: 0,
+        evaluated_anchor_count: 0,
+        sample_rows: Vec::new(),
+    };
+    let mut batch_pool = (total_days > 1).then(BatchCandidatePool::new);
+    for (day_idx, trade_date) in run_dates.iter().enumerate() {
+        lianghua_model::task::checkpoint()?;
+        set_ranking_batch_context(day_idx + 1, total_days, trade_date);
+        last_result = compute_and_commit_single_day(
+            &source_path,
+            &mut conn,
+            &shared,
+            trade_date,
+            None,
+            batch_pool.as_mut(),
+        )?;
+    }
+
+    if let Some(pool) = batch_pool
+        && let Some(last_date) = pool.last_trade_date.as_deref()
+        && !pool.newly_built_keys.is_empty()
+    {
+        set_ranking_progress(
+            "candidate-fingerprints",
+            "正在汇总写入批量历史指纹缓存",
+            0,
+            pool.newly_built_keys.len(),
+        );
+        let mut cache = super::cache::FingerprintCache::open(
+            &conn,
+            &source_path,
+            &shared.cache_key,
+            last_date,
+            &pool.last_anchors,
+        )?;
+        let to_store: Vec<RankingSample> = pool
+            .samples
+            .into_iter()
+            .filter_map(|(key, sample)| pool.newly_built_keys.contains(&key).then_some(sample))
+            .collect();
+        if !to_store.is_empty() {
+            cache.store(&to_store)?;
+        }
+        cache.release_connection()?;
+        cache.finish()?;
+    }
+
+    clear_ranking_batch_context();
+    super::set_ranking_progress(
+        "completed",
+        &format!("走势相似排行榜批量计算完成（共 {total_days} 个交易日）"),
+        total_days,
+        total_days,
+    );
+    Ok(StrategyTriggerRankingBatchResult {
+        start_date: normalized_start,
+        end_date: normalized_end,
+        first_computed_date: run_dates.first().cloned().unwrap_or_default(),
+        last_computed_date: run_dates.last().cloned().unwrap_or_default(),
+        computed_days: total_days,
+        skipped_early_days,
+        last_universe_count: last_result.universe_count,
+        last_ranked_count: last_result.ranked_count,
+        last_evaluated_anchor_count: last_result.evaluated_anchor_count,
+        elapsed_ms: elapsed_ms(started),
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_strategy_trigger_similarity_ranking(
+    source_path: String,
+    trade_date: Option<String>,
+    window_trade_days: Option<u32>,
+    pool_segments: Option<u32>,
+    outcome_trade_days: Option<u32>,
+    benchmark_index_code: Option<String>,
+    limit: Option<u32>,
+    board: Option<String>,
+    exclude_st_board: Option<bool>,
+    total_mv_min: Option<f64>,
+    total_mv_max: Option<f64>,
+    sample_gap_trade_days: Option<u32>,
+    sample_codes: Option<&[String]>,
+) -> Result<
+    (
+        Option<StrategyTriggerRankingPageData>,
+        Vec<StrategyTriggerRankingRow>,
+    ),
+    String,
+> {
+    let _guard = RANKING_COMPUTE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .try_lock()
+        .map_err(|_| "全市场相似排行榜正在计算，请等待当前任务完成".to_string())?;
+    if sample_codes.is_none() {
+        *RANKING_PROGRESS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("相似排行榜进度锁被污染") = None;
+        clear_ranking_batch_context();
+    }
+    if sample_codes.is_none() {
+        super::set_ranking_progress("prepare", "读取行情、策略触发和市场环境", 0, 0);
+    }
+    let source_path = source_path.trim().to_string();
+    if source_path.is_empty() {
+        return Err("source_path 不能为空".to_string());
+    }
+    if sample_codes.is_none() {
+        crate::data::download_state::ensure_stock_data_ready_for_derived(&source_path)?;
+    }
+    let mut conn = open_ranking_conn(&source_path)?;
+    let resolved_trade_date = resolve_existing_trade_date(&conn, trade_date)?;
+    if sample_codes.is_none() {
+        set_ranking_batch_context(1, 1, &resolved_trade_date);
+    }
+    struct SingleDayContextGuard(bool);
+    impl Drop for SingleDayContextGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                clear_ranking_batch_context();
+            }
+        }
+    }
+    let _single_ctx_guard = SingleDayContextGuard(sample_codes.is_none());
+
+    let shared = prepare_batch_shared_context(
+        &conn,
+        &source_path,
+        &resolved_trade_date,
+        window_trade_days,
+        pool_segments,
+        outcome_trade_days,
+        benchmark_index_code,
+        sample_gap_trade_days,
+    )?;
+    let day_result = compute_and_commit_single_day(
+        &source_path,
+        &mut conn,
+        &shared,
+        &resolved_trade_date,
+        sample_codes,
+        None,
+    )?;
+    if sample_codes.is_some() {
+        return Ok((None, day_result.sample_rows));
+    }
+    drop(conn);
+    super::set_ranking_progress("read-result", "正在读取排行榜结果", 0, 0);
+    let page = get_strategy_trigger_similarity_ranking_page(
+        source_path,
+        Some(resolved_trade_date),
+        Some(shared.window_trade_days as u32),
+        Some(shared.pool_segments as u32),
+        Some(shared.outcome_trade_days as u32),
+        Some(shared.benchmark_index_code.clone()),
+        limit,
+        board,
+        exclude_st_board,
+        total_mv_min,
+        total_mv_max,
+        None,
+        Some(shared.sample_gap_trade_days as u32),
+    )?;
+    super::set_ranking_progress("completed", "走势相似排行榜计算完成", 1, 1);
+    Ok((Some(page), Vec::new()))
+}
+
+fn compute_and_commit_single_day(
+    source_path: &str,
+    conn: &mut Connection,
+    shared: &BatchSharedContext,
+    resolved_trade_date: &str,
+    sample_codes: Option<&[String]>,
+    mut batch_pool: Option<&mut BatchCandidatePool>,
+) -> Result<DayComputeResult, String> {
+    let started = Instant::now();
+    let set_ranking_progress = |phase: &str, message: &str, completed: usize, total: usize| {
+        if sample_codes.is_none() {
+            super::set_ranking_progress(phase, message, completed, total);
+        }
+    };
+    let all_trade_dates = &shared.all_trade_dates;
+    let target_index = all_trade_dates
+        .binary_search(&resolved_trade_date.to_string())
+        .map_err(|_| format!("参考日不在行情交易日中: {resolved_trade_date}"))?;
+    let window_trade_days = shared.window_trade_days;
+    let pool_segments = shared.pool_segments;
+    let outcome_trade_days = shared.outcome_trade_days;
+    let candidate_gap_trade_days = shared.candidate_gap_trade_days;
     if target_index < candidate_gap_trade_days {
         return Err(format!(
             "参考日前不足 {candidate_gap_trade_days} 个交易日，无法隔离最近样本"
@@ -203,80 +563,91 @@ fn compute_strategy_trigger_similarity_ranking(
         .get(window_trade_days.saturating_sub(1))
         .map(String::as_str)
         .unwrap_or(&all_trade_dates[0]);
-    let schema = load_market_schema(&conn)?;
-    let first_date = all_trade_dates
-        .first()
-        .map(String::as_str)
-        .unwrap_or(&target_start_date);
-    let benchmark_rows = load_benchmark_rows(
-        &conn,
-        first_date,
-        &resolved_trade_date,
-        &benchmark_index_code,
-    )?;
-    let board_mv_benchmarks = load_board_mv_benchmarks(
-        &conn,
-        first_date,
-        &resolved_trade_date,
-        outcome_trade_days,
-        &schema,
-    )?;
-    let name_map = build_name_map(&source_path).unwrap_or_default();
-    timings.push(StrategyTriggerRankingTiming {
+    let schema = &shared.schema;
+    let benchmark_rows = &shared.benchmark_rows;
+    let board_mv_benchmarks = &shared.board_mv_benchmarks;
+    let name_map = &shared.name_map;
+    let industry_map = &shared.industry_map;
+    let concept_map = &shared.concept_map;
+    let indicator_groups = &shared.indicator_groups;
+
+    let mut timings = vec![StrategyTriggerRankingTiming {
         label: "行情基准与横截面".to_string(),
-        elapsed_ms: elapsed_ms(phase),
-    });
+        elapsed_ms: shared.shared_prep_ms,
+    }];
 
     let phase = Instant::now();
     set_ranking_progress("select-templates", "正在抽取历史客观样本", 0, 0);
     let (candidate_anchors, candidate_universe_count) = load_history_anchors(
-        &conn,
+        conn,
         earliest_candidate_date,
         &historical_cutoff_date,
-        &all_trade_dates,
+        all_trade_dates,
         window_trade_days,
     )?;
     let candidate_anchor_count = candidate_anchors.len();
-    let mut fingerprint_cache = if sample_codes.is_none() {
+    let use_in_memory_pool = batch_pool
+        .as_ref()
+        .is_some_and(|pool| !pool.samples.is_empty());
+    let mut fingerprint_cache = if sample_codes.is_none() && !use_in_memory_pool {
         set_ranking_progress(
             "candidate-fingerprints",
             "正在校验历史指纹缓存",
             0,
             candidate_anchor_count,
         );
-        let cache_key = format!(
-            "{}|{}",
-            config_key(
-                window_trade_days,
-                pool_segments,
-                outcome_trade_days,
-                sample_gap_trade_days,
-                &benchmark_index_code
-            ),
-            schema.indicator_columns.join(",")
-        );
         Some(super::cache::FingerprintCache::open(
-            &conn,
-            &source_path,
-            &cache_key,
-            &resolved_trade_date,
+            conn,
+            source_path,
+            &shared.cache_key,
+            resolved_trade_date,
             &candidate_anchors,
         )?)
     } else {
         None
     };
     let mut reused_fingerprints = 0;
-    let indicator_groups = indicator_channel_groups(&schema.indicator_columns);
     let mut candidates = Vec::with_capacity(candidate_anchor_count);
-    set_ranking_progress(
-        "candidate-fingerprints",
-        "正在读取已缓存历史指纹",
-        0,
-        candidate_anchor_count,
-    );
     let mut missing_anchors = Vec::new();
     let mut candidate_completed = 0;
-    if let Some(cache) = &fingerprint_cache {
+    let saved_last_anchors = if batch_pool.is_some() {
+        candidate_anchors.clone()
+    } else {
+        Vec::new()
+    };
+    if use_in_memory_pool {
+        set_ranking_progress(
+            "candidate-fingerprints",
+            "正在复用内存历史指纹池",
+            0,
+            candidate_anchor_count,
+        );
+        let pool = batch_pool.as_mut().unwrap();
+        for anchor in candidate_anchors {
+            let key = BatchCandidatePool::key_of(&anchor);
+            if let Some(mut cached) = pool.samples.remove(&key) {
+                cached.anchor.id = anchor.id;
+                candidates.push(cached);
+                reused_fingerprints += 1;
+                candidate_completed += 1;
+            } else {
+                missing_anchors.push(anchor);
+            }
+        }
+        pool.samples.clear();
+        set_ranking_progress(
+            "candidate-fingerprints",
+            "正在复用内存历史指纹池",
+            candidate_completed.min(candidate_anchor_count),
+            candidate_anchor_count,
+        );
+    } else if let Some(cache) = &fingerprint_cache {
+        set_ranking_progress(
+            "candidate-fingerprints",
+            "正在读取已缓存历史指纹",
+            0,
+            candidate_anchor_count,
+        );
         let mut candidate_anchor_iter = candidate_anchors.into_iter();
         loop {
             lianghua_model::task::checkpoint()?;
@@ -287,7 +658,7 @@ fn compute_strategy_trigger_similarity_ranking(
             if chunk.is_empty() {
                 break;
             }
-            let reused = cache.load(&mut chunk, &resolved_trade_date)?;
+            let reused = cache.load(&mut chunk, resolved_trade_date)?;
             reused_fingerprints += reused.len();
             candidate_completed += reused.len();
             candidates.extend(reused);
@@ -345,15 +716,15 @@ fn compute_strategy_trigger_similarity_ranking(
             }
             let batch_len = batch.len();
             let batch_samples = build_ranking_samples_for_stock_batch(
-                &conn,
+                conn,
                 batch,
-                &schema,
-                &indicator_groups,
-                &benchmark_rows,
-                Some(&board_mv_benchmarks),
+                schema,
+                indicator_groups,
+                benchmark_rows,
+                Some(board_mv_benchmarks),
                 pool_segments,
                 outcome_trade_days,
-                &resolved_trade_date,
+                resolved_trade_date,
                 true,
                 None,
                 Some((
@@ -364,6 +735,13 @@ fn compute_strategy_trigger_similarity_ranking(
             )?;
             if let Some(cache) = &mut fingerprint_cache {
                 cache.store(&batch_samples)?;
+            } else if use_in_memory_pool
+                && let Some(pool) = batch_pool.as_mut()
+            {
+                for sample in &batch_samples {
+                    pool.newly_built_keys
+                        .insert(BatchCandidatePool::key_of(&sample.anchor));
+                }
             }
             candidates.extend(batch_samples);
             candidate_completed += batch_len;
@@ -372,8 +750,7 @@ fn compute_strategy_trigger_similarity_ranking(
                 if let Some(cache) = &mut fingerprint_cache {
                     cache.release_connection()?;
                 }
-                drop(conn);
-                conn = open_ranking_conn(&source_path)?;
+                *conn = open_ranking_conn(source_path)?;
                 stocks_since_reset = 0;
             }
             set_ranking_progress(
@@ -388,12 +765,11 @@ fn compute_strategy_trigger_similarity_ranking(
         cache.release_connection()?;
     }
     if built_missing {
-        drop(conn);
-        conn = open_ranking_conn(&source_path)?;
+        *conn = open_ranking_conn(source_path)?;
     }
     candidates.sort_unstable_by_key(|sample| sample.anchor.id);
     log::info!(
-        "相似榜历史指纹: reused={}, built={}",
+        "相似榜历史指纹({resolved_trade_date}): reused={}, built={}",
         reused_fingerprints,
         candidates.len() - reused_fingerprints
     );
@@ -427,7 +803,7 @@ fn compute_strategy_trigger_similarity_ranking(
                 .map_err(|e| format!("读取当日股票池失败: {e}"))
             })
             .collect()
-    })(&conn, &resolved_trade_date, &target_start_date)?;
+    })(conn, resolved_trade_date, &target_start_date)?;
     if let Some(codes) = sample_codes {
         target_anchors.retain(|anchor| codes.contains(&anchor.ts_code));
     }
@@ -440,17 +816,17 @@ fn compute_strategy_trigger_similarity_ranking(
     );
     let uniform_target_range = sample_codes
         .is_none()
-        .then_some((target_start_date.as_str(), resolved_trade_date.as_str()));
+        .then_some((target_start_date.as_str(), resolved_trade_date));
     let targets = build_ranking_samples_for_stock_batch(
-        &conn,
+        conn,
         target_anchors,
-        &schema,
-        &indicator_groups,
-        &benchmark_rows,
+        schema,
+        indicator_groups,
+        benchmark_rows,
         None,
         pool_segments,
         outcome_trade_days,
-        &resolved_trade_date,
+        resolved_trade_date,
         false,
         uniform_target_range,
         Some(("target-fingerprints", 0, target_anchor_count)),
@@ -466,14 +842,11 @@ fn compute_strategy_trigger_similarity_ranking(
         elapsed_ms: elapsed_ms(phase),
     });
 
-    let industry_map = build_industry_map(&source_path).unwrap_or_default();
-    let concept_map = build_concepts_map(&source_path).unwrap_or_default();
-
     let phase = Instant::now();
     let ranking_completed = AtomicUsize::new(0);
     let prune_counters = RankingPruneCounters::default();
     log::info!(
-        "相似榜精排开始: stocks={}, candidates={}, window_days={}, indicator_columns={}",
+        "相似榜精排开始({resolved_trade_date}): stocks={}, candidates={}, window_days={}, indicator_columns={}",
         targets.len(),
         candidates.len(),
         window_trade_days,
@@ -487,13 +860,16 @@ fn compute_strategy_trigger_similarity_ranking(
             &candidates[i].fingerprint.indicators
         }),
     };
-    // 释放已被紧凑 f32 矩阵接管的 f64 候选向量，避免精排期双份常驻内存。
-    for (i, candidate) in candidates.iter_mut().enumerate() {
-        if !packed_matrices.price_volume.uses_fallback(i) {
-            candidate.fingerprint.price_volume.normalized_values = Vec::new();
-        }
-        if !packed_matrices.indicators.uses_fallback(i) {
-            candidate.fingerprint.indicators.normalized_values = Vec::new();
+    // 单日模式下释放已被紧凑 f32 矩阵接管的 f64 候选向量，避免移动端精排期双份常驻内存；
+    // 多日批量模式下保留 f64 向量以便跨日增量复用候选池并最终回写缓存。
+    if batch_pool.is_none() {
+        for (i, candidate) in candidates.iter_mut().enumerate() {
+            if !packed_matrices.price_volume.uses_fallback(i) {
+                candidate.fingerprint.price_volume.normalized_values = Vec::new();
+            }
+            if !packed_matrices.indicators.uses_fallback(i) {
+                candidate.fingerprint.indicators.normalized_values = Vec::new();
+            }
         }
     }
     let mut ranking_rows = targets
@@ -506,12 +882,12 @@ fn compute_strategy_trigger_similarity_ranking(
                     target,
                     &candidates,
                     &packed_matrices,
-                    &all_trade_dates,
+                    all_trade_dates,
                     window_trade_days,
                     outcome_trade_days,
-                    &name_map,
-                    &industry_map,
-                    &concept_map,
+                    name_map,
+                    industry_map,
+                    concept_map,
                     &mut scratch.borrow_mut(),
                 )
             });
@@ -550,7 +926,7 @@ fn compute_strategy_trigger_similarity_ranking(
         })
         .collect::<Result<Vec<_>, _>>()?;
     log::info!(
-        "相似榜精排剪枝统计: price_evaluated={}, price_pruned={}, indicator_evaluated={}, scored={}",
+        "相似榜精排剪枝统计({resolved_trade_date}): price_evaluated={}, price_pruned={}, indicator_evaluated={}, scored={}",
         prune_counters.price_evaluated.load(AtomicOrdering::Relaxed),
         prune_counters.price_pruned.load(AtomicOrdering::Relaxed),
         prune_counters
@@ -559,6 +935,7 @@ fn compute_strategy_trigger_similarity_ranking(
         prune_counters.scored.load(AtomicOrdering::Relaxed),
     );
     assign_ranks(&mut ranking_rows);
+    let ranked_count = ranking_rows.iter().filter(|row| row.rank.is_some()).count();
     timings.push(StrategyTriggerRankingTiming {
         label: "全市场近邻精排与后验聚合".to_string(),
         elapsed_ms: elapsed_ms(phase),
@@ -566,37 +943,35 @@ fn compute_strategy_trigger_similarity_ranking(
 
     lianghua_model::task::checkpoint()?;
     set_ranking_progress("validate", "正在校验计算期间的数据一致性", 0, 0);
-    let final_signature = load_data_signature(&conn, &source_path, &resolved_trade_date)?;
-    if final_signature != initial_signature {
+    let final_signature = load_data_signature(conn, source_path, resolved_trade_date)?;
+    if final_signature != shared.initial_signature {
         return Err("计算期间行情数据库发生更新，已放弃提交旧排行榜，请重新计算".to_string());
     }
     if let Some(cache) = fingerprint_cache {
         cache.finish()?;
     }
-    if sample_codes.is_some() {
-        return Ok((None, ranking_rows));
+    drop(packed_matrices);
+    if let Some(pool) = batch_pool {
+        pool.samples.reserve(candidates.len());
+        for sample in candidates {
+            let key = BatchCandidatePool::key_of(&sample.anchor);
+            pool.samples.insert(key, sample);
+        }
+        pool.last_anchors = saved_last_anchors;
+        pool.last_trade_date = Some(resolved_trade_date.to_string());
     }
-    let scope_signature = (|source_path: &str,
-                            indicator_columns: &[String]|
-     -> Result<String, String> {
-        let indicator_signature = stable_content_signature(&ind_toml_path(source_path))?;
-        Ok(format!(
-            "{SEMANTIC_DEFINITION_SIGNATURE_PREFIX}features=v22-objective-pv-ind|indicator={indicator_signature}|columns={}",
-            indicator_columns.join("\u{1f}")
-        ))
-    })(&source_path, &schema.indicator_columns)?;
-    drop(conn);
+    if sample_codes.is_some() {
+        return Ok(DayComputeResult {
+            universe_count: target_anchor_count,
+            ranked_count,
+            evaluated_anchor_count,
+            sample_rows: ranking_rows,
+        });
+    }
     let before_write_elapsed = elapsed_ms(started);
     let phase = Instant::now();
     lianghua_model::task::checkpoint()?;
     set_ranking_progress("write", "正在写入走势相似排行榜", 0, 0);
-    let key = config_key(
-        window_trade_days,
-        pool_segments,
-        outcome_trade_days,
-        sample_gap_trade_days,
-        &benchmark_index_code,
-    );
     (|source_path: &str,
       trade_date: &str,
       config_key: &str,
@@ -678,11 +1053,8 @@ fn compute_strategy_trigger_similarity_ranking(
                 .appender("strategy_trigger_similarity_rank")
                 .map_err(|e| format!("创建相似排行写入器失败: {e}"))?;
             for row in rows {
-                let top_matches_json = serde_json::to_string(&RankingEvidence {
-                    matches: row.top_matches.clone(),
-                    diagnostics: row.diagnostics.clone(),
-                })
-                .map_err(|e| format!("序列化相似事件失败: {e}"))?;
+                let pos = row.top_matches.iter().find(|m| m.template_class > 0);
+                let neg = row.top_matches.iter().find(|m| m.template_class < 0);
                 appender
                     .append_row(params![
                         trade_date,
@@ -708,7 +1080,25 @@ fn compute_strategy_trigger_similarity_ranking(
                         row.average_similarity,
                         row.best_similarity,
                         row.trigger_count as i64,
-                        top_matches_json,
+                        row.diagnostics.status,
+                        row.diagnostics.background_similarity_p90,
+                        row.diagnostics.similarity_lift,
+                        row.diagnostics.excess_return_std_pct,
+                        row.diagnostics.outcome_period_count as i64,
+                        pos.map(|m| m.ts_code.as_str()),
+                        pos.and_then(|m| m.name.as_deref()),
+                        pos.map(|m| m.candidate_end_trade_date.as_str()),
+                        pos.map(|m| m.outcome_start_trade_date.as_str()),
+                        pos.map(|m| m.outcome_end_trade_date.as_str()),
+                        pos.map(|m| m.similarity_score),
+                        pos.and_then(|m| m.forward_excess_return_pct),
+                        neg.map(|m| m.ts_code.as_str()),
+                        neg.and_then(|m| m.name.as_deref()),
+                        neg.map(|m| m.candidate_end_trade_date.as_str()),
+                        neg.map(|m| m.outcome_start_trade_date.as_str()),
+                        neg.map(|m| m.outcome_end_trade_date.as_str()),
+                        neg.map(|m| m.similarity_score),
+                        neg.and_then(|m| m.forward_excess_return_pct),
                     ])
                     .map_err(|e| format!("写入相似排行失败 {}: {e}", row.ts_code))?;
             }
@@ -774,11 +1164,11 @@ fn compute_strategy_trigger_similarity_ranking(
         lianghua_model::task::checkpoint()?;
         tx.commit().map_err(|e| format!("提交相似排行榜失败: {e}"))
     })(
-        &source_path,
-        &resolved_trade_date,
-        &key,
-        &initial_signature,
-        &scope_signature,
+        source_path,
+        resolved_trade_date,
+        &shared.config_key,
+        &shared.initial_signature,
+        &shared.scope_signature,
         &historical_cutoff_date,
         &ranking_rows,
         target_anchor_count,
@@ -788,29 +1178,13 @@ fn compute_strategy_trigger_similarity_ranking(
         before_write_elapsed,
         &timings,
     )?;
-    timings.push(StrategyTriggerRankingTiming {
-        label: "原子写入排行榜".to_string(),
-        elapsed_ms: elapsed_ms(phase),
-    });
-    set_ranking_progress("read-result", "正在读取排行榜结果", 0, 0);
-
-    let page = get_strategy_trigger_similarity_ranking_page(
-        source_path.clone(),
-        Some(resolved_trade_date),
-        Some(window_trade_days as u32),
-        Some(pool_segments as u32),
-        Some(outcome_trade_days as u32),
-        Some(benchmark_index_code),
-        limit,
-        board,
-        exclude_st_board,
-        total_mv_min,
-        total_mv_max,
-        None,
-        Some(sample_gap_trade_days as u32),
-    )?;
-    set_ranking_progress("completed", "走势相似排行榜计算完成", 1, 1);
-    Ok((Some(page), Vec::new()))
+    let _ = elapsed_ms(phase);
+    Ok(DayComputeResult {
+        universe_count: target_anchor_count,
+        ranked_count,
+        evaluated_anchor_count,
+        sample_rows: Vec::new(),
+    })
 }
 
 struct PackedCandidateMatrices {
@@ -985,10 +1359,18 @@ fn score_ranking_target(
     .collect::<Vec<_>>();
     let (summary, confidence, prediction_signal, average_similarity, diagnostics) =
         super::samples::summarize_ranking_matches(&rating_candidates, candidates, background_p90);
-    let top_matches = rating_candidates
-        .iter()
-        .filter_map(|scored| {
+    let mut top_matches = Vec::with_capacity(2);
+    for want_positive in [true, false] {
+        if let Some(matched) = rating_candidates.iter().find_map(|scored| {
             let candidate = &candidates[scored.candidate_index];
+            let matches_sign = if want_positive {
+                candidate.template_class > 0
+            } else {
+                candidate.template_class < 0
+            };
+            if !matches_sign {
+                return None;
+            }
             let outcome = candidate.outcome.as_ref()?;
             Some(StrategyTriggerRankingMatch {
                 ts_code: candidate.anchor.ts_code.clone(),
@@ -1004,8 +1386,10 @@ fn score_ranking_target(
                 peak_close_return_pct: Some(outcome.peak_close_return_pct),
                 mae_pct: outcome.mae_pct,
             })
-        })
-        .collect();
+        }) {
+            top_matches.push(matched);
+        }
+    }
     let row = StrategyTriggerRankingRow {
         rank: None,
         ts_code: target.anchor.ts_code.clone(),

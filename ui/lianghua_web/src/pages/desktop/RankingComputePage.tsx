@@ -37,7 +37,7 @@ import {
 import { getDownloadComputeOverview } from '../../apis/downloadCompute'
 import {
   getStrategyTriggerSimilarityRankingProgress,
-  runStrategyTriggerSimilarityRanking,
+  runStrategyTriggerSimilarityRankingRange,
   type StrategyTriggerRankingProgress,
 } from '../../apis/strategyTriggerSimilarity'
 import {
@@ -72,6 +72,7 @@ type BusyAction =
   | 'loading'
   | 'computing'
   | 'similarity-ranking-computing'
+  | 'recomputing-similarity-db'
   | 'recomputing-result-db'
   | 'cyq-computing'
   | 'cyq-chen-computing'
@@ -87,6 +88,7 @@ type PendingConfirmState =
   | { kind: 'delete-indicator'; item: IndicatorManageItem }
   | { kind: 'delete-stock-indicator-columns' }
   | { kind: 'recompute-result-db' }
+  | { kind: 'recompute-similarity-db' }
   | { kind: 'recompute-cyq-chen-db' }
   | { kind: 'delete-cyq-chen-db' }
   | { kind: 'discard-cyq-chen-rebuild' }
@@ -326,7 +328,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const [busyAction, setBusyAction] = useState<BusyAction>('loading')
   const [startDateInput, setStartDateInput] = useState('')
   const [endDateInput, setEndDateInput] = useState('')
-  const [similarityTradeDateInput, setSimilarityTradeDateInput] = useState('')
+  const [similarityStartDateInput, setSimilarityStartDateInput] = useState('')
+  const [similarityEndDateInput, setSimilarityEndDateInput] = useState('')
   const [similarityWindowDaysInput, setSimilarityWindowDaysInput] = useState(
     String(DEFAULT_SIMILARITY_WINDOW_TRADE_DAYS),
   )
@@ -402,7 +405,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const showRankingComputeProgress =
     busyAction === 'computing' || busyAction === 'recomputing-result-db'
   const showTaskProgress = showComputeProgress || showRankingComputeProgress
-  const showSimilarityProgress = busyAction === 'similarity-ranking-computing'
+  const showSimilarityProgress =
+    busyAction === 'similarity-ranking-computing' || busyAction === 'recomputing-similarity-db'
   const similarityPhaseIndex = SIMILARITY_PHASES.findIndex((phase) => phase.key === similarityProgress?.phase)
   const similarityPhaseLabel = similarityProgress?.phase === 'completed'
     ? '计算完成'
@@ -431,7 +435,6 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const phaseStep = getPhaseStep(deferredProgress?.action, deferredProgress?.phase, getProgressWorkflow)
   const progressCounterText = getProgressCounterText(deferredProgress, formatPhaseLabel)
   const sourceLatestTradeDate = status?.sourceDb.maxTradeDate
-  const resultLatestTradeDate = status?.resultDb.maxTradeDate
   const canResumeScore = Boolean(status?.scoreResume
     && inputDateToCompact(startDateInput) === status.scoreResume.startDate
     && inputDateToCompact(endDateInput) === status.scoreResume.endDate)
@@ -439,10 +442,10 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const isResultDiscontinuous = Boolean(
     status?.resultDbContinuity.checked && !status.resultDbContinuity.isContinuous,
   )
-  const isSimilarityStale = isCalculationBehind(status?.similarityRankDb, resultLatestTradeDate)
+  const isSimilarityStale = isCalculationBehind(status?.similarityRankDb, sourceLatestTradeDate)
 
   useEffect(() => {
-    if (busyAction !== 'similarity-ranking-computing') return
+    if (!showSimilarityProgress) return
     let cancelled = false
     let requesting = false
     let wakeLock: WakeLockSentinel | null = null
@@ -487,10 +490,10 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       document.removeEventListener('visibilitychange', onVisibilityChange)
       void releaseWakeLock()
     }
-  }, [busyAction])
+  }, [showSimilarityProgress])
 
   useEffect(() => {
-    if (busyAction !== 'similarity-ranking-computing') {
+    if (!showSimilarityProgress) {
       return
     }
     let cancelled = false
@@ -506,6 +509,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
               && current.startedAtEpochSeconds === next.startedAtEpochSeconds
               && current.phaseStartedAtEpochSeconds === next.phaseStartedAtEpochSeconds
               && current.phase === next.phase
+              && current.batchCurrentDay === next.batchCurrentDay
               && current.completed === next.completed
               && current.total === next.total
             return { ...next, sampledAtMs: sameSample ? current.sampledAtMs : sampledAtMs }
@@ -523,7 +527,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       window.clearTimeout(timer)
       window.clearInterval(clockTimer)
     }
-  }, [busyAction])
+  }, [showSimilarityProgress])
   function setFeedbackNotice(slot: FeedbackSlot, message: string) {
     setCardFeedback((current) => ({
       ...current,
@@ -891,10 +895,25 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           ? compactDateToInput(nextStatus.scoreResume?.endDate ?? nextStatus.suggestedEndDate)
           : current || compactDateToInput(nextStatus.scoreResume?.endDate ?? nextStatus.suggestedEndDate),
       )
-      setSimilarityTradeDateInput((current) =>
+      setSimilarityStartDateInput((current) =>
         syncSuggestedInputs
-          ? compactDateToInput(nextStatus.sourceDb.maxTradeDate)
-          : current || compactDateToInput(nextStatus.sourceDb.maxTradeDate),
+          ? compactDateToInput(
+              nextStatus.suggestedSimilarityStartDate ?? nextStatus.sourceDb.maxTradeDate,
+            )
+          : current ||
+            compactDateToInput(
+              nextStatus.suggestedSimilarityStartDate ?? nextStatus.sourceDb.maxTradeDate,
+            ),
+      )
+      setSimilarityEndDateInput((current) =>
+        syncSuggestedInputs
+          ? compactDateToInput(
+              nextStatus.suggestedSimilarityEndDate ?? nextStatus.sourceDb.maxTradeDate,
+            )
+          : current ||
+            compactDateToInput(
+              nextStatus.suggestedSimilarityEndDate ?? nextStatus.sourceDb.maxTradeDate,
+            ),
       )
       setCyqFactorInput((current) =>
         current.trim() !== '' ? current : String(nextStatus.cyqFactor ?? 50),
@@ -1267,29 +1286,21 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
     await runConfirmedRankingCompute(startDate, endDate)
   }
 
-  async function onRunSimilarityRankingCompute() {
-    if (!sourcePath) {
-      setFeedbackError('similarityRank', '当前数据目录为空，请先到数据管理页确认目录。')
-      return
-    }
-
-    const tradeDate = inputDateToCompact(similarityTradeDateInput)
-    if (!tradeDate) {
-      setFeedbackError('similarityRank', '请先输入排名日期。')
-      return
-    }
-
-    setBusyAction('similarity-ranking-computing')
+  async function runSimilarityComputeForRange(
+    startDate: string,
+    endDate: string,
+    successPrefix = '走势相似排名计算完成',
+  ) {
     setSimilarityProgress(null)
     setSimilarityNow(Date.now())
-    clearFeedback('similarityRank')
+    const similarityTaskId = await startProgressListener('similarity')
     try {
-      const similarityTaskId = await startProgressListener('similarity')
-      const result = await runStrategyTriggerSimilarityRanking({
+      const result = await runStrategyTriggerSimilarityRankingRange({
         taskId: similarityTaskId,
         taskGroup: taskGroupRef.current,
         sourcePath,
-        tradeDate,
+        startDate,
+        endDate,
         windowTradeDays: normalizePositiveInt(
           similarityWindowDaysInput,
           DEFAULT_SIMILARITY_WINDOW_TRADE_DAYS,
@@ -1308,20 +1319,82 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           DEFAULT_SIMILARITY_SAMPLE_GAP_TRADE_DAYS,
         ),
         benchmarkIndexCode: similarityBenchmarkCode,
-        limit: 1,
       })
       const nextStatus = await getRankingComputeStatus(sourcePath)
       setStatus(nextStatus)
       applySimilarityActiveConfig(nextStatus.similarityActiveConfig, true)
       onMainTaskComplete?.()
+      const warningText = result.warnings.length > 0 ? `\n\n提示：${result.warnings.join('\n')}` : ''
+      const dateRangeText =
+        result.computedDays <= 1
+          ? formatTradeDate(result.lastComputedDate)
+          : `${formatTradeDate(result.firstComputedDate)} 至 ${formatTradeDate(result.lastComputedDate)}（共 ${result.computedDays} 个交易日）`
       setFeedbackNotice(
         'similarityRank',
-        `走势相似排名计算完成：${result.resolvedTradeDate}，股票池 ${result.universeCount}，有效排名 ${result.rankedCount}，历史模板 ${result.evaluatedAnchorCount}，耗时 ${formatElapsedMs(result.elapsedMs ?? 0)}。`,
+        `${successPrefix}：${dateRangeText}，末日股票池 ${result.lastUniverseCount}，有效排名 ${result.lastRankedCount}，历史模板 ${result.lastEvaluatedAnchorCount}，耗时 ${formatElapsedMs(result.elapsedMs)}。${warningText}`,
       )
+      return result
+    } finally {
+      stopProgressListener()
+    }
+  }
+
+  async function onRunSimilarityRankingCompute() {
+    if (!sourcePath) {
+      setFeedbackError('similarityRank', '当前数据目录为空，请先到数据管理页确认目录。')
+      return
+    }
+
+    const startDate = inputDateToCompact(similarityStartDateInput)
+    const endDate = inputDateToCompact(similarityEndDateInput)
+    if (!startDate || !endDate) {
+      setFeedbackError('similarityRank', '请先输入开始日期和结束日期。')
+      return
+    }
+    if (startDate > endDate) {
+      setFeedbackError('similarityRank', '开始日期不能晚于结束日期。')
+      return
+    }
+
+    setBusyAction('similarity-ranking-computing')
+    clearFeedback('similarityRank')
+    try {
+      await runSimilarityComputeForRange(startDate, endDate)
     } catch (actionError) {
       setFeedbackError('similarityRank', `走势相似排名计算失败: ${String(actionError)}`)
     } finally {
-      stopProgressListener()
+      setBusyAction('idle')
+    }
+  }
+
+  async function onRecomputeSimilarityDb() {
+    if (!sourcePath) {
+      setFeedbackError('similarityRank', '当前数据目录为空，请先到数据管理页确认目录。')
+      return
+    }
+
+    const startDate = status?.similarityRankDb.minTradeDate ?? ''
+    const endDate = status?.sourceDb.maxTradeDate ?? ''
+    if (!startDate || !endDate) {
+      setFeedbackError('similarityRank', '缺少相似榜起点日期或原始库最新日期，无法一键重算。')
+      return
+    }
+
+    setBusyAction('recomputing-similarity-db')
+    clearFeedback('similarityRank')
+    try {
+      await removeManagedSourceFile('similarity-db')
+      await runSimilarityComputeForRange(startDate, endDate, '相似榜结果库已重置并重算完成')
+    } catch (actionError) {
+      try {
+        const nextStatus = await getRankingComputeStatus(sourcePath)
+        setStatus(nextStatus)
+      } catch {
+        // Keep the original error visible.
+      }
+      onMainTaskComplete?.()
+      setFeedbackError('similarityRank', `一键重算相似榜失败: ${String(actionError)}`)
+    } finally {
       setBusyAction('idle')
     }
   }
@@ -1367,10 +1440,13 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
 
         const rankingStartDate = dailyStatus.suggestedStartDate ?? tradeDate
         const rankingEndDate = dailyStatus.suggestedEndDate ?? tradeDate
+        const similarityStartDate = dailyStatus.suggestedSimilarityStartDate ?? rankingEndDate
+        const similarityEndDate = dailyStatus.suggestedSimilarityEndDate ?? rankingEndDate
         setStrategyDiff(null)
         setStartDateInput(compactDateToInput(rankingStartDate))
         setEndDateInput(compactDateToInput(rankingEndDate))
-        setSimilarityTradeDateInput(compactDateToInput(rankingEndDate))
+        setSimilarityStartDateInput(compactDateToInput(similarityStartDate))
+        setSimilarityEndDateInput(compactDateToInput(similarityEndDate))
         onStageChange?.('ranking')
         await runRankingComputeForRange(
           rankingStartDate,
@@ -1378,41 +1454,11 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           '每日工作流机会触发计算完成',
         )
         setBusyAction('similarity-ranking-computing')
-        setSimilarityProgress(null)
-        setSimilarityNow(Date.now())
         onStageChange?.('similarity')
-        const similarityTaskId = await startProgressListener('similarity')
-        const result = await runStrategyTriggerSimilarityRanking({
-          taskId: similarityTaskId,
-          taskGroup: taskGroupRef.current,
-          sourcePath,
-          tradeDate: rankingEndDate,
-          windowTradeDays: normalizePositiveInt(
-            similarityWindowDaysInput,
-            DEFAULT_SIMILARITY_WINDOW_TRADE_DAYS,
-            3,
-          ),
-          poolSegments: normalizePositiveInt(
-            similarityPoolSegmentsInput,
-            DEFAULT_SIMILARITY_POOL_SEGMENTS,
-          ),
-          outcomeTradeDays: normalizePositiveInt(
-            similarityOutcomeDaysInput,
-            DEFAULT_SIMILARITY_OUTCOME_TRADE_DAYS,
-          ),
-          sampleGapTradeDays: normalizePositiveInt(
-            similaritySampleGapDaysInput,
-            DEFAULT_SIMILARITY_SAMPLE_GAP_TRADE_DAYS,
-          ),
-          benchmarkIndexCode: similarityBenchmarkCode,
-          limit: 1,
-        })
-        const nextStatus = await getRankingComputeStatus(sourcePath)
-        setStatus(nextStatus)
-        applySimilarityActiveConfig(nextStatus.similarityActiveConfig, true)
-        setFeedbackNotice(
-          'similarityRank',
-          `每日工作流走势相似排名完成：${result.resolvedTradeDate}，有效排名 ${result.rankedCount}。`,
+        await runSimilarityComputeForRange(
+          similarityStartDate,
+          similarityEndDate,
+          '每日工作流走势相似排名完成',
         )
         return { completed: true, strategyChanged: false }
       } catch (actionError) {
@@ -1661,6 +1707,11 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
       return
     }
 
+    if (current.kind === 'recompute-similarity-db') {
+      await onRecomputeSimilarityDb()
+      return
+    }
+
     await onRecomputeResultDb()
   }
 
@@ -1859,18 +1910,26 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         <div className="ranking-compute-summary">
           <div className="ranking-compute-summary-item">
             <span>走势相似排行榜计算</span>
-            <strong>完整结果历史样本 + 四通道相似度</strong>
-            <small>历史按资格与触发抽样，保留普通结果并复用已校验指纹；结果在“信号总览 → 走势相似排名”查看。</small>
+            <strong>全市场客观历史样本 + 纯客观双通道相似度</strong>
+            <small>按交易日区间批量计算（量价 50% + 指标 50%，仅依赖行情与指标库），逐日原子提交并复用历史指纹缓存；结果在“信号总览 → 走势相似排名”查看。</small>
           </div>
         </div>
 
         <div className="ranking-compute-form ranking-compute-similarity-form">
           <label className="ranking-compute-field">
-            <span>排名日期</span>
+            <span>开始日期</span>
             <input
               type="date"
-              value={similarityTradeDateInput}
-              onChange={(event) => setSimilarityTradeDateInput(event.target.value)}
+              value={similarityStartDateInput}
+              onChange={(event) => setSimilarityStartDateInput(event.target.value)}
+            />
+          </label>
+          <label className="ranking-compute-field">
+            <span>结束日期</span>
+            <input
+              type="date"
+              value={similarityEndDateInput}
+              onChange={(event) => setSimilarityEndDateInput(event.target.value)}
             />
           </label>
           <label className="ranking-compute-field">
@@ -1893,9 +1952,27 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
               className="ranking-compute-primary-btn"
               type="button"
               onClick={() => void onRunSimilarityRankingCompute()}
-              disabled={isBusy || sourcePath === '' || !status?.resultDb.maxTradeDate}
+              disabled={isBusy || sourcePath === '' || !status?.sourceDb.maxTradeDate}
             >
               {busyAction === 'similarity-ranking-computing' ? '计算中...' : '计算走势相似排名'}
+            </button>
+            <button
+              className="ranking-compute-danger-btn"
+              type="button"
+              onClick={() => setPendingConfirm({ kind: 'recompute-similarity-db' })}
+              disabled={
+                isBusy ||
+                sourcePath === '' ||
+                !status?.similarityRankDb.minTradeDate ||
+                !status.sourceDb.maxTradeDate
+              }
+              title={
+                status?.similarityRankDb.minTradeDate && status.sourceDb.maxTradeDate
+                  ? `从原相似榜起点 ${formatTradeDate(status.similarityRankDb.minTradeDate)} 重算至原始库最新日期 ${formatTradeDate(status.sourceDb.maxTradeDate)}`
+                  : '缺少相似榜起点日期或原始库最新日期'
+              }
+            >
+              {busyAction === 'recomputing-similarity-db' ? '重算中...' : '一键重算'}
             </button>
           </div>
         </div>
@@ -1906,8 +1983,18 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             onCancel={() => void taskControl.stop()}
             cancelDisabled={taskControl.disabled}
             phaseLabel={similarityPhaseLabel}
-            phaseStepPillText={similarityPhaseIndex >= 0 ? ` · ${similarityPhaseIndex + 1}/${SIMILARITY_PHASES.length}` : ''}
-            phaseStepStatText=""
+            phaseStepPillText={
+              similarityProgress && similarityProgress.batchTotalDays > 1
+                ? ` · 第 ${similarityProgress.batchCurrentDay}/${similarityProgress.batchTotalDays} 日${similarityProgress.currentTradeDate ? ` (${formatTradeDate(similarityProgress.currentTradeDate)})` : ''}`
+                : similarityPhaseIndex >= 0
+                  ? ` · ${similarityPhaseIndex + 1}/${SIMILARITY_PHASES.length}`
+                  : ''
+            }
+            phaseStepStatText={
+              similarityProgress && similarityProgress.batchTotalDays > 1 && similarityPhaseIndex >= 0
+                ? `当日阶段 ${similarityPhaseIndex + 1}/${SIMILARITY_PHASES.length}`
+                : ''
+            }
             actionLabel="走势相似排名"
             progressPercent={similarityProgressPercent}
             elapsedText={`总耗时 ${formatProgressDuration(similarityElapsedMs)}`}
@@ -2484,6 +2571,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
                   ? '确认丢弃未完成的新筹码计算'
                 : pendingConfirm?.kind === 'run-ranking-with-strategy-change'
                   ? '机会策略已变化'
+                : pendingConfirm?.kind === 'recompute-similarity-db'
+                  ? '确认一键重算相似榜'
                 : '确认一键重算结果库'
         }
         message={
@@ -2499,6 +2588,8 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
                   ? `确认丢弃当前未完成的新筹码计算进度（已完成 ${status?.cyqChenRebuild?.completedStocks ?? 0} / ${status?.cyqChenRebuild?.totalStocks ?? 0} 只）吗？\n\n正式筹码库保持不变，下次计算会从零开始。`
                 : pendingConfirm?.kind === 'run-ranking-with-strategy-change'
                   ? `检测到当前机会策略相对最近计算快照有 ${pendingConfirm.changedLineCount} 行变化。是否仍使用当前策略计算 ${formatTradeDate(pendingConfirm.startDate)} 至 ${formatTradeDate(pendingConfirm.endDate)}？`
+                : pendingConfirm?.kind === 'recompute-similarity-db'
+                  ? `确认先删除当前相似榜库 strategy_similarity.db，再从原相似榜起点 ${formatTradeDate(status?.similarityRankDb.minTradeDate)} 按当前参数重算至原始库最新日期 ${formatTradeDate(status?.sourceDb.maxTradeDate)} 吗？`
                 : `确认先删除当前结果库 scoring_result.db，再从原结果库起点 ${formatTradeDate(status?.resultDb.minTradeDate)} 重算至原始库最新日期 ${formatTradeDate(status?.sourceDb.maxTradeDate)} 吗？`
         }
         confirmText={

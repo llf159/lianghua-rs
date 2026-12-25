@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import TradeDateCalendarPicker from "../../shared/TradeDateCalendarPicker";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
   getStrategyTriggerOverviewPage,
@@ -1324,21 +1325,14 @@ export default function StrategyTriggersPage() {
         <div className="overview-form-grid">
           <label className="overview-field">
             <span>交易日</span>
-            <select
+            <TradeDateCalendarPicker
               value={tradeDate}
+              availableDates={dateOptions}
               disabled={loading}
-              onChange={(e) => setTradeDate(e.target.value)}
-            >
-              {dateOptions.length === 0 ? (
-                <option value="">{loading ? "加载日期中..." : "暂无触发记录"}</option>
-              ) : (
-                dateOptions.map((d) => (
-                  <option key={d} value={d}>
-                    {d}
-                  </option>
-                ))
-              )}
-            </select>
+              placeholder={loading ? "加载日期中..." : "暂无触发记录"}
+              ariaLabel="交易日"
+              onChange={(nextDate) => setTradeDate(nextDate)}
+            />
           </label>
 
           <label className="overview-field">

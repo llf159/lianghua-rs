@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import TradeDateCalendarPicker from '../../shared/TradeDateCalendarPicker'
 import { runConceptStockPick, type StockPickRow } from '../../apis/stockPick'
 import {
   ConceptSinglePanel,
@@ -342,13 +343,14 @@ export default function ConceptStockPickPage() {
 
         <label className="stock-pick-field">
           <span>统计日期</span>
-          <select value={tradeDate} onChange={(event) => setTradeDate(event.target.value)} disabled={optionsLoading}>
-            {tradeDateOptions.map((item) => (
-              <option key={item} value={item}>
-                {formatDateLabel(item)}
-              </option>
-            ))}
-          </select>
+          <TradeDateCalendarPicker
+            value={tradeDate}
+            availableDates={tradeDateOptions}
+            disabled={optionsLoading}
+            placeholder={optionsLoading ? '读取日期中...' : '暂无可选日期'}
+            ariaLabel="统计日期"
+            onChange={(nextDate) => setTradeDate(nextDate)}
+          />
         </label>
 
         <label className="stock-pick-field">

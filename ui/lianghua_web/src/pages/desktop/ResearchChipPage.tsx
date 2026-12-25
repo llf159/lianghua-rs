@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import TradeDateCalendarPicker from "../../shared/TradeDateCalendarPicker";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
@@ -2044,20 +2045,16 @@ export default function ResearchChipPage() {
                         >
                           ◀ 上一日
                         </button>
-                        <select
-                          className="rw-select rw-mono"
-                          aria-label="定位交易日"
+                        <TradeDateCalendarPicker
+                          className="rw-mono"
+                          ariaLabel="定位交易日"
+                          compact
                           value={selectedSnapshot?.tradeDate ?? ""}
-                          onChange={(e) => selectDateSynced(e.target.value)}
-                        >
-                          {stockResult.snapshots
-                            .filter((s) => s.tradeDate)
-                            .map((s) => (
-                              <option key={s.tradeDate!} value={s.tradeDate!}>
-                                {s.tradeDate}
-                              </option>
-                            ))}
-                        </select>
+                          availableDates={stockResult.snapshots
+                            .map((s) => s.tradeDate)
+                            .filter((d): d is string => Boolean(d))}
+                          onChange={(nextDate) => selectDateSynced(nextDate)}
+                        />
                         <button
                           type="button"
                           className="rw-btn"

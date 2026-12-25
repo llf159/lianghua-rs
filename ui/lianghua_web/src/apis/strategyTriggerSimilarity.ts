@@ -151,6 +151,36 @@ export type StrategyTriggerRankingProgress = {
   total: number
   startedAtEpochSeconds: number
   phaseStartedAtEpochSeconds: number
+  batchCurrentDay: number
+  batchTotalDays: number
+  currentTradeDate?: string | null
+}
+
+export type StrategyTriggerRankingBatchResult = {
+  startDate: string
+  endDate: string
+  firstComputedDate: string
+  lastComputedDate: string
+  computedDays: number
+  skippedEarlyDays: number
+  lastUniverseCount: number
+  lastRankedCount: number
+  lastEvaluatedAnchorCount: number
+  elapsedMs: number
+  warnings: string[]
+}
+
+export type StrategyTriggerRankingBatchQuery = {
+  taskId?: string
+  taskGroup?: string
+  sourcePath: string
+  startDate: string
+  endDate: string
+  windowTradeDays?: number
+  poolSegments?: number
+  outcomeTradeDays?: number
+  sampleGapTradeDays?: number
+  benchmarkIndexCode?: string
 }
 
 export type StrategyTriggerRankingPageData = {
@@ -209,6 +239,15 @@ export async function runStrategyTriggerSimilarityRanking(
 ) {
   return invoke<StrategyTriggerRankingPageData>(
     'run_strategy_trigger_similarity_ranking',
+    query,
+  )
+}
+
+export async function runStrategyTriggerSimilarityRankingRange(
+  query: StrategyTriggerRankingBatchQuery,
+) {
+  return invoke<StrategyTriggerRankingBatchResult>(
+    'run_strategy_trigger_similarity_ranking_range',
     query,
   )
 }

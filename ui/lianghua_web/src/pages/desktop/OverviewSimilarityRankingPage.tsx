@@ -23,6 +23,7 @@ import {
 } from '../../shared/stockLookup'
 import { normalizeTradeDates } from '../../shared/tradeDate'
 import StickyHorizontalTable from '../../shared/StickyHorizontalTable'
+import TradeDateCalendarPicker from '../../shared/TradeDateCalendarPicker'
 import { useIsMobile } from '../../shared/useViewport'
 import {
   CollapsibleFilterBar,
@@ -312,18 +313,18 @@ export default function OverviewSimilarityRankingPage() {
         <div className="overview-form-grid">
           <label className="overview-field">
             <span>排名日期</span>
-            <select value={tradeDate} disabled={loading} onChange={(event) => {
-              setTradeDate(event.target.value)
-              setData(null)
-              setError('')
-            }}>
-              {dateOptions.length === 0 ? <option value="">暂无已保存榜单</option> : null}
-              {dateOptions.map((date) => (
-                <option key={date} value={date}>
-                  {date}
-                </option>
-              ))}
-            </select>
+            <TradeDateCalendarPicker
+              value={tradeDate}
+              availableDates={dateOptions}
+              disabled={loading}
+              placeholder="暂无已保存榜单"
+              ariaLabel="排名日期"
+              onChange={(nextDate) => {
+                setTradeDate(nextDate)
+                setData(null)
+                setError('')
+              }}
+            />
           </label>
           <label className="overview-field">
             <span>限制行数</span>
@@ -449,7 +450,7 @@ export default function OverviewSimilarityRankingPage() {
           </div>
           <details className="trigger-sim-indicator-details">
             <summary>排序口径与耗时说明</summary>
-            <p>按评级近邻的「同板块同市值残差 + 0.5×MAE」经贝叶斯收缩后的风险调整分排序，同值时比较平均MFE（有效样本≥8）。</p>
+            <p>采用纯客观双通道（无量纲量价 50% + 无量纲指标 50%，全市场客观历史锚点池），按评级近邻的「同板块同市值残差 + 0.5×MAE」乘经验贝叶斯收缩系数 N_eff / (N_eff + 12) 排序，同值时依次比较平均 MFE 与最高相似度（有效样本 N_eff ≥ 8）。</p>
             <p>收益从次日开盘到第 {data.outcomeTradeDays} 个交易日收盘，未扣交易成本；MFE / MAE 描述期间路径。超额分歧为近邻超额收益的加权标准差。</p>
             <p>{data.timings.map((timing) => `${timing.label} ${formatElapsed(timing.elapsedMs)}`).join(' · ')}</p>
           </details>

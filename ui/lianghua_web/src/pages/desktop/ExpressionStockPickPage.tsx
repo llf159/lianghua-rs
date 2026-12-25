@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import TradeDateCalendarPicker from '../../shared/TradeDateCalendarPicker'
 import { useNavigate } from 'react-router-dom'
 import { runExpressionStockPick, type StockPickRow } from '../../apis/stockPick'
 import {
@@ -83,19 +84,6 @@ function toIsoDate(value: string) {
 
 function fromIsoDate(value: string) {
   return value.trim().replaceAll('-', '')
-}
-
-function resolveTradeDateOnOrBefore(tradeDates: string[], targetYmd: string) {
-  if (!targetYmd || tradeDates.length === 0) return targetYmd
-  let best = ''
-  let earliest = tradeDates[0]
-  for (const d of tradeDates) {
-    if (d < earliest) earliest = d
-    if (d <= targetYmd && d > best) {
-      best = d
-    }
-  }
-  return best || earliest
 }
 
 function buildStockCodeText(
@@ -478,21 +466,18 @@ export default function ExpressionStockPickPage() {
 
         <label className="stock-pick-field">
           <span>参考日</span>
-          <input
-            type="date"
-            value={toIsoDate(referenceTradeDate)}
-            min={toIsoDate(earliestTradeDate) || undefined}
-            max={toIsoDate(latestAvailableTradeDate) || undefined}
-            onChange={(event) => {
-              const picked = fromIsoDate(event.target.value)
-              if (picked.length !== 8) return
-              const nextRef = resolveTradeDateOnOrBefore(tradeDateOptions, picked)
+          <TradeDateCalendarPicker
+            value={referenceTradeDate}
+            availableDates={tradeDateOptions}
+            disabled={optionsLoading}
+            placeholder={optionsLoading ? '读取日期中...' : '暂无可选日期'}
+            ariaLabel="参考日"
+            onChange={(nextRef) => {
               setReferenceTradeDate(nextRef)
               if (startTradeDate && startTradeDate > nextRef) {
                 setStartTradeDate(nextRef)
               }
             }}
-            disabled={optionsLoading}
           />
         </label>
 

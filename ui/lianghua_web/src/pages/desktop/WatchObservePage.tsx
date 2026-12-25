@@ -1,3 +1,4 @@
+import TradeDateCalendarPicker from "../../shared/TradeDateCalendarPicker";
 import {
   Fragment,
   useCallback,
@@ -907,27 +908,14 @@ export default function WatchObservePage() {
           <div className="watch-observe-table-toolbar-left">
             <label className="watch-observe-filter-field">
               <span>参考日</span>
-              <select
+              <TradeDateCalendarPicker
                 value={referenceTradeDate}
-                onChange={(event) => setReferenceTradeDate(event.target.value)}
-                disabled={
-                  cloudBusy ||
-                  dateOptionsLoading ||
-                  dateOptions.length === 0 ||
-                  refreshingRealtime
-                }
-              >
-                {dateOptions.length === 0 ? (
-                  <option value="">
-                    {dateOptionsLoading ? "读取中..." : "暂无可选日期"}
-                  </option>
-                ) : null}
-                {dateOptions.map((option) => (
-                  <option key={option} value={option}>
-                    {option}
-                  </option>
-                ))}
-              </select>
+                availableDates={dateOptions}
+                disabled={cloudBusy || dateOptionsLoading || refreshingRealtime}
+                placeholder={dateOptionsLoading ? "读取中..." : "暂无可选日期"}
+                ariaLabel="参考日"
+                onChange={(nextDate) => setReferenceTradeDate(nextDate)}
+              />
             </label>
 
             {viewMode === "realtime" ? (
@@ -1123,20 +1111,17 @@ export default function WatchObservePage() {
                               <span>标记日期</span>
                               {editingMarkedDateTsCode === row.tsCode ? (
                                 <div className="watch-observe-date-editor">
-                                  <select
+                                  <TradeDateCalendarPicker
                                     className="watch-observe-date-select"
                                     value={markedDateDraft}
-                                    onChange={(event) =>
-                                      setMarkedDateDraft(event.target.value)
-                                    }
+                                    availableDates={markedDateOptions}
+                                    compact
                                     autoFocus
-                                  >
-                                    {markedDateOptions.map((option) => (
-                                      <option key={option} value={option}>
-                                        {option}
-                                      </option>
-                                    ))}
-                                  </select>
+                                    ariaLabel="标记日期"
+                                    onChange={(nextDate) =>
+                                      setMarkedDateDraft(nextDate)
+                                    }
+                                  />
                                   <div className="watch-observe-date-actions">
                                     <button
                                       className="watch-observe-date-save"
@@ -1440,11 +1425,15 @@ export default function WatchObservePage() {
                               row.markedDate || "--"
                             ) : editingMarkedDateTsCode === row.tsCode ? (
                               <div className="watch-observe-date-editor">
-                                <select
+                                <TradeDateCalendarPicker
                                   className="watch-observe-date-select"
                                   value={markedDateDraft}
-                                  onChange={(event) =>
-                                    setMarkedDateDraft(event.target.value)
+                                  availableDates={markedDateOptions}
+                                  compact
+                                  autoFocus
+                                  ariaLabel="标记日期"
+                                  onChange={(nextDate) =>
+                                    setMarkedDateDraft(nextDate)
                                   }
                                   onKeyDown={(event) => {
                                     if (event.key === "Enter") {
@@ -1454,14 +1443,7 @@ export default function WatchObservePage() {
                                       onCancelEditMarkedDate();
                                     }
                                   }}
-                                  autoFocus
-                                >
-                                  {markedDateOptions.map((option) => (
-                                    <option key={option} value={option}>
-                                      {option}
-                                    </option>
-                                  ))}
-                                </select>
+                                />
                                 <div className="watch-observe-date-actions">
                                   <button
                                     className="watch-observe-date-save"

@@ -208,7 +208,27 @@ pub fn get_strategy_trigger_similarity_active_config(
     Ok(load_active_config_record(conn)?.map(|record| record.config))
 }
 
+pub(super) fn has_legacy_top_matches_json(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_name = 'strategy_trigger_similarity_rank' AND column_name = 'top_matches_json'",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("检查相似排行榜列结构失败: {e}"))
+}
+
 pub(super) fn ensure_ranking_tables(conn: &Connection) -> Result<(), String> {
+    if has_legacy_top_matches_json(conn)? {
+        conn.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS strategy_trigger_similarity_rank;
+            DROP TABLE IF EXISTS strategy_trigger_similarity_rank_meta;
+            DROP TABLE IF EXISTS strategy_trigger_similarity_summary;
+            DROP TABLE IF EXISTS strategy_trigger_similarity_active_config;
+            "#,
+        )
+        .map_err(|e| format!("升级相似排行榜扁平列结构失败: {e}"))?;
+    }
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS strategy_trigger_similarity_active_config (
@@ -264,7 +284,25 @@ pub(super) fn ensure_ranking_tables(conn: &Connection) -> Result<(), String> {
             average_similarity DOUBLE,
             best_similarity DOUBLE,
             trigger_count BIGINT NOT NULL,
-            top_matches_json VARCHAR NOT NULL
+            diag_status VARCHAR NOT NULL,
+            diag_background_p90 DOUBLE,
+            diag_similarity_lift DOUBLE,
+            diag_excess_return_std_pct DOUBLE,
+            diag_outcome_period_count BIGINT NOT NULL,
+            pos_ts_code VARCHAR,
+            pos_name VARCHAR,
+            pos_candidate_end_date VARCHAR,
+            pos_outcome_start_date VARCHAR,
+            pos_outcome_end_date VARCHAR,
+            pos_similarity_score DOUBLE,
+            pos_forward_excess_return_pct DOUBLE,
+            neg_ts_code VARCHAR,
+            neg_name VARCHAR,
+            neg_candidate_end_date VARCHAR,
+            neg_outcome_start_date VARCHAR,
+            neg_outcome_end_date VARCHAR,
+            neg_similarity_score DOUBLE,
+            neg_forward_excess_return_pct DOUBLE
         );
         CREATE TABLE IF NOT EXISTS strategy_trigger_similarity_summary (
             trade_date VARCHAR NOT NULL,

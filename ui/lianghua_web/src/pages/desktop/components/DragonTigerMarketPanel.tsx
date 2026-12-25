@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import TradeDateCalendarPicker from "../../../shared/TradeDateCalendarPicker";
 import {
   readStoredDragonTigerDownloadSettings,
   runDragonTigerDownload,
@@ -180,18 +181,16 @@ export default function DragonTigerMarketPanel({
         <div className="dragon-tiger-view-controls">
           <label className="scene-layer-field">
             <span>查看日期</span>
-            <input
-              type="date"
+            <TradeDateCalendarPicker
               value={viewDate}
-              list="dragon-tiger-trade-dates"
-              onChange={(event) => setViewDate(event.target.value)}
+              valueFormat="iso"
+              availableDates={data?.available_trade_dates ?? []}
+              disabled={loading || refreshing}
+              placeholder="暂无龙虎榜日期"
+              ariaLabel="查看日期"
+              onChange={(nextDate) => setViewDate(nextDate)}
             />
           </label>
-          <datalist id="dragon-tiger-trade-dates">
-            {(data?.available_trade_dates ?? []).map((date) => (
-              <option key={date} value={inputDate(date)} />
-            ))}
-          </datalist>
           <button
             type="button"
             className="scene-layer-primary-btn"

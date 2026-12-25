@@ -112,6 +112,8 @@ pub struct RankComputeStatus {
     pub cyq_chen_rebuild_errors: Vec<crate::data::cyq_chen_data::CyqChenRebuildError>,
     pub suggested_start_date: Option<String>,
     pub suggested_end_date: Option<String>,
+    pub suggested_similarity_start_date: Option<String>,
+    pub suggested_similarity_end_date: Option<String>,
     pub pending_ranking_rebuilds: Vec<crate::data::download_state::PendingDerivedRebuild>,
 }
 
@@ -555,6 +557,35 @@ fn get_rank_compute_status_inner(
             .map_err(|e| format!("读取 cyq_chen.db 参数失败: {e}"))
         })(&cyq_chen_db)?;
 
+    let next_trade_date_after = |after_trade_date: &str| -> Result<Option<String>, String> {
+        if !source_db.exists() {
+            return Ok(None);
+        }
+
+        let db_path_str = source_db
+            .to_str()
+            .ok_or_else(|| "原始库路径不是有效 UTF-8".to_string())?;
+        let conn = crate::data::open_db_readonly(db_path_str)
+            .map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
+        let table_exists = conn
+            .query_row(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'stock_data'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("检查 stock_data.db 表结构失败: {e}"))?;
+        if table_exists <= 0 {
+            return Ok(None);
+        }
+
+        conn.query_row(
+            "SELECT MIN(trade_date) FROM stock_data WHERE adj_type='qfq' AND trade_date > ?",
+            [after_trade_date],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .map_err(|e| format!("查询下一个交易日失败: {e}"))
+    };
+
     let pending_ranking_rebuilds = Vec::new();
     let suggested_end_date = source_db_range.max_trade_date.clone();
     let suggested_start_date = match (
@@ -568,37 +599,20 @@ fn get_rank_compute_status_inner(
         (_, None, _) => None,
         (Some(source_min), Some(_), None) => Some(source_min.to_string()),
         (_, Some(source_max), Some(result_max)) if result_max < source_max => {
-            (|db_path: &Path, after_trade_date: &str| -> Result<Option<String>, String> {
-                if !db_path.exists() {
-                    return Ok(None);
-                }
-
-                let db_path_str = db_path
-                    .to_str()
-                    .ok_or_else(|| "原始库路径不是有效 UTF-8".to_string())?;
-                let conn = crate::data::open_db_readonly(db_path_str)
-                    .map_err(|e| format!("打开 stock_data.db 失败: {e}"))?;
-                let table_exists = conn
-        .query_row(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'stock_data'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|e| format!("检查 stock_data.db 表结构失败: {e}"))?;
-                if table_exists <= 0 {
-                    return Ok(None);
-                }
-
-                conn.query_row(
-                    "SELECT MIN(trade_date) FROM stock_data WHERE adj_type='qfq' AND trade_date > ?",
-                    [after_trade_date],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .map_err(|e| format!("查询下一个交易日失败: {e}"))
-            })(&source_db, result_max)?
-            .or_else(|| Some(source_max.to_string()))
+            next_trade_date_after(result_max)?.or_else(|| Some(source_max.to_string()))
         }
         (_, Some(source_max), _) => Some(source_max.to_string()),
+    };
+    let suggested_similarity_end_date = source_db_range.max_trade_date.clone();
+    let suggested_similarity_start_date = match (
+        source_db_range.max_trade_date.as_deref(),
+        similarity_rank_db.max_trade_date.as_deref(),
+    ) {
+        (None, _) => None,
+        (Some(source_max), Some(sim_max)) if sim_max < source_max => {
+            next_trade_date_after(sim_max)?.or_else(|| Some(source_max.to_string()))
+        }
+        (Some(source_max), _) => Some(source_max.to_string()),
     };
 
     Ok(RankComputeStatus {
@@ -628,6 +642,8 @@ fn get_rank_compute_status_inner(
         )?,
         suggested_start_date,
         suggested_end_date,
+        suggested_similarity_start_date,
+        suggested_similarity_end_date,
         pending_ranking_rebuilds,
     })
 }
