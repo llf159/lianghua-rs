@@ -26,6 +26,34 @@ pub const TENCENT_REALTIME_BATCH_CAP: usize = 60;
 const REALTIME_CONNECT_TIMEOUT_SECS: u64 = 6;
 const REALTIME_REQUEST_TIMEOUT_SECS: u64 = 12;
 
+fn shared_realtime_http_client() -> Result<&'static Client, String> {
+    static HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
+            .build()
+            .map_err(|e| format!("创建实时行情客户端失败: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn shared_realtime_async_http_client() -> Result<&'static reqwest::Client, String> {
+    static HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
+            .build()
+            .map_err(|e| format!("创建实时行情客户端失败: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RealtimeFetchMeta {
@@ -242,17 +270,12 @@ pub fn fetch_realtime_quote_map(
         ));
     }
 
-    let http = Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建实时行情客户端失败: {e}"))?;
-    let quotes = fetch_sina_quotes(&http, ts_codes, REALTIME_BATCH_CAP)?;
+    let http = shared_realtime_http_client()?;
+    let quotes = fetch_sina_quotes(http, ts_codes, REALTIME_BATCH_CAP)?;
     let (mut quote_map, missing_codes) = build_realtime_quote_map_result(ts_codes, quotes);
 
     for ts_code in &missing_codes {
-        let retry_quotes = fetch_sina_quotes(&http, std::slice::from_ref(ts_code), 1)?;
+        let retry_quotes = fetch_sina_quotes(http, std::slice::from_ref(ts_code), 1)?;
         for quote in retry_quotes {
             quote_map.insert(quote.ts_code.clone(), quote);
         }
@@ -284,17 +307,12 @@ pub fn fetch_tencent_realtime_quote_map(
         ));
     }
 
-    let http = Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建腾讯实时行情客户端失败: {e}"))?;
-    let quotes = fetch_tencent_quotes(&http, ts_codes, TENCENT_REALTIME_BATCH_CAP)?;
+    let http = shared_realtime_http_client()?;
+    let quotes = fetch_tencent_quotes(http, ts_codes, TENCENT_REALTIME_BATCH_CAP)?;
     let (mut quote_map, missing_codes) = build_tencent_realtime_quote_map_result(ts_codes, quotes);
 
     for ts_code in &missing_codes {
-        let retry_quotes = fetch_tencent_quotes(&http, std::slice::from_ref(ts_code), 1)?;
+        let retry_quotes = fetch_tencent_quotes(http, std::slice::from_ref(ts_code), 1)?;
         for quote in retry_quotes {
             quote_map.insert(quote.ts_code.clone(), quote);
         }
@@ -360,17 +378,12 @@ pub fn fetch_all_market_realtime_quote_map_for_codes(
         ));
     }
 
-    let http = Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建全市场实时行情客户端失败: {e}"))?;
-    let quotes = fetch_sina_quotes_parallel(&http, ts_codes, REALTIME_BATCH_CAP)?;
+    let http = shared_realtime_http_client()?;
+    let quotes = fetch_sina_quotes_parallel(http, ts_codes, REALTIME_BATCH_CAP)?;
     let (mut quote_map, missing_codes) = build_realtime_quote_map_result(ts_codes, quotes);
 
     for ts_code in &missing_codes {
-        let retry_quotes = fetch_sina_quotes(&http, std::slice::from_ref(ts_code), 1)?;
+        let retry_quotes = fetch_sina_quotes(http, std::slice::from_ref(ts_code), 1)?;
         for quote in retry_quotes {
             quote_map.insert(quote.ts_code.clone(), quote);
         }
@@ -412,17 +425,12 @@ pub fn fetch_all_market_tencent_realtime_quote_map_for_codes(
         ));
     }
 
-    let http = Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建腾讯全市场实时行情客户端失败: {e}"))?;
-    let quotes = fetch_tencent_quotes_parallel(&http, ts_codes, TENCENT_REALTIME_BATCH_CAP)?;
+    let http = shared_realtime_http_client()?;
+    let quotes = fetch_tencent_quotes_parallel(http, ts_codes, TENCENT_REALTIME_BATCH_CAP)?;
     let (mut quote_map, missing_codes) = build_tencent_realtime_quote_map_result(ts_codes, quotes);
 
     for ts_code in &missing_codes {
-        let retry_quotes = fetch_tencent_quotes(&http, std::slice::from_ref(ts_code), 1)?;
+        let retry_quotes = fetch_tencent_quotes(http, std::slice::from_ref(ts_code), 1)?;
         for quote in retry_quotes {
             quote_map.insert(quote.ts_code.clone(), quote);
         }
@@ -474,24 +482,18 @@ fn fetch_monitor_batch(
 pub fn fetch_all_market_mixed_realtime_quote_map_for_codes(
     ts_codes: &[String],
 ) -> Result<(HashMap<String, TencentQuote>, RealtimeFetchMeta), String> {
-    static NETWORK: OnceLock<Result<(rayon::ThreadPool, Client), String>> = OnceLock::new();
-    let (pool, http) = NETWORK
+    static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    let pool = POOL
         .get_or_init(|| {
-            let pool = rayon::ThreadPoolBuilder::new()
+            rayon::ThreadPoolBuilder::new()
                 .num_threads(16)
                 .thread_name(|index| format!("monitor-quote-{index}"))
                 .build()
-                .map_err(|error| format!("创建双源行情线程池失败: {error}"))?;
-            let http = Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
-                .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
-                .build()
-                .map_err(|error| format!("创建双源行情客户端失败: {error}"))?;
-            Ok((pool, http))
+                .map_err(|error| format!("创建双源行情线程池失败: {error}"))
         })
         .as_ref()
         .map_err(Clone::clone)?;
+    let http = shared_realtime_http_client()?;
     let failed_sources = [AtomicBool::new(false), AtomicBool::new(false)];
     let results = pool.install(|| {
         ts_codes
@@ -573,17 +575,12 @@ pub async fn fetch_realtime_quote_map_async(
         ));
     }
 
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建实时行情客户端失败: {e}"))?;
-    let quotes = fetch_sina_quotes_async(&http, ts_codes, REALTIME_BATCH_CAP).await?;
+    let http = shared_realtime_async_http_client()?;
+    let quotes = fetch_sina_quotes_async(http, ts_codes, REALTIME_BATCH_CAP).await?;
     let (mut quote_map, missing_codes) = build_realtime_quote_map_result(ts_codes, quotes);
 
     for ts_code in &missing_codes {
-        let retry_quotes = fetch_sina_quotes_async(&http, std::slice::from_ref(ts_code), 1).await?;
+        let retry_quotes = fetch_sina_quotes_async(http, std::slice::from_ref(ts_code), 1).await?;
         for quote in retry_quotes {
             quote_map.insert(quote.ts_code.clone(), quote);
         }
@@ -615,18 +612,13 @@ pub async fn fetch_tencent_realtime_quote_map_async(
         ));
     }
 
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(REALTIME_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REALTIME_REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("创建腾讯实时行情客户端失败: {e}"))?;
-    let quotes = fetch_tencent_quotes_async(&http, ts_codes, TENCENT_REALTIME_BATCH_CAP).await?;
+    let http = shared_realtime_async_http_client()?;
+    let quotes = fetch_tencent_quotes_async(http, ts_codes, TENCENT_REALTIME_BATCH_CAP).await?;
     let (mut quote_map, missing_codes) = build_tencent_realtime_quote_map_result(ts_codes, quotes);
 
     for ts_code in &missing_codes {
         let retry_quotes =
-            fetch_tencent_quotes_async(&http, std::slice::from_ref(ts_code), 1).await?;
+            fetch_tencent_quotes_async(http, std::slice::from_ref(ts_code), 1).await?;
         for quote in retry_quotes {
             quote_map.insert(quote.ts_code.clone(), quote);
         }
