@@ -99,7 +99,7 @@ export default function DownloadComputePage() {
         downloadDate,
         ranking: !rankingStrategyChanged && reachesTarget(rankingDate),
         rankingDate,
-        similarity: !rankingStrategyChanged && reachesTarget(similarityDate),
+        similarity: reachesTarget(similarityDate),
         similarityDate,
         rankingStrategyChanged,
         error: '',
@@ -170,11 +170,13 @@ export default function DownloadComputePage() {
       )
       const rankingResult = await rankingPageRef.current.runDailyRankingWorkflow(
         downloadResult.latestTradeDate,
-        (stage) => {
+        (stage, skippedRanking) => {
           setDailyWorkflowStage(stage)
           if (stage === 'similarity') {
             setDailyWorkflowMessage(
-              `机会触发计算已完成，正在计算 ${downloadResult.latestTradeDate} 的走势相似度排名。`,
+              skippedRanking
+                ? `检测到机会策略变化，已跳过机会触发计算；正在计算 ${downloadResult.latestTradeDate} 的走势相似度排名。`
+                : `机会触发计算已完成，正在计算 ${downloadResult.latestTradeDate} 的走势相似度排名。`,
             )
           }
         },
@@ -182,7 +184,9 @@ export default function DownloadComputePage() {
       )
       if (rankingResult.strategyChanged) {
         setDailyWorkflowStage('skipped')
-        setDailyWorkflowMessage('检测到机会策略变化，已按规则跳过机会触发和后续走势相似度计算。')
+        setDailyWorkflowMessage(
+          `每日工作流完成：增量更新和 ${downloadResult.latestTradeDate} 走势相似度排名已完成；机会触发计算因策略变化已跳过${downloadResult.chipStrategySkipped ? '；新筹码维护因需全量重建已跳过' : ''}。`,
+        )
         return
       }
 

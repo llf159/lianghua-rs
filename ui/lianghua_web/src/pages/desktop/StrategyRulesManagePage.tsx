@@ -382,7 +382,7 @@ export default function StrategyRulesManagePage() {
       <section className="rules-manage-card">
         <div className="rules-manage-head">
           <div className="rules-manage-head-title">
-            <h2>机会策略管理（v3 纯触发）</h2>
+            <h2>机会策略管理</h2>
             <span>
               定义客观触发条件 `when` 与可选附加列
               `fields`，引擎如实记录触发与连触天数

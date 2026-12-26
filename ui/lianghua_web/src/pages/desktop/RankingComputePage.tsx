@@ -313,7 +313,7 @@ export type DailyRankingOutcome = {
 export type RankingComputePageHandle = {
   runDailyRankingWorkflow: (
     tradeDate: string,
-    onStageChange?: (stage: 'ranking' | 'similarity') => void,
+    onStageChange?: (stage: 'ranking' | 'similarity', skippedRanking?: boolean) => void,
     taskGroup?: string,
   ) => Promise<DailyRankingOutcome>
 }
@@ -1426,41 +1426,44 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         const latestComputeSnapshot = assetsStatus?.backups.find(
           (item) => item.backupId === 'rank-published',
         )
+        let strategyChanged = false
         if (latestComputeSnapshot) {
           const diff = await getManagedStrategyBackupDiff(latestComputeSnapshot.backupId)
           if (diff.changedLineCount > 0) {
+            strategyChanged = true
             setStrategyDiff(diff)
             setFeedbackNotice(
               'rank',
-              `每日工作流检测到机会策略已有 ${diff.changedLineCount} 行变化，已跳过机会触发和走势相似度计算。`,
+              `每日工作流检测到机会策略已有 ${diff.changedLineCount} 行变化，已跳过机会触发计算，继续执行走势相似度计算。`,
             )
-            return { completed: false, strategyChanged: true }
           }
         }
 
         const rankingStartDate = dailyStatus.suggestedStartDate ?? tradeDate
         const rankingEndDate = dailyStatus.suggestedEndDate ?? tradeDate
-        const similarityStartDate = dailyStatus.suggestedSimilarityStartDate ?? rankingEndDate
-        const similarityEndDate = dailyStatus.suggestedSimilarityEndDate ?? rankingEndDate
-        setStrategyDiff(null)
+        const similarityStartDate = dailyStatus.suggestedSimilarityStartDate ?? tradeDate
+        const similarityEndDate = dailyStatus.suggestedSimilarityEndDate ?? tradeDate
         setStartDateInput(compactDateToInput(rankingStartDate))
         setEndDateInput(compactDateToInput(rankingEndDate))
         setSimilarityStartDateInput(compactDateToInput(similarityStartDate))
         setSimilarityEndDateInput(compactDateToInput(similarityEndDate))
-        onStageChange?.('ranking')
-        await runRankingComputeForRange(
-          rankingStartDate,
-          rankingEndDate,
-          '每日工作流机会触发计算完成',
-        )
+        if (!strategyChanged) {
+          setStrategyDiff(null)
+          onStageChange?.('ranking', false)
+          await runRankingComputeForRange(
+            rankingStartDate,
+            rankingEndDate,
+            '每日工作流机会触发计算完成',
+          )
+        }
         setBusyAction('similarity-ranking-computing')
-        onStageChange?.('similarity')
+        onStageChange?.('similarity', strategyChanged)
         await runSimilarityComputeForRange(
           similarityStartDate,
           similarityEndDate,
           '每日工作流走势相似排名完成',
         )
-        return { completed: true, strategyChanged: false }
+        return { completed: !strategyChanged, strategyChanged }
       } catch (actionError) {
         setFeedbackError('similarityRank', `每日工作流计算失败: ${String(actionError)}`)
         throw actionError
@@ -1780,7 +1783,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
             </small>
             {isSimilarityStale ? (
               <small className="ranking-compute-summary-alert">
-                最新排名早于结果库最新日期，可按需补算
+                最新排名早于原始行情库最新日期，可按需补算
               </small>
             ) : null}
           </div>
