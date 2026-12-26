@@ -2101,6 +2101,7 @@ impl IndsData {
                             | "RANK"
                             | "SCORE"
                             | "S_RANK"
+                            | "S_DEF_RANK"
                             | "ZHANG"
                             | "BOARD_ID"
                             | "INDUSTRY_ID"

@@ -87,6 +87,7 @@ struct RankContext {
     strategy_triggers: Vec<AllMarketStrategyTrigger>,
     max_trigger_progress: Option<f64>,
     similarity_rank: Option<i64>,
+    similarity_defense_rank: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +114,7 @@ pub struct AllMarketMonitorRow {
     pub max_trigger_progress: Option<f64>,
     pub max_intraday_watch: Option<f64>,
     pub similarity_rank: Option<i64>,
+    pub similarity_defense_rank: Option<i64>,
     pub realtime_trade_date: Option<String>,
     pub realtime_price: Option<f64>,
     pub realtime_open: Option<f64>,
@@ -274,6 +276,7 @@ struct UsedTemplateFields {
     rt_market_avg_pct: bool,
     rt_market_median_pct: bool,
     s_rank: bool,
+    s_def_rank: bool,
     zhang: bool,
     board_id: bool,
     total_mv_yi: bool,
@@ -315,6 +318,7 @@ impl UsedTemplateFields {
         out.rt_market_avg_pct = has(RT_MARKET_AVG_PCT);
         out.rt_market_median_pct = has(RT_MARKET_MEDIAN_PCT);
         out.s_rank = has("S_RANK");
+        out.s_def_rank = has("S_DEF_RANK");
         out.zhang = has("ZHANG");
         out.board_id = has("BOARD_ID");
         out.total_mv_yi = has("TOTAL_MV_YI");
@@ -337,6 +341,7 @@ struct CachedStockRuntimeBase {
     static_cols: Vec<(String, Arc<Vec<Option<f64>>>)>,
     mutable_cols: Vec<(usize, Arc<Vec<Option<f64>>>)>,
     s_rank_history: Option<Arc<Vec<Option<f64>>>>,
+    s_def_rank_history: Option<Arc<Vec<Option<f64>>>>,
 }
 
 impl CachedStockRuntimeBase {
@@ -355,6 +360,12 @@ impl CachedStockRuntimeBase {
             row_data.cols.remove("S_RANK").map(Arc::new)
         } else {
             row_data.cols.remove("S_RANK");
+            None
+        };
+        let s_def_rank_history = if used_fields.s_def_rank {
+            row_data.cols.remove("S_DEF_RANK").map(Arc::new)
+        } else {
+            row_data.cols.remove("S_DEF_RANK");
             None
         };
         let mut static_cols = Vec::with_capacity(row_data.cols.len());
@@ -383,6 +394,7 @@ impl CachedStockRuntimeBase {
             static_cols,
             mutable_cols,
             s_rank_history,
+            s_def_rank_history,
         }
     }
 }
@@ -613,33 +625,49 @@ fn load_rank_context(
     let similarity_board = similarity_board
         && crate::data::similarity_algorithm_is_current(conn, "similarity_db").unwrap_or(false);
     if similarity_board {
+        let has_defense_rank = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary' AND column_name='defense_rank')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        let def_col = if has_defense_rank {
+            "defense_rank"
+        } else {
+            "CAST(NULL AS BIGINT)"
+        };
         let (sql, cutoff_param) = if let Some(cutoff) = cutoff_date {
             (
-                r#"
-                SELECT trade_date, ts_code, rank
+                format!(
+                    r#"
+                SELECT trade_date, ts_code, rank, {def_col}
                 FROM similarity_db.main.strategy_trigger_similarity_summary
                 WHERE trade_date = (
                     SELECT MAX(trade_date)
                     FROM similarity_db.main.strategy_trigger_similarity_summary
                     WHERE trade_date < ?
                 )
-                    AND rank IS NOT NULL
-                "#,
+                    AND (rank IS NOT NULL OR {def_col} IS NOT NULL)
+                "#
+                ),
                 Some(cutoff),
             )
         } else {
             (
-                r#"
-                SELECT trade_date, ts_code, rank
+                format!(
+                    r#"
+                SELECT trade_date, ts_code, rank, {def_col}
                 FROM similarity_db.main.strategy_trigger_similarity_summary
                 WHERE trade_date = (SELECT MAX(trade_date) FROM similarity_db.main.strategy_trigger_similarity_summary)
-                    AND rank IS NOT NULL
-                "#,
+                    AND (rank IS NOT NULL OR {def_col} IS NOT NULL)
+                "#
+                ),
                 None,
             )
         };
         let mut stmt = conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|e| format!("预编译监控相似排名失败: {e}"))?;
         let mut rows = match cutoff_param {
             Some(cutoff) => stmt.query([cutoff]),
@@ -662,6 +690,8 @@ fn load_rank_context(
             }
             let entry = ranks.entry(ts_code).or_default();
             entry.similarity_rank = row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
+            entry.similarity_defense_rank =
+                row.get(3).map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
         }
     }
     Ok(RankCacheEntry {
@@ -881,7 +911,7 @@ fn cached_template_runtime(
     let mut required_runtime_keys = collect_intraday_template_runtime_keys(&ready_programs);
     let cyq_chen_runtime_keys = collect_intraday_template_cyq_chen_keys(&ready_programs);
     let fundamental_runtime_keys = collect_used_fundamental_runtime_keys(&ready_programs);
-    let similarity_rank_keys = HashSet::from(["S_RANK"]);
+    let similarity_rank_keys = HashSet::from(["S_RANK", "S_DEF_RANK"]);
     let uses_similarity_rank = ready_programs
         .iter()
         .any(|program| program_uses_ident(program, &similarity_rank_keys));
@@ -1139,6 +1169,12 @@ fn build_historical_runtime(
             Value::SharedNumSeries(Arc::clone(hist)),
         );
     }
+    if let Some(hist) = &base.s_def_rank_history {
+        runtime.vars.insert(
+            "S_DEF_RANK".to_string(),
+            Value::SharedNumSeries(Arc::clone(hist)),
+        );
+    }
     if !entry.indicator_cache.is_empty() {
         calc_inds_into_rt_lossy(&entry.indicator_cache, &mut runtime, series_len);
     }
@@ -1232,6 +1268,22 @@ fn populate_template_runtime(
                 insert_latest_rt_field(runtime, "S_RANK", latest_s_rank, series_len);
             }
         }
+        if used.s_def_rank {
+            let latest_s_def_rank = row.similarity_defense_rank.map(|value| value as f64);
+            if let Some(hist) = &base.s_def_rank_history {
+                set_runtime_var(
+                    runtime,
+                    "S_DEF_RANK",
+                    Value::SeriesWithTail {
+                        head: Arc::clone(hist),
+                        head_len,
+                        tail: latest_s_def_rank,
+                    },
+                );
+            } else {
+                insert_latest_rt_field(runtime, "S_DEF_RANK", latest_s_def_rank, series_len);
+            }
+        }
         series_len
     } else {
         let series_len = 1usize;
@@ -1272,6 +1324,14 @@ fn populate_template_runtime(
                 runtime,
                 "S_RANK",
                 row.similarity_rank.map(|value| value as f64),
+                1,
+            );
+        }
+        if used.s_def_rank {
+            insert_latest_rt_field(
+                runtime,
+                "S_DEF_RANK",
+                row.similarity_defense_rank.map(|value| value as f64),
                 1,
             );
         }
@@ -1568,6 +1628,7 @@ fn build_rows(
                 max_trigger_progress: rank.and_then(|item| item.max_trigger_progress),
                 max_intraday_watch: None,
                 similarity_rank: rank.and_then(|item| item.similarity_rank),
+                similarity_defense_rank: rank.and_then(|item| item.similarity_defense_rank),
                 realtime_trade_date: quote.and_then(|item| normalize_quote_trade_date(&item.date)),
                 realtime_price: quote.map(|item| item.price),
                 realtime_open: quote.map(|item| item.open),
@@ -2779,6 +2840,7 @@ mod tests {
                 }],
                 max_trigger_progress: Some(82.0),
                 similarity_rank: Some(3),
+                similarity_defense_rank: Some(5),
             },
         );
         let mut quotes = HashMap::new();

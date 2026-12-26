@@ -782,7 +782,7 @@ fn inject_chart_indicator_extra_runtime_fields(
         row_data.cols.insert("RANK".to_string(), rank_series);
         row_data.cols.insert("SCORE".to_string(), score_series);
     }
-    if input_fields.contains("S_RANK") {
+    if input_fields.contains("S_RANK") || input_fields.contains("S_DEF_RANK") {
         SimilarityRankFieldInjector::new(source_path, true).inject(row_data, ts_code)?;
     }
     row_data.validate()

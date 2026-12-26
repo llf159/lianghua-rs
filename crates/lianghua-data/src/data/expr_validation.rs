@@ -49,6 +49,7 @@ const SCOPED_FIELD_HINTS: &[(&str, &str)] = &[
     ("RANK", "表达式选股 / 实时监控 / 详情图表"),
     ("SCORE", "表达式选股 / 实时监控 / 详情图表"),
     ("S_RANK", "表达式选股 / 实时监控 / 详情图表"),
+    ("S_DEF_RANK", "表达式选股 / 实时监控 / 详情图表"),
     ("SESSION", "市场 / 横截面指标"),
     ("LISTED_DAYS", "市场 / 横截面指标"),
     ("INDUSTRY_ID", "市场 / 横截面指标"),
@@ -144,6 +145,7 @@ impl RegionValidationContext {
                 allowed_fields.insert("RANK".to_string());
                 allowed_fields.insert("SCORE".to_string());
                 allowed_fields.insert("S_RANK".to_string());
+                allowed_fields.insert("S_DEF_RANK".to_string());
                 for (key, _) in CYQ_CHEN_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
@@ -157,6 +159,7 @@ impl RegionValidationContext {
                 allowed_fields.insert("RANK".to_string());
                 allowed_fields.insert("SCORE".to_string());
                 allowed_fields.insert("S_RANK".to_string());
+                allowed_fields.insert("S_DEF_RANK".to_string());
                 for key in INTRADAY_REALTIME_FIELD_NAMES {
                     allowed_fields.insert((*key).to_string());
                 }

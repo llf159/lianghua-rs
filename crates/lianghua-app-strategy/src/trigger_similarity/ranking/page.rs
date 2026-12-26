@@ -1,5 +1,5 @@
 use crate::trigger_similarity::ranking::store::{
-    config_key, get_strategy_trigger_similarity_active_config, has_legacy_top_matches_json,
+    config_key, get_strategy_trigger_similarity_active_config, has_legacy_ranking_schema,
     load_data_signature, parse_config_key, table_exists,
 };
 use crate::trigger_similarity::ranking::{
@@ -30,6 +30,7 @@ pub fn get_strategy_trigger_similarity_ranking_page(
     total_mv_max: Option<f64>,
     ts_code: Option<String>,
     sample_gap_trade_days: Option<u32>,
+    sort_mode: Option<String>,
 ) -> Result<StrategyTriggerRankingPageData, String> {
     let source_path = source_path.trim().to_string();
     if source_path.is_empty() {
@@ -239,14 +240,14 @@ pub fn get_strategy_trigger_similarity_ranking_page(
         .map_or(meta.is_none(), |config| {
             config.algorithm_version == ALGORITHM_VERSION
         });
-    let legacy_schema = has_legacy_top_matches_json(&conn)?;
+    let legacy_schema = has_legacy_ranking_schema(&conn)?;
     let is_fresh = !legacy_schema
         && version_matches
         && meta.as_ref().is_some_and(|value| {
             !input_signature_verified || value.data_signature == current_signature
         });
     let stale_reason = if legacy_schema {
-        Some("相似榜表结构已升级为扁平列，请重新计算后使用".to_string())
+        Some("相似榜表结构已升级为攻守分化双榜列，请重新计算后使用".to_string())
     } else if !version_matches {
         Some("相似榜算法已升级，请重新计算后使用".to_string())
     } else {
@@ -260,6 +261,20 @@ pub fn get_strategy_trigger_similarity_ranking_page(
             Some(_) => None,
         }
     };
+    let order_clause = match sort_mode.as_deref().map(str::trim) {
+        Some("defense") => "defense_rank NULLS LAST, ts_code",
+        Some("upside") => {
+            "expected_peak_close_pct DESC NULLS LAST, expected_s15_rate DESC NULLS LAST, ts_code"
+        }
+        _ => "rank NULLS LAST, ts_code",
+    };
+    let outer_order_clause = match sort_mode.as_deref().map(str::trim) {
+        Some("defense") => "r.defense_rank NULLS LAST, r.ts_code",
+        Some("upside") => {
+            "r.expected_peak_close_pct DESC NULLS LAST, r.expected_s15_rate DESC NULLS LAST, r.ts_code"
+        }
+        _ => "r.rank NULLS LAST, r.ts_code",
+    };
     let items = if is_fresh {
         (|conn: &Connection,
           trade_date: &str,
@@ -269,15 +284,15 @@ pub fn get_strategy_trigger_similarity_ranking_page(
             if !table_exists(conn, "strategy_trigger_similarity_rank")? {
                 return Ok(Vec::new());
             }
-            let mut stmt = conn
-                .prepare(
-                    r#"
+            let sql = format!(
+                r#"
             WITH ranked AS (
-                SELECT rank, ts_code, name, industry, concept, original_score, original_rank,
-                       ranking_score, prediction_signal, confidence, sample_count,
+                SELECT rank, defense_rank, ts_code, name, industry, concept, original_score, original_rank,
+                       ranking_score, defense_score, prediction_signal, defense_signal, confidence, sample_count,
                        effective_sample_count, expected_return_pct, expected_excess_return_pct,
-                       shrunk_excess_return_pct, excess_positive_rate, expected_mfe_pct,
-                       expected_mae_pct, average_similarity, best_similarity, trigger_count,
+                       expected_board_mv_excess_pct, shrunk_excess_return_pct, excess_positive_rate,
+                       expected_mfe_pct, expected_peak_close_pct, expected_mae_pct,
+                       expected_dd8_rate, expected_s15_rate, average_similarity, best_similarity, trigger_count,
                        diag_status, diag_background_p90, diag_similarity_lift,
                        diag_excess_return_std_pct, diag_outcome_period_count,
                        pos_ts_code, pos_name, pos_candidate_end_date, pos_outcome_start_date,
@@ -290,7 +305,7 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                     COALESCE(?, '') = ''
                     OR UPPER(ts_code) = ?
                   )
-                ORDER BY rank NULLS LAST, ts_code
+                ORDER BY {order_clause}
                 LIMIT ?
             ),
             recent_dates AS (
@@ -318,9 +333,11 @@ pub fn get_strategy_trigger_similarity_ranking_page(
             SELECT r.*, rt.recent_triggers_3d
             FROM ranked r
             LEFT JOIN recent_triggers rt ON rt.ts_code = r.ts_code
-            ORDER BY r.rank NULLS LAST, r.ts_code
-            "#,
-                )
+            ORDER BY {outer_order_clause}
+            "#
+            );
+            let mut stmt = conn
+                .prepare(&sql)
                 .map_err(|e| format!("预编译相似排行读取失败: {e}"))?;
             let mut rows = stmt
                 .query(params![
@@ -336,21 +353,21 @@ pub fn get_strategy_trigger_similarity_ranking_page(
             while let Some(row) = rows.next().map_err(|e| format!("读取相似排行失败: {e}"))?
             {
                 let diagnostics = RankingDiagnostics {
-                    status: row.get(21).map_err(|e| format!("读取诊断状态失败: {e}"))?,
+                    status: row.get(28).map_err(|e| format!("读取诊断状态失败: {e}"))?,
                     background_similarity_p90: row
-                        .get(22)
+                        .get(29)
                         .map_err(|e| format!("读取背景分位失败: {e}"))?,
-                    similarity_lift: row.get(23).map_err(|e| format!("读取匹配提升失败: {e}"))?,
+                    similarity_lift: row.get(30).map_err(|e| format!("读取匹配提升失败: {e}"))?,
                     excess_return_std_pct: row
-                        .get(24)
+                        .get(31)
                         .map_err(|e| format!("读取超额分歧失败: {e}"))?,
                     outcome_period_count: row
-                        .get::<_, i64>(25)
+                        .get::<_, i64>(32)
                         .map_err(|e| format!("读取后验期数失败: {e}"))?
                         .max(0) as usize,
                 };
                 let mut top_matches = Vec::with_capacity(2);
-                for (base_idx, template_class) in [(26usize, 1i8), (33usize, -1i8)] {
+                for (base_idx, template_class) in [(33usize, 1i8), (40usize, -1i8)] {
                     if let Some(match_ts_code) = row
                         .get::<_, Option<String>>(base_idx)
                         .map_err(|e| format!("读取代表案例代码失败: {e}"))?
@@ -392,15 +409,19 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                         .get::<_, Option<i64>>(0)
                         .map_err(|e| format!("读取排名失败: {e}"))?
                         .map(|value| value.max(0) as usize),
-                    ts_code: row.get(1).map_err(|e| format!("读取代码失败: {e}"))?,
-                    name: row.get(2).map_err(|e| format!("读取名称失败: {e}"))?,
-                    industry: row.get(3).map_err(|e| format!("读取行业失败: {e}"))?,
-                    concept: row.get(4).map_err(|e| format!("读取概念失败: {e}"))?,
+                    defense_rank: row
+                        .get::<_, Option<i64>>(1)
+                        .map_err(|e| format!("读取排雷排名失败: {e}"))?
+                        .map(|value| value.max(0) as usize),
+                    ts_code: row.get(2).map_err(|e| format!("读取代码失败: {e}"))?,
+                    name: row.get(3).map_err(|e| format!("读取名称失败: {e}"))?,
+                    industry: row.get(4).map_err(|e| format!("读取行业失败: {e}"))?,
+                    concept: row.get(5).map_err(|e| format!("读取概念失败: {e}"))?,
                     board: None,
-                    original_score: row.get(5).map_err(|e| format!("读取原始分失败: {e}"))?,
-                    original_rank: row.get(6).map_err(|e| format!("读取原始排名失败: {e}"))?,
+                    original_score: row.get(6).map_err(|e| format!("读取原始分失败: {e}"))?,
+                    original_rank: row.get(7).map_err(|e| format!("读取原始排名失败: {e}"))?,
                     recent_triggers_3d: row
-                        .get::<_, Option<String>>(40)
+                        .get::<_, Option<String>>(47)
                         .map_err(|e| format!("读取三日内触发策略失败: {e}"))?
                         .map(|joined| {
                             joined
@@ -410,38 +431,52 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                                 .collect()
                         })
                         .unwrap_or_default(),
-                    ranking_score: row.get(7).map_err(|e| format!("读取排行分失败: {e}"))?,
-                    prediction_signal: row.get(8).map_err(|e| format!("读取预测信号失败: {e}"))?,
-                    confidence: row.get(9).map_err(|e| format!("读取样本支持失败: {e}"))?,
+                    ranking_score: row.get(8).map_err(|e| format!("读取排行分失败: {e}"))?,
+                    defense_score: row.get(9).map_err(|e| format!("读取排雷分失败: {e}"))?,
+                    prediction_signal: row.get(10).map_err(|e| format!("读取预测信号失败: {e}"))?,
+                    defense_signal: row.get(11).map_err(|e| format!("读取排雷信号失败: {e}"))?,
+                    confidence: row.get(12).map_err(|e| format!("读取样本支持失败: {e}"))?,
                     sample_count: row
-                        .get::<_, i64>(10)
+                        .get::<_, i64>(13)
                         .map_err(|e| format!("读取样本数失败: {e}"))?
                         .max(0) as usize,
                     effective_sample_count: row
-                        .get(11)
+                        .get(14)
                         .map_err(|e| format!("读取有效样本失败: {e}"))?,
                     expected_return_pct: row
-                        .get(12)
+                        .get(15)
                         .map_err(|e| format!("读取预期收益失败: {e}"))?,
                     expected_excess_return_pct: row
-                        .get(13)
+                        .get(16)
                         .map_err(|e| format!("读取预期超额失败: {e}"))?,
+                    expected_board_mv_excess_pct: row
+                        .get(17)
+                        .map_err(|e| format!("读取同板同市值超额失败: {e}"))?,
                     shrunk_excess_return_pct: row
-                        .get(14)
+                        .get(18)
                         .map_err(|e| format!("读取收缩超额失败: {e}"))?,
                     excess_positive_rate: row
-                        .get(15)
+                        .get(19)
                         .map_err(|e| format!("读取超额胜率失败: {e}"))?,
-                    expected_mfe_pct: row.get(16).map_err(|e| format!("读取MFE失败: {e}"))?,
-                    expected_mae_pct: row.get(17).map_err(|e| format!("读取MAE失败: {e}"))?,
+                    expected_mfe_pct: row.get(20).map_err(|e| format!("读取MFE失败: {e}"))?,
+                    expected_peak_close_pct: row
+                        .get(21)
+                        .map_err(|e| format!("读取收盘峰值失败: {e}"))?,
+                    expected_mae_pct: row.get(22).map_err(|e| format!("读取MAE失败: {e}"))?,
+                    expected_dd8_rate: row
+                        .get(23)
+                        .map_err(|e| format!("读取爆雷发生率失败: {e}"))?,
+                    expected_s15_rate: row
+                        .get(24)
+                        .map_err(|e| format!("读取冲高15%发生率失败: {e}"))?,
                     average_similarity: row
-                        .get(18)
+                        .get(25)
                         .map_err(|e| format!("读取平均相似度失败: {e}"))?,
                     best_similarity: row
-                        .get(19)
+                        .get(26)
                         .map_err(|e| format!("读取最佳相似度失败: {e}"))?,
                     trigger_count: row
-                        .get::<_, i64>(20)
+                        .get::<_, i64>(27)
                         .map_err(|e| format!("读取触发数失败: {e}"))?
                         .max(0) as usize,
                     total_mv_yi: None,

@@ -4,6 +4,7 @@ import { ensureManagedSourcePath } from '../../apis/managedSource'
 import { listStockLookupRows, type StockLookupRow } from '../../apis/reader'
 import {
   getStrategyTriggerSimilarityRankingPage,
+  type SimilarityRankingSortMode,
   type StrategyTriggerRankingPageData,
 } from '../../apis/strategyTriggerSimilarity'
 import DetailsLink from '../../shared/DetailsLink'
@@ -75,6 +76,7 @@ export default function OverviewSimilarityRankingPage() {
   const [selectedTsCode, setSelectedTsCode] = useState('')
   const [totalMvMinInput, setTotalMvMinInput] = useState('')
   const [totalMvMaxInput, setTotalMvMaxInput] = useState('')
+  const [sortMode, setSortMode] = useState<SimilarityRankingSortMode>('advantage')
   const readRequestRef = useRef(0)
   const initialAutoReadFiltersRef = useRef({
     board:
@@ -150,6 +152,7 @@ export default function OverviewSimilarityRankingPage() {
           limit: 100,
           board: initialAutoReadFiltersRef.current.board,
           excludeStBoard: initialAutoReadFiltersRef.current.excludeStBoard,
+          sortMode: 'advantage',
         })
         if (!cancelled) {
           setDateOptions(normalizeTradeDates(initialData.availableTradeDates))
@@ -169,8 +172,9 @@ export default function OverviewSimilarityRankingPage() {
     }
   }, [])
 
-  async function onRead(latest = false) {
+  async function onRead(latest = false, overrideSortMode?: SimilarityRankingSortMode) {
     if (!sourcePath || loading) return
+    const effectiveSortMode = overrideSortMode ?? sortMode
     if (lookupInput.trim() && !targetTsCode) {
       setError('请从搜索候选中选择股票')
       return
@@ -227,6 +231,7 @@ export default function OverviewSimilarityRankingPage() {
         totalMvMin,
         totalMvMax,
         tsCode: targetTsCode || undefined,
+        sortMode: effectiveSortMode,
       })
       if (requestId !== readRequestRef.current) return
       setDateOptions(normalizeTradeDates(result.availableTradeDates))
@@ -245,16 +250,17 @@ export default function OverviewSimilarityRankingPage() {
     return (
       <thead aria-hidden={accessible ? undefined : true}>
         <tr>
-          <th>排名</th>
+          <th title="同波优势榜排名 / 防守排雷榜排名">优势 / 排雷</th>
           <th>股票</th>
           <th className="trigger-sim-rules-cell">三日内触发策略</th>
           <th>总市值(亿)</th>
-          <th title="按风险调整残差排雷分排序的榜内名次刻度">榜内分</th>
-          <th title="同板块同市值残差收益 + 0.5×MAE 后经贝叶斯收缩的风险调整分（越高越优，尾部用于排雷）">风调残差</th>
-          <th>收缩超额</th>
-          <th>超额胜率</th>
+          <th title="按纯同板块同市值收缩超额排序的榜内刻度（无低波偏置）">优势分</th>
+          <th title="按经验贝叶斯收缩爆雷发生率排序的排雷刻度（越高越稳）">排雷分</th>
+          <th title="纯客观同板块同市值超额收益 × N_eff/(N_eff+12)，不含 MAE 拟合权重">同板收缩超额</th>
+          <th title="历史相似近邻 10 日内盘中跌破 -8% 的经验概率（括号内为收缩值）">爆雷率(dd8)</th>
+          <th title="历史相似近邻 10 日内收盘最高涨幅达到 +15% 的经验概率">冲高15%率</th>
           <th>收益 / 超额</th>
-          <th>MFE / MAE</th>
+          <th title="10日盘中最高 / 收盘最高 / 盘中最大回撤">MFE / 峰收 / MAE</th>
           <th>匹配程度</th>
           <th>超额分歧</th>
           <th>跑赢案例</th>
@@ -264,6 +270,13 @@ export default function OverviewSimilarityRankingPage() {
       </thead>
     )
   }
+
+  const sortModeLabel =
+    sortMode === 'defense'
+      ? '防守排雷榜'
+      : sortMode === 'upside'
+        ? '上行弹性视角'
+        : '同波优势榜'
 
   return (
     <div className="trigger-sim-page trigger-sim-overview-page">
@@ -285,6 +298,7 @@ export default function OverviewSimilarityRankingPage() {
           }
           summaryItems={[
             `日期 ${data?.resolvedTradeDate || tradeDate || '--'}`,
+            sortModeLabel,
             boardFilter !== '全部' ? boardFilter : '全板块',
             `前 ${limitInput || '100'} 名`,
             targetTsCode ? `个股:${lookupInput || targetTsCode}` : null,
@@ -325,6 +339,24 @@ export default function OverviewSimilarityRankingPage() {
                 setError('')
               }}
             />
+          </label>
+          <label className="overview-field">
+            <span>榜单维度</span>
+            <select
+              value={sortMode}
+              disabled={loading}
+              onChange={(event) => {
+                const next = event.target.value as SimilarityRankingSortMode
+                setSortMode(next)
+                if (sourcePath && tradeDate) {
+                  void onRead(false, next)
+                }
+              }}
+            >
+              <option value="advantage">同波优势榜（纯同板超额，无低波偏置）</option>
+              <option value="defense">防守排雷榜（纯爆雷率 dd8 升序）</option>
+              <option value="upside">上行弹性视角（收盘峰值/冲高15%率）</option>
+            </select>
           </label>
           <label className="overview-field">
             <span>限制行数</span>
@@ -427,7 +459,7 @@ export default function OverviewSimilarityRankingPage() {
         <section className="trigger-sim-card trigger-sim-ranking-card">
           <div className="trigger-sim-result-head">
             <div>
-              <h3>{data.resolvedTradeDate} 全市场排名</h3>
+              <h3>{data.resolvedTradeDate} 全市场排名 · {sortModeLabel}</h3>
               <p>
                 历史截止 {data.historicalCutoffDate} · 生成于 {formatGeneratedAt(data.generatedAtEpochSeconds)}
               </p>
@@ -450,8 +482,8 @@ export default function OverviewSimilarityRankingPage() {
           </div>
           <details className="trigger-sim-indicator-details">
             <summary>排序口径与耗时说明</summary>
-            <p>采用纯客观双通道（无量纲量价 50% + 无量纲指标 50%，全市场客观历史锚点池），按评级近邻的「同板块同市值残差 + 0.5×MAE」乘经验贝叶斯收缩系数 N_eff / (N_eff + 12) 排序，同值时依次比较平均 MFE 与最高相似度（有效样本 N_eff ≥ 8）。</p>
-            <p>收益从次日开盘到第 {data.outcomeTradeDays} 个交易日收盘，未扣交易成本；MFE / MAE 描述期间路径。超额分歧为近邻超额收益的加权标准差。</p>
+            <p>采用纯客观双通道（无量纲量价 50% + 无量纲指标 50%，剔除次日一字不可成交历史样本，零拟合混合权重），从 30 个非重叠相似近邻中拆出正交的客观维度：① <strong>同波优势榜</strong>按纯同板块同市值超额收益 × N_eff/(N_eff+12) 降序（与波动率几乎无关）；② <strong>防守排雷榜</strong>按近邻 10 日跌破 -8% 经验概率向候选池先验收缩后升序（越低越稳）；③ <strong>上行弹性视角</strong>按近邻 10 日收盘最高涨幅与冲高 15% 概率降序，适合搭配策略触发或排雷使用。</p>
+            <p>收益从次日开盘到第 {data.outcomeTradeDays} 个交易日收盘，未扣交易成本；MFE / 峰收 / MAE 描述期间路径。超额分歧为近邻超额收益的加权标准差。</p>
             <p>{data.timings.map((timing) => `${timing.label} ${formatElapsed(timing.elapsedMs)}`).join(' · ')}</p>
           </details>
           {isMobile ? (
@@ -487,35 +519,38 @@ export default function OverviewSimilarityRankingPage() {
                   typeof row.predictionSignal === 'number' && Number.isFinite(row.predictionSignal) && row.predictionSignal !== 0
                     ? row.predictionSignal > 0 ? 'up' : 'down'
                     : 'flat'
-                const shrunkTone =
-                  typeof row.shrunkExcessReturnPct === 'number' && Number.isFinite(row.shrunkExcessReturnPct) && row.shrunkExcessReturnPct !== 0
-                    ? row.shrunkExcessReturnPct > 0 ? 'up' : 'down'
-                    : 'flat'
 
                 const metrics: StockCardMetric[] = [
                   {
-                    label: '收缩超额',
-                    value: formatPercent(row.shrunkExcessReturnPct),
-                    tone: shrunkTone,
+                    label: '同板超额',
+                    value: formatPercent(row.predictionSignal, 2),
+                    tone: signalTone,
                   },
                   {
-                    label: '超额胜率',
-                    value: formatPercent(row.excessPositiveRate, 1),
+                    label: '爆雷率',
+                    value: `${formatNumber(row.expectedDd8Rate, 1)}%`,
+                  },
+                  {
+                    label: '冲高15%',
+                    value: `${formatNumber(row.expectedS15Rate, 1)}%`,
                   },
                   {
                     label: 'MFE/MAE',
                     value: `${formatNumber(row.expectedMfePct, 1)}/${formatNumber(row.expectedMaePct, 1)}%`,
                   },
-                  {
-                    label: '总市值',
-                    value: `${formatNumber(row.totalMvYi, 1)}亿`,
-                  },
                 ]
+
+                const activeRank = sortMode === 'defense' ? row.defenseRank : row.rank
+                const activeScore = sortMode === 'defense' ? row.defenseScore : row.rankingScore
+                const activeSub =
+                  sortMode === 'defense'
+                    ? `爆雷 ${formatNumber(row.defenseSignal, 1)}% · 优势 #${row.rank ?? '--'}`
+                    : `超额 ${formatPercent(row.predictionSignal, 2)} · 排雷 #${row.defenseRank ?? '--'}`
 
                 return (
                   <StockCard
                     key={row.tsCode}
-                    rank={row.rank ?? '--'}
+                    rank={activeRank ?? '--'}
                     title={
                       <DetailsLink
                         className="trigger-sim-stock-link"
@@ -529,9 +564,9 @@ export default function OverviewSimilarityRankingPage() {
                       </DetailsLink>
                     }
                     code={row.tsCode}
-                    primaryValue={formatNumber(row.rankingScore)}
-                    primarySub={`残差 ${formatPercent(row.predictionSignal, 2)}`}
-                    primaryTone={signalTone}
+                    primaryValue={formatNumber(activeScore)}
+                    primarySub={activeSub}
+                    primaryTone={sortMode === 'defense' ? 'flat' : signalTone}
                     metrics={metrics}
                     footer={
                       recentTriggersText ? (
@@ -606,7 +641,10 @@ export default function OverviewSimilarityRankingPage() {
                   )
                   return (
                     <tr key={row.tsCode}>
-                      <td>{row.rank ?? '--'}</td>
+                      <td>
+                        <div>{row.rank ?? '--'}</div>
+                        <small title="防守排雷榜排名">雷 {row.defenseRank ?? '--'}</small>
+                      </td>
                       <td>
                         <DetailsLink
                           className="trigger-sim-stock-link"
@@ -625,18 +663,22 @@ export default function OverviewSimilarityRankingPage() {
                       </td>
                       <td>{formatNumber(row.totalMvYi, 2)}</td>
                       <td>{formatNumber(row.rankingScore)}</td>
+                      <td>{formatNumber(row.defenseScore)}</td>
                       <td className={outcomeTone(row.predictionSignal)}>
-                        {formatPercent(row.predictionSignal, 2)}
-                      </td>
-                      <td className={outcomeTone(row.shrunkExcessReturnPct)}>
-                        {formatPercent(row.shrunkExcessReturnPct)}
-                      </td>
-                      <td>{formatPercent(row.excessPositiveRate, 1)}</td>
-                      <td>
-                        {formatPercent(row.expectedReturnPct)} / {formatPercent(row.expectedExcessReturnPct)}
+                        <div>{formatPercent(row.predictionSignal, 2)}</div>
+                        <small title="未收缩原始同板块同市值均值">原 {formatPercent(row.expectedBoardMvExcessPct, 2)}</small>
                       </td>
                       <td>
-                        {formatPercent(row.expectedMfePct)} / {formatPercent(row.expectedMaePct)}
+                        <div>{formatNumber(row.expectedDd8Rate, 1)}%</div>
+                        <small title="向候选池先验收缩后的排雷信号（越低越稳）">缩 {formatNumber(row.defenseSignal, 1)}%</small>
+                      </td>
+                      <td>{formatNumber(row.expectedS15Rate, 1)}%</td>
+                      <td>
+                        <div>{formatPercent(row.expectedReturnPct)} / {formatPercent(row.expectedExcessReturnPct)}</div>
+                        <small title="基准超额胜率">胜 {formatPercent(row.excessPositiveRate, 1)}</small>
+                      </td>
+                      <td>
+                        {formatPercent(row.expectedMfePct)} / {formatPercent(row.expectedPeakClosePct)} / {formatPercent(row.expectedMaePct)}
                       </td>
                       <td>
                         <div>{formatNumber(row.averageSimilarity)} / {formatNumber(row.bestSimilarity)}</div>

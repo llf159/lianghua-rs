@@ -42,7 +42,7 @@ fn tables(similarity: bool) -> &'static [(&'static str, &'static str, &'static s
             (
                 "strategy_trigger_similarity_rank",
                 "",
-                "trade_date,config_key,rank,ts_code,name,industry,concept,original_score,original_rank,ranking_score,prediction_signal,confidence,sample_count,effective_sample_count,expected_return_pct,expected_excess_return_pct,shrunk_excess_return_pct,excess_positive_rate,expected_mfe_pct,expected_mae_pct,average_similarity,best_similarity,trigger_count,diag_status,diag_background_p90,diag_similarity_lift,diag_excess_return_std_pct,diag_outcome_period_count,pos_ts_code,pos_name,pos_candidate_end_date,pos_outcome_start_date,pos_outcome_end_date,pos_similarity_score,pos_forward_excess_return_pct,neg_ts_code,neg_name,neg_candidate_end_date,neg_outcome_start_date,neg_outcome_end_date,neg_similarity_score,neg_forward_excess_return_pct",
+                "trade_date,config_key,rank,defense_rank,ts_code,name,industry,concept,original_score,original_rank,ranking_score,defense_score,prediction_signal,defense_signal,confidence,sample_count,effective_sample_count,expected_return_pct,expected_excess_return_pct,expected_board_mv_excess_pct,shrunk_excess_return_pct,excess_positive_rate,expected_mfe_pct,expected_peak_close_pct,expected_mae_pct,expected_dd8_rate,expected_s15_rate,average_similarity,best_similarity,trigger_count,diag_status,diag_background_p90,diag_similarity_lift,diag_excess_return_std_pct,diag_outcome_period_count,pos_ts_code,pos_name,pos_candidate_end_date,pos_outcome_start_date,pos_outcome_end_date,pos_similarity_score,pos_forward_excess_return_pct,neg_ts_code,neg_name,neg_candidate_end_date,neg_outcome_start_date,neg_outcome_end_date,neg_similarity_score,neg_forward_excess_return_pct",
             ),
             (
                 "strategy_trigger_similarity_rank_meta",
@@ -52,7 +52,7 @@ fn tables(similarity: bool) -> &'static [(&'static str, &'static str, &'static s
             (
                 "strategy_trigger_similarity_summary",
                 "trade_date,ts_code",
-                "trade_date,ts_code,rank",
+                "trade_date,ts_code,rank,defense_rank",
             ),
             (
                 "strategy_trigger_similarity_active_config",

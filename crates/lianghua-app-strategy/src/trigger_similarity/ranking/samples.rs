@@ -275,17 +275,22 @@ pub(in crate::trigger_similarity) fn load_history_anchors(
     Ok((anchors, universe_count))
 }
 
+pub(super) struct RankingMatchSummary {
+    pub(super) summary: StrategyTriggerSimilarityOutcomeSummary,
+    pub(super) confidence: f64,
+    pub(super) expected_board_mv_excess_pct: Option<f64>,
+    pub(super) prediction_signal: Option<f64>,
+    pub(super) defense_signal: Option<f64>,
+    pub(super) average_similarity: Option<f64>,
+    pub(super) diagnostics: RankingDiagnostics,
+}
+
 pub(super) fn summarize_ranking_matches(
     rating_candidates: &[ScoredCandidate],
     candidates: &[RankingSample],
     background_similarity_p90: Option<f64>,
-) -> (
-    StrategyTriggerSimilarityOutcomeSummary,
-    f64,
-    Option<f64>,
-    Option<f64>,
-    RankingDiagnostics,
-) {
+    pool_prior_dd8_rate: f64,
+) -> RankingMatchSummary {
     let summary = summarize_outcomes(rating_candidates.iter().filter_map(|scored| {
         let outcome = candidates[scored.candidate_index].outcome.as_ref()?;
         Some(OutcomeSummarySample {
@@ -293,6 +298,7 @@ pub(super) fn summarize_ranking_matches(
             return_pct: outcome.return_pct,
             excess_return_pct: outcome.excess_return_pct,
             mfe_pct: outcome.mfe_pct,
+            peak_close_return_pct: Some(outcome.peak_close_return_pct),
             mae_pct: outcome.mae_pct,
         })
     }));
@@ -330,10 +336,10 @@ pub(super) fn summarize_ranking_matches(
     let supported = summary.effective_sample_count + EPS >= SHRINKAGE_STRENGTH;
     let bayesian_shrinkage =
         summary.effective_sample_count / (summary.effective_sample_count + 12.0);
-    // 风险调整残差排雷分：优先使用同板块同市值横截面残差（缺省回退指数超额/绝对收益），
-    // 叠加 0.5 × MAE 回撤惩罚，并乘以经验贝叶斯收缩系数压制小样本噪声。
-    let prediction_signal = (supported && weight_sum > EPS).then(|| {
-        let weighted_residual_and_dd = rating_candidates
+    // 纯客观同板块同市值超额收益（不混入 MAE 拟合权重，避免隐性低波动偏置），
+    // 缺省回退基准指数超额/绝对收益，再按样本量收缩向自然零点。
+    let expected_board_mv_excess_pct = (weight_sum > EPS).then(|| {
+        let weighted_residual = rating_candidates
             .iter()
             .filter_map(|row| {
                 let outcome = candidates[row.candidate_index].outcome.as_ref()?;
@@ -342,11 +348,23 @@ pub(super) fn summarize_ranking_matches(
                     .or(outcome.excess_return_pct)
                     .unwrap_or(outcome.return_pct);
                 let weight = (row.score / 100.0).powi(2);
-                Some((residual + 0.5 * outcome.mae_pct) * weight)
+                Some(residual * weight)
             })
             .sum::<f64>();
-        (weighted_residual_and_dd / weight_sum) * bayesian_shrinkage
+        weighted_residual / weight_sum
     });
+    let prediction_signal = (supported && weight_sum > EPS)
+        .then(|| expected_board_mv_excess_pct.map(|value| value * bayesian_shrinkage))
+        .flatten();
+    // 纯客观防守排雷信号：近邻 10 日盘中跌破 -8% 的经验发生率，按经验贝叶斯向当日候选池基准发生率收缩（越低越稳）。
+    let defense_signal = (supported && weight_sum > EPS)
+        .then(|| {
+            summary.weighted_dd8_rate.map(|dd8_rate| {
+                (summary.effective_sample_count * dd8_rate + 12.0 * pool_prior_dd8_rate)
+                    / (summary.effective_sample_count + 12.0)
+            })
+        })
+        .flatten();
     let mut periods = rating_candidates
         .iter()
         .filter_map(|row| {
@@ -374,21 +392,63 @@ pub(super) fn summarize_ranking_matches(
             "available"
         }
         .into(),
-        background_similarity_p90: background_similarity_p90,
+        background_similarity_p90,
         similarity_lift,
         excess_return_std_pct,
         outcome_period_count: period_count,
     };
-    (
+    RankingMatchSummary {
         summary,
         confidence,
+        expected_board_mv_excess_pct,
         prediction_signal,
+        defense_signal,
         average_similarity,
         diagnostics,
-    )
+    }
 }
 
 pub(super) fn assign_ranks(rows: &mut [StrategyTriggerRankingRow]) {
+    // 1. 防守排雷维：按收缩后爆雷发生率 defense_signal 升序（越低越稳），同值比 MAE 浅度与最佳相似度。
+    let mut defense_order: Vec<usize> = (0..rows.len()).collect();
+    defense_order.sort_by(|&li, &ri| {
+        let left = &rows[li];
+        let right = &rows[ri];
+        match (left.defense_signal, right.defense_signal) {
+            (Some(l), Some(r)) => l
+                .total_cmp(&r)
+                .then_with(|| {
+                    right
+                        .expected_mae_pct
+                        .unwrap_or(f64::NEG_INFINITY)
+                        .total_cmp(&left.expected_mae_pct.unwrap_or(f64::NEG_INFINITY))
+                })
+                .then_with(|| {
+                    right
+                        .best_similarity
+                        .unwrap_or(f64::NEG_INFINITY)
+                        .total_cmp(&left.best_similarity.unwrap_or(f64::NEG_INFINITY))
+                })
+                .then_with(|| left.ts_code.cmp(&right.ts_code)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left.ts_code.cmp(&right.ts_code),
+        }
+    });
+    let defense_ranked_count = defense_order
+        .iter()
+        .filter(|&&idx| rows[idx].defense_signal.is_some())
+        .count();
+    for (index, &row_idx) in defense_order.iter().take(defense_ranked_count).enumerate() {
+        rows[row_idx].defense_rank = Some(index + 1);
+        rows[row_idx].defense_score = Some(if defense_ranked_count <= 1 {
+            100.0
+        } else {
+            100.0 * (defense_ranked_count - 1 - index) as f64 / (defense_ranked_count - 1) as f64
+        });
+    }
+
+    // 2. 同波优势维（主榜）：按纯收缩同板块同市值超额 prediction_signal 降序，同值比 MFE 与最佳相似度。
     rows.sort_by(
         |left, right| match (left.prediction_signal, right.prediction_signal) {
             (Some(left_signal), Some(right_signal)) => right_signal
@@ -439,6 +499,7 @@ mod tests {
     fn empty_row(code: &str, signal: Option<f64>) -> StrategyTriggerRankingRow {
         StrategyTriggerRankingRow {
             rank: None,
+            defense_rank: None,
             ts_code: code.to_string(),
             name: None,
             industry: None,
@@ -448,16 +509,22 @@ mod tests {
             original_rank: None,
             recent_triggers_3d: Vec::new(),
             ranking_score: None,
+            defense_score: None,
             prediction_signal: signal,
+            defense_signal: None,
             confidence: 0.0,
             sample_count: 0,
             effective_sample_count: 0.0,
             expected_return_pct: None,
             expected_excess_return_pct: None,
+            expected_board_mv_excess_pct: None,
             shrunk_excess_return_pct: None,
             excess_positive_rate: None,
             expected_mfe_pct: None,
+            expected_peak_close_pct: None,
             expected_mae_pct: None,
+            expected_dd8_rate: None,
+            expected_s15_rate: None,
             average_similarity: None,
             best_similarity: None,
             trigger_count: 0,
@@ -611,59 +678,63 @@ mod tests {
                 candidate_index: index,
             })
             .collect::<Vec<_>>();
-        let (summary, confidence, signal, _, diagnostics) =
-            summarize_ranking_matches(&matches, &candidates, Some(60.0));
-        // (4.0 + 0.5 * -6.0) * (8.0 / (8.0 + 12.0)) = 1.0 * 0.4 = 0.4
-        assert!((summary.effective_sample_count - 8.0).abs() < 1e-12);
-        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
-        assert_eq!(diagnostics.status, "available");
-        assert_eq!(diagnostics.outcome_period_count, 8);
-        assert_eq!(diagnostics.excess_return_std_pct, Some(0.0));
+        let res = summarize_ranking_matches(&matches, &candidates, Some(60.0), 30.0);
+        // 纯客观同板块同市值超额收缩：4.0 * (8.0 / (8.0 + 12.0)) = 1.6（无 MAE 混杂权重）
+        assert!((res.summary.effective_sample_count - 8.0).abs() < 1e-12);
+        assert!((res.expected_board_mv_excess_pct.unwrap() - 4.0).abs() < 1e-12);
+        assert!((res.prediction_signal.unwrap() - 1.6).abs() < 1e-12);
+        // mae=-6.0 => dd8_rate=0%，向候选池先验 30% 收缩：(8*0 + 12*30) / 20 = 18.0
+        assert!((res.summary.weighted_dd8_rate.unwrap() - 0.0).abs() < 1e-12);
+        assert!((res.defense_signal.unwrap() - 18.0).abs() < 1e-12);
+        assert_eq!(res.diagnostics.status, "available");
+        assert_eq!(res.diagnostics.outcome_period_count, 8);
+        assert_eq!(res.diagnostics.excess_return_std_pct, Some(0.0));
+        let confidence = res.confidence;
         for row in &mut matches {
             row.score = 50.0;
         }
-        let (_, flat_confidence, signal, _, diagnostics) =
-            summarize_ranking_matches(&matches, &candidates, Some(50.0));
-        assert!((confidence - flat_confidence).abs() < 1e-12);
-        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
-        assert_eq!(diagnostics.status, "available");
-        assert_eq!(diagnostics.similarity_lift, Some(0.0));
-        let (_, _, signal, _, diagnostics) =
-            summarize_ranking_matches(&matches, &candidates, Some(60.0));
-        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
-        assert_eq!(diagnostics.similarity_lift, Some(-10.0));
-        let (_, _, signal, _, diagnostics) = summarize_ranking_matches(&matches, &candidates, None);
-        assert!((signal.unwrap() - 0.4).abs() < 1e-12);
-        assert_eq!(diagnostics.similarity_lift, None);
-        // 回退链路：无 board_mv 残差与指数超额时回退绝对收益，且更大回撤会压低得分。
+        let res = summarize_ranking_matches(&matches, &candidates, Some(50.0), 30.0);
+        assert!((confidence - res.confidence).abs() < 1e-12);
+        assert!((res.prediction_signal.unwrap() - 1.6).abs() < 1e-12);
+        assert_eq!(res.diagnostics.status, "available");
+        assert_eq!(res.diagnostics.similarity_lift, Some(0.0));
+        let res = summarize_ranking_matches(&matches, &candidates, Some(60.0), 30.0);
+        assert!((res.prediction_signal.unwrap() - 1.6).abs() < 1e-12);
+        assert_eq!(res.diagnostics.similarity_lift, Some(-10.0));
+        let res = summarize_ranking_matches(&matches, &candidates, None, 30.0);
+        assert!((res.prediction_signal.unwrap() - 1.6).abs() < 1e-12);
+        assert_eq!(res.diagnostics.similarity_lift, None);
+        // 回退链路与防守维独立性：无 board_mv 残差与指数超额时回退绝对收益 2.0，不因 mae=-10 改写超额信号，
+        // 而防守排雷维独立上升到 (8*100 + 12*30)/20 = 58.0%。
         for candidate in &mut candidates {
             let oc = candidate.outcome.as_mut().unwrap();
             oc.excess_return_pct = None;
             oc.board_mv_excess_return_pct = None;
             oc.mae_pct = -10.0;
         }
-        let (summary, _, signal, _, _) = summarize_ranking_matches(&matches, &candidates, None);
-        assert_eq!(summary.shrunk_excess_return_pct, None);
-        // (2.0 + 0.5 * -10.0) * 0.4 = -1.2
-        assert!((signal.unwrap() - (-1.2)).abs() < 1e-12);
+        let res = summarize_ranking_matches(&matches, &candidates, None, 30.0);
+        assert_eq!(res.summary.shrunk_excess_return_pct, None);
+        assert!((res.prediction_signal.unwrap() - 0.8).abs() < 1e-12);
+        assert!((res.summary.weighted_dd8_rate.unwrap() - 100.0).abs() < 1e-12);
+        assert!((res.defense_signal.unwrap() - 58.0).abs() < 1e-12);
         candidates[0].outcome.as_mut().unwrap().end_trade_date = dates[8].clone();
-        let (_, _, _, _, diagnostics) =
-            summarize_ranking_matches(&matches, &candidates, Some(50.0));
-        assert_eq!(diagnostics.outcome_period_count, 7);
+        let res = summarize_ranking_matches(&matches, &candidates, Some(50.0), 30.0);
+        assert_eq!(res.diagnostics.outcome_period_count, 7);
         matches.pop();
-        let (_, _, signal, _, diagnostics) =
-            summarize_ranking_matches(&matches, &candidates, Some(20.0));
-        assert_eq!(signal, None);
-        assert_eq!(diagnostics.status, "insufficient_samples");
+        let res = summarize_ranking_matches(&matches, &candidates, Some(20.0), 30.0);
+        assert_eq!(res.prediction_signal, None);
+        assert_eq!(res.defense_signal, None);
+        assert_eq!(res.diagnostics.status, "insufficient_samples");
     }
 
     #[test]
     fn rank_assignment_puts_unrated_rows_last() {
-        let mut rows = vec![
-            empty_row("B", None),
-            empty_row("A", Some(2.0)),
-            empty_row("C", Some(1.0)),
-        ];
+        let row_b = empty_row("B", None);
+        let mut row_a = empty_row("A", Some(2.0));
+        row_a.defense_signal = Some(35.0);
+        let mut row_c = empty_row("C", Some(1.0));
+        row_c.defense_signal = Some(15.0);
+        let mut rows = vec![row_b, row_a, row_c];
         assign_ranks(&mut rows);
         assert_eq!(
             rows.iter()
@@ -672,7 +743,11 @@ mod tests {
             vec!["A", "C", "B"]
         );
         assert_eq!(rows[0].rank, Some(1));
+        assert_eq!(rows[0].defense_rank, Some(2));
+        assert_eq!(rows[1].rank, Some(2));
+        assert_eq!(rows[1].defense_rank, Some(1));
         assert_eq!(rows[2].rank, None);
+        assert_eq!(rows[2].defense_rank, None);
     }
 
     #[test]

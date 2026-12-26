@@ -24,6 +24,9 @@ export type StrategyTriggerSimilarityOutcomeSummary = {
   weightedExcessPositiveRate?: number | null
   weightedMfePct?: number | null
   weightedMaePct?: number | null
+  weightedPeakClosePct?: number | null
+  weightedDd8Rate?: number | null
+  weightedS15Rate?: number | null
 }
 
 export type StrategyTriggerSimilarityRow = {
@@ -106,6 +109,7 @@ export type StrategyTriggerRankingMatch = {
 
 export type StrategyTriggerRankingRow = {
   rank?: number | null
+  defenseRank?: number | null
   tsCode: string
   name?: string | null
   industry?: string | null
@@ -116,16 +120,22 @@ export type StrategyTriggerRankingRow = {
   originalRank?: number | null
   recentTriggers3d: string[]
   rankingScore?: number | null
+  defenseScore?: number | null
   predictionSignal?: number | null
+  defenseSignal?: number | null
   confidence: number
   sampleCount: number
   effectiveSampleCount: number
   expectedReturnPct?: number | null
   expectedExcessReturnPct?: number | null
+  expectedBoardMvExcessPct?: number | null
   shrunkExcessReturnPct?: number | null
   excessPositiveRate?: number | null
   expectedMfePct?: number | null
+  expectedPeakClosePct?: number | null
   expectedMaePct?: number | null
+  expectedDd8Rate?: number | null
+  expectedS15Rate?: number | null
   averageSimilarity?: number | null
   bestSimilarity?: number | null
   triggerCount: number
@@ -207,6 +217,8 @@ export type StrategyTriggerRankingPageData = {
   items: StrategyTriggerRankingRow[]
 }
 
+export type SimilarityRankingSortMode = 'advantage' | 'defense' | 'upside'
+
 export type StrategyTriggerRankingQuery = {
   taskId?: string
   taskGroup?: string
@@ -223,6 +235,7 @@ export type StrategyTriggerRankingQuery = {
   totalMvMin?: number
   totalMvMax?: number
   tsCode?: string
+  sortMode?: SimilarityRankingSortMode
 }
 
 export async function getStrategyTriggerSimilarityRankingPage(

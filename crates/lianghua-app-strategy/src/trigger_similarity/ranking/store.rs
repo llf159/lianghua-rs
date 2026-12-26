@@ -208,17 +208,46 @@ pub fn get_strategy_trigger_similarity_active_config(
     Ok(load_active_config_record(conn)?.map(|record| record.config))
 }
 
-pub(super) fn has_legacy_top_matches_json(conn: &Connection) -> Result<bool, String> {
-    conn.query_row(
-        "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_name = 'strategy_trigger_similarity_rank' AND column_name = 'top_matches_json'",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(|e| format!("检查相似排行榜列结构失败: {e}"))
+pub(super) fn has_legacy_ranking_schema(conn: &Connection) -> Result<bool, String> {
+    let has_rank_table: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema='main' AND table_name='strategy_trigger_similarity_rank'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("检查相似排行榜表失败: {e}"))?;
+    if !has_rank_table {
+        return Ok(false);
+    }
+    let has_legacy_json: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_schema='main' AND table_name='strategy_trigger_similarity_rank' AND column_name='top_matches_json'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("检查相似排行榜列结构失败: {e}"))?;
+    if has_legacy_json {
+        return Ok(true);
+    }
+    let has_defense_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_schema='main' AND table_name='strategy_trigger_similarity_rank' AND column_name='defense_rank'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("检查相似排行榜分化列失败: {e}"))?;
+    let has_summary_defense_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_schema='main' AND table_name='strategy_trigger_similarity_summary' AND column_name='defense_rank'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("检查相似排行汇总分化列失败: {e}"))?;
+    Ok(!has_defense_col || !has_summary_defense_col)
 }
 
 pub(super) fn ensure_ranking_tables(conn: &Connection) -> Result<(), String> {
-    if has_legacy_top_matches_json(conn)? {
+    if has_legacy_ranking_schema(conn)? {
         conn.execute_batch(
             r#"
             DROP TABLE IF EXISTS strategy_trigger_similarity_rank;
@@ -227,7 +256,7 @@ pub(super) fn ensure_ranking_tables(conn: &Connection) -> Result<(), String> {
             DROP TABLE IF EXISTS strategy_trigger_similarity_active_config;
             "#,
         )
-        .map_err(|e| format!("升级相似排行榜扁平列结构失败: {e}"))?;
+        .map_err(|e| format!("升级相似排行榜分化列结构失败: {e}"))?;
     }
     conn.execute_batch(
         r#"
@@ -264,6 +293,7 @@ pub(super) fn ensure_ranking_tables(conn: &Connection) -> Result<(), String> {
             trade_date VARCHAR NOT NULL,
             config_key VARCHAR NOT NULL,
             rank BIGINT,
+            defense_rank BIGINT,
             ts_code VARCHAR NOT NULL,
             name VARCHAR,
             industry VARCHAR,
@@ -271,16 +301,22 @@ pub(super) fn ensure_ranking_tables(conn: &Connection) -> Result<(), String> {
             original_score DOUBLE,
             original_rank BIGINT,
             ranking_score DOUBLE,
+            defense_score DOUBLE,
             prediction_signal DOUBLE,
+            defense_signal DOUBLE,
             confidence DOUBLE NOT NULL,
             sample_count BIGINT NOT NULL,
             effective_sample_count DOUBLE NOT NULL,
             expected_return_pct DOUBLE,
             expected_excess_return_pct DOUBLE,
+            expected_board_mv_excess_pct DOUBLE,
             shrunk_excess_return_pct DOUBLE,
             excess_positive_rate DOUBLE,
             expected_mfe_pct DOUBLE,
+            expected_peak_close_pct DOUBLE,
             expected_mae_pct DOUBLE,
+            expected_dd8_rate DOUBLE,
+            expected_s15_rate DOUBLE,
             average_similarity DOUBLE,
             best_similarity DOUBLE,
             trigger_count BIGINT NOT NULL,
@@ -308,10 +344,13 @@ pub(super) fn ensure_ranking_tables(conn: &Connection) -> Result<(), String> {
             trade_date VARCHAR NOT NULL,
             ts_code VARCHAR NOT NULL,
             rank BIGINT,
+            defense_rank BIGINT,
             CONSTRAINT pk_strategy_similarity_summary PRIMARY KEY (trade_date, ts_code)
         );
         CREATE INDEX IF NOT EXISTS idx_strategy_similarity_rank_date_config_rank
           ON strategy_trigger_similarity_rank(trade_date, config_key, rank, ts_code);
+        CREATE INDEX IF NOT EXISTS idx_strategy_similarity_rank_date_config_defense
+          ON strategy_trigger_similarity_rank(trade_date, config_key, defense_rank, ts_code);
         CREATE INDEX IF NOT EXISTS idx_strategy_similarity_summary_code_date
           ON strategy_trigger_similarity_summary(ts_code, trade_date);
         "#,

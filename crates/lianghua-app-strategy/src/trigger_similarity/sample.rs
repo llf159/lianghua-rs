@@ -35,6 +35,16 @@ pub(super) fn build_outcome(
     }
     let first = future_rows.first()?;
     let entry = (first.open.abs() > EPS).then_some(first.open)?;
+    // 物理可执行性过滤：剔除次日全天单一价位且跳空高开的一字涨停不可成交样本（无拟合阈值）。
+    if let Some(prev_close) = market_rows
+        .last()
+        .and_then(|row| row.close)
+        .filter(|v| v.is_finite() && *v > EPS)
+        && entry > prev_close * (1.0 + 1e-4)
+        && (first.high - first.low).abs() <= EPS
+    {
+        return None;
+    }
     let last = future_rows.last()?;
     let return_pct = (last.close / entry - 1.0) * 100.0;
     let mfe_pct = future_rows
@@ -131,6 +141,15 @@ pub(super) fn build_outcome_from_series(
     }
     let entry = series.open[future_start];
     if entry.abs() <= EPS {
+        return None;
+    }
+    // 物理可执行性过滤：剔除次日全天单一价位且跳空高开的一字涨停不可成交样本（无拟合阈值）。
+    let prev_close = series.close[anchor_last_idx];
+    if prev_close.is_finite()
+        && prev_close > EPS
+        && entry > prev_close * (1.0 + 1e-4)
+        && (series.high[future_start] - series.low[future_start]).abs() <= EPS
+    {
         return None;
     }
     let return_pct = (series.close[last_idx] / entry - 1.0) * 100.0;
@@ -451,6 +470,7 @@ pub(super) struct OutcomeSummarySample {
     pub(super) return_pct: f64,
     pub(super) excess_return_pct: Option<f64>,
     pub(super) mfe_pct: f64,
+    pub(super) peak_close_return_pct: Option<f64>,
     pub(super) mae_pct: f64,
 }
 
@@ -477,6 +497,9 @@ pub(super) fn summarize_outcomes(
             weighted_excess_positive_rate: None,
             weighted_mfe_pct: None,
             weighted_mae_pct: None,
+            weighted_peak_close_pct: None,
+            weighted_dd8_rate: None,
+            weighted_s15_rate: None,
         };
     }
     let average = |f: fn(&OutcomeSummarySample) -> f64| {
@@ -499,6 +522,21 @@ pub(super) fn summarize_outcomes(
             / excess_weight
             * 100.0
     });
+    let peak_close_items = weighted
+        .iter()
+        .filter_map(|(i, w)| i.peak_close_return_pct.map(|v| (v, *w)))
+        .collect::<Vec<_>>();
+    let peak_close_weight = peak_close_items.iter().map(|(_, w)| w).sum::<f64>();
+    let weighted_peak_close_pct = (peak_close_weight > EPS)
+        .then(|| peak_close_items.iter().map(|(v, w)| v * w).sum::<f64>() / peak_close_weight);
+    let weighted_s15_rate = (peak_close_weight > EPS).then(|| {
+        peak_close_items
+            .iter()
+            .map(|(v, w)| (*v >= 15.0) as u8 as f64 * w)
+            .sum::<f64>()
+            / peak_close_weight
+            * 100.0
+    });
     let effective = weight_sum * weight_sum / weight_sq_sum.max(EPS);
     StrategyTriggerSimilarityOutcomeSummary {
         sample_count: weighted.len(),
@@ -513,6 +551,9 @@ pub(super) fn summarize_outcomes(
         weighted_excess_positive_rate,
         weighted_mfe_pct: Some(average(|i| i.mfe_pct)),
         weighted_mae_pct: Some(average(|i| i.mae_pct)),
+        weighted_peak_close_pct,
+        weighted_dd8_rate: Some(average(|i| (i.mae_pct <= -8.0) as u8 as f64) * 100.0),
+        weighted_s15_rate,
     }
 }
 

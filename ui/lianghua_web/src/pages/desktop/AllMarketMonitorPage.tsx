@@ -81,6 +81,8 @@ const LS_KEY_TOP_LIMIT = "am_top_limit";
 const LS_KEY_COMPOSITE_WEIGHT_TRIGGER = "am_composite_weight_trigger";
 const LS_KEY_COMPOSITE_WEIGHT_WATCH = "am_composite_weight_watch";
 const LS_KEY_COMPOSITE_WEIGHT_SIM = "am_composite_weight_sim";
+const LS_KEY_COMPOSITE_SIM_MODE = "am_composite_sim_mode";
+type CompositeSimMode = "advantage" | "defense" | "balanced";
 const LS_KEY_OTHER_SORT_EXPRESSION = "am_other_sort_expression";
 const LS_KEY_OTHER_SORT_DIRECTION = "am_other_sort_direction";
 const LS_KEY_COMPACT_MODE = "am_compact_mode";
@@ -170,6 +172,7 @@ type SortKey =
   | "strategy_trigger"
   | "intraday_watch"
   | "similarity_rank"
+  | "similarity_defense_rank"
   | "other_sort_value"
   | "realtime_change_pct"
   | "return_5d_pct"
@@ -183,7 +186,8 @@ const NORMAL_MODE_COLUMN_OPTIONS = [
   { key: "composite_score", label: "综合" },
   { key: "strategy_trigger", label: "触发策略" },
   { key: "intraday_watch", label: "盘中观察" },
-  { key: "similarity_rank", label: "相似榜" },
+  { key: "similarity_rank", label: "相似优势" },
+  { key: "similarity_defense_rank", label: "相似排雷" },
   { key: "return_5d_pct", label: "五日涨幅" },
   { key: "realtime_change_pct", label: "涨幅" },
   { key: "speed_pct", label: "涨速" },
@@ -902,6 +906,12 @@ export default function AllMarketMonitorPage() {
       ),
     ),
   );
+  const [compositeSimMode, setCompositeSimMode] = useState<CompositeSimMode>(
+    () => {
+      const saved = readLocalStorageText(LS_KEY_COMPOSITE_SIM_MODE);
+      return saved === "defense" || saved === "balanced" ? saved : "advantage";
+    },
+  );
   const [otherSortExpression, setOtherSortExpression] = useState(() =>
     readLocalStorageText(LS_KEY_OTHER_SORT_EXPRESSION),
   );
@@ -1308,10 +1318,11 @@ export default function AllMarketMonitorPage() {
         LS_KEY_COMPOSITE_WEIGHT_SIM,
         String(compositeWeights[2]),
       );
+      localStorage.setItem(LS_KEY_COMPOSITE_SIM_MODE, compositeSimMode);
     } catch {
       // localStorage unavailable
     }
-  }, [compositeWeights]);
+  }, [compositeWeights, compositeSimMode]);
 
   useEffect(() => {
     try {
@@ -2013,7 +2024,8 @@ export default function AllMarketMonitorPage() {
 
     const triggerEntries: Array<{ code: string; value: number }> = [];
     const watchEntries: Array<{ code: string; value: number }> = [];
-    const simEntries: Array<{ code: string; value: number }> = [];
+    const simAdvEntries: Array<{ code: string; value: number }> = [];
+    const simDefEntries: Array<{ code: string; value: number }> = [];
 
     for (const row of rows) {
       const topTrigger = getTopStrategyTrigger(row);
@@ -2029,18 +2041,37 @@ export default function AllMarketMonitorPage() {
         watchEntries.push({ code: row.ts_code, value: row.max_intraday_watch });
       }
       if (isFiniteNumber(row.similarity_rank) && row.similarity_rank > 0) {
-        simEntries.push({ code: row.ts_code, value: row.similarity_rank });
+        simAdvEntries.push({ code: row.ts_code, value: row.similarity_rank });
+      }
+      if (
+        isFiniteNumber(row.similarity_defense_rank) &&
+        row.similarity_defense_rank > 0
+      ) {
+        simDefEntries.push({
+          code: row.ts_code,
+          value: row.similarity_defense_rank,
+        });
       }
     }
 
     const triggerPctMap = buildPercentileMap(triggerEntries, true);
     const watchPctMap = buildPercentileMap(watchEntries, true);
-    const simPctMap = buildPercentileMap(simEntries, false);
+    const simAdvPctMap = buildPercentileMap(simAdvEntries, false);
+    const simDefPctMap = buildPercentileMap(simDefEntries, false);
 
     for (const row of rows) {
       const triggerPct = triggerPctMap.get(row.ts_code) ?? null;
       const watchPct = watchPctMap.get(row.ts_code) ?? null;
-      const simPct = simPctMap.get(row.ts_code) ?? null;
+      const advPct = simAdvPctMap.get(row.ts_code) ?? null;
+      const defPct = simDefPctMap.get(row.ts_code) ?? null;
+      const simPct =
+        compositeSimMode === "defense"
+          ? defPct
+          : compositeSimMode === "balanced"
+            ? advPct !== null && defPct !== null
+              ? (advPct + defPct) / 2
+              : advPct ?? defPct
+            : advPct;
       const hasAnyWeighted =
         (wTrigger > 0 && triggerPct !== null) ||
         (wWatch > 0 && watchPct !== null) ||
@@ -2054,7 +2085,7 @@ export default function AllMarketMonitorPage() {
       result.set(row.ts_code, { score, triggerPct, watchPct, simPct });
     }
     return result;
-  }, [rows, compositeWeights]);
+  }, [rows, compositeWeights, compositeSimMode]);
 
   const displayRows = useMemo<DisplayRow[]>(() => {
     const filteredRows = rows
@@ -2103,6 +2134,9 @@ export default function AllMarketMonitorPage() {
       },
       intraday_watch: { value: (row: DisplayRow) => row.max_intraday_watch },
       similarity_rank: { value: (row: DisplayRow) => row.similarity_rank },
+      similarity_defense_rank: {
+        value: (row: DisplayRow) => row.similarity_defense_rank,
+      },
       other_sort_value: { value: (row: DisplayRow) => row.other_sort_value },
       realtime_change_pct: {
         value: (row: DisplayRow) => row.realtime_change_pct,
@@ -2652,8 +2686,24 @@ export default function AllMarketMonitorPage() {
                           ? "all-market-rank-cell all-market-basic-col is-highlight"
                           : "all-market-rank-cell all-market-basic-col"
                       }
+                      title="相似榜同波优势排名（纯同板块同市值超额，无低波偏置）"
                     >
                       {formatNumber(row.similarity_rank, 0)}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("similarity_defense_rank") ? (
+                    <td
+                      className={
+                        isRankHighlight(
+                          row.similarity_defense_rank,
+                          rankHighlightThreshold,
+                        )
+                          ? "all-market-rank-cell all-market-basic-col is-highlight"
+                          : "all-market-rank-cell all-market-basic-col"
+                      }
+                      title="相似榜防守排雷排名（纯 10 日爆雷率 dd8 升序，越靠前越稳）"
+                    >
+                      {formatNumber(row.similarity_defense_rank, 0)}
                     </td>
                   ) : null}
                   {normalVisibleColumnSet.has("return_5d_pct") ? (
@@ -3363,7 +3413,8 @@ export default function AllMarketMonitorPage() {
                         { key: "realtime_change_pct", label: "涨幅" },
                         { key: "speed_pct", label: "涨速" },
                         { key: "realtime_vol_ratio", label: "量比" },
-                        { key: "similarity_rank", label: "相似榜" },
+                        { key: "similarity_rank", label: "相似优势" },
+                        { key: "similarity_defense_rank", label: "相似排雷" },
                         { key: "return_5d_pct", label: "5日涨幅" },
                         { key: "total_mv_yi", label: "总市值" },
                       ] as readonly MobileSortOption<SortKey>[]
@@ -3422,8 +3473,8 @@ export default function AllMarketMonitorPage() {
                           tone: openChangeTone,
                         },
                         {
-                          label: "相似榜",
-                          value: formatNumber(row.similarity_rank, 0),
+                          label: "相似优势/排雷",
+                          value: `${formatNumber(row.similarity_rank, 0)}/${formatNumber(row.similarity_defense_rank, 0)}`,
                           tone: isRankHighlight(
                             row.similarity_rank,
                             rankHighlightThreshold,
@@ -3576,8 +3627,22 @@ export default function AllMarketMonitorPage() {
                           sortKey === "similarity_rank",
                           sortDirection,
                         )}
+                        title="同波优势榜排名（纯同板块同市值超额，无低波偏置）"
                       >
-                        {renderSortHeader("相似榜", "similarity_rank")}
+                        {renderSortHeader("相似优势", "similarity_rank")}
+                      </th>
+                    ) : null}
+                    {!compactMode &&
+                    normalVisibleColumnSet.has("similarity_defense_rank") ? (
+                      <th
+                        className="all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "similarity_defense_rank",
+                          sortDirection,
+                        )}
+                        title="防守排雷榜排名（纯 10 日爆雷率 dd8 升序，越靠前越稳）"
+                      >
+                        {renderSortHeader("相似排雷", "similarity_defense_rank")}
                       </th>
                     ) : null}
                     {compactMode ||
@@ -4504,8 +4569,24 @@ export default function AllMarketMonitorPage() {
                       />
                     </label>
                   </div>
+                  <label className="settings-field">
+                    <span>相似榜接入维度</span>
+                    <select
+                      value={compositeSimMode}
+                      onChange={(event) => {
+                        const v = event.target.value;
+                        setCompositeSimMode(
+                          v === "defense" || v === "balanced" ? v : "advantage",
+                        );
+                      }}
+                    >
+                      <option value="advantage">同波优势榜（纯同板超额，适合进攻/均衡）</option>
+                      <option value="defense">防守排雷榜（纯爆雷率 dd8 升序，适合稳健降回撤）</option>
+                      <option value="balanced">双榜等权（50% 优势分位 + 50% 排雷分位）</option>
+                    </select>
+                  </label>
                   <p className="settings-section-note">
-                    三项先在全市场有效样本内转为 0～100 百分位（相似榜名次越靠前分越高），缺项计 0 分，再按权重加权平均。
+                    三项先在全市场有效样本内转为 0～100 百分位（名次越靠前分越高），缺项计 0 分，再按权重加权平均。
                   </p>
                 </div>
 

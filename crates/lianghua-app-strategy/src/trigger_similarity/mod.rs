@@ -68,6 +68,12 @@ pub struct StrategyTriggerSimilarityOutcomeSummary {
     pub weighted_excess_positive_rate: Option<f64>,
     pub weighted_mfe_pct: Option<f64>,
     pub weighted_mae_pct: Option<f64>,
+    #[serde(default)]
+    pub weighted_peak_close_pct: Option<f64>,
+    #[serde(default)]
+    pub weighted_dd8_rate: Option<f64>,
+    #[serde(default)]
+    pub weighted_s15_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +99,8 @@ pub struct StrategyTriggerSimilarityRow {
     pub forward_return_pct: f64,
     pub forward_excess_return_pct: Option<f64>,
     pub mfe_pct: f64,
+    #[serde(default)]
+    pub peak_close_return_pct: Option<f64>,
     pub mae_pct: f64,
 }
 

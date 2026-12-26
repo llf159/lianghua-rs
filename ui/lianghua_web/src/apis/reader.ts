@@ -33,6 +33,7 @@ export type AllMarketMonitorRow = {
   max_trigger_progress?: number | null;
   max_intraday_watch?: number | null;
   similarity_rank?: number | null;
+  similarity_defense_rank?: number | null;
   realtime_trade_date?: string | null;
   realtime_price?: number | null;
   realtime_open?: number | null;

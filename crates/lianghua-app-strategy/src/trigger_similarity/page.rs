@@ -246,6 +246,7 @@ pub fn get_strategy_trigger_similarity_page(
                     forward_return_pct: outcome.return_pct,
                     forward_excess_return_pct: outcome.excess_return_pct,
                     mfe_pct: outcome.mfe_pct,
+                    peak_close_return_pct: Some(outcome.peak_close_return_pct),
                     mae_pct: outcome.mae_pct,
                 })
             })
@@ -270,6 +271,7 @@ pub fn get_strategy_trigger_similarity_page(
             return_pct: item.forward_return_pct,
             excess_return_pct: item.forward_excess_return_pct,
             mfe_pct: item.mfe_pct,
+            peak_close_return_pct: item.peak_close_return_pct,
             mae_pct: item.mae_pct,
         }));
     items.truncate(limit);

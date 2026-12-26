@@ -25,6 +25,7 @@ pub(in crate::trigger_similarity) fn similarity_row(
         forward_return_pct: 1.0,
         forward_excess_return_pct: Some(0.5),
         mfe_pct: 2.0,
+        peak_close_return_pct: Some(1.5),
         mae_pct: -1.0,
     }
 }

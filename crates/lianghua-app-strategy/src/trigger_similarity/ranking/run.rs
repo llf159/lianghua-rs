@@ -237,7 +237,7 @@ fn prepare_batch_shared_context(
     let cache_key = format!("{key}|{}", schema.indicator_columns.join(","));
     let indicator_signature = stable_content_signature(&ind_toml_path(source_path))?;
     let scope_signature = format!(
-        "{SEMANTIC_DEFINITION_SIGNATURE_PREFIX}features=v22-objective-pv-ind|indicator={indicator_signature}|columns={}",
+        "{SEMANTIC_DEFINITION_SIGNATURE_PREFIX}features=v23-objective-pv-ind-decoupled|indicator={indicator_signature}|columns={}",
         schema.indicator_columns.join("\u{1f}")
     );
     Ok(BatchSharedContext {
@@ -525,6 +525,7 @@ fn compute_strategy_trigger_similarity_ranking(
         total_mv_max,
         None,
         Some(shared.sample_gap_trade_days as u32),
+        None,
     )?;
     super::set_ranking_progress("completed", "走势相似排行榜计算完成", 1, 1);
     Ok((Some(page), Vec::new()))
@@ -905,6 +906,18 @@ fn compute_and_commit_single_day(
     let target_block_size = lianghua_model::resource::ResourcePlan::detect()
         .batch(1 << 20, 64)
         .clamp(16, 64);
+    let (dd8_hits, dd8_total) = candidates.iter().fold((0usize, 0usize), |(hits, total), sample| {
+        if let Some(outcome) = sample.outcome.as_ref() {
+            (hits + usize::from(outcome.mae_pct <= -8.0), total + 1)
+        } else {
+            (hits, total)
+        }
+    });
+    let pool_prior_dd8_rate = if dd8_total > 0 {
+        dd8_hits as f64 / dd8_total as f64 * 100.0
+    } else {
+        0.0
+    };
     let mut indexed_rows = Vec::with_capacity(targets.len());
 
     if !fast_targets.is_empty() {
@@ -922,6 +935,7 @@ fn compute_and_commit_single_day(
                     all_trade_dates,
                     window_trade_days,
                     outcome_trade_days,
+                    pool_prior_dd8_rate,
                     name_map,
                     industry_map,
                     concept_map,
@@ -983,6 +997,7 @@ fn compute_and_commit_single_day(
                         all_trade_dates,
                         window_trade_days,
                         outcome_trade_days,
+                        pool_prior_dd8_rate,
                         name_map,
                         industry_map,
                         concept_map,
@@ -1167,6 +1182,7 @@ fn compute_and_commit_single_day(
                         trade_date,
                         config_key,
                         row.rank.map(|value| value as i64),
+                        row.defense_rank.map(|value| value as i64),
                         row.ts_code,
                         row.name,
                         row.industry,
@@ -1174,16 +1190,22 @@ fn compute_and_commit_single_day(
                         row.original_score,
                         row.original_rank,
                         row.ranking_score,
+                        row.defense_score,
                         row.prediction_signal,
+                        row.defense_signal,
                         row.confidence,
                         row.sample_count as i64,
                         row.effective_sample_count,
                         row.expected_return_pct,
                         row.expected_excess_return_pct,
+                        row.expected_board_mv_excess_pct,
                         row.shrunk_excess_return_pct,
                         row.excess_positive_rate,
                         row.expected_mfe_pct,
+                        row.expected_peak_close_pct,
                         row.expected_mae_pct,
+                        row.expected_dd8_rate,
+                        row.expected_s15_rate,
                         row.average_similarity,
                         row.best_similarity,
                         row.trigger_count as i64,
@@ -1215,8 +1237,8 @@ fn compute_and_commit_single_day(
                 .map_err(|e| format!("刷新相似排行失败: {e}"))?;
         }
         tx.execute(
-            "INSERT INTO strategy_trigger_similarity_summary (trade_date, ts_code, rank)
-             SELECT trade_date, ts_code, rank FROM strategy_trigger_similarity_rank
+            "INSERT INTO strategy_trigger_similarity_summary (trade_date, ts_code, rank, defense_rank)
+             SELECT trade_date, ts_code, rank, defense_rank FROM strategy_trigger_similarity_rank
              WHERE trade_date=? AND config_key=?",
             params![trade_date, config_key],
         )
@@ -1363,6 +1385,7 @@ fn finalize_ranking_row(
     all_trade_dates: &[String],
     window_trade_days: usize,
     outcome_trade_days: usize,
+    pool_prior_dd8_rate: f64,
     name_map: &HashMap<String, String>,
     industry_map: &HashMap<String, String>,
     concept_map: &HashMap<String, String>,
@@ -1391,11 +1414,15 @@ fn finalize_ranking_row(
     .into_iter()
     .map(|index| scored_candidates[index])
     .collect::<Vec<_>>();
-    let (summary, confidence, prediction_signal, average_similarity, diagnostics) =
-        super::samples::summarize_ranking_matches(&rating_candidates, candidates, background_p90);
+    let matched = super::samples::summarize_ranking_matches(
+        &rating_candidates,
+        candidates,
+        background_p90,
+        pool_prior_dd8_rate,
+    );
     let mut top_matches = Vec::with_capacity(2);
     for want_positive in [true, false] {
-        if let Some(matched) = rating_candidates.iter().find_map(|scored| {
+        if let Some(matched_item) = rating_candidates.iter().find_map(|scored| {
             let candidate = &candidates[scored.candidate_index];
             let matches_sign = if want_positive {
                 candidate.template_class > 0
@@ -1421,11 +1448,12 @@ fn finalize_ranking_row(
                 mae_pct: outcome.mae_pct,
             })
         }) {
-            top_matches.push(matched);
+            top_matches.push(matched_item);
         }
     }
     StrategyTriggerRankingRow {
         rank: None,
+        defense_rank: None,
         ts_code: target.anchor.ts_code.clone(),
         name: name_map.get(&target.anchor.ts_code).cloned(),
         industry: industry_map.get(&target.anchor.ts_code).cloned(),
@@ -1436,21 +1464,27 @@ fn finalize_ranking_row(
         original_rank: target.original_rank,
         recent_triggers_3d: Vec::new(),
         ranking_score: None,
-        prediction_signal,
-        confidence,
-        sample_count: summary.sample_count,
-        effective_sample_count: summary.effective_sample_count,
-        expected_return_pct: summary.weighted_return_pct,
-        expected_excess_return_pct: summary.weighted_excess_return_pct,
-        shrunk_excess_return_pct: summary.shrunk_excess_return_pct,
-        excess_positive_rate: summary.weighted_excess_positive_rate,
-        expected_mfe_pct: summary.weighted_mfe_pct,
-        expected_mae_pct: summary.weighted_mae_pct,
-        average_similarity,
+        defense_score: None,
+        prediction_signal: matched.prediction_signal,
+        defense_signal: matched.defense_signal,
+        confidence: matched.confidence,
+        sample_count: matched.summary.sample_count,
+        effective_sample_count: matched.summary.effective_sample_count,
+        expected_return_pct: matched.summary.weighted_return_pct,
+        expected_excess_return_pct: matched.summary.weighted_excess_return_pct,
+        expected_board_mv_excess_pct: matched.expected_board_mv_excess_pct,
+        shrunk_excess_return_pct: matched.summary.shrunk_excess_return_pct,
+        excess_positive_rate: matched.summary.weighted_excess_positive_rate,
+        expected_mfe_pct: matched.summary.weighted_mfe_pct,
+        expected_peak_close_pct: matched.summary.weighted_peak_close_pct,
+        expected_mae_pct: matched.summary.weighted_mae_pct,
+        expected_dd8_rate: matched.summary.weighted_dd8_rate,
+        expected_s15_rate: matched.summary.weighted_s15_rate,
+        average_similarity: matched.average_similarity,
         best_similarity: rating_candidates.first().map(|row| row.score),
         trigger_count: 0,
         top_matches,
-        diagnostics,
+        diagnostics: matched.diagnostics,
     }
 }
 
@@ -1464,6 +1498,7 @@ fn score_fast_target_block(
     all_trade_dates: &[String],
     window_trade_days: usize,
     outcome_trade_days: usize,
+    pool_prior_dd8_rate: f64,
     name_map: &HashMap<String, String>,
     industry_map: &HashMap<String, String>,
     concept_map: &HashMap<String, String>,
@@ -1626,6 +1661,7 @@ fn score_fast_target_block(
             all_trade_dates,
             window_trade_days,
             outcome_trade_days,
+            pool_prior_dd8_rate,
             name_map,
             industry_map,
             concept_map,
@@ -1643,6 +1679,7 @@ fn score_ranking_target(
     all_trade_dates: &[String],
     window_trade_days: usize,
     outcome_trade_days: usize,
+    pool_prior_dd8_rate: f64,
     name_map: &HashMap<String, String>,
     industry_map: &HashMap<String, String>,
     concept_map: &HashMap<String, String>,
@@ -1752,6 +1789,7 @@ fn score_ranking_target(
         all_trade_dates,
         window_trade_days,
         outcome_trade_days,
+        pool_prior_dd8_rate,
         name_map,
         industry_map,
         concept_map,
@@ -2038,11 +2076,11 @@ mod tests {
             .expect("reopen result db for active config assertions");
         let summary_difference: i64 = result.query_row(
             "SELECT COUNT(*) FROM (
-                (SELECT trade_date, ts_code, rank FROM strategy_trigger_similarity_summary
-                 EXCEPT ALL SELECT trade_date, ts_code, rank FROM strategy_trigger_similarity_rank)
+                (SELECT trade_date, ts_code, rank, defense_rank FROM strategy_trigger_similarity_summary
+                 EXCEPT ALL SELECT trade_date, ts_code, rank, defense_rank FROM strategy_trigger_similarity_rank)
                 UNION ALL
-                (SELECT trade_date, ts_code, rank FROM strategy_trigger_similarity_rank
-                 EXCEPT ALL SELECT trade_date, ts_code, rank FROM strategy_trigger_similarity_summary)
+                (SELECT trade_date, ts_code, rank, defense_rank FROM strategy_trigger_similarity_rank
+                 EXCEPT ALL SELECT trade_date, ts_code, rank, defense_rank FROM strategy_trigger_similarity_summary)
              ) differences", [], |row| row.get(0),
         ).unwrap();
         assert_eq!(
@@ -2093,10 +2131,30 @@ mod tests {
             None,
             None,
             Some(0),
+            None,
         )
         .expect("read ranking");
         assert!(reread.is_fresh);
         assert_eq!(reread.items.len(), computed.items.len());
+        let reread_def = get_strategy_trigger_similarity_ranking_page(
+            source_path.clone(),
+            Some("20240110".to_string()),
+            Some(3),
+            Some(2),
+            Some(2),
+            Some("000001.SH".to_string()),
+            Some(100),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(0),
+            Some("defense".to_string()),
+        )
+        .expect("read defense ranking");
+        assert!(reread_def.is_fresh);
+        assert_eq!(reread_def.items.len(), computed.items.len());
 
         let searched = get_strategy_trigger_similarity_ranking_page(
             source_path.clone(),
@@ -2112,6 +2170,7 @@ mod tests {
             None,
             Some("TARGET.SZ".to_string()),
             Some(0),
+            None,
         )
         .expect("filter ranking by stock code");
         assert_eq!(searched.items.len(), 1);
@@ -2140,6 +2199,7 @@ mod tests {
             None,
             None,
             Some(0),
+            None,
         )
         .expect("strategy trigger change must not invalidate objective similarity ranking");
         assert!(still_fresh.is_fresh);
@@ -2170,6 +2230,7 @@ mod tests {
             None,
             None,
             Some(0),
+            None,
         )
         .expect("revalidate changed ranking");
         assert!(!stale.is_fresh);
@@ -2285,6 +2346,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("read saved snapshot without full local history");
         assert!(synced_snapshot.is_fresh);
@@ -2305,6 +2367,7 @@ mod tests {
             None,
             None,
             Some(100),
+            None,
             None,
             None,
             None,
@@ -2336,6 +2399,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("missing similarity day returns promptly with no historical validation");
         assert_eq!(missing.resolved_trade_date, "20240111");
@@ -2359,6 +2423,7 @@ mod tests {
             None,
             None,
             Some(100),
+            None,
             None,
             None,
             None,

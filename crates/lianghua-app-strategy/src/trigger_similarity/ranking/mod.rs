@@ -160,6 +160,8 @@ pub struct RankingDiagnostics {
 #[serde(rename_all = "camelCase")]
 pub struct StrategyTriggerRankingRow {
     pub rank: Option<usize>,
+    #[serde(default)]
+    pub defense_rank: Option<usize>,
     pub ts_code: String,
     pub name: Option<String>,
     pub industry: Option<String>,
@@ -170,17 +172,30 @@ pub struct StrategyTriggerRankingRow {
     #[serde(default)]
     pub recent_triggers_3d: Vec<String>,
     pub ranking_score: Option<f64>,
-    /// Risk-adjusted shrunk residual score: (weighted board-mv residual + 0.5 * weighted MAE) * n_eff / (n_eff + 12).
+    #[serde(default)]
+    pub defense_score: Option<f64>,
+    /// Pure objective shrunk board-MV excess return: weighted board-mv residual * n_eff / (n_eff + 12).
     pub prediction_signal: Option<f64>,
+    /// Empirical-Bayes shrunk tail-crash rate P(MAE <= -8%) in percent (lower is safer).
+    #[serde(default)]
+    pub defense_signal: Option<f64>,
     pub confidence: f64,
     pub sample_count: usize,
     pub effective_sample_count: f64,
     pub expected_return_pct: Option<f64>,
     pub expected_excess_return_pct: Option<f64>,
+    #[serde(default)]
+    pub expected_board_mv_excess_pct: Option<f64>,
     pub shrunk_excess_return_pct: Option<f64>,
     pub excess_positive_rate: Option<f64>,
     pub expected_mfe_pct: Option<f64>,
+    #[serde(default)]
+    pub expected_peak_close_pct: Option<f64>,
     pub expected_mae_pct: Option<f64>,
+    #[serde(default)]
+    pub expected_dd8_rate: Option<f64>,
+    #[serde(default)]
+    pub expected_s15_rate: Option<f64>,
     pub average_similarity: Option<f64>,
     pub best_similarity: Option<f64>,
     pub trigger_count: usize,

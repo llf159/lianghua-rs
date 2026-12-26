@@ -69,7 +69,7 @@ pub(crate) fn collect_intraday_template_runtime_keys(programs: &[&Stmts]) -> Has
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(programs);
-    let injected_keys = (["RANK", "SCORE", "S_RANK", "ZHANG", "TOTAL_MV_YI"])
+    let injected_keys = (["RANK", "SCORE", "S_RANK", "S_DEF_RANK", "ZHANG", "TOTAL_MV_YI"])
         .iter()
         .copied()
         .chain(INTRADAY_REALTIME_FIELDS.iter().map(|field| field.name))
