@@ -1865,58 +1865,129 @@ impl ScoreRule {
 
 /// 剥离 `score_rule.toml` 中不影响历史触发/推进分计算的纯展示、盘中或策略相似合成字段
 ///（`intraday_watch`、`similarity_score`、`composite_weights`、`watch_hint`、`explain`、`tags`），
+/// 并整块剥离 `enabled = false` 的停用 `[[rule]]` 规则（同时忽略显式 `enabled = true` 与默认启用的写法差异），
 /// 用于判定策略是否需要重算或阻断工作流。
 pub fn strip_score_rule_non_calc_fields(text: &str) -> String {
-    const NON_CALC_KEYS: [&str; 6] = [
-        "intraday_watch",
-        "similarity_score",
-        "composite_weights",
-        "watch_hint",
-        "explain",
-        "tags",
-    ];
-    let mut out = Vec::new();
-    let mut multiline_delim: Option<&str> = None;
-    let mut in_array = false;
+    let mut sections: Vec<String> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut is_rule = false;
+    let mut in_subtable = false;
+    let mut disabled = false;
+    let mut multiline_delim: Option<(&str, bool)> = None;
+    let mut in_skipped_array = false;
+
+    let flush_section = |sections: &mut Vec<String>, lines: &mut Vec<&str>, disabled: bool| {
+        if !disabled {
+            let start = lines
+                .iter()
+                .position(|line| !line.trim().is_empty())
+                .unwrap_or(lines.len());
+            let end = lines
+                .iter()
+                .rposition(|line| !line.trim().is_empty())
+                .map_or(start, |idx| idx + 1);
+            if start < end {
+                sections.push(lines[start..end].join("\n"));
+            }
+        }
+        lines.clear();
+    };
 
     for line in text.lines() {
-        if let Some(delim) = multiline_delim {
+        if let Some((delim, skip)) = multiline_delim {
+            if !skip {
+                current_lines.push(line);
+            }
             if line.contains(delim) {
                 multiline_delim = None;
             }
             continue;
         }
-        if in_array {
+        if in_skipped_array {
             if line.contains(']') {
-                in_array = false;
+                in_skipped_array = false;
             }
             continue;
         }
+
         let trimmed = line.trim_start();
-        let matched_val = NON_CALC_KEYS.iter().find_map(|key| {
+        let code = trimmed.split('#').next().unwrap_or("").trim();
+        if code == "[[rule]]" {
+            flush_section(&mut sections, &mut current_lines, disabled);
+            is_rule = true;
+            in_subtable = false;
+            disabled = false;
+            current_lines.push(line);
+            continue;
+        }
+        if is_rule && code.starts_with('[') && code.ends_with(']') && !code.starts_with("[[") {
+            in_subtable = true;
+            current_lines.push(line);
+            continue;
+        }
+
+        if is_rule
+            && !in_subtable
+            && let Some(val) = trimmed
+                .strip_prefix("enabled")
+                .and_then(|rest| rest.trim_start().strip_prefix('='))
+        {
+            let val_code = val.split('#').next().unwrap_or("").trim();
+            if val_code == "false" {
+                disabled = true;
+                continue;
+            }
+            if val_code == "true" {
+                continue;
+            }
+        }
+
+        let matched_non_calc_val = [
+            "intraday_watch",
+            "similarity_score",
+            "composite_weights",
+            "watch_hint",
+            "explain",
+            "tags",
+        ]
+        .iter()
+        .find_map(|key| {
             let rest = trimmed.strip_prefix(key)?;
-            let after_key = rest.trim_start();
-            after_key.strip_prefix('=')
+            rest.trim_start().strip_prefix('=')
         });
-        if let Some(val) = matched_val {
+        if let Some(val) = matched_non_calc_val {
             let val_trimmed = val.trim_start();
             if let Some(after_open) = val_trimmed.strip_prefix("\"\"\"") {
                 if !after_open.contains("\"\"\"") {
-                    multiline_delim = Some("\"\"\"");
+                    multiline_delim = Some(("\"\"\"", true));
                 }
             } else if let Some(after_open) = val_trimmed.strip_prefix("'''") {
                 if !after_open.contains("'''") {
-                    multiline_delim = Some("'''");
+                    multiline_delim = Some(("'''", true));
                 }
             } else if val_trimmed.starts_with('[') && !val_trimmed.contains(']') {
-                in_array = true;
+                in_skipped_array = true;
             }
             continue;
         }
-        out.push(line);
+
+        if let Some((_, val)) = trimmed.split_once('=') {
+            let val_trimmed = val.trim_start();
+            if let Some(after_open) = val_trimmed.strip_prefix("\"\"\"") {
+                if !after_open.contains("\"\"\"") {
+                    multiline_delim = Some(("\"\"\"", false));
+                }
+            } else if let Some(after_open) = val_trimmed.strip_prefix("'''") {
+                if !after_open.contains("'''") {
+                    multiline_delim = Some(("'''", false));
+                }
+            }
+        }
+        current_lines.push(line);
     }
 
-    out.join("\n")
+    flush_section(&mut sections, &mut current_lines, disabled);
+    sections.join("\n\n")
 }
 
 impl ScoreConfig {
@@ -2713,6 +2784,77 @@ mod tests {
         assert_eq!(
             collect_assigned_names_from_expr_program(&program),
             vec!["C".to_string(), "TMP".to_string()]
+        );
+    }
+
+    #[test]
+    fn strip_score_rule_non_calc_fields_ignores_disabled_rules() {
+        let base = r#"
+version = 3
+
+[[rule]]
+name = "启用策略"
+when = "C > O"
+[rule.fields]
+progress = "50.0"
+"#;
+        let with_disabled_rule = r#"
+version = 3
+
+[[rule]]
+name = "启用策略"
+enabled = true
+when = "C > O"
+[rule.fields]
+progress = "50.0"
+
+[[rule]]
+name = "停用策略"
+enabled = false
+when = "C < O"
+[rule.fields]
+progress = "10.0"
+"#;
+        let with_edited_disabled_rule = r#"
+version = 3
+
+[[rule]]
+name = "停用策略改名"
+enabled = false # 暂不启用
+when = """
+H >= HHV(H, 20)
+"""
+[rule.fields]
+progress = "99.0"
+
+[[rule]]
+name = "启用策略"
+when = "C > O"
+[rule.fields]
+progress = "50.0"
+"#;
+        let toggled_enabled = r#"
+version = 3
+
+[[rule]]
+name = "启用策略"
+enabled = false
+when = "C > O"
+[rule.fields]
+progress = "50.0"
+"#;
+
+        assert_eq!(
+            super::strip_score_rule_non_calc_fields(base),
+            super::strip_score_rule_non_calc_fields(with_disabled_rule)
+        );
+        assert_eq!(
+            super::strip_score_rule_non_calc_fields(base),
+            super::strip_score_rule_non_calc_fields(with_edited_disabled_rule)
+        );
+        assert_ne!(
+            super::strip_score_rule_non_calc_fields(base),
+            super::strip_score_rule_non_calc_fields(toggled_enabled)
         );
     }
 }

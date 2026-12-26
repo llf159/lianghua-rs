@@ -800,9 +800,7 @@ pub fn query_cyq_chen_strategy_maintenance_status(
                         "检测到筹码引擎版本已升级（{schema_note}），chip_change_rule.toml 本身未变化，增量维护会触发全量重建。"
                     )
                 } else {
-                    format!(
-                        "检测到筹码引擎版本已升级（{schema_note}），增量维护会触发全量重建。"
-                    )
+                    format!("检测到筹码引擎版本已升级（{schema_note}），增量维护会触发全量重建。")
                 },
             )
         } else if market_indicator_changed {
@@ -1034,11 +1032,8 @@ mod tests {
         )
         .unwrap();
         let current_hash = super::current_chip_change_strategy_hash(source_path).unwrap();
-        let old_hash = current_hash.replacen(
-            &format!(":{}:", super::CYQ_CHEN_SCHEMA_VERSION),
-            ":11:",
-            1,
-        );
+        let old_hash =
+            current_hash.replacen(&format!(":{}:", super::CYQ_CHEN_SCHEMA_VERSION), ":11:", 1);
         conn.execute(
             "INSERT INTO cyq_chen_meta VALUES ('schema_version', '11'), ('strategy_hash', ?), ('strategy_text', ?), ('feature_version', ?)",
             duckdb::params![
