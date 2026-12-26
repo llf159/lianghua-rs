@@ -62,6 +62,7 @@ pub struct CyqChenStrategyMaintenanceStatus {
     pub has_data: bool,
     pub strategy_changed: bool,
     pub feature_changed: bool,
+    pub change_label: Option<String>,
     pub detail: String,
 }
 

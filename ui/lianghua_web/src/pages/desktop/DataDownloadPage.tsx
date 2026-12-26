@@ -387,7 +387,7 @@ function formatCyqChenMaintenanceSummary(status: DataDownloadStatus | null) {
     return '新筹码库暂无数据'
   }
 
-  return maintenance.strategyChanged ? '策略已变化' : '策略一致'
+  return maintenance.strategyChanged ? (maintenance.changeLabel || '需全量重建') : '策略一致'
 }
 
 function formatDragonTigerSummary(status: DataDownloadStatus | null) {
@@ -641,6 +641,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   const [staleStockListConfirmMessage, setStaleStockListConfirmMessage] = useState('')
   const [cyqChenStrategyConfirm, setCyqChenStrategyConfirm] = useState<{
     allowStaleStockList: boolean
+    title: string
     message: string
   } | null>(null)
   const [progress, setProgress] = useState<DataDownloadProgress | null>(null)
@@ -979,6 +980,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       setNotice('')
       setCyqChenStrategyConfirm({
         allowStaleStockList,
+        title: status.cyqChenMaintenance.changeLabel || '新筹码库需要重建',
         message:
           `${status.cyqChenMaintenance.detail}\n\n` +
           '继续后会在本轮下载完成前重建整个新筹码库；选择跳过则本轮只下载行情，不维护新筹码库。',
@@ -1915,7 +1917,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
       <ConfirmDialog
         open={cyqChenStrategyConfirm !== null}
-        title="筹码策略已变化"
+        title={cyqChenStrategyConfirm?.title || '新筹码库需要重建'}
         message={cyqChenStrategyConfirm?.message}
         confirmText="继续并重建"
         cancelText="跳过筹码维护"

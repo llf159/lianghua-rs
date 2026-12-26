@@ -272,6 +272,7 @@ pub struct DataDownloadCyqChenMaintenanceStatus {
     pub db_exists: bool,
     pub has_data: bool,
     pub strategy_changed: bool,
+    pub change_label: Option<String>,
     pub detail: String,
 }
 
@@ -1168,6 +1169,7 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
                 db_exists: status.db_exists,
                 has_data: status.has_data,
                 strategy_changed: status.strategy_changed,
+                change_label: status.change_label,
                 detail: status.detail,
             }
         })?;
@@ -1783,9 +1785,13 @@ pub fn run_prepared_data_download(
                         .as_ref()
                         .ok_or_else(|| "缺少新筹码维护状态".to_string())?;
                     if maintenance_status.strategy_changed && !allow_cyq_chen_strategy_rebuild {
-                        return Ok(Some(
-                            "检测到筹码策略已变化，已按确认选择跳过新筹码全量维护。".to_string(),
-                        ));
+                        let reason = maintenance_status
+                            .change_label
+                            .as_deref()
+                            .unwrap_or("策略或版本已变化");
+                        return Ok(Some(format!(
+                            "检测到新筹码库{reason}，已按确认选择跳过新筹码全量维护。"
+                        )));
                     }
                     let history_rebuild_required = maintenance_status.strategy_changed
                         || maintenance_status.feature_changed

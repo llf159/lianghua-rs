@@ -1197,6 +1197,7 @@ pub fn rebuild_cyq_chen_all_with_progress(
     let compute_threads = compute_pool.current_num_threads().max(1);
     let written_stocks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(resumed_stocks));
     let finished_stock_count = std::sync::atomic::AtomicUsize::new(resumed_stocks);
+    let stock_error_count = std::sync::atomic::AtomicUsize::new(0);
     let profile_writes = std::env::var_os("LIANGHUA_CYQ_WRITE_PROFILE").is_some();
     let mut wave_reader = Some(reader);
 
@@ -1276,10 +1277,21 @@ pub fn rebuild_cyq_chen_all_with_progress(
                             &mut |mut batch| {
                                 let send_started = std::time::Instant::now();
                                 batch.reserve_memory(&queue_memory)?;
+                                let first_error = batch.errors.first().map(|e| format!("{} {}", e.ts_code, e.error));
                                 let result = tx
                                     .send(CyqChenWriteMessage::PreparedBatch(batch))
                                     .map_err(|e| format!("发送筹码批次失败:{e}"));
                                 send_wait_ms += send_started.elapsed().as_millis() as u64;
+                                if let Some(first_error) = first_error {
+                                    let errors = stock_error_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    let finished = finished_stock_count.load(std::sync::atomic::Ordering::Relaxed);
+                                    // 系统性错误会让每只股票都快速失败；个股数据问题只占少数。
+                                    if errors >= 10 && errors * 5 >= finished {
+                                        return Err(format!(
+                                            "新筹码计算个股错误过多，已提前中止（{errors} 只失败 / 已处理 {finished} 只）。首个错误：{first_error}"
+                                        ));
+                                    }
+                                }
                                 result
                             },
                         )?;

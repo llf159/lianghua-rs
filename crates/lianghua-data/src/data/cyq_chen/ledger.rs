@@ -86,14 +86,10 @@ impl ChipInventoryLedger {
                 continue;
             }
             if !use_series {
-                if let Some((_, val)) = history.last() {
+                // 当日无有效值时走序列路径写入空值，保证表达式读到空值而非变量缺失。
+                if let Some((_, Some(v))) = history.last() {
                     for runtime in [&mut *buy_runtime, &mut *sell_runtime] {
-                        if let Some(v) = val {
-                            set_num_with_alias(runtime, key, alias, *v);
-                        } else {
-                            runtime.vars.remove(key);
-                            runtime.vars.remove(alias);
-                        }
+                        set_num_with_alias(runtime, key, alias, *v);
                     }
                     continue;
                 }

@@ -166,7 +166,7 @@ export default function DownloadComputePage() {
 
       setDailyWorkflowStage('ranking')
       setDailyWorkflowMessage(
-        `${downloadResult.chipStrategySkipped ? '检测到新筹码策略变化，已走跳过路径；' : ''}正在检查机会策略并把机会触发补算到 ${downloadResult.latestTradeDate}。`,
+        `${downloadResult.chipStrategySkipped ? '检测到新筹码库需全量重建，已走跳过路径；' : ''}正在检查机会策略并把机会触发补算到 ${downloadResult.latestTradeDate}。`,
       )
       const rankingResult = await rankingPageRef.current.runDailyRankingWorkflow(
         downloadResult.latestTradeDate,
@@ -188,7 +188,7 @@ export default function DownloadComputePage() {
 
       setDailyWorkflowStage('completed')
       setDailyWorkflowMessage(
-        `每日工作流完成：增量更新、${downloadResult.latestTradeDate} 机会触发计算和走势相似度排名均已完成${downloadResult.chipStrategySkipped ? '；新筹码维护因策略变化已跳过' : ''}。`,
+        `每日工作流完成：增量更新、${downloadResult.latestTradeDate} 机会触发计算和走势相似度排名均已完成${downloadResult.chipStrategySkipped ? '；新筹码维护因需全量重建已跳过' : ''}。`,
       )
     } catch (workflowError) {
       setDailyWorkflowStage(String(workflowError).includes('已停止') ? 'stopped' : 'failed')

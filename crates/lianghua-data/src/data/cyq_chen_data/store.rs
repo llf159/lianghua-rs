@@ -709,6 +709,7 @@ pub fn query_cyq_chen_strategy_maintenance_status(
             has_data: false,
             strategy_changed: false,
             feature_changed: false,
+            change_label: None,
             detail: "未发现新筹码库 cyq_chen.db，下载后会跳过新筹码维护。".to_string(),
         });
     }
@@ -723,6 +724,7 @@ pub fn query_cyq_chen_strategy_maintenance_status(
             has_data: false,
             strategy_changed: false,
             feature_changed: false,
+            change_label: None,
             detail: "新筹码库已存在，但还没有可维护的筹码数据。".to_string(),
         });
     }
@@ -736,6 +738,7 @@ pub fn query_cyq_chen_strategy_maintenance_status(
                 has_data: true,
                 strategy_changed: false,
                 feature_changed: false,
+                change_label: None,
                 detail: format!("无法检查筹码策略变化: {error}"),
             });
         }
@@ -747,20 +750,91 @@ pub fn query_cyq_chen_strategy_maintenance_status(
                 .to_string()
                 .as_str(),
         );
+    let (change_label, detail) = if strategy_changed {
+        let current_prefix = current_hash
+            .split_once(&format!(":{CYQ_CHEN_SCHEMA_VERSION}:"))
+            .map(|(algo, _)| format!("{algo}:{CYQ_CHEN_SCHEMA_VERSION}:"))
+            .unwrap_or_default();
+        let stored_schema = meta.get("schema_version").map(String::as_str);
+        let schema_changed = stored_schema != Some(CYQ_CHEN_SCHEMA_VERSION)
+            || stored_hash.is_none_or(|hash| !hash.starts_with(&current_prefix));
+        let current_rule_text = read_to_string(chip_change_rule_path(source_dir)).ok();
+        let stored_rule_text = meta.get("strategy_text").map(String::as_str);
+        let market_response = current_rule_text
+            .as_deref()
+            .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+            .and_then(|header| {
+                header
+                    .get("strategy")
+                    .and_then(toml::Value::as_array)
+                    .cloned()
+            })
+            .is_some_and(|rules| {
+                rules
+                    .iter()
+                    .any(|rule| rule.get("market_response").is_some())
+            });
+        let rule_changed = match (stored_rule_text, current_rule_text.as_deref()) {
+            (Some(stored), Some(current)) => stored != current,
+            _ => !schema_changed && !market_response,
+        };
+        let market_indicator_changed = market_response && !schema_changed && !rule_changed;
+        let schema_note = match stored_schema {
+            Some(old) if old != CYQ_CHEN_SCHEMA_VERSION => {
+                format!("schema {old} -> {CYQ_CHEN_SCHEMA_VERSION}")
+            }
+            _ => format!("当前 schema {CYQ_CHEN_SCHEMA_VERSION}"),
+        };
+        if schema_changed && rule_changed {
+            (
+                Some("版本与策略已变化".to_string()),
+                format!(
+                    "检测到筹码引擎版本已升级（{schema_note}）且 chip_change_rule.toml 与新筹码库记录不一致，增量维护会触发全量重建。"
+                ),
+            )
+        } else if schema_changed {
+            (
+                Some("筹码版本已升级".to_string()),
+                if stored_rule_text.is_some() {
+                    format!(
+                        "检测到筹码引擎版本已升级（{schema_note}），chip_change_rule.toml 本身未变化，增量维护会触发全量重建。"
+                    )
+                } else {
+                    format!(
+                        "检测到筹码引擎版本已升级（{schema_note}），增量维护会触发全量重建。"
+                    )
+                },
+            )
+        } else if market_indicator_changed {
+            (
+                Some("市场指标已变化".to_string()),
+                "检测到筹码策略依赖的 ind.toml 市场指标定义与新筹码库记录不一致，chip_change_rule.toml 本身未变化，增量维护会触发全量重建。".to_string(),
+            )
+        } else {
+            (
+                Some("策略已变化".to_string()),
+                "检测到 chip_change_rule.toml 与新筹码库记录的策略快照不一致，增量维护会触发全量重建。".to_string(),
+            )
+        }
+    } else if feature_changed {
+        (
+            None,
+            "筹码时长与20日模拟亏损特征缺少当前版本，下一次维护会从原历史起点重放。".to_string(),
+        )
+    } else {
+        (
+            None,
+            "新筹码策略与当前库记录一致，下载后可按增量维护。".to_string(),
+        )
+    };
 
     Ok(CyqChenStrategyMaintenanceStatus {
         db_exists: true,
         has_data: true,
         strategy_changed,
         feature_changed,
-        detail: if strategy_changed {
-            "检测到 chip_change_rule.toml 与新筹码库记录的策略快照不一致，增量维护会触发全量重建。"
-                .to_string()
-        } else if feature_changed {
-            "筹码时长与20日模拟亏损特征缺少当前版本，下一次维护会从原历史起点重放。".to_string()
-        } else {
-            "新筹码策略与当前库记录一致，下载后可按增量维护。".to_string()
-        },
+        change_label,
+        detail,
     })
 }
 
@@ -941,6 +1015,72 @@ mod tests {
         assert_eq!(tables, 1);
         assert!(stale.exists());
         drop(conn);
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+
+    #[test]
+    fn maintenance_status_distinguishes_schema_upgrade_from_rule_change() {
+        let source_dir = unique_temp_source_dir();
+        fs::create_dir_all(&source_dir).unwrap();
+        let source_path = source_dir.to_str().unwrap();
+        let rule_text = "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n";
+        fs::write(chip_change_rule_path(source_path), rule_text).unwrap();
+        let db_path = cyq_chen_db_path(source_path);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cyq_chen_snapshot (trade_date VARCHAR, warmup_days BIGINT, bucket_pct DOUBLE);
+             INSERT INTO cyq_chen_snapshot VALUES ('20260401', 120, 1.0);
+             CREATE TABLE cyq_chen_meta (key VARCHAR PRIMARY KEY, value VARCHAR);",
+        )
+        .unwrap();
+        let current_hash = super::current_chip_change_strategy_hash(source_path).unwrap();
+        let old_hash = current_hash.replacen(
+            &format!(":{}:", super::CYQ_CHEN_SCHEMA_VERSION),
+            ":11:",
+            1,
+        );
+        conn.execute(
+            "INSERT INTO cyq_chen_meta VALUES ('schema_version', '11'), ('strategy_hash', ?), ('strategy_text', ?), ('feature_version', ?)",
+            duckdb::params![
+                old_hash,
+                rule_text,
+                crate::data::cyq_chen::CYQ_CHEN_FEATURE_VERSION.to_string()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let status = query_cyq_chen_strategy_maintenance_status(source_path).unwrap();
+        assert!(status.strategy_changed);
+        assert_eq!(status.change_label.as_deref(), Some("筹码版本已升级"));
+        assert!(status.detail.contains("schema 11 ->"));
+        assert!(status.detail.contains("chip_change_rule.toml 本身未变化"));
+
+        fs::write(
+            chip_change_rule_path(source_path),
+            "version = 5\nsell_fallback = \"proportional\"\nstrategy = []\n# edited\n",
+        )
+        .unwrap();
+        let status = query_cyq_chen_strategy_maintenance_status(source_path).unwrap();
+        assert_eq!(status.change_label.as_deref(), Some("版本与策略已变化"));
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE cyq_chen_meta SET value = ? WHERE key = 'schema_version'",
+            [super::CYQ_CHEN_SCHEMA_VERSION],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE cyq_chen_meta SET value = ? WHERE key = 'strategy_hash'",
+            [current_hash],
+        )
+        .unwrap();
+        drop(conn);
+
+        let status = query_cyq_chen_strategy_maintenance_status(source_path).unwrap();
+        assert_eq!(status.change_label.as_deref(), Some("策略已变化"));
+        assert!(status.detail.contains("策略快照不一致"));
+
         fs::remove_dir_all(source_dir).unwrap();
     }
 }

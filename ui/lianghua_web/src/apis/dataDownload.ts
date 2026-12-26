@@ -110,6 +110,7 @@ export type DataDownloadCyqChenMaintenanceStatus = {
   dbExists: boolean
   hasData: boolean
   strategyChanged: boolean
+  changeLabel: string | null
   detail: string
 }
 
