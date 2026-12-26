@@ -52,6 +52,8 @@ fn scoring_complex_rules_match_independent_calculation() {
                 ("above_12".into(), "C >= 12".into()),
             ]),
             intraday_watch: None,
+            similarity_score: None,
+            composite_weights: None,
             watch_hint: None,
         },
         ScoreRule {
@@ -63,6 +65,8 @@ fn scoring_complex_rules_match_independent_calculation() {
             when: "X > 0".into(),
             fields: BTreeMap::new(),
             intraday_watch: None,
+            similarity_score: None,
+            composite_weights: None,
             watch_hint: None,
         },
     ])

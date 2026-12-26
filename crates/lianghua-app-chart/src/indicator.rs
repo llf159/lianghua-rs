@@ -1076,7 +1076,8 @@ fn normalize_identifier(identifier: &str) -> String {
 }
 
 fn is_injected_runtime_key(key: &str) -> bool {
-    (["RANK", "SCORE", "S_RANK", "S_DEF_RANK", "ZHANG", "TOTAL_MV_YI"]).contains(&key)
+    (["RANK", "SCORE", "ZHANG", "TOTAL_MV_YI"]).contains(&key)
+        || crate::data::SIMILARITY_RUNTIME_FIELDS.contains(&key)
         || crate::data::chip_fields::cyq_chen_runtime_key_names().contains(&key)
         || crate::data::fundamental_fields::fundamental_runtime_key_names().contains(&key)
 }

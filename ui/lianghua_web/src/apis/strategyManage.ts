@@ -10,6 +10,9 @@ export type StrategyManageRuleItem = {
   when: string;
   fields: Record<string, string>;
   intradayWatch?: string | null;
+  similarityScore?: string | null;
+  compositeWeights?: [number, number, number] | null;
+  watchHint?: string | null;
 };
 
 export type StrategyManageRuleDraft = {
@@ -21,6 +24,9 @@ export type StrategyManageRuleDraft = {
   when: string;
   fields: Record<string, string>;
   intradayWatch?: string | null;
+  similarityScore?: string | null;
+  compositeWeights?: [number, number, number] | null;
+  watchHint?: string | null;
 };
 
 export type StrategyManagePageData = {

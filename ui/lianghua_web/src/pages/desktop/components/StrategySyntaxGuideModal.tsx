@@ -126,7 +126,9 @@ const SYNTAX_GUIDE_FIELD_SECTIONS: SyntaxGuideFieldSection[] = [
     fields: [
       { name: 'ZHANG', scope: '通用', description: '涨停幅比例，例如普通股约 0.095、创业板/科创板约 0.195、北交所约 0.295、ST 约 0.045。', example: 'PCT_CHG >= ZHANG * 100' },
       { name: 'TOTAL_MV_YI', scope: '通用', description: '推测流通市值，单位“亿”；AMOUNT（千元） ÷ TOR（%） ÷ 1000，按成交均价计价。成交额或换手率缺失、非正时为空。', example: 'TOTAL_MV_YI <= 300' },
-      { name: 'S_RANK', scope: '通用', description: '走势相似榜排名；按已计算并保存的交易日逐日注入，未计算日期为空值。', example: 'S_RANK <= 100' },
+      { name: 'S_RANK / S_DEF_RANK', scope: '通用', description: '走势相似榜同波优势排名 / 防守排雷排名（名次越小越靠前）；按已计算并保存的交易日逐日注入，未计算日期为空值。', example: 'S_RANK <= 300 AND S_DEF_RANK <= 2000' },
+      { name: 'S_ADV_SCORE / S_DEF_SCORE', scope: '通用', description: '走势相似榜客观得分（0–100）：同波优势分 / 防守排雷分，适合写入策略 similarity_score 层。', example: 'S_ADV_SCORE' },
+      { name: 'S_BMV / S_DD8 / S_S15 / S_PEAK', scope: '通用', description: '走势相似榜客观后验统计：收缩同板超额(%) / 经验贝叶斯收缩爆雷率(0–1) / 冲高15%率(0–1) / 预期峰收涨幅(%)。', example: 'IF(S_DD8 > 0.35, S_ADV_SCORE * 0.7, S_ADV_SCORE)' },
       { name: '自定义市场／横截面指标', scope: '通用', description: '在指标管理选择市场或横截面范围，使用CS_MEAN、CS_RANK、CS_SPEARMAN等跨股票函数，补算后按用户定义名称直接引用。市场同日共享，横截面同日各股不同；实时未保存日期为空。', example: 'MY_MARKET > 0 AND MY_RANK > 0.8' },
       { name: 'I / ISZ / I300', scope: '通用', description: '上证指数 / 深证成指 / 沪深300 的日涨幅，单位是百分比。', example: 'PCT_CHG > I300 + 2' },
       { name: 'I500 / ICY / I50 / I1000', scope: '通用', description: '中证500 / 创业板指 / 上证50 / 中证1000 的日涨幅，单位是百分比。', example: 'I1000 > I50' },

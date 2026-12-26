@@ -34,6 +34,11 @@ function emptyDraft(): {
   when: string;
   fieldRows: FieldRow[];
   intradayWatch: string;
+  similarityScore: string;
+  compositeWeightProgress: string;
+  compositeWeightWatch: string;
+  compositeWeightSim: string;
+  watchHint: string;
 } {
   return {
     id: "",
@@ -44,6 +49,11 @@ function emptyDraft(): {
     when: "",
     fieldRows: [],
     intradayWatch: "",
+    similarityScore: "",
+    compositeWeightProgress: "",
+    compositeWeightWatch: "",
+    compositeWeightSim: "",
+    watchHint: "",
   };
 }
 
@@ -163,6 +173,17 @@ export default function StrategyRulesManagePage() {
         expr,
       })),
       intradayWatch: rule.intradayWatch ?? "",
+      similarityScore: rule.similarityScore ?? "",
+      compositeWeightProgress: rule.compositeWeights
+        ? String(rule.compositeWeights[0])
+        : "",
+      compositeWeightWatch: rule.compositeWeights
+        ? String(rule.compositeWeights[1])
+        : "",
+      compositeWeightSim: rule.compositeWeights
+        ? String(rule.compositeWeights[2])
+        : "",
+      watchHint: rule.watchHint ?? "",
     });
     setMessage(null);
     setError(null);
@@ -183,6 +204,17 @@ export default function StrategyRulesManagePage() {
         expr,
       })),
       intradayWatch: rule.intradayWatch ?? "",
+      similarityScore: rule.similarityScore ?? "",
+      compositeWeightProgress: rule.compositeWeights
+        ? String(rule.compositeWeights[0])
+        : "",
+      compositeWeightWatch: rule.compositeWeights
+        ? String(rule.compositeWeights[1])
+        : "",
+      compositeWeightSim: rule.compositeWeights
+        ? String(rule.compositeWeights[2])
+        : "",
+      watchHint: rule.watchHint ?? "",
     });
     setMessage(`已复制「${rule.name}」到编辑器，请修改名称后保存。`);
     setError(null);
@@ -196,6 +228,29 @@ export default function StrategyRulesManagePage() {
       const v = row.expr.trim();
       if (k && v) fields[k] = v;
     }
+    const rawWeights = [
+      form.compositeWeightProgress.trim(),
+      form.compositeWeightWatch.trim(),
+      form.compositeWeightSim.trim(),
+    ];
+    let compositeWeights: [number, number, number] | null = null;
+    if (rawWeights.some((item) => item.length > 0)) {
+      if (rawWeights.some((item) => item.length === 0)) {
+        throw new Error("综合分权重须同时填写触发/观察/相似 3 项，或全部留空使用默认 1:1:1");
+      }
+      const parsed = rawWeights.map((item) => Number(item)) as [
+        number,
+        number,
+        number,
+      ];
+      if (
+        parsed.some((n) => !Number.isFinite(n) || n < 0) ||
+        parsed[0] + parsed[1] + parsed[2] <= 0
+      ) {
+        throw new Error("综合分权重须为 3 个非负数字且总和大于 0");
+      }
+      compositeWeights = parsed;
+    }
     return {
       id: form.id.trim() || null,
       name: form.name.trim(),
@@ -208,6 +263,9 @@ export default function StrategyRulesManagePage() {
       when: form.when.trim(),
       fields,
       intradayWatch: form.intradayWatch.trim() || null,
+      similarityScore: form.similarityScore.trim() || null,
+      compositeWeights,
+      watchHint: form.watchHint.trim() || null,
     };
   };
 
@@ -547,14 +605,30 @@ export default function StrategyRulesManagePage() {
                     <div className="rules-manage-item-explain">{r.explain}</div>
                   )}
                   <StrategyExpressionPreview expression={r.when} />
-                  {Object.keys(r.fields).length > 0 && (
+                  {(Object.keys(r.fields).length > 0 ||
+                    r.similarityScore ||
+                    r.compositeWeights) && (
                     <div className="rules-manage-item-fields">
-                      <span>输出列：</span>
-                      {Object.keys(r.fields).map((k) => (
-                        <span key={k} className="rules-manage-field-chip">
-                          {k}
+                      {Object.keys(r.fields).length > 0 && (
+                        <>
+                          <span>输出列：</span>
+                          {Object.keys(r.fields).map((k) => (
+                            <span key={k} className="rules-manage-field-chip">
+                              {k}
+                            </span>
+                          ))}
+                        </>
+                      )}
+                      {r.similarityScore && (
+                        <span className="rules-manage-field-chip">
+                          相似层: {r.similarityScore}
                         </span>
-                      ))}
+                      )}
+                      {r.compositeWeights && (
+                        <span className="rules-manage-field-chip">
+                          合成权重 {r.compositeWeights.join(":")}
+                        </span>
+                      )}
                     </div>
                   )}
                 </article>
@@ -759,6 +833,61 @@ export default function StrategyRulesManagePage() {
                       setForm({ ...form, intradayWatch: e.target.value })
                     }
                   />
+                </section>
+                <section className="rules-manage-editor-section">
+                  <div className="rules-manage-editor-section-head">
+                    <span>策略相似层（similarity_score，可选）</span>
+                  </div>
+                  <textarea
+                    className="rules-manage-textarea"
+                    rows={2}
+                    spellCheck={false}
+                    placeholder="留空则不计算策略相似分；支持 S_ADV_SCORE（同波优势分）、S_DEF_SCORE（防守排雷分）、S_BMV、S_DD8、S_S15、S_PEAK、S_RANK、S_DEF_RANK 等（不触发历史策略库重算）"
+                    value={form.similarityScore}
+                    onChange={(e) =>
+                      setForm({ ...form, similarityScore: e.target.value })
+                    }
+                  />
+                </section>
+                <section className="rules-manage-editor-section">
+                  <div className="rules-manage-editor-section-head">
+                    <span>综合分合成权重（触发 : 观察 : 相似，留空默认 1:1:1）</span>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.5"
+                      className="rules-manage-input"
+                      placeholder="触发分权重（如 2）"
+                      value={form.compositeWeightProgress}
+                      onChange={(e) =>
+                        setForm({ ...form, compositeWeightProgress: e.target.value })
+                      }
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.5"
+                      className="rules-manage-input"
+                      placeholder="观察分权重（如 2）"
+                      value={form.compositeWeightWatch}
+                      onChange={(e) =>
+                        setForm({ ...form, compositeWeightWatch: e.target.value })
+                      }
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.5"
+                      className="rules-manage-input"
+                      placeholder="相似分权重（如 1）"
+                      value={form.compositeWeightSim}
+                      onChange={(e) =>
+                        setForm({ ...form, compositeWeightSim: e.target.value })
+                      }
+                    />
+                  </div>
                 </section>
               </div>
             </div>

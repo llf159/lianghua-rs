@@ -23,6 +23,8 @@ pub struct StrategyManageRuleItem {
     pub when: String,
     pub fields: BTreeMap<String, String>,
     pub intraday_watch: Option<String>,
+    pub similarity_score: Option<String>,
+    pub composite_weights: Option<[f64; 3]>,
     pub watch_hint: Option<String>,
 }
 
@@ -43,6 +45,10 @@ pub struct StrategyManageRuleDraft {
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
     pub intraday_watch: Option<String>,
+    #[serde(default)]
+    pub similarity_score: Option<String>,
+    #[serde(default)]
+    pub composite_weights: Option<[f64; 3]>,
     #[serde(default)]
     pub watch_hint: Option<String>,
 }
@@ -96,6 +102,8 @@ fn build_page_data(cfg: &ScoreConfig, raw_toml: String) -> StrategyManagePageDat
             when: r.when.clone(),
             fields: r.fields.clone(),
             intraday_watch: r.intraday_watch.clone(),
+            similarity_score: r.similarity_score.clone(),
+            composite_weights: r.composite_weights,
             watch_hint: r.watch_hint.clone(),
         })
         .collect();
@@ -130,6 +138,10 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         .intraday_watch
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let similarity_score = draft
+        .similarity_score
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let watch_hint = draft
         .watch_hint
         .map(|s| s.trim().to_string())
@@ -143,6 +155,8 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         when: draft.when.trim().to_string(),
         fields,
         intraday_watch,
+        similarity_score,
+        composite_weights: draft.composite_weights,
         watch_hint,
     }
 }

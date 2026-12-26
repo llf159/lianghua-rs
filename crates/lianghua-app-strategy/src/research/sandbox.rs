@@ -384,6 +384,8 @@ pub fn run_opportunity_research(
             when: req.when_expr.clone(),
             fields: req.fields.clone(),
             intraday_watch: None,
+            similarity_score: None,
+            composite_weights: None,
             watch_hint: None,
         };
         let cached = cache_rules(vec![draft_rule])?;

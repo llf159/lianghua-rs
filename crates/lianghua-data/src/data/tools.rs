@@ -6,7 +6,10 @@ pub use crate::data::extras::{
     calc_zhang_pct, inject_constant_num_fields, inject_latest_num_fields,
     inject_stock_extra_fields, load_st_list, load_total_share_map,
 };
-use crate::data::{RowData, ScoreRule, load_trade_date_list, similarity_db_path};
+use crate::data::{
+    RowData, SIMILARITY_RUNTIME_FIELDS, ScoreRule, load_trade_date_list,
+    similarity_active_config_key, similarity_db_path,
+};
 use crate::expr::eval::{Runtime, Value};
 use crate::expr::validation::{
     estimate_expression_warmup, parse_expression_program, validate_expression_functions,
@@ -15,9 +18,18 @@ use crate::expr::validation::{
 pub use crate::data::chip_fields::*;
 pub use crate::data::fundamental_fields::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SimilaritySourceMode {
+    None,
+    RankTable,
+    SummaryWithDefense,
+    SummaryRankOnly,
+}
+
 pub struct SimilarityRankFieldInjector {
     conn: Option<Connection>,
-    has_defense_rank: bool,
+    mode: SimilaritySourceMode,
+    active_config_key: Option<String>,
 }
 
 impl SimilarityRankFieldInjector {
@@ -29,7 +41,8 @@ impl SimilarityRankFieldInjector {
                 .map(Connection::try_clone)
                 .transpose()
                 .map_err(|e| format!("克隆相似度读取连接失败:{e}"))?,
-            has_defense_rank: self.has_defense_rank,
+            mode: self.mode,
+            active_config_key: self.active_config_key.clone(),
         })
     }
 
@@ -37,7 +50,8 @@ impl SimilarityRankFieldInjector {
         if !enabled {
             return Self {
                 conn: None,
-                has_defense_rank: false,
+                mode: SimilaritySourceMode::None,
+                active_config_key: None,
             };
         }
         let db_path = similarity_db_path(source_dir);
@@ -49,35 +63,68 @@ impl SimilarityRankFieldInjector {
                     .ok()
                     .and_then(|config| Connection::open_with_flags(db_path, config).ok())
             })
-            .flatten();
-        let conn = conn.filter(|conn| {
-            if !crate::data::similarity_algorithm_is_current(conn, "").unwrap_or(false) {
-                return false;
-            }
-            conn.query_row(
+            .flatten()
+            .filter(|conn| crate::data::similarity_algorithm_is_current(conn, "").unwrap_or(false));
+        let Some(conn) = conn else {
+            return Self {
+                conn: None,
+                mode: SimilaritySourceMode::None,
+                active_config_key: None,
+            };
+        };
+
+        let active_config_key = similarity_active_config_key(&conn, "").ok().flatten();
+        let has_rank_table = active_config_key.is_some()
+            && conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_schema='main' AND table_name='strategy_trigger_similarity_rank' AND column_name='defense_score'",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+        if has_rank_table {
+            return Self {
+                conn: Some(conn),
+                mode: SimilaritySourceMode::RankTable,
+                active_config_key,
+            };
+        }
+
+        let has_summary = conn
+            .query_row(
                 "SELECT COUNT(*) > 0 FROM information_schema.tables WHERE table_schema='main' AND table_name='strategy_trigger_similarity_summary'",
                 [],
                 |row| row.get::<_, bool>(0),
             )
-            .unwrap_or(false)
-        });
-        let has_defense_rank = conn.as_ref().is_some_and(|conn| {
-            conn.query_row(
+            .unwrap_or(false);
+        if !has_summary {
+            return Self {
+                conn: None,
+                mode: SimilaritySourceMode::None,
+                active_config_key: None,
+            };
+        }
+        let has_defense_rank = conn
+            .query_row(
                 "SELECT COUNT(*) > 0 FROM information_schema.columns WHERE table_schema='main' AND table_name='strategy_trigger_similarity_summary' AND column_name='defense_rank'",
                 [],
                 |row| row.get::<_, bool>(0),
             )
-            .unwrap_or(false)
-        });
+            .unwrap_or(false);
         Self {
-            conn,
-            has_defense_rank,
+            conn: Some(conn),
+            mode: if has_defense_rank {
+                SimilaritySourceMode::SummaryWithDefense
+            } else {
+                SimilaritySourceMode::SummaryRankOnly
+            },
+            active_config_key: None,
         }
     }
 
     pub fn inject(&self, row_data: &mut RowData, ts_code: &str) -> Result<(), String> {
-        let mut series = vec![None; row_data.trade_dates.len()];
-        let mut defense_series = vec![None; row_data.trade_dates.len()];
+        let len = row_data.trade_dates.len();
+        let mut cols: [Vec<Option<f64>>; 8] = std::array::from_fn(|_| vec![None; len]);
         if let (Some(conn), Some(first_date), Some(last_date)) = (
             &self.conn,
             row_data.trade_dates.first(),
@@ -89,47 +136,84 @@ impl SimilarityRankFieldInjector {
                 .enumerate()
                 .map(|(index, trade_date)| (trade_date.as_str(), index))
                 .collect::<HashMap<_, _>>();
-            let sql = if self.has_defense_rank {
-                "SELECT trade_date, rank, defense_rank FROM strategy_trigger_similarity_summary WHERE ts_code=? AND trade_date>=? AND trade_date<=?"
-            } else {
-                "SELECT trade_date, rank, CAST(NULL AS BIGINT) FROM strategy_trigger_similarity_summary WHERE ts_code=? AND trade_date>=? AND trade_date<=?"
-            };
-            if let Ok(mut stmt) = conn.prepare_cached(sql)
-                && let Ok(mut rows) = stmt.query(params![ts_code, first_date, last_date])
-            {
-                while let Ok(Some(row)) = rows.next() {
-                    let (Ok(trade_date), Ok(rank), Ok(defense_rank)) = (
-                        row.get::<_, String>(0),
-                        row.get::<_, Option<i64>>(1),
-                        row.get::<_, Option<i64>>(2),
-                    ) else {
-                        continue;
+            match self.mode {
+                SimilaritySourceMode::None => {}
+                SimilaritySourceMode::RankTable => {
+                    if let Some(config_key) = self.active_config_key.as_deref()
+                        && let Ok(mut stmt) = conn.prepare_cached(
+                            "SELECT trade_date, rank, defense_rank, ranking_score, defense_score, \
+                             prediction_signal, defense_signal, expected_s15_rate, expected_peak_close_pct \
+                             FROM strategy_trigger_similarity_rank \
+                             WHERE config_key=? AND ts_code=? AND trade_date>=? AND trade_date<=?",
+                        )
+                        && let Ok(mut rows) =
+                            stmt.query(params![config_key, ts_code, first_date, last_date])
+                    {
+                        while let Ok(Some(row)) = rows.next() {
+                            let Ok(trade_date) = row.get::<_, String>(0) else {
+                                continue;
+                            };
+                            let Some(index) = date_index.get(trade_date.as_str()).copied() else {
+                                continue;
+                            };
+                            cols[0][index] =
+                                row.get::<_, Option<i64>>(1).ok().flatten().map(|v| v as f64);
+                            cols[1][index] =
+                                row.get::<_, Option<i64>>(2).ok().flatten().map(|v| v as f64);
+                            cols[2][index] = row.get::<_, Option<f64>>(3).ok().flatten();
+                            cols[3][index] = row.get::<_, Option<f64>>(4).ok().flatten();
+                            cols[4][index] = row.get::<_, Option<f64>>(5).ok().flatten();
+                            cols[5][index] = row.get::<_, Option<f64>>(6).ok().flatten();
+                            cols[6][index] = row.get::<_, Option<f64>>(7).ok().flatten();
+                            cols[7][index] = row.get::<_, Option<f64>>(8).ok().flatten();
+                        }
+                    }
+                }
+                SimilaritySourceMode::SummaryWithDefense | SimilaritySourceMode::SummaryRankOnly => {
+                    let sql = if self.mode == SimilaritySourceMode::SummaryWithDefense {
+                        "SELECT trade_date, rank, defense_rank FROM strategy_trigger_similarity_summary WHERE ts_code=? AND trade_date>=? AND trade_date<=?"
+                    } else {
+                        "SELECT trade_date, rank, CAST(NULL AS BIGINT) FROM strategy_trigger_similarity_summary WHERE ts_code=? AND trade_date>=? AND trade_date<=?"
                     };
-                    if let Some(index) = date_index.get(trade_date.as_str()).copied() {
-                        series[index] = rank.map(|value| value as f64);
-                        defense_series[index] = defense_rank.map(|value| value as f64);
+                    if let Ok(mut stmt) = conn.prepare_cached(sql)
+                        && let Ok(mut rows) = stmt.query(params![ts_code, first_date, last_date])
+                    {
+                        while let Ok(Some(row)) = rows.next() {
+                            let (Ok(trade_date), Ok(rank), Ok(defense_rank)) = (
+                                row.get::<_, String>(0),
+                                row.get::<_, Option<i64>>(1),
+                                row.get::<_, Option<i64>>(2),
+                            ) else {
+                                continue;
+                            };
+                            if let Some(index) = date_index.get(trade_date.as_str()).copied() {
+                                cols[0][index] = rank.map(|value| value as f64);
+                                cols[1][index] = defense_rank.map(|value| value as f64);
+                            }
+                        }
                     }
                 }
             }
         }
-        row_data.cols.insert("S_RANK".to_string(), series);
-        row_data
-            .cols
-            .insert("S_DEF_RANK".to_string(), defense_series);
+        for (key, series) in SIMILARITY_RUNTIME_FIELDS.into_iter().zip(cols) {
+            row_data.cols.insert(key.to_string(), series);
+        }
         row_data.validate()
     }
 
     pub fn inject_batch(&self, stock_rows: &mut [(String, RowData)]) -> Result<(), String> {
         for (_, row_data) in stock_rows.iter_mut() {
             let len = row_data.trade_dates.len();
-            row_data.cols.insert("S_RANK".to_string(), vec![None; len]);
-            row_data
-                .cols
-                .insert("S_DEF_RANK".to_string(), vec![None; len]);
+            for key in SIMILARITY_RUNTIME_FIELDS {
+                row_data.cols.insert(key.to_string(), vec![None; len]);
+            }
         }
         let Some(conn) = &self.conn else {
             return Ok(());
         };
+        if self.mode == SimilaritySourceMode::None {
+            return Ok(());
+        }
         let Some(first_date) = stock_rows
             .iter()
             .filter_map(|(_, row)| row.trade_dates.first())
@@ -149,57 +233,131 @@ impl SimilarityRankFieldInjector {
         let placeholders = std::iter::repeat_n("?", stock_rows.len())
             .collect::<Vec<_>>()
             .join(", ");
-        let def_expr = if self.has_defense_rank {
-            "defense_rank"
-        } else {
-            "CAST(NULL AS BIGINT)"
-        };
-        let sql = format!(
-            "SELECT ts_code, trade_date, rank, {def_expr} FROM strategy_trigger_similarity_summary \
-             WHERE ts_code IN ({placeholders}) AND trade_date>=? AND trade_date<=?"
-        );
-        let mut query_params = stock_rows
-            .iter()
-            .map(|(ts_code, _)| ts_code.clone())
-            .collect::<Vec<_>>();
-        query_params.push(first_date);
-        query_params.push(last_date);
         let stock_index = stock_rows
             .iter()
             .enumerate()
             .map(|(index, (ts_code, _))| (ts_code.clone(), index))
             .collect::<HashMap<_, _>>();
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("预编译批量相似排名查询失败: {e}"))?;
-        let mut rows = stmt
-            .query(params_from_iter(query_params.iter()))
-            .map_err(|e| format!("批量查询相似排名失败: {e}"))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("读取批量相似排名失败: {e}"))?
-        {
-            let ts_code: String = row
-                .get(0)
-                .map_err(|e| format!("读取相似排名代码失败: {e}"))?;
-            let trade_date: String = row
-                .get(1)
-                .map_err(|e| format!("读取相似排名日期失败: {e}"))?;
-            let rank: Option<i64> = row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
-            let defense_rank: Option<i64> =
-                row.get(3).map_err(|e| format!("读取防守相似排名失败: {e}"))?;
-            let Some((_, row_data)) = stock_index
-                .get(&ts_code)
-                .and_then(|index| stock_rows.get_mut(*index))
-            else {
-                continue;
-            };
-            if let Ok(index) = row_data.trade_dates.binary_search(&trade_date) {
-                if let Some(series) = row_data.cols.get_mut("S_RANK") {
-                    series[index] = rank.map(|value| value as f64);
+
+        match self.mode {
+            SimilaritySourceMode::None => {}
+            SimilaritySourceMode::RankTable => {
+                let Some(config_key) = self.active_config_key.as_deref() else {
+                    return Ok(());
+                };
+                let sql = format!(
+                    "SELECT ts_code, trade_date, rank, defense_rank, ranking_score, defense_score, \
+                     prediction_signal, defense_signal, expected_s15_rate, expected_peak_close_pct \
+                     FROM strategy_trigger_similarity_rank \
+                     WHERE config_key=? AND ts_code IN ({placeholders}) AND trade_date>=? AND trade_date<=?"
+                );
+                let mut query_params = Vec::with_capacity(stock_rows.len() + 3);
+                query_params.push(config_key.to_string());
+                query_params.extend(stock_rows.iter().map(|(ts_code, _)| ts_code.clone()));
+                query_params.push(first_date);
+                query_params.push(last_date);
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("预编译批量相似指标查询失败: {e}"))?;
+                let mut rows = stmt
+                    .query(params_from_iter(query_params.iter()))
+                    .map_err(|e| format!("批量查询相似指标失败: {e}"))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| format!("读取批量相似指标失败: {e}"))?
+                {
+                    let ts_code: String = row
+                        .get(0)
+                        .map_err(|e| format!("读取相似指标代码失败: {e}"))?;
+                    let trade_date: String = row
+                        .get(1)
+                        .map_err(|e| format!("读取相似指标日期失败: {e}"))?;
+                    let Some((_, row_data)) = stock_index
+                        .get(&ts_code)
+                        .and_then(|index| stock_rows.get_mut(*index))
+                    else {
+                        continue;
+                    };
+                    if let Ok(index) = row_data.trade_dates.binary_search(&trade_date) {
+                        let vals: [Option<f64>; 8] = [
+                            row.get::<_, Option<i64>>(2)
+                                .map_err(|e| format!("读取相似排名失败: {e}"))?
+                                .map(|v| v as f64),
+                            row.get::<_, Option<i64>>(3)
+                                .map_err(|e| format!("读取防守相似排名失败: {e}"))?
+                                .map(|v| v as f64),
+                            row.get::<_, Option<f64>>(4)
+                                .map_err(|e| format!("读取同波优势分失败: {e}"))?,
+                            row.get::<_, Option<f64>>(5)
+                                .map_err(|e| format!("读取防守排雷分失败: {e}"))?,
+                            row.get::<_, Option<f64>>(6)
+                                .map_err(|e| format!("读取收缩超额失败: {e}"))?,
+                            row.get::<_, Option<f64>>(7)
+                                .map_err(|e| format!("读取爆雷率失败: {e}"))?,
+                            row.get::<_, Option<f64>>(8)
+                                .map_err(|e| format!("读取冲高15%率失败: {e}"))?,
+                            row.get::<_, Option<f64>>(9)
+                                .map_err(|e| format!("读取峰值收盘涨幅失败: {e}"))?,
+                        ];
+                        for (key, val) in SIMILARITY_RUNTIME_FIELDS.into_iter().zip(vals) {
+                            if let Some(series) = row_data.cols.get_mut(key) {
+                                series[index] = val;
+                            }
+                        }
+                    }
                 }
-                if let Some(series) = row_data.cols.get_mut("S_DEF_RANK") {
-                    series[index] = defense_rank.map(|value| value as f64);
+            }
+            SimilaritySourceMode::SummaryWithDefense | SimilaritySourceMode::SummaryRankOnly => {
+                let def_expr = if self.mode == SimilaritySourceMode::SummaryWithDefense {
+                    "defense_rank"
+                } else {
+                    "CAST(NULL AS BIGINT)"
+                };
+                let sql = format!(
+                    "SELECT ts_code, trade_date, rank, {def_expr} FROM strategy_trigger_similarity_summary \
+                     WHERE ts_code IN ({placeholders}) AND trade_date>=? AND trade_date<=?"
+                );
+                let mut query_params = stock_rows
+                    .iter()
+                    .map(|(ts_code, _)| ts_code.clone())
+                    .collect::<Vec<_>>();
+                query_params.push(first_date);
+                query_params.push(last_date);
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("预编译批量相似排名查询失败: {e}"))?;
+                let mut rows = stmt
+                    .query(params_from_iter(query_params.iter()))
+                    .map_err(|e| format!("批量查询相似排名失败: {e}"))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| format!("读取批量相似排名失败: {e}"))?
+                {
+                    let ts_code: String = row
+                        .get(0)
+                        .map_err(|e| format!("读取相似排名代码失败: {e}"))?;
+                    let trade_date: String = row
+                        .get(1)
+                        .map_err(|e| format!("读取相似排名日期失败: {e}"))?;
+                    let rank: Option<i64> =
+                        row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
+                    let defense_rank: Option<i64> = row
+                        .get(3)
+                        .map_err(|e| format!("读取防守相似排名失败: {e}"))?;
+                    let Some((_, row_data)) = stock_index
+                        .get(&ts_code)
+                        .and_then(|index| stock_rows.get_mut(*index))
+                    else {
+                        continue;
+                    };
+                    if let Ok(index) = row_data.trade_dates.binary_search(&trade_date) {
+                        if let Some(series) = row_data.cols.get_mut("S_RANK") {
+                            series[index] = rank.map(|value| value as f64);
+                        }
+                        if let Some(series) = row_data.cols.get_mut("S_DEF_RANK") {
+                            series[index] = defense_rank.map(|value| value as f64);
+                        }
+                    }
                 }
             }
         }
@@ -413,6 +571,49 @@ mod tests {
             Some([None, Some(7.0)].as_slice())
         );
         let conn = duckdb::Connection::open(source_dir.join("strategy_similarity.db")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE strategy_trigger_similarity_active_config; \
+             CREATE TABLE strategy_trigger_similarity_active_config(id INTEGER, config_key VARCHAR, algorithm_version VARCHAR); \
+             CREATE TABLE strategy_trigger_similarity_rank( \
+                 trade_date VARCHAR, config_key VARCHAR, ts_code VARCHAR, \
+                 rank BIGINT, defense_rank BIGINT, ranking_score DOUBLE, defense_score DOUBLE, \
+                 prediction_signal DOUBLE, defense_signal DOUBLE, expected_s15_rate DOUBLE, expected_peak_close_pct DOUBLE \
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO strategy_trigger_similarity_active_config VALUES (1, 'cfg1', ?)",
+            [crate::data::SIMILARITY_ALGORITHM_VERSION],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO strategy_trigger_similarity_rank VALUES ('20240103', 'cfg1', '000001.SZ', 5, 12, 88.5, 76.0, 1.45, 0.18, 0.22, 9.5)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut full_rows = vec![(
+            "000001.SZ".to_string(),
+            RowData {
+                trade_dates: vec!["20240102".to_string(), "20240103".to_string()],
+                cols: HashMap::from([("C".to_string(), vec![Some(10.0), Some(11.0)])]),
+            },
+        )];
+        SimilarityRankFieldInjector::new(source_path, true)
+            .inject_batch(&mut full_rows)
+            .expect("inject full 8 similarity fields");
+        let full = &full_rows[0].1;
+        assert_eq!(full.cols["S_RANK"], vec![None, Some(5.0)]);
+        assert_eq!(full.cols["S_DEF_RANK"], vec![None, Some(12.0)]);
+        assert_eq!(full.cols["S_ADV_SCORE"], vec![None, Some(88.5)]);
+        assert_eq!(full.cols["S_DEF_SCORE"], vec![None, Some(76.0)]);
+        assert_eq!(full.cols["S_BMV"], vec![None, Some(1.45)]);
+        assert_eq!(full.cols["S_DD8"], vec![None, Some(0.18)]);
+        assert_eq!(full.cols["S_S15"], vec![None, Some(0.22)]);
+        assert_eq!(full.cols["S_PEAK"], vec![None, Some(9.5)]);
+
+        let conn = duckdb::Connection::open(source_dir.join("strategy_similarity.db")).unwrap();
         conn.execute(
             "UPDATE strategy_trigger_similarity_active_config SET algorithm_version='old'",
             [],
@@ -423,6 +624,7 @@ mod tests {
             .inject(&mut row_data, "000001.SZ")
             .unwrap();
         assert_eq!(row_data.cols["S_RANK"], vec![None, None]);
+        assert_eq!(row_data.cols["S_ADV_SCORE"], vec![None, None]);
         std::fs::remove_dir_all(source_dir).expect("remove temp source directory");
     }
 

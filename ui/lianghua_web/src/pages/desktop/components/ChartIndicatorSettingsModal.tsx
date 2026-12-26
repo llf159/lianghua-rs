@@ -53,6 +53,13 @@ const BASE_FIELDS = [
   'RANK',
   'SCORE',
   'S_RANK',
+  'S_DEF_RANK',
+  'S_ADV_SCORE',
+  'S_DEF_SCORE',
+  'S_BMV',
+  'S_DD8',
+  'S_S15',
+  'S_PEAK',
   'ZHANG',
   'TOTAL_MV_YI',
 ]

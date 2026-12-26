@@ -22,7 +22,8 @@ pub mod scoring_store;
 pub mod similarity_data;
 pub mod tools;
 pub use similarity_data::{
-    SIMILARITY_ALGORITHM_VERSION, attach_similarity_db, similarity_algorithm_is_current,
+    SIMILARITY_ALGORITHM_VERSION, SIMILARITY_RUNTIME_FIELDS, attach_similarity_db,
+    similarity_active_config_key, similarity_algorithm_is_current,
 };
 mod stock_data_fields;
 
@@ -1845,6 +1846,10 @@ pub struct ScoreRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intraday_watch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_score: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite_weights: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_hint: Option<String>,
 }
 
@@ -1858,10 +1863,18 @@ impl ScoreRule {
     }
 }
 
-/// 剥离 `score_rule.toml` 中不影响历史触发/推进分计算的纯展示或盘中字段
-///（`intraday_watch`、`watch_hint`、`explain`、`tags`），用于判定策略是否需要重算或阻断工作流。
+/// 剥离 `score_rule.toml` 中不影响历史触发/推进分计算的纯展示、盘中或策略相似合成字段
+///（`intraday_watch`、`similarity_score`、`composite_weights`、`watch_hint`、`explain`、`tags`），
+/// 用于判定策略是否需要重算或阻断工作流。
 pub fn strip_score_rule_non_calc_fields(text: &str) -> String {
-    const NON_CALC_KEYS: [&str; 4] = ["intraday_watch", "watch_hint", "explain", "tags"];
+    const NON_CALC_KEYS: [&str; 6] = [
+        "intraday_watch",
+        "similarity_score",
+        "composite_weights",
+        "watch_hint",
+        "explain",
+        "tags",
+    ];
     let mut out = Vec::new();
     let mut multiline_delim: Option<&str> = None;
     let mut in_array = false;
@@ -1946,14 +1959,21 @@ impl ScoreConfig {
             source_dir,
             None,
         );
+        let mut similarity_validator = expr_validation::RegionValidationContext::new(
+            expr_validation::ExpressionRegion::ExpressionStockPick,
+            source_dir,
+            None,
+        );
         if let Some(dir) = source_dir.map(str::trim).filter(|value| !value.is_empty()) {
             if let Ok(inds) = IndsData::load_inds(dir) {
                 for ind in inds {
-                    intraday_validator.add_allowed_field(ind.name);
+                    intraday_validator.add_allowed_field(ind.name.clone());
+                    similarity_validator.add_allowed_field(ind.name);
                 }
             }
         } else {
             intraday_validator = intraday_validator.with_strict_fields(false);
+            similarity_validator = similarity_validator.with_strict_fields(false);
         }
         let mut rule_ids = HashSet::new();
         let mut rule_names = HashSet::new();
@@ -2007,6 +2027,32 @@ impl ScoreConfig {
                     .map_err(|error| format!("第{n}条规则({name}) intraday_watch：{error}"))?;
                 lianghua_core::tracking::TrackExpression::compile(intraday_expr, &HashSet::new())
                     .map_err(|error| format!("第{n}条规则({name}) intraday_watch：{error}"))?;
+            }
+            if let Some(similarity_expr) = r
+                .similarity_score
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                similarity_validator
+                    .validate_expression(similarity_expr)
+                    .map_err(|error| format!("第{n}条规则({name}) similarity_score：{error}"))?;
+                lianghua_core::tracking::TrackExpression::compile(similarity_expr, &HashSet::new())
+                    .map_err(|error| format!("第{n}条规则({name}) similarity_score：{error}"))?;
+            }
+            if let Some([w_progress, w_watch, w_sim]) = r.composite_weights {
+                if !w_progress.is_finite()
+                    || !w_watch.is_finite()
+                    || !w_sim.is_finite()
+                    || w_progress < 0.0
+                    || w_watch < 0.0
+                    || w_sim < 0.0
+                    || (w_progress + w_watch + w_sim) <= 0.0
+                {
+                    return Err(format!(
+                        "第{n}条规则({name}) composite_weights 须为3个非负有限数字且总和大于0"
+                    ));
+                }
             }
         }
         Ok(())
@@ -2092,6 +2138,7 @@ impl IndsData {
                 && (STOCK_DATA_RUNTIME_FIELDS.iter().any(|field| {
                     field.runtime_key == name || field.db_column.eq_ignore_ascii_case(name)
                 }) || RUNTIME_INDEX_COLS.iter().any(|(_, key)| *key == name)
+                    || SIMILARITY_RUNTIME_FIELDS.contains(&name)
                     || matches!(
                         name,
                         "SESSION"
@@ -2100,8 +2147,6 @@ impl IndsData {
                             | "TOR_R"
                             | "RANK"
                             | "SCORE"
-                            | "S_RANK"
-                            | "S_DEF_RANK"
                             | "ZHANG"
                             | "BOARD_ID"
                             | "INDUSTRY_ID"

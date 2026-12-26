@@ -68,7 +68,7 @@
 
 1. **多步事件状态机（`[[track]]`）**：支持固定初始化日期重放与检查点续算；完整生命周期 `start` → `capture`（冻结 `A_*`）→ `steps`（有序推进）→ `signal`（锁存确认）→ `invalidate / end`（主动退出）→ 每日数值 `score`（内置 `AGE`, `COMPLETED_STEPS`, `SIGNAL_AGE`, `SCORE_AGE`）。详见 [tracking-strategies.md](tracking-strategies.md)。
 2. **自定义指标体系（逐股 / 市场 / 横截面）**：通过 `ind.toml` 定义，横截面指标结果落库至 `stock_data.db` 的 `indicator_panel_values`，策略表达式可直接引用。详见 [indicator-system.md](indicator-system.md)。
-3. **历史相似榜（`strategy_similarity` v23）**：纯客观等权双通道（无量纲量价 50% + 无量纲指标 50%，剔除次日一字不可成交样本）+ 零拟合参数正交分化双榜；输出同波优势榜（`rank` / `ranking_score` / `prediction_signal` = 纯收缩同板同市值超额 / `S_RANK`）、防守排雷榜（`defense_rank` / `defense_score` / `defense_signal` = 经验贝叶斯收缩爆雷率 `dd8` / `S_DEF_RANK`）及 `expected_peak_close_pct` / `expected_dd8_rate` / `expected_s15_rate`。
+3. **历史相似榜（`strategy_similarity` v23）与策略相似层**：算法底座采用纯客观等权双通道（无量纲量价 50% + 无量纲指标 50%，剔除次日一字不可成交样本）与零拟合参数正交分化双榜，对外暴露 8 项客观字段（`S_RANK`、`S_DEF_RANK`、`S_ADV_SCORE`、`S_DEF_SCORE`、`S_BMV`、`S_DD8`、`S_S15`、`S_PEAK`）；消费逻辑通过 `score_rule.toml` 每条规则的 `similarity_score` 与 `composite_weights`（与 `intraday_watch` 平级，纳入非重算白名单）绑定至策略层，由后端监控引擎逐规则求值并直接合成最终综合分。
 4. **盘中监控与 1m 历史分时**：双源实时抓取 + P0 无状态 `RT_VVOL` 预测（20 节点 `W(t)` + 对数收缩 + 涨停折扣）+ 2019–2026 同花顺 1m 历史分时回测链路。详见 [realtime-monitor.md](realtime-monitor.md)。
 
 ---
@@ -80,7 +80,7 @@
 | `stock_data.db` | `stock_data`（日线量价、资金流、27 项技术指标）、`indicator_panel_values`（50 项 `MKT_*` 市场指标与横截面指标） | 已全面接入 |
 | `cyq_chen.db` | `cyq_chen_snapshot`（`game_v4` schema v11 筹码快照、年龄批次、四方流向） | 核心 Q/G/U 已接入；年龄与集中度字段可直接使用 |
 | `scoring_result.db` | `strategy_triggers`（全历史触发记录、`streak`、`fields_json`）、`rank_compute_strategy`、`score_compute_checkpoint` | 生产输出库 |
-| `strategy_similarity.db` | `strategy_trigger_similarity_rank`（`rank`, `defense_rank`, `prediction_signal`, `defense_signal`, `expected_dd8_rate`, `expected_s15_rate` 等）、`strategy_trigger_similarity_summary` | `S_RANK` 与 `S_DEF_RANK` 已开放给监控与选股 |
+| `strategy_similarity.db` | `strategy_trigger_similarity_rank`（`rank`, `defense_rank`, `ranking_score`, `defense_score`, `prediction_signal`, `defense_signal`, `expected_dd8_rate`, `expected_s15_rate`, `expected_peak_close_pct` 等）、`strategy_trigger_similarity_summary` | `S_RANK`/`S_DEF_RANK`/`S_ADV_SCORE`/`S_DEF_SCORE`/`S_BMV`/`S_DD8`/`S_S15`/`S_PEAK` 已开放给策略相似层、监控、选股与图表 |
 | `company_fundamentals.db` | `daily_basic`（股本）、`share_float`（65.3 万条限售解禁）、`stk_holdertrade`（10.5 万条股东增减持）、`forecast`（业绩预告）、`express`（业绩快报）、`top10_floatholders` / `top10_holders`、`fina_indicator`、`income`、`cashflow`、`balancesheet`、`dividend`、`fina_mainbz` | `FREE_MV` 已接入 DSL；解禁/增减持/业绩预告等表目前仅离线存库 |
 | `shareholder_counts.db` | `stk_holdernumber`（20.9 万条股东户数公告） | `HOLDER_CHG1` / `HOLDER_CHG2` 已接入 DSL |
 | `concept_performance.db` | `concept_performance`（207 万行概念板块日表现） | 主要用于三因子残差与市场指标 |

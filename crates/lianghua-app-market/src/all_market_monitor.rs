@@ -22,8 +22,9 @@ use crate::{
         rt_max_len,
     },
     data::{
-        DataReader, RowData, ind_toml_path, load_stock_list, load_trade_date_list, result_db_path,
-        score_rule_path, similarity_db_path, source_db_path,
+        DataReader, RowData, SIMILARITY_RUNTIME_FIELDS, ind_toml_path, load_stock_list,
+        load_trade_date_list, result_db_path, score_rule_path, similarity_active_config_key,
+        similarity_db_path, source_db_path,
     },
     download::ind_calc::{IndsCache, cache_ind_build, calc_inds_into_rt_lossy},
     expr::{
@@ -69,6 +70,34 @@ pub(super) struct SourceMetaCacheEntry {
     warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SimilaritySnapshot {
+    rank: Option<i64>,
+    defense_rank: Option<i64>,
+    adv_score: Option<f64>,
+    def_score: Option<f64>,
+    bmv: Option<f64>,
+    dd8: Option<f64>,
+    s15: Option<f64>,
+    peak: Option<f64>,
+}
+
+impl SimilaritySnapshot {
+    fn value_at(&self, idx: usize) -> Option<f64> {
+        match idx {
+            0 => self.rank.map(|v| v as f64),
+            1 => self.defense_rank.map(|v| v as f64),
+            2 => self.adv_score,
+            3 => self.def_score,
+            4 => self.bmv,
+            5 => self.dd8,
+            6 => self.s15,
+            7 => self.peak,
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AllMarketStrategyTrigger {
     pub rule_id: String,
@@ -80,6 +109,10 @@ pub struct AllMarketStrategyTrigger {
     pub days_ago: usize,
     pub progress: Option<f64>,
     pub intraday_watch: Option<f64>,
+    pub similarity_score: Option<f64>,
+    pub composite_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composite_weights: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,6 +121,7 @@ struct RankContext {
     max_trigger_progress: Option<f64>,
     similarity_rank: Option<i64>,
     similarity_defense_rank: Option<i64>,
+    similarity: SimilaritySnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -113,8 +147,12 @@ pub struct AllMarketMonitorRow {
     pub strategy_triggers: Vec<AllMarketStrategyTrigger>,
     pub max_trigger_progress: Option<f64>,
     pub max_intraday_watch: Option<f64>,
+    pub max_similarity_score: Option<f64>,
+    pub composite_score: Option<f64>,
     pub similarity_rank: Option<i64>,
     pub similarity_defense_rank: Option<i64>,
+    #[serde(skip)]
+    similarity_metrics: SimilaritySnapshot,
     pub realtime_trade_date: Option<String>,
     pub realtime_price: Option<f64>,
     pub realtime_open: Option<f64>,
@@ -240,7 +278,8 @@ static TEMPLATE_RUNTIME_CACHE: OnceLock<
 static OTHER_SORT_DAILY_VALUE_CACHE: OnceLock<
     Mutex<HashMap<String, Arc<HashMap<String, Option<f64>>>>>,
 > = OnceLock::new();
-static SCORE_WATCH_CACHE: OnceLock<Mutex<HashMap<String, ScoreWatchCacheEntry>>> = OnceLock::new();
+static SCORE_RULE_LAYER_CACHE: OnceLock<Mutex<HashMap<String, Arc<ScoreRuleLayerCacheEntry>>>> =
+    OnceLock::new();
 static LATEST_MONITOR_QUOTES: OnceLock<
     Mutex<Option<(Instant, HashMap<String, SinaQuote>, RealtimeFetchMeta)>>,
 > = OnceLock::new();
@@ -256,9 +295,11 @@ pub fn lookup_latest_monitor_quote(ts_code: &str) -> Option<(SinaQuote, Realtime
     Some((quote, meta.clone()))
 }
 
-struct ScoreWatchCacheEntry {
+struct ScoreRuleLayerCacheEntry {
     stamp: Option<(Option<std::time::SystemTime>, u64)>,
-    templates: Arc<Vec<IntradayMonitorTemplate>>,
+    watch_templates: Arc<Vec<IntradayMonitorTemplate>>,
+    similarity_templates: Arc<Vec<IntradayMonitorTemplate>>,
+    composite_weights: Arc<HashMap<String, [f64; 3]>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -275,8 +316,7 @@ struct UsedTemplateFields {
     rt_virtual_volume_ratio: bool,
     rt_market_avg_pct: bool,
     rt_market_median_pct: bool,
-    s_rank: bool,
-    s_def_rank: bool,
+    similarity_fields_mask: u8,
     zhang: bool,
     board_id: bool,
     total_mv_yi: bool,
@@ -317,8 +357,11 @@ impl UsedTemplateFields {
         out.rt_virtual_volume_ratio = has(RT_VIRTUAL_VOLUME_RATIO);
         out.rt_market_avg_pct = has(RT_MARKET_AVG_PCT);
         out.rt_market_median_pct = has(RT_MARKET_MEDIAN_PCT);
-        out.s_rank = has("S_RANK");
-        out.s_def_rank = has("S_DEF_RANK");
+        for (idx, key) in SIMILARITY_RUNTIME_FIELDS.iter().enumerate() {
+            if has(key) {
+                out.similarity_fields_mask |= 1u8 << idx;
+            }
+        }
         out.zhang = has("ZHANG");
         out.board_id = has("BOARD_ID");
         out.total_mv_yi = has("TOTAL_MV_YI");
@@ -327,6 +370,10 @@ impl UsedTemplateFields {
 
     fn needs_quote_col(&self, idx: usize) -> bool {
         (self.quote_cols_mask & (1u16 << idx)) != 0
+    }
+
+    fn needs_similarity_field(&self, idx: usize) -> bool {
+        (self.similarity_fields_mask & (1u8 << idx)) != 0
     }
 
     fn needs_virtual_vol(&self) -> bool {
@@ -340,8 +387,7 @@ struct CachedStockRuntimeBase {
     base_len: usize,
     static_cols: Vec<(String, Arc<Vec<Option<f64>>>)>,
     mutable_cols: Vec<(usize, Arc<Vec<Option<f64>>>)>,
-    s_rank_history: Option<Arc<Vec<Option<f64>>>>,
-    s_def_rank_history: Option<Arc<Vec<Option<f64>>>>,
+    similarity_histories: [Option<Arc<Vec<Option<f64>>>>; 8],
 }
 
 impl CachedStockRuntimeBase {
@@ -356,18 +402,16 @@ impl CachedStockRuntimeBase {
                 mutable_cols.push((idx, Arc::new(series)));
             }
         }
-        let s_rank_history = if used_fields.s_rank {
-            row_data.cols.remove("S_RANK").map(Arc::new)
-        } else {
-            row_data.cols.remove("S_RANK");
-            None
-        };
-        let s_def_rank_history = if used_fields.s_def_rank {
-            row_data.cols.remove("S_DEF_RANK").map(Arc::new)
-        } else {
-            row_data.cols.remove("S_DEF_RANK");
-            None
-        };
+        let similarity_histories: [Option<Arc<Vec<Option<f64>>>>; 8] =
+            std::array::from_fn(|idx| {
+                let key = SIMILARITY_RUNTIME_FIELDS[idx];
+                if used_fields.needs_similarity_field(idx) {
+                    row_data.cols.remove(key).map(Arc::new)
+                } else {
+                    row_data.cols.remove(key);
+                    None
+                }
+            });
         let mut static_cols = Vec::with_capacity(row_data.cols.len());
         for (name, mut series) in row_data.cols {
             let is_constant = name == "ZHANG" || name == "BOARD_ID";
@@ -393,8 +437,7 @@ impl CachedStockRuntimeBase {
             base_len,
             static_cols,
             mutable_cols,
-            s_rank_history,
-            s_def_rank_history,
+            similarity_histories,
         }
     }
 }
@@ -592,6 +635,9 @@ fn load_rank_context(
                         days_ago,
                         progress,
                         intraday_watch: None,
+                        similarity_score: None,
+                        composite_score: None,
+                        composite_weights: None,
                     });
                 }
             }
@@ -615,83 +661,174 @@ fn load_rank_context(
         }
     }
 
-    let similarity_board = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
-    let similarity_board = similarity_board
-        && crate::data::similarity_algorithm_is_current(conn, "similarity_db").unwrap_or(false);
-    if similarity_board {
-        let has_defense_rank = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary' AND column_name='defense_rank')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap_or(false);
-        let def_col = if has_defense_rank {
-            "defense_rank"
-        } else {
-            "CAST(NULL AS BIGINT)"
-        };
-        let (sql, cutoff_param) = if let Some(cutoff) = cutoff_date {
-            (
-                format!(
-                    r#"
-                SELECT trade_date, ts_code, rank, {def_col}
-                FROM similarity_db.main.strategy_trigger_similarity_summary
-                WHERE trade_date = (
-                    SELECT MAX(trade_date)
-                    FROM similarity_db.main.strategy_trigger_similarity_summary
-                    WHERE trade_date < ?
+    let similarity_current =
+        crate::data::similarity_algorithm_is_current(conn, "similarity_db").unwrap_or(false);
+    if similarity_current {
+        let active_config_key = similarity_active_config_key(conn, "similarity_db")
+            .ok()
+            .flatten();
+        let has_full_rank_table = active_config_key.is_some()
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_rank' AND column_name='defense_score')",
+                    [],
+                    |row| row.get::<_, bool>(0),
                 )
-                    AND (rank IS NOT NULL OR {def_col} IS NOT NULL)
+                .unwrap_or(false);
+        if has_full_rank_table && let Some(config_key) = active_config_key {
+            let sql = if cutoff_date.is_some() {
+                r#"
+                SELECT trade_date, ts_code, rank, defense_rank, ranking_score, defense_score,
+                       prediction_signal, defense_signal, expected_s15_rate, expected_peak_close_pct
+                FROM similarity_db.main.strategy_trigger_similarity_rank
+                WHERE config_key = ?
+                  AND trade_date = (
+                      SELECT MAX(trade_date)
+                      FROM similarity_db.main.strategy_trigger_similarity_rank
+                      WHERE config_key = ? AND trade_date < ?
+                  )
                 "#
-                ),
-                Some(cutoff),
-            )
+            } else {
+                r#"
+                SELECT trade_date, ts_code, rank, defense_rank, ranking_score, defense_score,
+                       prediction_signal, defense_signal, expected_s15_rate, expected_peak_close_pct
+                FROM similarity_db.main.strategy_trigger_similarity_rank
+                WHERE config_key = ?
+                  AND trade_date = (
+                      SELECT MAX(trade_date)
+                      FROM similarity_db.main.strategy_trigger_similarity_rank
+                      WHERE config_key = ?
+                  )
+                "#
+            };
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|e| format!("预编译监控相似指标失败: {e}"))?;
+            let mut rows = match cutoff_date {
+                Some(cutoff) => stmt.query(params![config_key, config_key, cutoff]),
+                None => stmt.query(params![config_key, config_key]),
+            }
+            .map_err(|e| format!("查询监控相似指标失败: {e}"))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| format!("读取监控相似指标失败: {e}"))?
+            {
+                let ts_code: String = row.get(1).map_err(|e| format!("读取排名代码失败: {e}"))?;
+                if ts_code.trim().is_empty() {
+                    continue;
+                }
+                if rank_date.is_empty() {
+                    rank_date = row
+                        .get::<_, Option<String>>(0)
+                        .map_err(|e| format!("读取最新相似榜日期失败: {e}"))?
+                        .unwrap_or_default();
+                }
+                let rank_val: Option<i64> =
+                    row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
+                let def_rank_val: Option<i64> =
+                    row.get(3).map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
+                let snap = SimilaritySnapshot {
+                    rank: rank_val,
+                    defense_rank: def_rank_val,
+                    adv_score: row.get(4).map_err(|e| format!("读取同波优势分失败: {e}"))?,
+                    def_score: row.get(5).map_err(|e| format!("读取防守排雷分失败: {e}"))?,
+                    bmv: row.get(6).map_err(|e| format!("读取收缩超额失败: {e}"))?,
+                    dd8: row.get(7).map_err(|e| format!("读取收缩爆雷率失败: {e}"))?,
+                    s15: row.get(8).map_err(|e| format!("读取冲高15%率失败: {e}"))?,
+                    peak: row.get(9).map_err(|e| format!("读取峰值收盘涨幅失败: {e}"))?,
+                };
+                if rank_val.is_none() && def_rank_val.is_none() && snap.adv_score.is_none() {
+                    continue;
+                }
+                let entry = ranks.entry(ts_code).or_default();
+                entry.similarity_rank = rank_val;
+                entry.similarity_defense_rank = def_rank_val;
+                entry.similarity = snap;
+            }
         } else {
-            (
-                format!(
-                    r#"
-                SELECT trade_date, ts_code, rank, {def_col}
-                FROM similarity_db.main.strategy_trigger_similarity_summary
-                WHERE trade_date = (SELECT MAX(trade_date) FROM similarity_db.main.strategy_trigger_similarity_summary)
-                    AND (rank IS NOT NULL OR {def_col} IS NOT NULL)
-                "#
-                ),
-                None,
-            )
-        };
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("预编译监控相似排名失败: {e}"))?;
-        let mut rows = match cutoff_param {
-            Some(cutoff) => stmt.query([cutoff]),
-            None => stmt.query([]),
-        }
-        .map_err(|e| format!("查询监控相似排名失败: {e}"))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("读取监控相似排名失败: {e}"))?
-        {
-            let ts_code: String = row.get(1).map_err(|e| format!("读取排名代码失败: {e}"))?;
-            if ts_code.trim().is_empty() {
-                continue;
+            let similarity_summary = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            if similarity_summary {
+                let has_defense_rank = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_catalog='similarity_db' AND table_schema='main' AND table_name='strategy_trigger_similarity_summary' AND column_name='defense_rank')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false);
+                let def_col = if has_defense_rank {
+                    "defense_rank"
+                } else {
+                    "CAST(NULL AS BIGINT)"
+                };
+                let (sql, cutoff_param) = if let Some(cutoff) = cutoff_date {
+                    (
+                        format!(
+                            r#"
+                        SELECT trade_date, ts_code, rank, {def_col}
+                        FROM similarity_db.main.strategy_trigger_similarity_summary
+                        WHERE trade_date = (
+                            SELECT MAX(trade_date)
+                            FROM similarity_db.main.strategy_trigger_similarity_summary
+                            WHERE trade_date < ?
+                        )
+                            AND (rank IS NOT NULL OR {def_col} IS NOT NULL)
+                        "#
+                        ),
+                        Some(cutoff),
+                    )
+                } else {
+                    (
+                        format!(
+                            r#"
+                        SELECT trade_date, ts_code, rank, {def_col}
+                        FROM similarity_db.main.strategy_trigger_similarity_summary
+                        WHERE trade_date = (SELECT MAX(trade_date) FROM similarity_db.main.strategy_trigger_similarity_summary)
+                            AND (rank IS NOT NULL OR {def_col} IS NOT NULL)
+                        "#
+                        ),
+                        None,
+                    )
+                };
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("预编译监控相似排名失败: {e}"))?;
+                let mut rows = match cutoff_param {
+                    Some(cutoff) => stmt.query([cutoff]),
+                    None => stmt.query([]),
+                }
+                .map_err(|e| format!("查询监控相似排名失败: {e}"))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| format!("读取监控相似排名失败: {e}"))?
+                {
+                    let ts_code: String =
+                        row.get(1).map_err(|e| format!("读取排名代码失败: {e}"))?;
+                    if ts_code.trim().is_empty() {
+                        continue;
+                    }
+                    if rank_date.is_empty() {
+                        rank_date = row
+                            .get::<_, Option<String>>(0)
+                            .map_err(|e| format!("读取最新相似榜日期失败: {e}"))?
+                            .unwrap_or_default();
+                    }
+                    let rank_val: Option<i64> =
+                        row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
+                    let def_rank_val: Option<i64> =
+                        row.get(3).map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
+                    let entry = ranks.entry(ts_code).or_default();
+                    entry.similarity_rank = rank_val;
+                    entry.similarity_defense_rank = def_rank_val;
+                    entry.similarity.rank = rank_val;
+                    entry.similarity.defense_rank = def_rank_val;
+                }
             }
-            if rank_date.is_empty() {
-                rank_date = row
-                    .get::<_, Option<String>>(0)
-                    .map_err(|e| format!("读取最新相似榜日期失败: {e}"))?
-                    .unwrap_or_default();
-            }
-            let entry = ranks.entry(ts_code).or_default();
-            entry.similarity_rank = row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
-            entry.similarity_defense_rank =
-                row.get(3).map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
         }
     }
     Ok(RankCacheEntry {
@@ -756,49 +893,85 @@ fn collect_program_idents(program: &Stmts, out: &mut HashSet<String>) {
     }
 }
 
-fn cached_intraday_watch_templates(source_path: &str) -> Arc<Vec<IntradayMonitorTemplate>> {
+fn cached_score_rule_layers(source_path: &str) -> Arc<ScoreRuleLayerCacheEntry> {
     let stamp = std::fs::metadata(score_rule_path(source_path))
         .ok()
         .map(|metadata| (metadata.modified().ok(), metadata.len()));
-    let cache = SCORE_WATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = SCORE_RULE_LAYER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.get(source_path)
         && entry.stamp == stamp
     {
-        return entry.templates.clone();
+        return Arc::clone(entry);
     }
-    let templates = Arc::new(
-        crate::data::ScoreConfig::load(source_path)
-            .map(|cfg| {
-                cfg.rule
-                    .into_iter()
-                    .filter(|r| r.enabled)
-                    .filter_map(|r| {
-                        let expr = r.intraday_watch.as_deref()?.trim().to_string();
-                        if expr.is_empty() {
-                            return None;
-                        }
-                        let id = r.effective_id().to_string();
-                        Some(IntradayMonitorTemplate {
-                            id,
-                            name: r.name,
-                            expression: expr,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
-    );
+    let mut watch_templates = Vec::new();
+    let mut similarity_templates = Vec::new();
+    let mut composite_weights = HashMap::new();
+    if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
+        for r in cfg.rule.into_iter().filter(|r| r.enabled) {
+            let id = r.effective_id().to_string();
+            if let Some(expr) = r
+                .intraday_watch
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                watch_templates.push(IntradayMonitorTemplate {
+                    id: id.clone(),
+                    name: r.name.clone(),
+                    expression: expr.to_string(),
+                });
+            }
+            if let Some(expr) = r
+                .similarity_score
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                similarity_templates.push(IntradayMonitorTemplate {
+                    id: id.clone(),
+                    name: r.name.clone(),
+                    expression: expr.to_string(),
+                });
+            }
+            composite_weights.insert(id, r.composite_weights.unwrap_or([1.0, 1.0, 1.0]));
+        }
+    }
+    let entry = Arc::new(ScoreRuleLayerCacheEntry {
+        stamp,
+        watch_templates: Arc::new(watch_templates),
+        similarity_templates: Arc::new(similarity_templates),
+        composite_weights: Arc::new(composite_weights),
+    });
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(
-            source_path.to_string(),
-            ScoreWatchCacheEntry {
-                stamp,
-                templates: templates.clone(),
-            },
-        );
+        guard.insert(source_path.to_string(), Arc::clone(&entry));
     }
-    templates
+    entry
+}
+
+fn compute_trigger_composite_score(
+    progress: Option<f64>,
+    intraday_watch: Option<f64>,
+    similarity_score: Option<f64>,
+    weights: [f64; 3],
+) -> Option<f64> {
+    let mut weighted_sum = 0.0_f64;
+    let mut active_weight = 0.0_f64;
+    for (val, weight) in [
+        (progress, weights[0]),
+        (intraday_watch, weights[1]),
+        (similarity_score, weights[2]),
+    ] {
+        if weight.is_finite()
+            && weight > 0.0
+            && let Some(v) = val
+            && v.is_finite()
+        {
+            weighted_sum += v * weight;
+            active_weight += weight;
+        }
+    }
+    (active_weight > 0.0).then_some(weighted_sum / active_weight)
 }
 
 fn expr_uses_ident(expr: &Expr, targets: &HashSet<&str>) -> bool {
@@ -859,6 +1032,7 @@ fn cached_template_runtime(
         source_db_path(source_path),
         result_db_path(source_path),
         ind_toml_path(source_path),
+        similarity_db_path(source_path),
     ]
     .map(|path| {
         std::fs::metadata(path)
@@ -911,7 +1085,10 @@ fn cached_template_runtime(
     let mut required_runtime_keys = collect_intraday_template_runtime_keys(&ready_programs);
     let cyq_chen_runtime_keys = collect_intraday_template_cyq_chen_keys(&ready_programs);
     let fundamental_runtime_keys = collect_used_fundamental_runtime_keys(&ready_programs);
-    let similarity_rank_keys = HashSet::from(["S_RANK", "S_DEF_RANK"]);
+    let similarity_rank_keys = SIMILARITY_RUNTIME_FIELDS
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
     let uses_similarity_rank = ready_programs
         .iter()
         .any(|program| program_uses_ident(program, &similarity_rank_keys));
@@ -1144,7 +1321,11 @@ fn build_historical_runtime(
         vars: HashMap::with_capacity(
             base.static_cols.len()
                 + base.mutable_cols.len()
-                + usize::from(base.s_rank_history.is_some())
+                + base
+                    .similarity_histories
+                    .iter()
+                    .filter(|item| item.is_some())
+                    .count()
                 + entry.indicator_cache.len(),
         ),
     };
@@ -1163,17 +1344,13 @@ fn build_historical_runtime(
             Value::SharedNumSeries(Arc::clone(hist)),
         );
     }
-    if let Some(hist) = &base.s_rank_history {
-        runtime.vars.insert(
-            "S_RANK".to_string(),
-            Value::SharedNumSeries(Arc::clone(hist)),
-        );
-    }
-    if let Some(hist) = &base.s_def_rank_history {
-        runtime.vars.insert(
-            "S_DEF_RANK".to_string(),
-            Value::SharedNumSeries(Arc::clone(hist)),
-        );
+    for (idx, hist) in base.similarity_histories.iter().enumerate() {
+        if let Some(hist) = hist {
+            runtime.vars.insert(
+                SIMILARITY_RUNTIME_FIELDS[idx].to_string(),
+                Value::SharedNumSeries(Arc::clone(hist)),
+            );
+        }
     }
     if !entry.indicator_cache.is_empty() {
         calc_inds_into_rt_lossy(&entry.indicator_cache, &mut runtime, series_len);
@@ -1252,36 +1429,23 @@ fn populate_template_runtime(
                 },
             );
         }
-        if used.s_rank {
-            let latest_s_rank = row.similarity_rank.map(|value| value as f64);
-            if let Some(hist) = &base.s_rank_history {
-                set_runtime_var(
-                    runtime,
-                    "S_RANK",
-                    Value::SeriesWithTail {
-                        head: Arc::clone(hist),
-                        head_len,
-                        tail: latest_s_rank,
-                    },
-                );
-            } else {
-                insert_latest_rt_field(runtime, "S_RANK", latest_s_rank, series_len);
+        for (idx, key) in SIMILARITY_RUNTIME_FIELDS.iter().enumerate() {
+            if !used.needs_similarity_field(idx) {
+                continue;
             }
-        }
-        if used.s_def_rank {
-            let latest_s_def_rank = row.similarity_defense_rank.map(|value| value as f64);
-            if let Some(hist) = &base.s_def_rank_history {
+            let latest = row.similarity_metrics.value_at(idx);
+            if let Some(hist) = &base.similarity_histories[idx] {
                 set_runtime_var(
                     runtime,
-                    "S_DEF_RANK",
+                    key,
                     Value::SeriesWithTail {
                         head: Arc::clone(hist),
                         head_len,
-                        tail: latest_s_def_rank,
+                        tail: latest,
                     },
                 );
             } else {
-                insert_latest_rt_field(runtime, "S_DEF_RANK", latest_s_def_rank, series_len);
+                insert_latest_rt_field(runtime, key, latest, series_len);
             }
         }
         series_len
@@ -1319,21 +1483,10 @@ fn populate_template_runtime(
         if used.total_mv_yi {
             insert_latest_rt_field(runtime, "TOTAL_MV_YI", row.total_mv_yi, 1);
         }
-        if used.s_rank {
-            insert_latest_rt_field(
-                runtime,
-                "S_RANK",
-                row.similarity_rank.map(|value| value as f64),
-                1,
-            );
-        }
-        if used.s_def_rank {
-            insert_latest_rt_field(
-                runtime,
-                "S_DEF_RANK",
-                row.similarity_defense_rank.map(|value| value as f64),
-                1,
-            );
+        for (idx, key) in SIMILARITY_RUNTIME_FIELDS.iter().enumerate() {
+            if used.needs_similarity_field(idx) {
+                insert_latest_rt_field(runtime, key, row.similarity_metrics.value_at(idx), 1);
+            }
         }
         series_len
     };
@@ -1627,8 +1780,11 @@ fn build_rows(
                     .unwrap_or_default(),
                 max_trigger_progress: rank.and_then(|item| item.max_trigger_progress),
                 max_intraday_watch: None,
+                max_similarity_score: None,
+                composite_score: None,
                 similarity_rank: rank.and_then(|item| item.similarity_rank),
                 similarity_defense_rank: rank.and_then(|item| item.similarity_defense_rank),
+                similarity_metrics: rank.map(|item| item.similarity).unwrap_or_default(),
                 realtime_trade_date: quote.and_then(|item| normalize_quote_trade_date(&item.date)),
                 realtime_price: quote.map(|item| item.price),
                 realtime_open: quote.map(|item| item.open),
@@ -2119,14 +2275,13 @@ pub fn get_all_market_monitor_snapshot(
             (Some(avg), Some(med))
         }
     };
-    let intraday_watch_templates = if rows.iter().any(|row| !row.strategy_triggers.is_empty()) {
-        cached_intraday_watch_templates(source_path)
+    let has_any_triggers = rows.iter().any(|row| !row.strategy_triggers.is_empty());
+    let rule_layers = if has_any_triggers {
+        Some(cached_score_rule_layers(source_path))
     } else {
-        Arc::new(Vec::new())
+        None
     };
-    let watch_stocks: Vec<StockMeta> = if intraday_watch_templates.is_empty() {
-        Vec::new()
-    } else {
+    let triggered_stocks: Vec<StockMeta> = if has_any_triggers {
         let triggered_codes: HashSet<&str> = rows
             .iter()
             .filter(|row| !row.strategy_triggers.is_empty())
@@ -2137,13 +2292,16 @@ pub fn get_all_market_monitor_snapshot(
             .filter(|stock| triggered_codes.contains(stock.ts_code.as_str()))
             .cloned()
             .collect()
+    } else {
+        Vec::new()
     };
-    if !intraday_watch_templates.is_empty()
-        && !watch_stocks.is_empty()
+    if let Some(layers) = &rule_layers
+        && !layers.watch_templates.is_empty()
+        && !triggered_stocks.is_empty()
         && let Ok(entry) = cached_template_runtime(
             source_path,
-            &watch_stocks,
-            &intraday_watch_templates,
+            &triggered_stocks,
+            &layers.watch_templates,
             TemplateRuntimeDataMode::QuoteOnly,
         )
     {
@@ -2213,6 +2371,174 @@ pub fn get_all_market_monitor_snapshot(
                     .filter_map(|trigger| trigger.intraday_watch)
                     .reduce(f64::max);
             });
+    }
+    if let Some(layers) = &rule_layers
+        && !layers.similarity_templates.is_empty()
+        && !triggered_stocks.is_empty()
+    {
+        let compiled_sim = compile_intraday_templates(&layers.similarity_templates);
+        let ready_sim_programs = compiled_sim
+            .values()
+            .filter_map(|item| match item {
+                CompiledIntradayMonitorTemplate::Ready(template) => Some(&template.ast),
+                CompiledIntradayMonitorTemplate::Invalid { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        let sim_warmup = compiled_sim
+            .values()
+            .filter_map(|item| match item {
+                CompiledIntradayMonitorTemplate::Ready(template) => Some(template.warmup_need),
+                CompiledIntradayMonitorTemplate::Invalid { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let sim_runtime_keys = collect_intraday_template_runtime_keys(&ready_sim_programs);
+        let sim_cyq_keys = collect_intraday_template_cyq_chen_keys(&ready_sim_programs);
+        let sim_fund_keys = collect_used_fundamental_runtime_keys(&ready_sim_programs);
+        let needs_history_for_sim = sim_warmup > 0
+            || !sim_runtime_keys.is_empty()
+            || !sim_cyq_keys.is_empty()
+            || !sim_fund_keys.is_empty();
+
+        if needs_history_for_sim {
+            if let Ok(entry) = cached_template_runtime(
+                source_path,
+                &triggered_stocks,
+                &layers.similarity_templates,
+                TemplateRuntimeDataMode::History,
+            ) {
+                rows.par_iter_mut().for_each(|row| {
+                    let has_sim_trigger = row.strategy_triggers.iter().any(|trigger| {
+                        matches!(
+                            entry.compiled_templates.get(&trigger.rule_id),
+                            Some(CompiledIntradayMonitorTemplate::Ready(_))
+                        )
+                    });
+                    if !has_sim_trigger {
+                        return;
+                    }
+                    let Some(base) = entry.base_stocks.get(&row.ts_code) else {
+                        return;
+                    };
+                    let (mut runtime, series_len) = build_historical_runtime(&entry, base);
+                    for trigger in &mut row.strategy_triggers {
+                        let Some(CompiledIntradayMonitorTemplate::Ready(compiled)) =
+                            entry.compiled_templates.get(&trigger.rule_id)
+                        else {
+                            continue;
+                        };
+                        trigger.similarity_score = eval_other_sort_value(&mut runtime, compiled, series_len)
+                            .ok()
+                            .flatten();
+                    }
+                });
+            }
+        } else {
+            let used_sim = UsedTemplateFields::from_programs(&ready_sim_programs, &[], false);
+            rows.par_iter_mut()
+                .for_each_init(Runtime::default, |runtime, row| {
+                    let has_sim_trigger = row.strategy_triggers.iter().any(|trigger| {
+                        matches!(
+                            compiled_sim.get(&trigger.rule_id),
+                            Some(CompiledIntradayMonitorTemplate::Ready(_))
+                        )
+                    });
+                    if !has_sim_trigger {
+                        return;
+                    }
+                    runtime.vars.clear();
+                    for (idx, key) in SIMILARITY_RUNTIME_FIELDS.iter().enumerate() {
+                        if used_sim.needs_similarity_field(idx) {
+                            insert_latest_rt_field(
+                                runtime,
+                                key,
+                                row.similarity_metrics.value_at(idx),
+                                1,
+                            );
+                        }
+                    }
+                    if used_sim.zhang {
+                        let zhang = calc_zhang_pct(&row.ts_code, row.board.trim() == "ST");
+                        set_runtime_var(runtime, "ZHANG", Value::Num(zhang));
+                    }
+                    if used_sim.board_id {
+                        let board_id = match board_category(&row.ts_code, None) {
+                            "主板" => Some(1.0),
+                            "创业板" => Some(2.0),
+                            "科创板" => Some(3.0),
+                            "北交所" => Some(4.0),
+                            _ => None,
+                        };
+                        insert_latest_rt_field(runtime, "BOARD_ID", board_id, 1);
+                    }
+                    if used_sim.total_mv_yi {
+                        insert_latest_rt_field(runtime, "TOTAL_MV_YI", row.total_mv_yi, 1);
+                    }
+                    for trigger in &mut row.strategy_triggers {
+                        let Some(CompiledIntradayMonitorTemplate::Ready(compiled)) =
+                            compiled_sim.get(&trigger.rule_id)
+                        else {
+                            continue;
+                        };
+                        if let Ok(Some(value)) = runtime.eval_program_value_at(&compiled.ast, 0) {
+                            trigger.similarity_score = match value {
+                                Value::Num(v) => v.is_finite().then_some(v),
+                                Value::Bool(v) => v.as_num(),
+                                _ => None,
+                            };
+                            continue;
+                        }
+                        let snapshots = compiled
+                            .assigned_names
+                            .iter()
+                            .map(|name| (name, runtime.vars.get(name).cloned()))
+                            .collect::<Vec<_>>();
+                        let value = eval_other_sort_value(runtime, compiled, 1).ok().flatten();
+                        for (name, previous) in snapshots {
+                            match previous {
+                                Some(prev) => {
+                                    runtime.vars.insert(name.clone(), prev);
+                                }
+                                None => {
+                                    runtime.vars.remove(name);
+                                }
+                            }
+                        }
+                        trigger.similarity_score = value;
+                    }
+                });
+        }
+    }
+    if let Some(layers) = &rule_layers {
+        for row in &mut rows {
+            if row.strategy_triggers.is_empty() {
+                continue;
+            }
+            for trigger in &mut row.strategy_triggers {
+                let weights = layers
+                    .composite_weights
+                    .get(&trigger.rule_id)
+                    .copied()
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                trigger.composite_weights = Some(weights);
+                trigger.composite_score = compute_trigger_composite_score(
+                    trigger.progress,
+                    trigger.intraday_watch,
+                    trigger.similarity_score,
+                    weights,
+                );
+            }
+            row.max_similarity_score = row
+                .strategy_triggers
+                .iter()
+                .filter_map(|trigger| trigger.similarity_score)
+                .reduce(f64::max);
+            row.composite_score = row
+                .strategy_triggers
+                .iter()
+                .filter_map(|trigger| trigger.composite_score)
+                .reduce(f64::max);
+        }
     }
     timings.rows_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
     stage_started = Instant::now();
@@ -2837,10 +3163,18 @@ mod tests {
                     days_ago: 0,
                     progress: Some(82.0),
                     intraday_watch: None,
+                    similarity_score: None,
+                    composite_score: None,
+                    composite_weights: None,
                 }],
                 max_trigger_progress: Some(82.0),
                 similarity_rank: Some(3),
                 similarity_defense_rank: Some(5),
+                similarity: SimilaritySnapshot {
+                    rank: Some(3),
+                    defense_rank: Some(5),
+                    ..Default::default()
+                },
             },
         );
         let mut quotes = HashMap::new();
@@ -3360,5 +3694,16 @@ mod tests {
             "replace_last=true 应正常算出 REF(MA(V,5),1)，实际={val:?}"
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn compute_trigger_composite_score_respects_rule_weights_and_missing_dims() {
+        let full = compute_trigger_composite_score(Some(60.0), Some(50.0), Some(80.0), [2.0, 2.0, 1.0]);
+        assert!((full.unwrap() - 60.0).abs() < 1e-9);
+        let pre_open = compute_trigger_composite_score(Some(60.0), None, Some(90.0), [2.0, 2.0, 1.0]);
+        assert!((pre_open.unwrap() - 70.0).abs() < 1e-9);
+        let no_watch = compute_trigger_composite_score(Some(60.0), Some(10.0), Some(90.0), [2.0, 0.0, 1.0]);
+        assert!((no_watch.unwrap() - 70.0).abs() < 1e-9);
+        assert_eq!(compute_trigger_composite_score(None, None, None, [2.0, 2.0, 1.0]), None);
     }
 }

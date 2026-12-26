@@ -69,7 +69,6 @@ const PRICE_TICK_SIZE = 0.01;
 const DEFAULT_VOLUME_RATIO_THRESHOLD = 10;
 const DEFAULT_RANK_HIGHLIGHT_THRESHOLD = 300;
 const DEFAULT_TOP_LIMIT = 50;
-const DEFAULT_COMPOSITE_WEIGHT = 1;
 const SPEED_PERIOD_OPTIONS = [10, 30, 60] as const;
 
 const LS_KEY_SPEED_PERIOD = "am_speed_period";
@@ -78,11 +77,6 @@ const LS_KEY_SPEED_MIN_TICKS = "am_speed_min_ticks";
 const LS_KEY_VOLUME_RATIO_THRESHOLD = "am_volume_ratio_threshold";
 const LS_KEY_RANK_HIGHLIGHT_THRESHOLD = "am_rank_highlight_threshold";
 const LS_KEY_TOP_LIMIT = "am_top_limit";
-const LS_KEY_COMPOSITE_WEIGHT_TRIGGER = "am_composite_weight_trigger";
-const LS_KEY_COMPOSITE_WEIGHT_WATCH = "am_composite_weight_watch";
-const LS_KEY_COMPOSITE_WEIGHT_SIM = "am_composite_weight_sim";
-const LS_KEY_COMPOSITE_SIM_MODE = "am_composite_sim_mode";
-type CompositeSimMode = "advantage" | "defense" | "balanced";
 const LS_KEY_OTHER_SORT_EXPRESSION = "am_other_sort_expression";
 const LS_KEY_OTHER_SORT_DIRECTION = "am_other_sort_direction";
 const LS_KEY_COMPACT_MODE = "am_compact_mode";
@@ -171,6 +165,7 @@ type SortKey =
   | "composite_score"
   | "strategy_trigger"
   | "intraday_watch"
+  | "similarity_score"
   | "similarity_rank"
   | "similarity_defense_rank"
   | "other_sort_value"
@@ -186,6 +181,7 @@ const NORMAL_MODE_COLUMN_OPTIONS = [
   { key: "composite_score", label: "综合" },
   { key: "strategy_trigger", label: "触发策略" },
   { key: "intraday_watch", label: "盘中观察" },
+  { key: "similarity_score", label: "策略相似" },
   { key: "similarity_rank", label: "相似优势" },
   { key: "similarity_defense_rank", label: "相似排雷" },
   { key: "return_5d_pct", label: "五日涨幅" },
@@ -233,19 +229,8 @@ type MonitorRefreshConfig = {
   triggerLookbackDays: number;
 };
 
-type CompositeScoreBreakdown = {
-  score: number | null;
-  triggerPct: number | null;
-  watchPct: number | null;
-  simPct: number | null;
-};
-
 type DisplayRow = AllMarketMonitorRow & {
   speed_pct?: number | null;
-  composite_score?: number | null;
-  composite_trigger_pct?: number | null;
-  composite_watch_pct?: number | null;
-  composite_sim_pct?: number | null;
 };
 
 type SpeedHitRecord = DisplayRow & {
@@ -295,47 +280,32 @@ function parseNonNegativeIntegerInput(value: string, fallback: number) {
   return Math.max(0, Math.trunc(parsed));
 }
 
-function parseNonNegativeWeightInput(value: string, fallback: number) {
-  const trimmed = value.trim();
-  if (!trimmed) return fallback;
-  const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
-  return parsed;
-}
-
-function buildPercentileMap(
-  entries: Array<{ code: string; value: number }>,
-  higherIsBetter: boolean,
-): Map<string, number> {
-  const map = new Map<string, number>();
-  const n = entries.length;
-  if (n === 0) return map;
-  entries.sort((a, b) => (higherIsBetter ? a.value - b.value : b.value - a.value));
-  let i = 0;
-  while (i < n) {
-    let j = i;
-    while (j + 1 < n && entries[j + 1].value === entries[i].value) {
-      j += 1;
-    }
-    const pct = (((i + j) / 2 + 1) / n) * 100;
-    for (let k = i; k <= j; k += 1) {
-      map.set(entries[k].code, pct);
-    }
-    i = j + 1;
-  }
-  return map;
-}
-
-function formatCompositeScoreTitle(
-  row: DisplayRow,
-  weights: [number, number, number],
-) {
+function formatCompositeScoreTitle(row: DisplayRow) {
   if (!isFiniteNumber(row.composite_score)) {
-    return "触发分、观察分与相似榜均缺失或对应权重为 0";
+    return "未触发策略或触发策略缺少有效分项";
   }
-  const fmtDim = (label: string, pct: number | null | undefined) =>
-    isFiniteNumber(pct) ? `${label}分位 ${pct.toFixed(1)}` : `${label} 缺失(计0)`;
-  return `综合 ${row.composite_score.toFixed(1)}（${fmtDim("触发", row.composite_trigger_pct)} · ${fmtDim("观察", row.composite_watch_pct)} · ${fmtDim("相似", row.composite_sim_pct)} · 权重 ${weights[0]}:${weights[1]}:${weights[2]}）`;
+  const triggers = getStrategyTriggers(row);
+  let best = triggers.find((t) => isFiniteNumber(t.composite_score)) ?? null;
+  for (const t of triggers) {
+    if (
+      isFiniteNumber(t.composite_score) &&
+      (!best ||
+        !isFiniteNumber(best.composite_score) ||
+        t.composite_score > best.composite_score)
+    ) {
+      best = t;
+    }
+  }
+  if (!best) {
+    return `策略综合 ${row.composite_score.toFixed(1)}`;
+  }
+  const fmtDim = (label: string, value: number | null | undefined) =>
+    isFiniteNumber(value) ? `${label} ${value.toFixed(1)}` : `${label} --`;
+  const wText =
+    Array.isArray(best.composite_weights) && best.composite_weights.length === 3
+      ? ` · 权重 ${best.composite_weights.join(":")}`
+      : "";
+  return `综合 ${row.composite_score.toFixed(1)} · ${best.rule_name}（${fmtDim("推进", best.progress)} · ${fmtDim("观察", best.intraday_watch)} · ${fmtDim("相似", best.similarity_score)}${wText}）`;
 }
 
 function withDefaultText(value: string, fallback: number) {
@@ -609,6 +579,12 @@ function formatStrategyTriggerTitle(row: AllMarketMonitorRow) {
       if (isFiniteNumber(t.intraday_watch)) {
         parts.push(`盘中 ${t.intraday_watch.toFixed(1)}`);
       }
+      if (isFiniteNumber(t.similarity_score)) {
+        parts.push(`相似 ${t.similarity_score.toFixed(1)}`);
+      }
+      if (isFiniteNumber(t.composite_score)) {
+        parts.push(`综合 ${t.composite_score.toFixed(1)}`);
+      }
       if (isFiniteNumber(t.days_ago) && t.days_ago > 0) {
         parts.push(
           t.trade_date ? `前${t.days_ago}日 ${t.trade_date}` : `前${t.days_ago}日`,
@@ -881,37 +857,6 @@ export default function AllMarketMonitorPage() {
   const [topLimitText, setTopLimitText] = useState(() =>
     String(readLocalStorageNumber(LS_KEY_TOP_LIMIT, DEFAULT_TOP_LIMIT)),
   );
-  const [compositeWeightTriggerText, setCompositeWeightTriggerText] = useState(
-    () =>
-      String(
-        readLocalStorageNumber(
-          LS_KEY_COMPOSITE_WEIGHT_TRIGGER,
-          DEFAULT_COMPOSITE_WEIGHT,
-        ),
-      ),
-  );
-  const [compositeWeightWatchText, setCompositeWeightWatchText] = useState(() =>
-    String(
-      readLocalStorageNumber(
-        LS_KEY_COMPOSITE_WEIGHT_WATCH,
-        DEFAULT_COMPOSITE_WEIGHT,
-      ),
-    ),
-  );
-  const [compositeWeightSimText, setCompositeWeightSimText] = useState(() =>
-    String(
-      readLocalStorageNumber(
-        LS_KEY_COMPOSITE_WEIGHT_SIM,
-        DEFAULT_COMPOSITE_WEIGHT,
-      ),
-    ),
-  );
-  const [compositeSimMode, setCompositeSimMode] = useState<CompositeSimMode>(
-    () => {
-      const saved = readLocalStorageText(LS_KEY_COMPOSITE_SIM_MODE);
-      return saved === "defense" || saved === "balanced" ? saved : "advantage";
-    },
-  );
   const [otherSortExpression, setOtherSortExpression] = useState(() =>
     readLocalStorageText(LS_KEY_OTHER_SORT_EXPRESSION),
   );
@@ -1153,27 +1098,6 @@ export default function AllMarketMonitorPage() {
     () => parseNonNegativeIntegerInput(topLimitText, DEFAULT_TOP_LIMIT),
     [topLimitText],
   );
-  const compositeWeights = useMemo<[number, number, number]>(
-    () => [
-      parseNonNegativeWeightInput(
-        compositeWeightTriggerText,
-        DEFAULT_COMPOSITE_WEIGHT,
-      ),
-      parseNonNegativeWeightInput(
-        compositeWeightWatchText,
-        DEFAULT_COMPOSITE_WEIGHT,
-      ),
-      parseNonNegativeWeightInput(
-        compositeWeightSimText,
-        DEFAULT_COMPOSITE_WEIGHT,
-      ),
-    ],
-    [
-      compositeWeightTriggerText,
-      compositeWeightWatchText,
-      compositeWeightSimText,
-    ],
-  );
 
   useEffect(() => {
     if (!marketStatus) return;
@@ -1303,26 +1227,6 @@ export default function AllMarketMonitorPage() {
       // localStorage unavailable
     }
   }, [topLimit]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(
-        LS_KEY_COMPOSITE_WEIGHT_TRIGGER,
-        String(compositeWeights[0]),
-      );
-      localStorage.setItem(
-        LS_KEY_COMPOSITE_WEIGHT_WATCH,
-        String(compositeWeights[1]),
-      );
-      localStorage.setItem(
-        LS_KEY_COMPOSITE_WEIGHT_SIM,
-        String(compositeWeights[2]),
-      );
-      localStorage.setItem(LS_KEY_COMPOSITE_SIM_MODE, compositeSimMode);
-    } catch {
-      // localStorage unavailable
-    }
-  }, [compositeWeights, compositeSimMode]);
 
   useEffect(() => {
     try {
@@ -2016,77 +1920,6 @@ export default function AllMarketMonitorPage() {
     [groupSelection, selectedGroup],
   );
 
-  const compositeScoreMap = useMemo(() => {
-    const [wTrigger, wWatch, wSim] = compositeWeights;
-    const wSum = wTrigger + wWatch + wSim;
-    const result = new Map<string, CompositeScoreBreakdown>();
-    if (wSum <= 0 || rows.length === 0) return result;
-
-    const triggerEntries: Array<{ code: string; value: number }> = [];
-    const watchEntries: Array<{ code: string; value: number }> = [];
-    const simAdvEntries: Array<{ code: string; value: number }> = [];
-    const simDefEntries: Array<{ code: string; value: number }> = [];
-
-    for (const row of rows) {
-      const topTrigger = getTopStrategyTrigger(row);
-      const triggerVal = isFiniteNumber(row.max_trigger_progress)
-        ? row.max_trigger_progress
-        : topTrigger && isFiniteNumber(topTrigger.progress)
-          ? topTrigger.progress
-          : null;
-      if (triggerVal !== null) {
-        triggerEntries.push({ code: row.ts_code, value: triggerVal });
-      }
-      if (isFiniteNumber(row.max_intraday_watch)) {
-        watchEntries.push({ code: row.ts_code, value: row.max_intraday_watch });
-      }
-      if (isFiniteNumber(row.similarity_rank) && row.similarity_rank > 0) {
-        simAdvEntries.push({ code: row.ts_code, value: row.similarity_rank });
-      }
-      if (
-        isFiniteNumber(row.similarity_defense_rank) &&
-        row.similarity_defense_rank > 0
-      ) {
-        simDefEntries.push({
-          code: row.ts_code,
-          value: row.similarity_defense_rank,
-        });
-      }
-    }
-
-    const triggerPctMap = buildPercentileMap(triggerEntries, true);
-    const watchPctMap = buildPercentileMap(watchEntries, true);
-    const simAdvPctMap = buildPercentileMap(simAdvEntries, false);
-    const simDefPctMap = buildPercentileMap(simDefEntries, false);
-
-    for (const row of rows) {
-      const triggerPct = triggerPctMap.get(row.ts_code) ?? null;
-      const watchPct = watchPctMap.get(row.ts_code) ?? null;
-      const advPct = simAdvPctMap.get(row.ts_code) ?? null;
-      const defPct = simDefPctMap.get(row.ts_code) ?? null;
-      const simPct =
-        compositeSimMode === "defense"
-          ? defPct
-          : compositeSimMode === "balanced"
-            ? advPct !== null && defPct !== null
-              ? (advPct + defPct) / 2
-              : advPct ?? defPct
-            : advPct;
-      const hasAnyWeighted =
-        (wTrigger > 0 && triggerPct !== null) ||
-        (wWatch > 0 && watchPct !== null) ||
-        (wSim > 0 && simPct !== null);
-      if (!hasAnyWeighted) continue;
-      const score =
-        ((triggerPct ?? 0) * wTrigger +
-          (watchPct ?? 0) * wWatch +
-          (simPct ?? 0) * wSim) /
-        wSum;
-      result.set(row.ts_code, { score, triggerPct, watchPct, simPct });
-    }
-    return result;
-  }, [rows, compositeWeights, compositeSimMode]);
-
   const displayRows = useMemo<DisplayRow[]>(() => {
     const filteredRows = rows
       .filter((row) => !searchStock || row.ts_code === searchStock.ts_code)
@@ -2105,17 +1938,10 @@ export default function AllMarketMonitorPage() {
           getStrategyTriggers(row).length > 0,
       )
       .filter((row) => !showTemplateHitsOnly || getTemplateHits(row).length > 0)
-      .map((row) => {
-        const composite = compositeScoreMap.get(row.ts_code);
-        return {
-          ...row,
-          speed_pct: speedMap.get(row.ts_code) ?? null,
-          composite_score: composite?.score ?? null,
-          composite_trigger_pct: composite?.triggerPct ?? null,
-          composite_watch_pct: composite?.watchPct ?? null,
-          composite_sim_pct: composite?.simPct ?? null,
-        };
-      });
+      .map((row) => ({
+        ...row,
+        speed_pct: speedMap.get(row.ts_code) ?? null,
+      }));
 
     const sortDefinitions = {
       composite_score: { value: (row: DisplayRow) => row.composite_score },
@@ -2133,6 +1959,7 @@ export default function AllMarketMonitorPage() {
         },
       },
       intraday_watch: { value: (row: DisplayRow) => row.max_intraday_watch },
+      similarity_score: { value: (row: DisplayRow) => row.max_similarity_score },
       similarity_rank: { value: (row: DisplayRow) => row.similarity_rank },
       similarity_defense_rank: {
         value: (row: DisplayRow) => row.similarity_defense_rank,
@@ -2207,7 +2034,6 @@ export default function AllMarketMonitorPage() {
     return [...templateHitRows, ...normalRows].slice(0, topLimit);
   }, [
     boardFilter,
-    compositeScoreMap,
     strategyTriggeredOnly,
     watchlistCodeSet,
     groupCodes,
@@ -2504,10 +2330,7 @@ export default function AllMarketMonitorPage() {
           const triggerDisplay = getStrategyTriggerDisplay(row);
           const triggerLabel = formatStrategyTriggerLabel(row);
           const triggerTitle = formatStrategyTriggerTitle(row);
-          const compositeTitle = formatCompositeScoreTitle(
-            row,
-            compositeWeights,
-          );
+          const compositeTitle = formatCompositeScoreTitle(row);
           const rankSimHighlighted = isRankHighlight(
             row.similarity_rank,
             rankHighlightThreshold,
@@ -2676,6 +2499,20 @@ export default function AllMarketMonitorPage() {
                     >
                       {isFiniteNumber(row.max_intraday_watch)
                         ? formatNumber(row.max_intraday_watch, 1)
+                        : "--"}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("similarity_score") ? (
+                    <td
+                      className="all-market-intraday-watch-col all-market-basic-col"
+                      title={
+                        isFiniteNumber(row.max_similarity_score)
+                          ? triggerTitle || "策略绑定的相似层得分"
+                          : "当前触发策略未配置 similarity_score 或缺少相似数据"
+                      }
+                    >
+                      {isFiniteNumber(row.max_similarity_score)
+                        ? formatNumber(row.max_similarity_score, 1)
                         : "--"}
                     </td>
                   ) : null}
@@ -2902,7 +2739,6 @@ export default function AllMarketMonitorPage() {
       navigationItems,
       showOtherSortColumn,
       showCompositeScoreColumn,
-      compositeWeights,
       changePctNewHighTimes,
       volumeRatioNewHighTimes,
       openTemplateTsCode,
@@ -3516,10 +3352,7 @@ export default function AllMarketMonitorPage() {
                               {isFiniteNumber(row.composite_score) ? (
                                 <span
                                   className="m-chip m-chip-accent"
-                                  title={formatCompositeScoreTitle(
-                                    row,
-                                    compositeWeights,
-                                  )}
+                                  title={formatCompositeScoreTitle(row)}
                                 >
                                   综合 {formatNumber(row.composite_score, 1)}
                                 </span>
@@ -3617,6 +3450,19 @@ export default function AllMarketMonitorPage() {
                         title="由已触发策略各自配置的 intraday_watch 表达式在盘中实时计算；未配置的策略留空"
                       >
                         {renderSortHeader("盘中观察", "intraday_watch")}
+                      </th>
+                    ) : null}
+                    {compactMode ||
+                    normalVisibleColumnSet.has("similarity_score") ? (
+                      <th
+                        className="all-market-intraday-watch-col all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "similarity_score",
+                          sortDirection,
+                        )}
+                        title="由已触发策略各自配置的 similarity_score 表达式基于相似榜客观指标计算；未配置的策略留空"
+                      >
+                        {renderSortHeader("策略相似", "similarity_score")}
                       </th>
                     ) : null}
                     {compactMode ||
@@ -4510,85 +4356,9 @@ export default function AllMarketMonitorPage() {
                   </select>
                 </label>
 
-                <div className="all-market-composite-weights">
-                  <div className="all-market-composite-weights-head">
-                    <span>综合排序权重（触发 / 观察 / 相似）</span>
-                    <button
-                      type="button"
-                      className="all-market-column-picker-btn"
-                      onClick={() => {
-                        setCompositeWeightTriggerText(
-                          String(DEFAULT_COMPOSITE_WEIGHT),
-                        );
-                        setCompositeWeightWatchText(
-                          String(DEFAULT_COMPOSITE_WEIGHT),
-                        );
-                        setCompositeWeightSimText(
-                          String(DEFAULT_COMPOSITE_WEIGHT),
-                        );
-                      }}
-                    >
-                      重置 1:1:1
-                    </button>
-                  </div>
-                  <div className="all-market-composite-weights-grid">
-                    <label className="settings-field">
-                      <span>触发分</span>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.5"
-                        value={compositeWeightTriggerText}
-                        onChange={(event) =>
-                          setCompositeWeightTriggerText(event.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="settings-field">
-                      <span>观察分</span>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.5"
-                        value={compositeWeightWatchText}
-                        onChange={(event) =>
-                          setCompositeWeightWatchText(event.target.value)
-                        }
-                      />
-                    </label>
-                    <label className="settings-field">
-                      <span>相似榜</span>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.5"
-                        value={compositeWeightSimText}
-                        onChange={(event) =>
-                          setCompositeWeightSimText(event.target.value)
-                        }
-                      />
-                    </label>
-                  </div>
-                  <label className="settings-field">
-                    <span>相似榜接入维度</span>
-                    <select
-                      value={compositeSimMode}
-                      onChange={(event) => {
-                        const v = event.target.value;
-                        setCompositeSimMode(
-                          v === "defense" || v === "balanced" ? v : "advantage",
-                        );
-                      }}
-                    >
-                      <option value="advantage">同波优势榜（纯同板超额，适合进攻/均衡）</option>
-                      <option value="defense">防守排雷榜（纯爆雷率 dd8 升序，适合稳健降回撤）</option>
-                      <option value="balanced">双榜等权（50% 优势分位 + 50% 排雷分位）</option>
-                    </select>
-                  </label>
-                  <p className="settings-section-note">
-                    三项先在全市场有效样本内转为 0～100 百分位（名次越靠前分越高），缺项计 0 分，再按权重加权平均。
-                  </p>
-                </div>
+                <p className="settings-section-note">
+                  综合分与相似分由各触发策略在 score_rule.toml 中绑定的 similarity_score 与 composite_weights 由后端直接计算，本页仅负责展示与排序。
+                </p>
 
                 <div className="all-market-switch-group">
                   <label className="all-market-setting-switch">

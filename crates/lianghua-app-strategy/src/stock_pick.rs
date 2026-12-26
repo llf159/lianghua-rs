@@ -263,9 +263,10 @@ fn collect_expression_stock_pick_runtime_keys(stmts: &Stmts) -> HashSet<String> 
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&[stmts]);
-    let injected_keys = (["RANK", "SCORE", "S_RANK", "S_DEF_RANK", "ZHANG", "TOTAL_MV_YI"])
+    let injected_keys = (["RANK", "SCORE", "ZHANG", "TOTAL_MV_YI"])
         .iter()
         .copied()
+        .chain(crate::data::SIMILARITY_RUNTIME_FIELDS)
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
         .collect::<Vec<_>>();
@@ -434,8 +435,9 @@ pub fn run_expression_stock_pick(
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&[&stmts]);
     let needs_rank_score = expr_program_uses_runtime_key(&stmts, "RANK")
         || expr_program_uses_runtime_key(&stmts, "SCORE");
-    let needs_similarity_rank = expr_program_uses_runtime_key(&stmts, "S_RANK")
-        || expr_program_uses_runtime_key(&stmts, "S_DEF_RANK");
+    let needs_similarity_rank = crate::data::SIMILARITY_RUNTIME_FIELDS
+        .iter()
+        .any(|key| expr_program_uses_runtime_key(&stmts, key));
     let query_start_date = calc_query_start_date(source_path, warmup_need, &resolved_start_date)?;
     let need_rows = calc_query_need_rows(
         source_path,
