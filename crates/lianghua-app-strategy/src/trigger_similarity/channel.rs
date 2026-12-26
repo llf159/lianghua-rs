@@ -215,8 +215,8 @@ pub(super) fn indicator_channel_groups(columns: &[String]) -> Vec<u8> {
             let lower = name.to_ascii_lowercase();
             match lower.as_str() {
                 "rsv_c30" | "rsv_c90" | "j_w" | "j_m" => return 0,
-                "duokong_short" | "duokong_long" | "diff" | "dea" | "dif_w" | "dea_w"
-                | "dif_m" | "dea_m" | "c_sigma" => return 1,
+                "duokong_short" | "duokong_long" | "diff" | "dea" | "dif_w" | "dea_w" | "dif_m"
+                | "dea_m" | "c_sigma" => return 1,
                 "brick" | "er" | "bupiao_short" | "bupiao_long" => return 2,
                 "mfv_r" | "lgv_r" => return 3,
                 _ => {}
@@ -1142,6 +1142,378 @@ impl PackedChannelMatrix {
     }
 }
 
+/// 融合 `PV_clean` 与 `IND_clean` 的紧凑 `f32` 候选矩阵，用于按目标块执行 Cache-Blocked SGEMM。
+/// 仅接管两通道均无缺失且非回退的绝大多数候选（约 >98%），其余候选保留在 `slow_orig_indices`
+/// 走精确逐通道回退，保证与逐股 `PackedChannelMatrix::similarity` 语义一致。
+pub(super) struct FusedCandidateMatrix {
+    enabled: bool,
+    fused_stride: usize,
+    has_state: bool,
+    pv_dot_scale: f32,
+    ind_weight_frac: f32,
+    base_const: f64,
+    state_weight: f64,
+    fast_orig_indices: Vec<usize>,
+    slow_orig_indices: Vec<usize>,
+    values: Vec<f32>,
+    state_vals: Vec<[f32; 2]>,
+}
+
+impl FusedCandidateMatrix {
+    pub(super) fn build(
+        pv: &PackedChannelMatrix,
+        ind: &PackedChannelMatrix,
+        candidate_count: usize,
+    ) -> Self {
+        let total_weight = PRICE_VOLUME_SIMILARITY_WEIGHT + INDICATOR_SIMILARITY_WEIGHT;
+        let compatible = candidate_count > 0
+            && total_weight > EPS
+            && pv.num_channels > 0
+            && pv.all_group_zero
+            && pv.num_states <= 1
+            && pv.vec_stride > 0
+            && ind.num_channels > 0
+            && !ind.all_group_zero
+            && ind.num_states == 0
+            && ind.active_groups > 0
+            && ind.vec_stride > 0;
+        if !compatible {
+            return Self {
+                enabled: false,
+                fused_stride: 0,
+                has_state: false,
+                pv_dot_scale: 0.0,
+                ind_weight_frac: 0.0,
+                base_const: 0.0,
+                state_weight: 0.0,
+                fast_orig_indices: Vec::new(),
+                slow_orig_indices: (0..candidate_count).collect(),
+                values: Vec::new(),
+                state_vals: Vec::new(),
+            };
+        }
+
+        let fused_stride = pv.vec_stride + ind.vec_stride;
+        let has_state = pv.num_states == 1;
+        let pv_denom = (pv.num_channels + pv.num_states) as f64;
+        let w_pv_frac = PRICE_VOLUME_SIMILARITY_WEIGHT / total_weight;
+        let w_ind_frac = INDICATOR_SIMILARITY_WEIGHT / total_weight;
+        let pv_dot_scale = (w_pv_frac * 50.0 / pv_denom) as f32;
+        let state_weight = if has_state { w_pv_frac / pv_denom } else { 0.0 };
+        let base_const = w_pv_frac * (50.0 * pv.num_channels as f64 / pv_denom) + w_ind_frac * 50.0;
+
+        let mut fast_orig_indices = Vec::with_capacity(candidate_count);
+        let mut slow_orig_indices = Vec::new();
+        for i in 0..candidate_count {
+            let pv_ok = pv.fallback[i] == 0
+                && pv.all_nonzero[i] != 0
+                && (!has_state || pv.state_valid[i] != 0);
+            let ind_ok = ind.fallback[i] == 0 && ind.all_nonzero[i] != 0;
+            if pv_ok && ind_ok {
+                fast_orig_indices.push(i);
+            } else {
+                slow_orig_indices.push(i);
+            }
+        }
+
+        let fast_len = fast_orig_indices.len();
+        let mut values = Vec::with_capacity(fast_len * fused_stride);
+        let mut state_vals = if has_state {
+            Vec::with_capacity(fast_len)
+        } else {
+            Vec::new()
+        };
+        for &orig in &fast_orig_indices {
+            let pv_base = orig * pv.vec_stride;
+            values.extend_from_slice(&pv.values[pv_base..pv_base + pv.vec_stride]);
+            let ind_base = orig * ind.vec_stride;
+            values.extend_from_slice(&ind.values[ind_base..ind_base + ind.vec_stride]);
+            if has_state {
+                state_vals.push(pv.state_vals[orig]);
+            }
+        }
+
+        Self {
+            enabled: fast_len > 0,
+            fused_stride,
+            has_state,
+            pv_dot_scale,
+            ind_weight_frac: w_ind_frac as f32,
+            base_const,
+            state_weight,
+            fast_orig_indices,
+            slow_orig_indices,
+            values,
+            state_vals,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub(super) fn fused_stride(&self) -> usize {
+        self.fused_stride
+    }
+
+    #[inline]
+    pub(super) fn has_state(&self) -> bool {
+        self.has_state
+    }
+
+    #[inline]
+    pub(super) fn base_const(&self) -> f64 {
+        self.base_const
+    }
+
+    #[inline]
+    pub(super) fn state_weight(&self) -> f64 {
+        self.state_weight
+    }
+
+    #[inline]
+    pub(super) fn fast_orig_indices(&self) -> &[usize] {
+        &self.fast_orig_indices
+    }
+
+    #[inline]
+    pub(super) fn slow_orig_indices(&self) -> &[usize] {
+        &self.slow_orig_indices
+    }
+
+    #[inline]
+    pub(super) fn state_vals(&self) -> &[[f32; 2]] {
+        &self.state_vals
+    }
+
+    /// 将符合快速路径的目标股编码到融合向量中，返回其状态坐标（无状态时为 `[0.0, 0.0]`）。
+    pub(super) fn try_pack_target(
+        &self,
+        pv_target: &PackedTargetChannel,
+        ind_target: &PackedTargetChannel,
+        out: &mut Vec<f32>,
+    ) -> Option<[f32; 2]> {
+        if !self.enabled
+            || !pv_target.compatible
+            || !pv_target.all_nonzero
+            || (self.has_state && pv_target.state_valid.first().copied().unwrap_or(0) == 0)
+            || !ind_target.compatible
+            || !ind_target.all_nonzero
+            || ind_target.weighted_values.is_empty()
+            || pv_target.raw_values.len() + ind_target.weighted_values.len() != self.fused_stride
+        {
+            return None;
+        }
+        let pv_scale = self.pv_dot_scale;
+        let ind_scale = self.ind_weight_frac;
+        out.reserve(self.fused_stride);
+        out.extend(pv_target.raw_values.iter().map(|&v| v * pv_scale));
+        out.extend(ind_target.weighted_values.iter().map(|&v| v * ind_scale));
+        Some(if self.has_state {
+            pv_target.state_vals[0]
+        } else {
+            [0.0, 0.0]
+        })
+    }
+
+    /// 计算 `target_block (num_targets × fused_stride)` 与候选分片 `(tile_len × fused_stride)^T` 的点积。
+    /// 使用 3×4 AVX2+FMA 寄存器分块微内核（零外部 BLAS 依赖，ARM64/无 FMA 走 4×4 便携回退），
+    /// 将候选矩阵留在 L2/L3 缓存内跨目标股复用，消除逐股 GEMV 的内存带宽瓶颈。
+    pub(super) fn sgemm_tile(
+        &self,
+        target_block: &[f32],
+        num_targets: usize,
+        tile_start: usize,
+        tile_len: usize,
+        out_dots: &mut [f32],
+    ) {
+        debug_assert_eq!(target_block.len(), num_targets * self.fused_stride);
+        debug_assert!(out_dots.len() >= num_targets * tile_len);
+        if num_targets == 0 || tile_len == 0 {
+            return;
+        }
+        let k = self.fused_stride;
+        let cand_slice = &self.values[tile_start * k..(tile_start + tile_len) * k];
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            unsafe {
+                sgemm_nt_avx2_fma(target_block, cand_slice, out_dots, num_targets, tile_len, k);
+            }
+            return;
+        }
+        sgemm_nt_portable(target_block, cand_slice, out_dots, num_targets, tile_len, k);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn sgemm_nt_avx2_fma(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
+    use std::arch::x86_64::*;
+    let k8 = k & !7;
+    let m3 = m - (m % 3);
+    let n4 = n & !3;
+
+    // 3×4 寄存器分块微内核：12 个 YMM 累加器 + 3 个 A 寄存器 + 1 个 B 寄存器 = 16 YMM 零溢出
+    let mut i = 0;
+    while i < m3 {
+        let a0 = unsafe { a.as_ptr().add(i * k) };
+        let a1 = unsafe { a.as_ptr().add((i + 1) * k) };
+        let a2 = unsafe { a.as_ptr().add((i + 2) * k) };
+
+        let mut j = 0;
+        while j < n4 {
+            let b0 = unsafe { b.as_ptr().add(j * k) };
+            let b1 = unsafe { b.as_ptr().add((j + 1) * k) };
+            let b2 = unsafe { b.as_ptr().add((j + 2) * k) };
+            let b3 = unsafe { b.as_ptr().add((j + 3) * k) };
+
+            let mut c00 = _mm256_setzero_ps();
+            let mut c01 = _mm256_setzero_ps();
+            let mut c02 = _mm256_setzero_ps();
+            let mut c03 = _mm256_setzero_ps();
+            let mut c10 = _mm256_setzero_ps();
+            let mut c11 = _mm256_setzero_ps();
+            let mut c12 = _mm256_setzero_ps();
+            let mut c13 = _mm256_setzero_ps();
+            let mut c20 = _mm256_setzero_ps();
+            let mut c21 = _mm256_setzero_ps();
+            let mut c22 = _mm256_setzero_ps();
+            let mut c23 = _mm256_setzero_ps();
+
+            let mut kk = 0;
+            while kk < k8 {
+                let va0 = unsafe { _mm256_loadu_ps(a0.add(kk)) };
+                let va1 = unsafe { _mm256_loadu_ps(a1.add(kk)) };
+                let va2 = unsafe { _mm256_loadu_ps(a2.add(kk)) };
+
+                let vb0 = unsafe { _mm256_loadu_ps(b0.add(kk)) };
+                c00 = _mm256_fmadd_ps(va0, vb0, c00);
+                c10 = _mm256_fmadd_ps(va1, vb0, c10);
+                c20 = _mm256_fmadd_ps(va2, vb0, c20);
+
+                let vb1 = unsafe { _mm256_loadu_ps(b1.add(kk)) };
+                c01 = _mm256_fmadd_ps(va0, vb1, c01);
+                c11 = _mm256_fmadd_ps(va1, vb1, c11);
+                c21 = _mm256_fmadd_ps(va2, vb1, c21);
+
+                let vb2 = unsafe { _mm256_loadu_ps(b2.add(kk)) };
+                c02 = _mm256_fmadd_ps(va0, vb2, c02);
+                c12 = _mm256_fmadd_ps(va1, vb2, c12);
+                c22 = _mm256_fmadd_ps(va2, vb2, c22);
+
+                let vb3 = unsafe { _mm256_loadu_ps(b3.add(kk)) };
+                c03 = _mm256_fmadd_ps(va0, vb3, c03);
+                c13 = _mm256_fmadd_ps(va1, vb3, c13);
+                c23 = _mm256_fmadd_ps(va2, vb3, c23);
+
+                kk += 8;
+            }
+
+            let mut s00 = unsafe { hsum256_ps(c00) };
+            let mut s01 = unsafe { hsum256_ps(c01) };
+            let mut s02 = unsafe { hsum256_ps(c02) };
+            let mut s03 = unsafe { hsum256_ps(c03) };
+            let mut s10 = unsafe { hsum256_ps(c10) };
+            let mut s11 = unsafe { hsum256_ps(c11) };
+            let mut s12 = unsafe { hsum256_ps(c12) };
+            let mut s13 = unsafe { hsum256_ps(c13) };
+            let mut s20 = unsafe { hsum256_ps(c20) };
+            let mut s21 = unsafe { hsum256_ps(c21) };
+            let mut s22 = unsafe { hsum256_ps(c22) };
+            let mut s23 = unsafe { hsum256_ps(c23) };
+
+            while kk < k {
+                let fa0 = unsafe { *a0.add(kk) };
+                let fa1 = unsafe { *a1.add(kk) };
+                let fa2 = unsafe { *a2.add(kk) };
+                let fb0 = unsafe { *b0.add(kk) };
+                let fb1 = unsafe { *b1.add(kk) };
+                let fb2 = unsafe { *b2.add(kk) };
+                let fb3 = unsafe { *b3.add(kk) };
+                s00 += fa0 * fb0;
+                s01 += fa0 * fb1;
+                s02 += fa0 * fb2;
+                s03 += fa0 * fb3;
+                s10 += fa1 * fb0;
+                s11 += fa1 * fb1;
+                s12 += fa1 * fb2;
+                s13 += fa1 * fb3;
+                s20 += fa2 * fb0;
+                s21 += fa2 * fb1;
+                s22 += fa2 * fb2;
+                s23 += fa2 * fb3;
+                kk += 1;
+            }
+
+            let r0 = i * n + j;
+            let r1 = (i + 1) * n + j;
+            let r2 = (i + 2) * n + j;
+            c[r0] = s00;
+            c[r0 + 1] = s01;
+            c[r0 + 2] = s02;
+            c[r0 + 3] = s03;
+            c[r1] = s10;
+            c[r1 + 1] = s11;
+            c[r1 + 2] = s12;
+            c[r1 + 3] = s13;
+            c[r2] = s20;
+            c[r2 + 1] = s21;
+            c[r2 + 2] = s22;
+            c[r2 + 3] = s23;
+            j += 4;
+        }
+        while j < n {
+            let b_row = &b[j * k..(j + 1) * k];
+            c[i * n + j] = dot_product_f32(&a[i * k..(i + 1) * k], b_row);
+            c[(i + 1) * n + j] = dot_product_f32(&a[(i + 1) * k..(i + 2) * k], b_row);
+            c[(i + 2) * n + j] = dot_product_f32(&a[(i + 2) * k..(i + 3) * k], b_row);
+            j += 1;
+        }
+        i += 3;
+    }
+    while i < m {
+        let a_row = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            c[i * n + j] = dot_product_f32(a_row, &b[j * k..(j + 1) * k]);
+        }
+        i += 1;
+    }
+}
+
+fn sgemm_nt_portable(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
+    for i in 0..m {
+        let a_row = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            c[i * n + j] = dot_product_f32(a_row, &b[j * k..(j + 1) * k]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::trigger_similarity::ANCHOR_CHUNK_SIZE;
@@ -1161,6 +1533,72 @@ mod tests {
     use crate::trigger_similarity::ranking::samples::build_ranking_samples_for_chunk;
     use crate::trigger_similarity::ranking::samples::load_history_anchors;
     use crate::trigger_similarity::sample::load_benchmark_rows;
+
+    #[test]
+    fn fused_candidate_matrix_matches_exact_channel_similarity() {
+        let make_pv = |a: f64, b: f64, st: Option<[f64; 2]>| {
+            let mut fp =
+                build_channel_fingerprint(vec![Some(vec![a, b, 0.5]), Some(vec![-b, a, 0.25])]);
+            fp.state_values = vec![st];
+            fp
+        };
+        let make_ind = |a: f64, b: f64, c: f64, missing: bool| {
+            let mut fp = build_channel_fingerprint(vec![
+                Some(vec![a, b]),
+                if missing { None } else { Some(vec![b, c]) },
+                Some(vec![c, -a]),
+            ]);
+            fp.channel_groups = vec![0, 0, 1];
+            fp
+        };
+
+        let cand_pvs = vec![
+            make_pv(0.8, 0.4, Some([0.3, -0.2])),
+            make_pv(-0.5, 0.9, Some([-0.8, 0.6])),
+            make_pv(0.2, -0.7, None), // slow candidate (missing state)
+            make_pv(0.6, 0.1, Some([1.1, 0.4])),
+        ];
+        let cand_inds = vec![
+            make_ind(0.7, 0.2, -0.4, false),
+            make_ind(-0.3, 0.8, 0.5, false),
+            make_ind(0.4, 0.1, 0.9, false),
+            make_ind(0.5, -0.2, 0.3, true), // slow candidate (missing indicator channel)
+        ];
+        let pv_mat = super::PackedChannelMatrix::build(cand_pvs.len(), |i| &cand_pvs[i]);
+        let ind_mat = super::PackedChannelMatrix::build(cand_inds.len(), |i| &cand_inds[i]);
+        let fused = super::FusedCandidateMatrix::build(&pv_mat, &ind_mat, cand_pvs.len());
+        assert!(fused.is_enabled());
+        assert_eq!(fused.fast_orig_indices(), &[0, 1]);
+        assert_eq!(fused.slow_orig_indices(), &[2, 3]);
+
+        let tgt_pv = make_pv(0.5, 0.6, Some([0.1, 0.2]));
+        let tgt_ind = make_ind(0.6, -0.1, 0.7, false);
+        let p_pv = pv_mat.prepare_target(&tgt_pv);
+        let p_ind = ind_mat.prepare_target(&tgt_ind);
+        let mut t_vec = Vec::new();
+        let t_st = fused
+            .try_pack_target(&p_pv, &p_ind, &mut t_vec)
+            .expect("fast target should pack");
+        let mut dots = vec![0.0f32; fused.fast_orig_indices().len()];
+        fused.sgemm_tile(&t_vec, 1, 0, fused.fast_orig_indices().len(), &mut dots);
+
+        for (j, &orig_idx) in fused.fast_orig_indices().iter().enumerate() {
+            let expected = final_similarity(
+                pv_mat.similarity(&p_pv, &tgt_pv, orig_idx, &cand_pvs[orig_idx]),
+                ind_mat.similarity(&p_ind, &tgt_ind, orig_idx, &cand_inds[orig_idx]),
+            );
+            let c_st = fused.state_vals()[j];
+            let dist = ((t_st[0] - c_st[0]) as f64).hypot((t_st[1] - c_st[1]) as f64);
+            let actual = (fused.base_const()
+                + dots[j] as f64
+                + fused.state_weight() * (100.0 / (1.0 + dist)))
+                .clamp(0.0, 100.0);
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "idx={orig_idx}: actual={actual} expected={expected}"
+            );
+        }
+    }
 
     #[test]
     fn duplicate_indicator_columns_do_not_change_family_weights() {

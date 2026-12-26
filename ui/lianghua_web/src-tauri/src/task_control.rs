@@ -70,9 +70,8 @@ async fn begin(
     lane: &'static str,
 ) -> Result<Arc<Session>, String> {
     validate_task_id(&id)?;
-    let source = duckdb::strip_windows_verbatim_prefix(
-        fs::canonicalize(source).map_err(|e| e.to_string())?,
-    );
+    let source =
+        duckdb::strip_windows_verbatim_prefix(fs::canonicalize(source).map_err(|e| e.to_string())?);
     let (sender, receiver) = mpsc::channel();
     let session = Arc::new(Session {
         id: id.clone(),

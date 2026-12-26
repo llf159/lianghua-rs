@@ -114,10 +114,18 @@ impl SharedHandle {
 impl Drop for SharedHandle {
     fn drop(&mut self) {
         // 先彻底释放底层 DuckDB 主连接与操作系统文件句柄，再通知等待中的写请求。
-        let primary = self.primary.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let primary = self
+            .primary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         drop(primary);
 
-        let mut map = self.registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(Entry::Active(weak)) = map.get(&self.key) {
             if weak.strong_count() == 0 {
                 map.remove(&self.key);
@@ -136,7 +144,11 @@ struct OpeningGuard<'a> {
 impl Drop for OpeningGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let mut map = self.registry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .registry
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if matches!(map.get(&self.key), Some(Entry::Opening)) {
                 map.remove(&self.key);
             }
@@ -308,13 +320,17 @@ mod tests {
         let registry = SharedRegistry::new();
 
         {
-            let rw1 = registry.open_with_flags(&db_path, Config::default()).unwrap();
+            let rw1 = registry
+                .open_with_flags(&db_path, Config::default())
+                .unwrap();
             rw1.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (42);")
                 .unwrap();
 
             let ro_cfg = Config::default().access_mode(AccessMode::ReadOnly).unwrap();
             let ro = registry.open_with_flags(&db_path, ro_cfg).unwrap();
-            let rw2 = registry.open_with_flags(&db_path, Config::default()).unwrap();
+            let rw2 = registry
+                .open_with_flags(&db_path, Config::default())
+                .unwrap();
 
             assert!(Arc::ptr_eq(
                 rw1.shared_handle().unwrap(),
@@ -350,7 +366,9 @@ mod tests {
         let registry = SharedRegistry::new();
 
         {
-            let init = registry.open_with_flags(&db_path, Config::default()).unwrap();
+            let init = registry
+                .open_with_flags(&db_path, Config::default())
+                .unwrap();
             init.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1);")
                 .unwrap();
         }
@@ -389,7 +407,9 @@ mod tests {
         let registry = SharedRegistry::new();
 
         {
-            let init = registry.open_with_flags(&db_path, Config::default()).unwrap();
+            let init = registry
+                .open_with_flags(&db_path, Config::default())
+                .unwrap();
             init.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (7);")
                 .unwrap();
         }

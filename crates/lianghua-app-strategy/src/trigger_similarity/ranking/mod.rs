@@ -88,9 +88,9 @@ pub(super) fn set_ranking_progress(phase: &str, message: &str, completed: usize,
         return;
     }
     let now = now_epoch_seconds();
-    let phase_changed = progress.as_ref().is_none_or(|item| {
-        item.phase != phase || item.batch_current_day != batch_current_day
-    });
+    let phase_changed = progress
+        .as_ref()
+        .is_none_or(|item| item.phase != phase || item.batch_current_day != batch_current_day);
     let started_at_epoch_seconds = progress
         .as_ref()
         .map(|item| item.started_at_epoch_seconds)

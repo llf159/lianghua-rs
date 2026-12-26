@@ -1636,14 +1636,12 @@ fn eval_market_val_to_f64(val: Value, n_days: usize) -> Vec<Option<f64>> {
             .iter()
             .map(|o| o.filter(|v| v.is_finite()))
             .collect(),
-        other @ (Value::LatestNum { .. } | Value::SeriesWithTail { .. }) => {
-            other
-                .into_num_series(n_days)
-                .unwrap_or_else(|_| vec![None; n_days])
-                .into_iter()
-                .map(|o| o.filter(|v| v.is_finite()))
-                .collect()
-        }
+        other @ (Value::LatestNum { .. } | Value::SeriesWithTail { .. }) => other
+            .into_num_series(n_days)
+            .unwrap_or_else(|_| vec![None; n_days])
+            .into_iter()
+            .map(|o| o.filter(|v| v.is_finite()))
+            .collect(),
         Value::Bool(t) => vec![
             match t {
                 Truth::True => Some(1.0),

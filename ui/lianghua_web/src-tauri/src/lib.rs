@@ -988,10 +988,7 @@ async fn run_strategy_trigger_similarity_ranking_range(
     crate::task_control::run(
         app.clone(),
         task_id.unwrap_or_else(|| {
-            format!(
-                "similarity-batch-{}",
-                chrono::Utc::now().timestamp_millis()
-            )
+            format!("similarity-batch-{}", chrono::Utc::now().timestamp_millis())
         }),
         source_path.clone(),
         task_group,

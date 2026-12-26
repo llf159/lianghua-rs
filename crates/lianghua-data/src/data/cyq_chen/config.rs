@@ -735,9 +735,9 @@ impl ChipChangeConfig {
             .iter()
             .any(|strategy| program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAC"]));
         let main_cost_uses_series = uses_main_cost_history
-            && strategies.iter().any(|strategy| {
-                program_uses_keys_in_window_call(&strategy.when_ast, &["CYQ_MAC"])
-            });
+            && strategies
+                .iter()
+                .any(|strategy| program_uses_keys_in_window_call(&strategy.when_ast, &["CYQ_MAC"]));
         let uses_main_known_history = strategies.iter().any(|strategy| {
             program_depends_on_runtime_keys(&strategy.when_ast, &["CYQ_MAIN_KNOWN"])
         });
@@ -1119,7 +1119,16 @@ fn program_uses_keys_in_window_call(program: &Stmts, keys: &[&str]) -> bool {
             Expr::Call { name, args } => {
                 let is_point = matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "ABS" | "MAX" | "MIN" | "DIV" | "IF" | "NOT" | "ISVALID" | "ROUND" | "FLOOR" | "CEIL"
+                    "ABS"
+                        | "MAX"
+                        | "MIN"
+                        | "DIV"
+                        | "IF"
+                        | "NOT"
+                        | "ISVALID"
+                        | "ROUND"
+                        | "FLOOR"
+                        | "CEIL"
                 );
                 if !is_point && args.iter().any(|a| expr_has_key(a, locals, keys)) {
                     *in_window = true;

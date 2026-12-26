@@ -1050,11 +1050,13 @@ fn cached_template_runtime(
 
     let base_stocks: HashMap<String, CachedStockRuntimeBase> = prepared_rows
         .into_par_iter()
-        .map(|(ts_code, row_data)| -> Result<(String, CachedStockRuntimeBase), String> {
-            row_data.validate()?;
-            let base = CachedStockRuntimeBase::from_row_data(row_data, &used_fields);
-            Ok((ts_code, base))
-        })
+        .map(
+            |(ts_code, row_data)| -> Result<(String, CachedStockRuntimeBase), String> {
+                row_data.validate()?;
+                let base = CachedStockRuntimeBase::from_row_data(row_data, &used_fields);
+                Ok((ts_code, base))
+            },
+        )
         .collect::<Result<HashMap<_, _>, _>>()?;
 
     let entry = Arc::new(AllMarketTemplateRuntimeCacheEntry {
@@ -1132,9 +1134,10 @@ fn build_historical_runtime(
         );
     }
     if let Some(hist) = &base.s_rank_history {
-        runtime
-            .vars
-            .insert("S_RANK".to_string(), Value::SharedNumSeries(Arc::clone(hist)));
+        runtime.vars.insert(
+            "S_RANK".to_string(),
+            Value::SharedNumSeries(Arc::clone(hist)),
+        );
     }
     if !entry.indicator_cache.is_empty() {
         calc_inds_into_rt_lossy(&entry.indicator_cache, &mut runtime, series_len);
@@ -1238,7 +1241,14 @@ fn populate_template_runtime(
             }
         }
         for key in &entry.cyq_chen_runtime_keys {
-            set_runtime_var(runtime, key, Value::LatestNum { len: 1, value: None });
+            set_runtime_var(
+                runtime,
+                key,
+                Value::LatestNum {
+                    len: 1,
+                    value: None,
+                },
+            );
         }
         if used.zhang {
             let zhang = calc_zhang_pct(&row.ts_code, row.board.trim() == "ST");
@@ -1297,12 +1307,7 @@ fn populate_template_runtime(
         insert_latest_rt_field(runtime, RT_REBOUND_FROM_LOW_PCT, rebound, series_len);
     }
     if used.rt_volume_ratio {
-        insert_latest_rt_field(
-            runtime,
-            RT_VOLUME_RATIO,
-            row.realtime_vol_ratio,
-            series_len,
-        );
+        insert_latest_rt_field(runtime, RT_VOLUME_RATIO, row.realtime_vol_ratio, series_len);
     }
     if used.rt_opening_volume_ratio_high {
         insert_latest_rt_field(
@@ -1571,10 +1576,7 @@ fn build_rows(
                 realtime_pre_close: quote.map(|item| item.pre_close),
                 realtime_avg_price: avg_price_map.get(&stock.ts_code).copied().or_else(|| {
                     quote.and_then(|q| {
-                        (q.vol.is_finite()
-                            && q.vol > 0.0
-                            && q.amount.is_finite()
-                            && q.amount > 0.0)
+                        (q.vol.is_finite() && q.vol > 0.0 && q.amount.is_finite() && q.amount > 0.0)
                             .then(|| q.amount / (q.vol * 100.0))
                             .filter(|v| v.is_finite() && *v > 0.0)
                     })
@@ -2538,7 +2540,8 @@ mod tests {
         assert_eq!(context.ranks["a"].similarity_rank, Some(7));
         assert_eq!(context.ranks["similarity_only"].similarity_rank, Some(1));
 
-        let prior = load_rank_context(&conn, 1, &rule_tags, &empty_hints, Some("20261013")).unwrap();
+        let prior =
+            load_rank_context(&conn, 1, &rule_tags, &empty_hints, Some("20261013")).unwrap();
         assert_eq!(prior.rank_date, "20261012");
         assert_eq!(prior.ranks["a"].strategy_triggers.len(), 1);
         assert_eq!(prior.ranks["a"].strategy_triggers[0].rule_name, "旧日策略");
@@ -2911,9 +2914,7 @@ mod tests {
                 Some(2000.0),
                 Some(
                     1000.0
-                        + (1000.0_f64 / 0.2804).powf(0.35)
-                            * 2000.0_f64.powf(0.65)
-                            * (1.0 - 0.2804),
+                        + (1000.0_f64 / 0.2804).powf(0.35) * 2000.0_f64.powf(0.65) * (1.0 - 0.2804),
                 ),
             ),
             ("10:00:00", 9.9, None, Some(1000.0 / 0.2804)),
@@ -2936,9 +2937,7 @@ mod tests {
                 Some(2000.0),
                 Some(
                     1000.0
-                        + (1000.0_f64 / 0.6196).powf(0.50)
-                            * 2000.0_f64.powf(0.50)
-                            * (1.0 - 0.6196),
+                        + (1000.0_f64 / 0.6196).powf(0.50) * 2000.0_f64.powf(0.50) * (1.0 - 0.6196),
                 ),
             ),
             (
@@ -2947,9 +2946,7 @@ mod tests {
                 Some(2000.0),
                 Some(
                     1000.0
-                        + (1000.0_f64 / 0.7902).powf(0.60)
-                            * 2000.0_f64.powf(0.40)
-                            * (1.0 - 0.7902),
+                        + (1000.0_f64 / 0.7902).powf(0.60) * 2000.0_f64.powf(0.40) * (1.0 - 0.7902),
                 ),
             ),
             ("15:00:03", 9.9, Some(2000.0), Some(1000.0)),
@@ -2972,9 +2969,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(series_len, 2);
-            let get_last = |key: &str| {
-                Value::as_num_series(&runtime.vars[key], 2).unwrap()[1]
-            };
+            let get_last = |key: &str| Value::as_num_series(&runtime.vars[key], 2).unwrap()[1];
             assert_eq!(get_last("V"), Some(1000.0));
             assert_eq!(get_last("AMOUNT"), Some(1_200_000.0));
             assert!(
@@ -2989,7 +2984,9 @@ mod tests {
             match expected_vvol {
                 Some(expected) => {
                     assert!((actual_vvol.unwrap() - expected).abs() < 1e-6);
-                    assert!((actual_vamt.unwrap() - 1_200_000.0 * (expected / 1000.0)).abs() < 1e-3);
+                    assert!(
+                        (actual_vamt.unwrap() - 1_200_000.0 * (expected / 1000.0)).abs() < 1e-3
+                    );
                     match ma5 {
                         Some(m) => assert!((actual_vvr.unwrap() - expected / m).abs() < 1e-6),
                         None => assert_eq!(actual_vvr, None),
@@ -3162,10 +3159,14 @@ mod tests {
             (Some(1.5), Some(1.2)),
         )
         .unwrap();
-        let CompiledIntradayMonitorTemplate::Ready(compiled) = entry.compiled_templates.get("w1").unwrap() else {
+        let CompiledIntradayMonitorTemplate::Ready(compiled) =
+            entry.compiled_templates.get("w1").unwrap()
+        else {
             panic!("template should compile");
         };
-        let value = eval_other_sort_value(&mut runtime, compiled, series_len).unwrap().unwrap();
+        let value = eval_other_sort_value(&mut runtime, compiled, series_len)
+            .unwrap()
+            .unwrap();
         // 20240604 的 MKT_ALL_DD20 = 6.25，当日 RT_MKT_AVG = 1.5 => 6.25 * 2 + 1.5 = 14.0
         assert!((value - 14.0).abs() < 1e-6, "unexpected value: {value}");
 
@@ -3192,9 +3193,11 @@ mod tests {
         )
         .unwrap();
         // 插入 6 个交易日，最新日为 20240606；REF(MA(V, 5), 1) 的 warmup=5，需要 6 行
-        for (i, td) in ["20240601", "20240602", "20240603", "20240604", "20240605", "20240606"]
-            .iter()
-            .enumerate()
+        for (i, td) in [
+            "20240601", "20240602", "20240603", "20240604", "20240605", "20240606",
+        ]
+        .iter()
+        .enumerate()
         {
             let v = 100.0 * (i as f64 + 1.0);
             conn.execute(
@@ -3284,7 +3287,11 @@ mod tests {
                 Value::Num(n) if n.is_finite() => Some(n),
                 _ => None,
             })
-            .or_else(|| eval_other_sort_value(&mut runtime, compiled, series_len).ok().flatten());
+            .or_else(|| {
+                eval_other_sort_value(&mut runtime, compiled, series_len)
+                    .ok()
+                    .flatten()
+            });
         // 前 5 日 V = [100, 200, 300, 400, 500], MA = 300; 当日 V = 600 => 600 / 300 = 2.0
         assert!(
             val.is_some_and(|v| (v - 2.0).abs() < 1e-6),

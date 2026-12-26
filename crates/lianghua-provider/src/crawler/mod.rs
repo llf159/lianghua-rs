@@ -378,7 +378,8 @@ fn parse_tencent_quote_text(raw: &str) -> Result<Vec<TencentQuote>, String> {
             let amount = parse_tencent_amount(&fields)?;
             let is_index = fields.get(61).map(|v| v.trim()) == Some("ZS");
             let vol = if !is_index && price > 0.0 && raw_vol > 0.0 && amount > 0.0 {
-                let shares_per_unit = intraday::infer_shares_per_volume_unit(price, raw_vol, amount);
+                let shares_per_unit =
+                    intraday::infer_shares_per_volume_unit(price, raw_vol, amount);
                 raw_vol * (shares_per_unit / 100.0)
             } else {
                 raw_vol
@@ -568,8 +569,8 @@ pub fn fetch_tencent_daily_kline(
     let body = response
         .text()
         .map_err(|e| format!("读取腾讯日K响应失败({ts_code}): {e}"))?;
-    let payload: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("解析腾讯日K JSON 失败({ts_code}): {e}"))?;
+    let payload: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("解析腾讯日K JSON 失败({ts_code}): {e}"))?;
     let symbol_node = payload
         .get("data")
         .and_then(|data| data.get(&symbol))

@@ -1,6 +1,4 @@
-use crate::trigger_similarity::{
-    Anchor, FutureObservation, MarketObservation, MarketSchema,
-};
+use crate::trigger_similarity::{Anchor, FutureObservation, MarketObservation, MarketSchema};
 
 use crate::data::source_db_path;
 use crate::download::runner::INDEX_TS_CODES;
@@ -74,8 +72,7 @@ pub(super) fn resolve_existing_trade_date(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| {
-            normalize_trade_date(value)
-                .ok_or_else(|| format!("参考交易日格式无效: {value}"))
+            normalize_trade_date(value).ok_or_else(|| format!("参考交易日格式无效: {value}"))
         })
         .transpose()?;
     match requested {

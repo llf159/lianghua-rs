@@ -3022,7 +3022,10 @@ fn build_indicator_db_compare(
         || compare.panel_dirty_from.is_some();
 
     if !compare.has_diff {
-        compare.summary = format!("ind.toml 与数据库完全一致（共 {} 项）", compare.synced_count);
+        compare.summary = format!(
+            "ind.toml 与数据库完全一致（共 {} 项）",
+            compare.synced_count
+        );
     } else {
         let mut parts = Vec::new();
         if compare.missing_in_db_count > 0 {

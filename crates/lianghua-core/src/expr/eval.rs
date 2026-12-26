@@ -791,11 +791,12 @@ impl Runtime {
                 Some(n) => Ok(Value::Num(n)),
                 None => Ok(Value::Bool(Truth::Unknown)),
             },
-            Value::LatestNum { len: vlen, value } => match if idx + 1 == vlen { value } else { None }
-            {
-                Some(n) => Ok(Value::Num(n)),
-                None => Ok(Value::Bool(Truth::Unknown)),
-            },
+            Value::LatestNum { len: vlen, value } => {
+                match if idx + 1 == vlen { value } else { None } {
+                    Some(n) => Ok(Value::Num(n)),
+                    None => Ok(Value::Bool(Truth::Unknown)),
+                }
+            }
             Value::SeriesWithTail {
                 head,
                 head_len,
@@ -2274,9 +2275,11 @@ impl Runtime {
             Value::NumWindow { values, range } => Ok(DayValue::Num(
                 values[range.clone()].get(day_index).copied().flatten(),
             )),
-            Value::LatestNum { len, value } => Ok(DayValue::Num(
-                if day_index + 1 == *len { *value } else { None },
-            )),
+            Value::LatestNum { len, value } => Ok(DayValue::Num(if day_index + 1 == *len {
+                *value
+            } else {
+                None
+            })),
             Value::SeriesWithTail {
                 head,
                 head_len,
@@ -2301,7 +2304,9 @@ impl Runtime {
         match self.vars.get(name)? {
             Value::NumSeries(series) => Some(NumSeriesView::Slice(series.as_slice())),
             Value::SharedNumSeries(series) => Some(NumSeriesView::Slice(series.as_slice())),
-            Value::NumWindow { values, range } => Some(NumSeriesView::Slice(&values[range.clone()])),
+            Value::NumWindow { values, range } => {
+                Some(NumSeriesView::Slice(&values[range.clone()]))
+            }
             Value::LatestNum { len, value } => Some(NumSeriesView::Latest {
                 len: *len,
                 value: *value,
@@ -2375,13 +2380,16 @@ impl Runtime {
                         let Some(rhs) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
                             return Ok(None);
                         };
-                        let value = day_value_as_num(lhs).zip(day_value_as_num(rhs)).map(|(x, y)| {
-                            if function == Some(ExpressionFunction::Min) {
-                                x.min(y)
-                            } else {
-                                x.max(y)
-                            }
-                        });
+                        let value =
+                            day_value_as_num(lhs)
+                                .zip(day_value_as_num(rhs))
+                                .map(|(x, y)| {
+                                    if function == Some(ExpressionFunction::Min) {
+                                        x.min(y)
+                                    } else {
+                                        x.max(y)
+                                    }
+                                });
                         Ok(Some(DayValue::Num(value)))
                     }
                     Some(ExpressionFunction::Div) => {
@@ -2396,9 +2404,10 @@ impl Runtime {
                         let Some(rhs) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
                             return Ok(None);
                         };
-                        let value = day_value_as_num(lhs).zip(day_value_as_num(rhs)).map(|(l, r)| {
-                            if r.abs() < EPS { 0.0 } else { l / r }
-                        });
+                        let value =
+                            day_value_as_num(lhs)
+                                .zip(day_value_as_num(rhs))
+                                .map(|(l, r)| if r.abs() < EPS { 0.0 } else { l / r });
                         Ok(Some(DayValue::Num(value)))
                     }
                     Some(ExpressionFunction::If) => {
@@ -2407,18 +2416,23 @@ impl Runtime {
                                 msg: "IF需要三个参数".to_string(),
                             });
                         }
-                        let Some(cond) = self.eval_expr_bool_at(&args[0], locals, day_index)? else {
+                        let Some(cond) = self.eval_expr_bool_at(&args[0], locals, day_index)?
+                        else {
                             return Ok(None);
                         };
                         match day_value_as_truth(cond) {
                             Truth::True => {
-                                let Some(v) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
+                                let Some(v) =
+                                    self.eval_expr_bool_at(&args[1], locals, day_index)?
+                                else {
                                     return Ok(None);
                                 };
                                 Ok(Some(DayValue::Num(day_value_as_num(v))))
                             }
                             Truth::False => {
-                                let Some(v) = self.eval_expr_bool_at(&args[2], locals, day_index)? else {
+                                let Some(v) =
+                                    self.eval_expr_bool_at(&args[2], locals, day_index)?
+                                else {
                                     return Ok(None);
                                 };
                                 Ok(Some(DayValue::Num(day_value_as_num(v))))
@@ -2443,9 +2457,8 @@ impl Runtime {
                             && !locals.contains_key(key)
                         {
                             if let Some(view) = self.num_view(key) {
-                                let val = day_index
-                                    .checked_sub(std_n)
-                                    .and_then(|idx| view.get(idx));
+                                let val =
+                                    day_index.checked_sub(std_n).and_then(|idx| view.get(idx));
                                 return Ok(Some(DayValue::Num(val)));
                             }
                             if matches!(self.vars.get(key), Some(Value::BoolSeries(_))) {
@@ -2732,10 +2745,12 @@ impl Runtime {
                         let Some(b) = self.eval_window_num_at(&args[1], day_index, &empty)? else {
                             return Ok(None);
                         };
-                        let Some(pa) = self.eval_window_num_at(&args[0], day_index - 1, &empty)? else {
+                        let Some(pa) = self.eval_window_num_at(&args[0], day_index - 1, &empty)?
+                        else {
                             return Ok(None);
                         };
-                        let Some(pb) = self.eval_window_num_at(&args[1], day_index - 1, &empty)? else {
+                        let Some(pb) = self.eval_window_num_at(&args[1], day_index - 1, &empty)?
+                        else {
                             return Ok(None);
                         };
                         let hit = match (a, b, pa, pb) {
@@ -3177,8 +3192,14 @@ impl Value {
 enum NumOperand<'a> {
     Scalar(Option<f64>),
     Series(&'a [Option<f64>]),
-    Latest { len: usize, value: Option<f64> },
-    WithTail { head: &'a [Option<f64>], tail: Option<f64> },
+    Latest {
+        len: usize,
+        value: Option<f64>,
+    },
+    WithTail {
+        head: &'a [Option<f64>],
+        tail: Option<f64>,
+    },
     BoolSeries(&'a [Truth]),
 }
 
@@ -3238,8 +3259,20 @@ impl<'a> NumOperand<'a> {
         match self {
             Self::Scalar(v) => *v,
             Self::Series(s) => s[i],
-            Self::Latest { len, value } => if i + 1 == *len { *value } else { None },
-            Self::WithTail { head, tail } => if i == head.len() { *tail } else { head[i] },
+            Self::Latest { len, value } => {
+                if i + 1 == *len {
+                    *value
+                } else {
+                    None
+                }
+            }
+            Self::WithTail { head, tail } => {
+                if i == head.len() {
+                    *tail
+                } else {
+                    head[i]
+                }
+            }
             Self::BoolSeries(bs) => bs[i].as_num(),
         }
     }
@@ -3249,8 +3282,14 @@ enum TruthOperand<'a> {
     Scalar(Truth),
     Series(&'a [Truth]),
     NumSeries(&'a [Option<f64>]),
-    Latest { len: usize, value: Truth },
-    WithTail { head: &'a [Option<f64>], tail: Truth },
+    Latest {
+        len: usize,
+        value: Truth,
+    },
+    WithTail {
+        head: &'a [Option<f64>],
+        tail: Truth,
+    },
 }
 
 impl<'a> TruthOperand<'a> {
@@ -3313,7 +3352,13 @@ impl<'a> TruthOperand<'a> {
             Self::Scalar(t) => *t,
             Self::Series(s) => s[i],
             Self::NumSeries(ns) => Truth::from_num(ns[i]),
-            Self::Latest { len, value } => if i + 1 == *len { *value } else { Truth::Unknown },
+            Self::Latest { len, value } => {
+                if i + 1 == *len {
+                    *value
+                } else {
+                    Truth::Unknown
+                }
+            }
             Self::WithTail { head, tail } => {
                 if i == head.len() {
                     *tail
@@ -3633,8 +3678,9 @@ mod tests {
             for day_index in 0..8 {
                 let fast = rt.eval_program_bool_at(&stmts, day_index).unwrap();
                 if day_index != 2 || !expr.contains("EMA") {
-                    let b = fast
-                        .unwrap_or_else(|| panic!("expected fast path for `{expr}` day={day_index}"));
+                    let b = fast.unwrap_or_else(|| {
+                        panic!("expected fast path for `{expr}` day={day_index}")
+                    });
                     assert_eq!(b, full_bools[day_index], "expr=`{expr}` day={day_index}");
                 } else if let Some(b) = fast {
                     assert_eq!(b, full_bools[day_index], "expr=`{expr}` day={day_index}");

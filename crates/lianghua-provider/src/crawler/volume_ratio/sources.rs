@@ -64,10 +64,7 @@ impl IntradayRequest {
         Ok(request)
     }
 
-    pub fn http_async(
-        &self,
-        http: &reqwest::Client,
-    ) -> Result<reqwest::RequestBuilder, String> {
+    pub fn http_async(&self, http: &reqwest::Client) -> Result<reqwest::RequestBuilder, String> {
         let mut request = http.request(
             self.method.parse().map_err(|_| "分时请求方法无效")?,
             &self.url,
@@ -558,14 +555,11 @@ pub fn parse_intraday_from_source(
                 cumulative_amount += amount;
                 high = high.max(price);
                 low = low.min(price);
-                let average_price = number(&row[3])
-                    .ok()
-                    .filter(|v| *v > 0.0)
-                    .or_else(|| {
-                        (cumulative_vol > 0.0 && cumulative_amount > 0.0)
-                            .then(|| cumulative_amount / (cumulative_vol * 100.0))
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                    });
+                let average_price = number(&row[3]).ok().filter(|v| *v > 0.0).or_else(|| {
+                    (cumulative_vol > 0.0 && cumulative_amount > 0.0)
+                        .then(|| cumulative_amount / (cumulative_vol * 100.0))
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                });
                 points.push(TencentIntradayPoint {
                     time: format!("{}:{}", &hhmm[..2], &hhmm[2..4]),
                     price,
@@ -579,8 +573,14 @@ pub fn parse_intraday_from_source(
             let first = points.first().ok_or("上交所分时序列为空")?;
             let last = points.last().ok_or("上交所分时序列为空")?;
             let pre_close = number(&data["prev_close"]).unwrap_or(0.0);
-            let high = number(&data["highest"]).ok().filter(|v| *v > 0.0).unwrap_or(high);
-            let low = number(&data["lowest"]).ok().filter(|v| *v > 0.0).unwrap_or(low);
+            let high = number(&data["highest"])
+                .ok()
+                .filter(|v| *v > 0.0)
+                .unwrap_or(high);
+            let low = number(&data["lowest"])
+                .ok()
+                .filter(|v| *v > 0.0)
+                .unwrap_or(low);
             let change_pct = (pre_close > 0.0).then(|| (last.price / pre_close - 1.0) * 100.0);
             let summary = TencentIntradaySummary {
                 name: String::new(),
@@ -649,14 +649,11 @@ pub fn parse_intraday_from_source(
                 cumulative_amount += amount;
                 high = high.max(price);
                 low = low.min(price);
-                let average_price = number(&row[2])
-                    .ok()
-                    .filter(|v| *v > 0.0)
-                    .or_else(|| {
-                        (cumulative_vol > 0.0 && cumulative_amount > 0.0)
-                            .then(|| cumulative_amount / (cumulative_vol * 100.0))
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                    });
+                let average_price = number(&row[2]).ok().filter(|v| *v > 0.0).or_else(|| {
+                    (cumulative_vol > 0.0 && cumulative_amount > 0.0)
+                        .then(|| cumulative_amount / (cumulative_vol * 100.0))
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                });
                 points.push(TencentIntradayPoint {
                     time: format!("{}:{}", &hhmm[..2], &hhmm[2..4]),
                     price,
@@ -748,7 +745,10 @@ pub async fn fetch_tonghuashun_intraday_async(
         .map_err(|e| format!("请求同花顺分时失败: {e}"))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("同花顺分时 HTTP 错误; HTTP状态={};", status.as_u16()));
+        return Err(format!(
+            "同花顺分时 HTTP 错误; HTTP状态={};",
+            status.as_u16()
+        ));
     }
     let data: Value = response
         .json()
@@ -813,9 +813,7 @@ pub fn fetch_volume_ratio_from_source(
                 );
                 let rejected = match &response {
                     Ok(data) => data["error_code"].as_i64().is_some_and(|c| c != 0),
-                    Err(error) => {
-                        error.contains("HTTP状态=401") || error.contains("HTTP状态=403")
-                    }
+                    Err(error) => error.contains("HTTP状态=401") || error.contains("HTTP状态=403"),
                 };
                 result = Some(response);
                 if !rejected {

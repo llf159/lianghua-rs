@@ -39,7 +39,11 @@ fn dispatch_watch_native(request: Value) -> Result<Value, String> {
     match request["op"].as_str().unwrap_or("") {
         "poll" => {
             let code = normalize_code(request["code"].as_str().ok_or("缺少股票代码")?)?;
-            Ok(json!(watch_market::snapshot(http, &code, &request["baseline"])?))
+            Ok(json!(watch_market::snapshot(
+                http,
+                &code,
+                &request["baseline"]
+            )?))
         }
         "market" => {
             static MARKET_HTTP: OnceLock<reqwest::blocking::Client> = OnceLock::new();

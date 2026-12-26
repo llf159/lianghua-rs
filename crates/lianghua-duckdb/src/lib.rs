@@ -5,12 +5,12 @@ mod windows_shared;
 #[cfg(any(target_os = "windows", test))]
 pub use windows_shared::strip_windows_verbatim_prefix;
 
+#[cfg(any(target_os = "windows", test))]
+use std::sync::Arc;
 use std::{
     ops::{Deref, DerefMut},
     path::Path,
 };
-#[cfg(any(target_os = "windows", test))]
-use std::sync::Arc;
 
 #[cfg(not(any(target_os = "windows", test)))]
 pub fn strip_windows_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
@@ -93,7 +93,8 @@ impl Connection {
     pub fn open_with_flags(path: impl AsRef<Path>, config: Config) -> Result<Self> {
         // 完整透传 DuckDB 原生配置，避免人为压低内存上限。
         #[cfg(target_os = "windows")]
-        let conn = windows_shared::SharedRegistry::global().open_with_flags(path.as_ref(), config)?;
+        let conn =
+            windows_shared::SharedRegistry::global().open_with_flags(path.as_ref(), config)?;
         #[cfg(not(target_os = "windows"))]
         let conn = Self {
             inner: duckdb::Connection::open_with_flags(&path, config.into_inner())?,

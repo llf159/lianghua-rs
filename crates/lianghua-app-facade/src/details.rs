@@ -1523,14 +1523,12 @@ pub fn get_index_detail_kline(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    let local_db_code = open_source_conn(&source_path)
-        .ok()
-        .and_then(|conn| {
-            resolve_local_index_db_code(&conn, &normalized_ts_code)
-                .ok()
-                .flatten()
-                .map(|db_code| (conn, db_code))
-        });
+    let local_db_code = open_source_conn(&source_path).ok().and_then(|conn| {
+        resolve_local_index_db_code(&conn, &normalized_ts_code)
+            .ok()
+            .flatten()
+            .map(|db_code| (conn, db_code))
+    });
 
     let (mut kline, indicators_notice) = if let Some((source_conn, db_ts_code)) = local_db_code {
         match query_kline_with_compiled_for_adj_type(
@@ -2412,12 +2410,13 @@ pub fn get_stock_detail_intraday(
     let mut selected = None;
     for source in primary {
         let fetched = match source {
-            DetailIntradaySource::Tencent => fetch_tencent_intraday_text(&http, &normalized_ts_code)
-                .and_then(|raw| {
+            DetailIntradaySource::Tencent => {
+                fetch_tencent_intraday_text(&http, &normalized_ts_code).and_then(|raw| {
                     let mut intraday = parse_tencent_intraday_text(&raw, &normalized_ts_code)?;
                     intraday.source = "tencent";
                     Ok((FetchedIntradayRaw::TencentText(raw), intraday))
-                }),
+                })
+            }
             DetailIntradaySource::Eastmoney => {
                 lianghua_app_market::volume_ratio::fetch_eastmoney_intraday_text(
                     &http,

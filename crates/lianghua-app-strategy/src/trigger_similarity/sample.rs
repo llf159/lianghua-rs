@@ -1,9 +1,7 @@
 use crate::trigger_similarity::channel::{
     build_indicator_fingerprint, build_price_volume_fingerprint,
 };
-use crate::trigger_similarity::load::{
-    StockMarketSeries, load_future_rows, load_market_rows,
-};
+use crate::trigger_similarity::load::{StockMarketSeries, load_future_rows, load_market_rows};
 use crate::trigger_similarity::{
     Anchor, BenchmarkObservation, BoardMvDayBenchmark, EPS, EventFingerprint, EventSample,
     FutureObservation, MarketObservation, MarketSchema, Outcome, RATING_MAX_PER_OUTCOME_WINDOW,

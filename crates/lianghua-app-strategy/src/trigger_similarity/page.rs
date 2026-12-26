@@ -159,9 +159,7 @@ pub fn get_strategy_trigger_similarity_page(
                 .collect::<HashMap<_, _>>();
             let mut anchors = Vec::new();
             let mut candidate_universe_count = 0;
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("读取历史锚点失败: {e}"))?
+            while let Some(row) = rows.next().map_err(|e| format!("读取历史锚点失败: {e}"))?
             {
                 let ts_code: String = row.get(0).map_err(|e| format!("读取锚点代码失败: {e}"))?;
                 let end_trade_date: String =

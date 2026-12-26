@@ -576,7 +576,8 @@ mod tests {
         let dates = (1..=10)
             .map(|day| format!("202401{day:02}"))
             .collect::<Vec<_>>();
-        let empty_channel = crate::trigger_similarity::channel::build_channel_fingerprint(Vec::new());
+        let empty_channel =
+            crate::trigger_similarity::channel::build_channel_fingerprint(Vec::new());
         let mut candidates = (0..8)
             .map(|index| RankingSample {
                 anchor: Anchor {

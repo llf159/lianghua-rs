@@ -4,11 +4,11 @@ use lianghua_provider::crawler::{
         fetch_eastmoney_intraday_text, fetch_tencent_intraday_text,
         normalize_eastmoney_intraday_text, parse_tencent_intraday_text,
     },
-    volume_ratio::{IntradayVolumeSource, intraday_trading_minutes, volume_ratio_request},
+    volume_ratio::{intraday_trading_minutes, volume_ratio_request, IntradayVolumeSource},
 };
 use reqwest::blocking::Client;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -78,7 +78,11 @@ impl Source {
                 .find_map(|p| {
                     if p.cumulative_vol > 0.0 && p.price > 0.0 && p.cumulative_amount > 0.0 {
                         let ratio = p.cumulative_amount / (p.price * p.cumulative_vol);
-                        Some(if (ratio - 1.0).abs() < (ratio - 100.0).abs() { 0.01 } else { 1.0 })
+                        Some(if (ratio - 1.0).abs() < (ratio - 100.0).abs() {
+                            0.01
+                        } else {
+                            1.0
+                        })
                     } else {
                         None
                     }
@@ -237,11 +241,7 @@ pub(super) struct Snapshot {
 }
 
 fn fetch_avg_daily_hands(http: &Client, code: &str, trade_date: &str) -> Option<f64> {
-    let symbol = format!(
-        "{}{}",
-        code[7..].to_ascii_lowercase(),
-        &code[..6]
-    );
+    let symbol = format!("{}{}", code[7..].to_ascii_lowercase(), &code[..6]);
     let star = code.starts_with("688");
     // 优先腾讯日K（含 qt 兜底），速度快且覆盖沪深京。
     if let Ok(response) = http

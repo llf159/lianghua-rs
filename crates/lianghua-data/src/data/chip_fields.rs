@@ -498,11 +498,7 @@ impl CyqChenFieldInjector {
                  WHERE snap.adj_type = ? AND snap.feature_version = {CYQ_CHEN_FEATURE_VERSION} \
                    AND snap.trade_date >= ? AND snap.trade_date <= ?"
             );
-            let params = vec![
-                DEFAULT_CYQ_CHEN_ADJ_TYPE.to_string(),
-                first_date,
-                last_date,
-            ];
+            let params = vec![DEFAULT_CYQ_CHEN_ADJ_TYPE.to_string(), first_date, last_date];
             (sql, params)
         };
         let stock_index = stock_rows

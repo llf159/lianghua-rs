@@ -11,6 +11,7 @@ use super::store::open_ranking_conn;
 use super::*;
 use crate::data::ind_toml_path;
 use crate::data::similarity_db_path;
+use crate::trigger_similarity::channel::FusedCandidateMatrix;
 use crate::trigger_similarity::channel::PackedChannelMatrix;
 use crate::trigger_similarity::channel::final_similarity;
 use crate::trigger_similarity::channel::indicator_channel_groups;
@@ -735,9 +736,7 @@ fn compute_and_commit_single_day(
             )?;
             if let Some(cache) = &mut fingerprint_cache {
                 cache.store(&batch_samples)?;
-            } else if use_in_memory_pool
-                && let Some(pool) = batch_pool.as_mut()
-            {
+            } else if use_in_memory_pool && let Some(pool) = batch_pool.as_mut() {
                 for sample in &batch_samples {
                     pool.newly_built_keys
                         .insert(BatchCandidatePool::key_of(&sample.anchor));
@@ -860,6 +859,11 @@ fn compute_and_commit_single_day(
             &candidates[i].fingerprint.indicators
         }),
     };
+    let fused_candidates = FusedCandidateMatrix::build(
+        &packed_matrices.price_volume,
+        &packed_matrices.indicators,
+        candidates.len(),
+    );
     // 单日模式下释放已被紧凑 f32 矩阵接管的 f64 候选向量，避免移动端精排期双份常驻内存；
     // 多日批量模式下保留 f64 向量以便跨日增量复用候选池并最终回写缓存。
     if batch_pool.is_none() {
@@ -872,59 +876,162 @@ fn compute_and_commit_single_day(
             }
         }
     }
-    let mut ranking_rows = targets
-        .par_iter()
-        .map(|target| {
-            lianghua_model::task::checkpoint()?;
-            let target_started = Instant::now();
-            let (row, prune_stats) = RANKING_TARGET_SCRATCH.with(|scratch| {
-                score_ranking_target(
-                    target,
+
+    let mut fast_targets = Vec::with_capacity(targets.len());
+    let mut slow_target_indices = Vec::new();
+    for (target_index, target) in targets.iter().enumerate() {
+        let packed_pv = packed_matrices
+            .price_volume
+            .prepare_target(&target.fingerprint.price_volume);
+        let packed_ind = packed_matrices
+            .indicators
+            .prepare_target(&target.fingerprint.indicators);
+        let mut fused_vec = Vec::new();
+        if let Some(state_val) =
+            fused_candidates.try_pack_target(&packed_pv, &packed_ind, &mut fused_vec)
+        {
+            fast_targets.push(PreparedFastTarget {
+                target_index,
+                packed_pv,
+                packed_ind,
+                fused_vec,
+                state_val,
+            });
+        } else {
+            slow_target_indices.push(target_index);
+        }
+    }
+
+    let target_block_size = lianghua_model::resource::ResourcePlan::detect()
+        .batch(1 << 20, 64)
+        .clamp(16, 64);
+    let mut indexed_rows = Vec::with_capacity(targets.len());
+
+    if !fast_targets.is_empty() {
+        let fast_block_results = fast_targets
+            .par_chunks(target_block_size)
+            .map(|block| {
+                lianghua_model::task::checkpoint()?;
+                let block_started = Instant::now();
+                let (rows, prune_stats) = score_fast_target_block(
+                    block,
+                    &targets,
                     &candidates,
                     &packed_matrices,
+                    &fused_candidates,
                     all_trade_dates,
                     window_trade_days,
                     outcome_trade_days,
                     name_map,
                     industry_map,
                     concept_map,
-                    &mut scratch.borrow_mut(),
-                )
-            });
-            lianghua_model::task::checkpoint()?;
-            for (counter, value) in [
-                (&prune_counters.price_evaluated, prune_stats.price_evaluated),
-                (&prune_counters.price_pruned, prune_stats.price_pruned),
-                (
-                    &prune_counters.indicator_evaluated,
-                    prune_stats.indicator_evaluated,
-                ),
-                (&prune_counters.scored, prune_stats.scored),
-            ] {
-                counter.fetch_add(value, AtomicOrdering::Relaxed);
-            }
-            let completed = ranking_completed.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-            if target_started.elapsed().as_secs() >= 5 {
-                log::info!(
-                    "相似榜慢股票: stock={}, elapsed_ms={}, candidate_pool={}, completed={}/{}",
-                    target.anchor.ts_code,
-                    target_started.elapsed().as_millis(),
-                    candidates.len(),
-                    completed,
-                    targets.len(),
-                );
-            }
-            if completed % 64 == 0 || completed == targets.len() {
-                set_ranking_progress(
-                    "ranking",
-                    &format!("已完成 {} 的近邻精排", target.anchor.ts_code),
-                    completed,
-                    targets.len(),
-                );
-            }
-            Ok::<_, String>(row)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                )?;
+                for (counter, value) in [
+                    (&prune_counters.price_evaluated, prune_stats.price_evaluated),
+                    (&prune_counters.price_pruned, prune_stats.price_pruned),
+                    (
+                        &prune_counters.indicator_evaluated,
+                        prune_stats.indicator_evaluated,
+                    ),
+                    (&prune_counters.scored, prune_stats.scored),
+                ] {
+                    counter.fetch_add(value, AtomicOrdering::Relaxed);
+                }
+                let completed = ranking_completed.fetch_add(block.len(), AtomicOrdering::Relaxed)
+                    + block.len();
+                if block_started.elapsed().as_secs() >= 5 {
+                    log::info!(
+                        "相似榜慢批次: block_len={}, elapsed_ms={}, candidate_pool={}, completed={}/{}",
+                        block.len(),
+                        block_started.elapsed().as_millis(),
+                        candidates.len(),
+                        completed,
+                        targets.len(),
+                    );
+                }
+                if let Some(last) = block.last() {
+                    set_ranking_progress(
+                        "ranking",
+                        &format!(
+                            "已完成 {} 的近邻精排",
+                            targets[last.target_index].anchor.ts_code
+                        ),
+                        completed,
+                        targets.len(),
+                    );
+                }
+                Ok::<_, String>(rows)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for block_rows in fast_block_results {
+            indexed_rows.extend(block_rows);
+        }
+    }
+
+    if !slow_target_indices.is_empty() {
+        let slow_rows = slow_target_indices
+            .par_iter()
+            .map(|&target_index| {
+                lianghua_model::task::checkpoint()?;
+                let target = &targets[target_index];
+                let target_started = Instant::now();
+                let (row, prune_stats) = RANKING_TARGET_SCRATCH.with(|scratch| {
+                    score_ranking_target(
+                        target,
+                        &candidates,
+                        &packed_matrices,
+                        all_trade_dates,
+                        window_trade_days,
+                        outcome_trade_days,
+                        name_map,
+                        industry_map,
+                        concept_map,
+                        &mut scratch.borrow_mut(),
+                    )
+                });
+                lianghua_model::task::checkpoint()?;
+                for (counter, value) in [
+                    (&prune_counters.price_evaluated, prune_stats.price_evaluated),
+                    (&prune_counters.price_pruned, prune_stats.price_pruned),
+                    (
+                        &prune_counters.indicator_evaluated,
+                        prune_stats.indicator_evaluated,
+                    ),
+                    (&prune_counters.scored, prune_stats.scored),
+                ] {
+                    counter.fetch_add(value, AtomicOrdering::Relaxed);
+                }
+                let completed = ranking_completed.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                if target_started.elapsed().as_secs() >= 5 {
+                    log::info!(
+                        "相似榜慢股票: stock={}, elapsed_ms={}, candidate_pool={}, completed={}/{}",
+                        target.anchor.ts_code,
+                        target_started.elapsed().as_millis(),
+                        candidates.len(),
+                        completed,
+                        targets.len(),
+                    );
+                }
+                if completed % 64 == 0 || completed == targets.len() {
+                    set_ranking_progress(
+                        "ranking",
+                        &format!("已完成 {} 的近邻精排", target.anchor.ts_code),
+                        completed,
+                        targets.len(),
+                    );
+                }
+                Ok::<_, String>((target_index, row))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        indexed_rows.extend(slow_rows);
+    }
+
+    indexed_rows.sort_unstable_by_key(|(index, _)| *index);
+    let mut ranking_rows = indexed_rows
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect::<Vec<_>>();
+    drop(fused_candidates);
     log::info!(
         "相似榜精排剪枝统计({resolved_trade_date}): price_evaluated={}, price_pruned={}, indicator_evaluated={}, scored={}",
         prune_counters.price_evaluated.load(AtomicOrdering::Relaxed),
@@ -1192,6 +1299,342 @@ struct PackedCandidateMatrices {
     indicators: PackedChannelMatrix,
 }
 
+struct PreparedFastTarget {
+    target_index: usize,
+    packed_pv: crate::trigger_similarity::channel::PackedTargetChannel,
+    packed_ind: crate::trigger_similarity::channel::PackedTargetChannel,
+    fused_vec: Vec<f32>,
+    state_val: [f32; 2],
+}
+
+fn compute_background_p90(
+    target: &RankingSample,
+    candidates: &[RankingSample],
+    packed: &PackedCandidateMatrices,
+    packed_price_target: &crate::trigger_similarity::channel::PackedTargetChannel,
+    packed_indicator_target: &crate::trigger_similarity::channel::PackedTargetChannel,
+) -> Option<f64> {
+    // v22 纯客观双通道（PV_clean 50% + IND_clean 50%）：原位从全候选池抽取至多 128 个背景样本。
+    let mut bg_heap = std::collections::BinaryHeap::<(u64, usize)>::with_capacity(129);
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.anchor.ts_code == target.anchor.ts_code {
+            continue;
+        }
+        let key = (index as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        if bg_heap.len() < 128 {
+            bg_heap.push((key, index));
+        } else if let Some(&(max_key, _)) = bg_heap.peek()
+            && key < max_key
+        {
+            bg_heap.pop();
+            bg_heap.push((key, index));
+        }
+    }
+    let mut background = bg_heap
+        .into_iter()
+        .map(|(_, index)| {
+            let candidate = &candidates[index];
+            final_similarity(
+                packed.price_volume.similarity(
+                    packed_price_target,
+                    &target.fingerprint.price_volume,
+                    index,
+                    &candidate.fingerprint.price_volume,
+                ),
+                packed.indicators.similarity(
+                    packed_indicator_target,
+                    &target.fingerprint.indicators,
+                    index,
+                    &candidate.fingerprint.indicators,
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    background.sort_unstable_by(f64::total_cmp);
+    (!background.is_empty()).then(|| background[(background.len() - 1) * 9 / 10])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_ranking_row(
+    target: &RankingSample,
+    candidates: &[RankingSample],
+    mut scored_candidates: Vec<ScoredCandidate>,
+    background_p90: Option<f64>,
+    all_trade_dates: &[String],
+    window_trade_days: usize,
+    outcome_trade_days: usize,
+    name_map: &HashMap<String, String>,
+    industry_map: &HashMap<String, String>,
+    concept_map: &HashMap<String, String>,
+) -> StrategyTriggerRankingRow {
+    scored_candidates.sort_by(|left, right| right.cmp(left));
+    let rating_candidates = crate::trigger_similarity::sample::select_rating_indices(
+        scored_candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, scored)| {
+                let candidate = &candidates[scored.candidate_index];
+                let outcome = candidate.outcome.as_ref()?;
+                outcome.excess_return_pct?;
+                Some(crate::trigger_similarity::sample::RatingWindow {
+                    index,
+                    ts_code: &candidate.anchor.ts_code,
+                    anchor_end: &candidate.anchor.end_trade_date,
+                    outcome_start: &outcome.start_trade_date,
+                    outcome_end: &outcome.end_trade_date,
+                })
+            }),
+        all_trade_dates,
+        window_trade_days,
+        outcome_trade_days,
+    )
+    .into_iter()
+    .map(|index| scored_candidates[index])
+    .collect::<Vec<_>>();
+    let (summary, confidence, prediction_signal, average_similarity, diagnostics) =
+        super::samples::summarize_ranking_matches(&rating_candidates, candidates, background_p90);
+    let mut top_matches = Vec::with_capacity(2);
+    for want_positive in [true, false] {
+        if let Some(matched) = rating_candidates.iter().find_map(|scored| {
+            let candidate = &candidates[scored.candidate_index];
+            let matches_sign = if want_positive {
+                candidate.template_class > 0
+            } else {
+                candidate.template_class < 0
+            };
+            if !matches_sign {
+                return None;
+            }
+            let outcome = candidate.outcome.as_ref()?;
+            Some(StrategyTriggerRankingMatch {
+                ts_code: candidate.anchor.ts_code.clone(),
+                name: name_map.get(&candidate.anchor.ts_code).cloned(),
+                candidate_start_trade_date: candidate.anchor.start_trade_date.clone(),
+                candidate_end_trade_date: candidate.anchor.end_trade_date.clone(),
+                outcome_start_trade_date: outcome.start_trade_date.clone(),
+                outcome_end_trade_date: outcome.end_trade_date.clone(),
+                template_class: candidate.template_class,
+                similarity_score: scored.score,
+                forward_excess_return_pct: outcome.excess_return_pct,
+                mfe_pct: outcome.mfe_pct,
+                peak_close_return_pct: Some(outcome.peak_close_return_pct),
+                mae_pct: outcome.mae_pct,
+            })
+        }) {
+            top_matches.push(matched);
+        }
+    }
+    StrategyTriggerRankingRow {
+        rank: None,
+        ts_code: target.anchor.ts_code.clone(),
+        name: name_map.get(&target.anchor.ts_code).cloned(),
+        industry: industry_map.get(&target.anchor.ts_code).cloned(),
+        concept: concept_map.get(&target.anchor.ts_code).cloned(),
+        board: None,
+        total_mv_yi: None,
+        original_score: target.total_score,
+        original_rank: target.original_rank,
+        recent_triggers_3d: Vec::new(),
+        ranking_score: None,
+        prediction_signal,
+        confidence,
+        sample_count: summary.sample_count,
+        effective_sample_count: summary.effective_sample_count,
+        expected_return_pct: summary.weighted_return_pct,
+        expected_excess_return_pct: summary.weighted_excess_return_pct,
+        shrunk_excess_return_pct: summary.shrunk_excess_return_pct,
+        excess_positive_rate: summary.weighted_excess_positive_rate,
+        expected_mfe_pct: summary.weighted_mfe_pct,
+        expected_mae_pct: summary.weighted_mae_pct,
+        average_similarity,
+        best_similarity: rating_candidates.first().map(|row| row.score),
+        trigger_count: 0,
+        top_matches,
+        diagnostics,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_fast_target_block(
+    block: &[PreparedFastTarget],
+    targets: &[RankingSample],
+    candidates: &[RankingSample],
+    packed: &PackedCandidateMatrices,
+    fused: &FusedCandidateMatrix,
+    all_trade_dates: &[String],
+    window_trade_days: usize,
+    outcome_trade_days: usize,
+    name_map: &HashMap<String, String>,
+    industry_map: &HashMap<String, String>,
+    concept_map: &HashMap<String, String>,
+) -> Result<(Vec<(usize, StrategyTriggerRankingRow)>, RankingPruneStats), String> {
+    const CANDIDATE_LIMIT: usize = 256;
+    const K_TILE: usize = 4096;
+
+    let b_len = block.len();
+    let stride = fused.fused_stride();
+    let mut target_matrix = Vec::with_capacity(b_len * stride);
+    for item in block {
+        target_matrix.extend_from_slice(&item.fused_vec);
+    }
+
+    let mut heaps: Vec<std::collections::BinaryHeap<std::cmp::Reverse<ScoredCandidate>>> = (0
+        ..b_len)
+        .map(|_| std::collections::BinaryHeap::with_capacity(CANDIDATE_LIMIT + 1))
+        .collect();
+    let fast_indices = fused.fast_orig_indices();
+    let fast_len = fast_indices.len();
+    let has_state = fused.has_state();
+    let state_vals = fused.state_vals();
+    let base_const = fused.base_const();
+    let state_weight = fused.state_weight();
+    let max_state_contrib = if has_state { state_weight * 100.0 } else { 0.0 };
+
+    let mut out_dots = vec![0.0f32; b_len * K_TILE.min(fast_len.max(1))];
+    let mut prune_stats = RankingPruneStats::default();
+
+    for tile_start in (0..fast_len).step_by(K_TILE) {
+        lianghua_model::task::checkpoint()?;
+        let tile_len = (fast_len - tile_start).min(K_TILE);
+        fused.sgemm_tile(&target_matrix, b_len, tile_start, tile_len, &mut out_dots);
+        let tile_orig = &fast_indices[tile_start..tile_start + tile_len];
+        let tile_states = if has_state {
+            &state_vals[tile_start..tile_start + tile_len]
+        } else {
+            &[]
+        };
+
+        for (b, item) in block.iter().enumerate() {
+            let target_code = targets[item.target_index].anchor.ts_code.as_str();
+            let t_st = item.state_val;
+            let row_dots = &out_dots[b * tile_len..(b + 1) * tile_len];
+            let heap = &mut heaps[b];
+            let mut cutoff = if heap.len() >= CANDIDATE_LIMIT {
+                heap.peek().map_or(f64::NEG_INFINITY, |r| r.0.score)
+            } else {
+                f64::NEG_INFINITY
+            };
+
+            for j in 0..tile_len {
+                let base = base_const + row_dots[j] as f64;
+                if base + max_state_contrib < cutoff {
+                    continue;
+                }
+                let orig_idx = tile_orig[j];
+                if candidates[orig_idx].anchor.ts_code == target_code {
+                    continue;
+                }
+                let score = if has_state {
+                    let c_st = tile_states[j];
+                    let dist = ((t_st[0] - c_st[0]) as f64).hypot((t_st[1] - c_st[1]) as f64);
+                    (base + state_weight * (100.0 / (1.0 + dist))).clamp(0.0, 100.0)
+                } else {
+                    base.clamp(0.0, 100.0)
+                };
+                if score < cutoff {
+                    continue;
+                }
+                push_top_candidate(
+                    heap,
+                    ScoredCandidate {
+                        score,
+                        candidate_index: orig_idx,
+                    },
+                    CANDIDATE_LIMIT,
+                );
+                if heap.len() >= CANDIDATE_LIMIT {
+                    cutoff = heap.peek().map_or(f64::NEG_INFINITY, |r| r.0.score);
+                }
+            }
+        }
+    }
+    prune_stats.price_evaluated += b_len * fast_len;
+    prune_stats.indicator_evaluated += b_len * fast_len;
+    prune_stats.scored += b_len * fast_len;
+
+    // 补充极少数缺失通道/回退候选的精确评估
+    let slow_indices = fused.slow_orig_indices();
+    if !slow_indices.is_empty() {
+        for (b, item) in block.iter().enumerate() {
+            let target = &targets[item.target_index];
+            let heap = &mut heaps[b];
+            for &candidate_index in slow_indices {
+                let candidate = &candidates[candidate_index];
+                if candidate.anchor.ts_code == target.anchor.ts_code {
+                    continue;
+                }
+                let pv_sim = candidate
+                    .fingerprint
+                    .price_volume
+                    .has_vectors
+                    .then(|| {
+                        prune_stats.price_evaluated += 1;
+                        packed.price_volume.similarity(
+                            &item.packed_pv,
+                            &target.fingerprint.price_volume,
+                            candidate_index,
+                            &candidate.fingerprint.price_volume,
+                        )
+                    })
+                    .flatten();
+                let ind_sim = candidate
+                    .fingerprint
+                    .indicators
+                    .has_vectors
+                    .then(|| {
+                        prune_stats.indicator_evaluated += 1;
+                        packed.indicators.similarity(
+                            &item.packed_ind,
+                            &target.fingerprint.indicators,
+                            candidate_index,
+                            &candidate.fingerprint.indicators,
+                        )
+                    })
+                    .flatten();
+                if pv_sim.is_none() && ind_sim.is_none() {
+                    continue;
+                }
+                prune_stats.scored += 1;
+                push_top_candidate(
+                    heap,
+                    ScoredCandidate {
+                        score: final_similarity(pv_sim, ind_sim),
+                        candidate_index,
+                    },
+                    CANDIDATE_LIMIT,
+                );
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity(b_len);
+    for (item, heap) in block.iter().zip(heaps) {
+        let target = &targets[item.target_index];
+        let background_p90 = compute_background_p90(
+            target,
+            candidates,
+            packed,
+            &item.packed_pv,
+            &item.packed_ind,
+        );
+        let scored_candidates = heap.into_iter().map(|entry| entry.0).collect::<Vec<_>>();
+        let row = finalize_ranking_row(
+            target,
+            candidates,
+            scored_candidates,
+            background_p90,
+            all_trade_dates,
+            window_trade_days,
+            outcome_trade_days,
+            name_map,
+            industry_map,
+            concept_map,
+        );
+        rows.push((item.target_index, row));
+    }
+    Ok((rows, prune_stats))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_ranking_target(
     target: &RankingSample,
@@ -1215,45 +1658,13 @@ fn score_ranking_target(
         .indicators
         .prepare_target(&target.fingerprint.indicators);
 
-    // v22 纯客观双通道（PV_clean 50% + IND_clean 50%）：原位从全候选池抽取至多 128 个背景样本。
-    let mut bg_heap = std::collections::BinaryHeap::<(u64, usize)>::with_capacity(129);
-    for (index, candidate) in candidates.iter().enumerate() {
-        if candidate.anchor.ts_code == target.anchor.ts_code {
-            continue;
-        }
-        let key = (index as u64).wrapping_mul(0x9e3779b97f4a7c15);
-        if bg_heap.len() < 128 {
-            bg_heap.push((key, index));
-        } else if let Some(&(max_key, _)) = bg_heap.peek()
-            && key < max_key
-        {
-            bg_heap.pop();
-            bg_heap.push((key, index));
-        }
-    }
-    let mut background = bg_heap
-        .into_iter()
-        .map(|(_, index)| {
-            let candidate = &candidates[index];
-            final_similarity(
-                packed.price_volume.similarity(
-                    &packed_price_target,
-                    &target.fingerprint.price_volume,
-                    index,
-                    &candidate.fingerprint.price_volume,
-                ),
-                packed.indicators.similarity(
-                    &packed_indicator_target,
-                    &target.fingerprint.indicators,
-                    index,
-                    &candidate.fingerprint.indicators,
-                ),
-            )
-        })
-        .collect::<Vec<_>>();
-    background.sort_unstable_by(f64::total_cmp);
-    let background_p90 =
-        (!background.is_empty()).then(|| background[(background.len() - 1) * 9 / 10]);
+    let background_p90 = compute_background_p90(
+        target,
+        candidates,
+        packed,
+        &packed_price_target,
+        &packed_indicator_target,
+    );
 
     let target_has_price = target.fingerprint.price_volume.has_vectors;
     let target_has_indicator = target.fingerprint.indicators.has_vectors;
@@ -1332,92 +1743,19 @@ fn score_ranking_target(
         push_top_candidate(&mut scratch.heap, scored, candidate_limit);
     }
 
-    let mut scored_candidates = scratch.heap.drain().map(|item| item.0).collect::<Vec<_>>();
-    scored_candidates.sort_by(|left, right| right.cmp(left));
-    let rating_candidates = crate::trigger_similarity::sample::select_rating_indices(
-        scored_candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(index, scored)| {
-                let candidate = &candidates[scored.candidate_index];
-                let outcome = candidate.outcome.as_ref()?;
-                outcome.excess_return_pct?;
-                Some(crate::trigger_similarity::sample::RatingWindow {
-                    index,
-                    ts_code: &candidate.anchor.ts_code,
-                    anchor_end: &candidate.anchor.end_trade_date,
-                    outcome_start: &outcome.start_trade_date,
-                    outcome_end: &outcome.end_trade_date,
-                })
-            }),
+    let scored_candidates = scratch.heap.drain().map(|item| item.0).collect::<Vec<_>>();
+    let row = finalize_ranking_row(
+        target,
+        candidates,
+        scored_candidates,
+        background_p90,
         all_trade_dates,
         window_trade_days,
         outcome_trade_days,
-    )
-    .into_iter()
-    .map(|index| scored_candidates[index])
-    .collect::<Vec<_>>();
-    let (summary, confidence, prediction_signal, average_similarity, diagnostics) =
-        super::samples::summarize_ranking_matches(&rating_candidates, candidates, background_p90);
-    let mut top_matches = Vec::with_capacity(2);
-    for want_positive in [true, false] {
-        if let Some(matched) = rating_candidates.iter().find_map(|scored| {
-            let candidate = &candidates[scored.candidate_index];
-            let matches_sign = if want_positive {
-                candidate.template_class > 0
-            } else {
-                candidate.template_class < 0
-            };
-            if !matches_sign {
-                return None;
-            }
-            let outcome = candidate.outcome.as_ref()?;
-            Some(StrategyTriggerRankingMatch {
-                ts_code: candidate.anchor.ts_code.clone(),
-                name: name_map.get(&candidate.anchor.ts_code).cloned(),
-                candidate_start_trade_date: candidate.anchor.start_trade_date.clone(),
-                candidate_end_trade_date: candidate.anchor.end_trade_date.clone(),
-                outcome_start_trade_date: outcome.start_trade_date.clone(),
-                outcome_end_trade_date: outcome.end_trade_date.clone(),
-                template_class: candidate.template_class,
-                similarity_score: scored.score,
-                forward_excess_return_pct: outcome.excess_return_pct,
-                mfe_pct: outcome.mfe_pct,
-                peak_close_return_pct: Some(outcome.peak_close_return_pct),
-                mae_pct: outcome.mae_pct,
-            })
-        }) {
-            top_matches.push(matched);
-        }
-    }
-    let row = StrategyTriggerRankingRow {
-        rank: None,
-        ts_code: target.anchor.ts_code.clone(),
-        name: name_map.get(&target.anchor.ts_code).cloned(),
-        industry: industry_map.get(&target.anchor.ts_code).cloned(),
-        concept: concept_map.get(&target.anchor.ts_code).cloned(),
-        board: None,
-        total_mv_yi: None,
-        original_score: target.total_score,
-        original_rank: target.original_rank,
-        recent_triggers_3d: Vec::new(),
-        ranking_score: None,
-        prediction_signal,
-        confidence,
-        sample_count: summary.sample_count,
-        effective_sample_count: summary.effective_sample_count,
-        expected_return_pct: summary.weighted_return_pct,
-        expected_excess_return_pct: summary.weighted_excess_return_pct,
-        shrunk_excess_return_pct: summary.shrunk_excess_return_pct,
-        excess_positive_rate: summary.weighted_excess_positive_rate,
-        expected_mfe_pct: summary.weighted_mfe_pct,
-        expected_mae_pct: summary.weighted_mae_pct,
-        average_similarity,
-        best_similarity: rating_candidates.first().map(|row| row.score),
-        trigger_count: 0,
-        top_matches,
-        diagnostics,
-    };
+        name_map,
+        industry_map,
+        concept_map,
+    );
     (row, scratch.prune_stats)
 }
 
@@ -1814,7 +2152,9 @@ mod tests {
                 [],
             )
             .expect("mutate market data");
-        market.execute_batch("CHECKPOINT").expect("checkpoint market db");
+        market
+            .execute_batch("CHECKPOINT")
+            .expect("checkpoint market db");
         drop(market);
         let stale = get_strategy_trigger_similarity_ranking_page(
             source_dir.to_string_lossy().to_string(),
