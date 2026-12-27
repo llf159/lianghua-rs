@@ -906,13 +906,16 @@ fn compute_and_commit_single_day(
     let target_block_size = lianghua_model::resource::ResourcePlan::detect()
         .batch(1 << 20, 64)
         .clamp(16, 64);
-    let (dd8_hits, dd8_total) = candidates.iter().fold((0usize, 0usize), |(hits, total), sample| {
-        if let Some(outcome) = sample.outcome.as_ref() {
-            (hits + usize::from(outcome.mae_pct <= -8.0), total + 1)
-        } else {
-            (hits, total)
-        }
-    });
+    let (dd8_hits, dd8_total) =
+        candidates
+            .iter()
+            .fold((0usize, 0usize), |(hits, total), sample| {
+                if let Some(outcome) = sample.outcome.as_ref() {
+                    (hits + usize::from(outcome.mae_pct <= -8.0), total + 1)
+                } else {
+                    (hits, total)
+                }
+            });
     let pool_prior_dd8_rate = if dd8_total > 0 {
         dd8_hits as f64 / dd8_total as f64 * 100.0
     } else {

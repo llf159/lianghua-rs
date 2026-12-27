@@ -49,8 +49,8 @@ use crate::{
 };
 use lianghua_app_expression::{
     RT_AVERAGE_PRICE, RT_FALL_FROM_HIGH_PCT, RT_MARKET_AVG_PCT, RT_MARKET_MEDIAN_PCT,
-    RT_OPEN_CHANGE_PCT, RT_OPENING_VOLUME_RATIO_HIGH, RT_REBOUND_FROM_LOW_PCT, RT_VIRTUAL_AMOUNT,
-    RT_VIRTUAL_VOLUME, RT_VIRTUAL_VOLUME_RATIO, RT_VOLUME_RATIO,
+    RT_OPEN_CHANGE_PCT, RT_OPENING_VOLUME_RATIO_HIGH, RT_REBOUND_FROM_LOW_PCT, RT_TRADING_MINUTES,
+    RT_VIRTUAL_AMOUNT, RT_VIRTUAL_VOLUME, RT_VIRTUAL_VOLUME_RATIO, RT_VOLUME_RATIO,
 };
 use lianghua_app_shared::build_concepts_map;
 
@@ -316,6 +316,7 @@ struct UsedTemplateFields {
     rt_virtual_volume_ratio: bool,
     rt_market_avg_pct: bool,
     rt_market_median_pct: bool,
+    rt_trading_minutes: bool,
     similarity_fields_mask: u8,
     zhang: bool,
     board_id: bool,
@@ -357,6 +358,7 @@ impl UsedTemplateFields {
         out.rt_virtual_volume_ratio = has(RT_VIRTUAL_VOLUME_RATIO);
         out.rt_market_avg_pct = has(RT_MARKET_AVG_PCT);
         out.rt_market_median_pct = has(RT_MARKET_MEDIAN_PCT);
+        out.rt_trading_minutes = has(RT_TRADING_MINUTES);
         for (idx, key) in SIMILARITY_RUNTIME_FIELDS.iter().enumerate() {
             if has(key) {
                 out.similarity_fields_mask |= 1u8 << idx;
@@ -402,16 +404,15 @@ impl CachedStockRuntimeBase {
                 mutable_cols.push((idx, Arc::new(series)));
             }
         }
-        let similarity_histories: [Option<Arc<Vec<Option<f64>>>>; 8] =
-            std::array::from_fn(|idx| {
-                let key = SIMILARITY_RUNTIME_FIELDS[idx];
-                if used_fields.needs_similarity_field(idx) {
-                    row_data.cols.remove(key).map(Arc::new)
-                } else {
-                    row_data.cols.remove(key);
-                    None
-                }
-            });
+        let similarity_histories: [Option<Arc<Vec<Option<f64>>>>; 8] = std::array::from_fn(|idx| {
+            let key = SIMILARITY_RUNTIME_FIELDS[idx];
+            if used_fields.needs_similarity_field(idx) {
+                row_data.cols.remove(key).map(Arc::new)
+            } else {
+                row_data.cols.remove(key);
+                None
+            }
+        });
         let mut static_cols = Vec::with_capacity(row_data.cols.len());
         for (name, mut series) in row_data.cols {
             let is_constant = name == "ZHANG" || name == "BOARD_ID";
@@ -725,8 +726,9 @@ fn load_rank_context(
                 }
                 let rank_val: Option<i64> =
                     row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
-                let def_rank_val: Option<i64> =
-                    row.get(3).map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
+                let def_rank_val: Option<i64> = row
+                    .get(3)
+                    .map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
                 let snap = SimilaritySnapshot {
                     rank: rank_val,
                     defense_rank: def_rank_val,
@@ -735,7 +737,9 @@ fn load_rank_context(
                     bmv: row.get(6).map_err(|e| format!("读取收缩超额失败: {e}"))?,
                     dd8: row.get(7).map_err(|e| format!("读取收缩爆雷率失败: {e}"))?,
                     s15: row.get(8).map_err(|e| format!("读取冲高15%率失败: {e}"))?,
-                    peak: row.get(9).map_err(|e| format!("读取峰值收盘涨幅失败: {e}"))?,
+                    peak: row
+                        .get(9)
+                        .map_err(|e| format!("读取峰值收盘涨幅失败: {e}"))?,
                 };
                 if rank_val.is_none() && def_rank_val.is_none() && snap.adv_score.is_none() {
                     continue;
@@ -820,8 +824,9 @@ fn load_rank_context(
                     }
                     let rank_val: Option<i64> =
                         row.get(2).map_err(|e| format!("读取相似排名失败: {e}"))?;
-                    let def_rank_val: Option<i64> =
-                        row.get(3).map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
+                    let def_rank_val: Option<i64> = row
+                        .get(3)
+                        .map_err(|e| format!("读取相似排雷排名失败: {e}"))?;
                     let entry = ranks.entry(ts_code).or_default();
                     entry.similarity_rank = rank_val;
                     entry.similarity_defense_rank = def_rank_val;
@@ -1572,12 +1577,38 @@ fn populate_template_runtime(
     if used.rt_market_median_pct {
         insert_latest_rt_field(runtime, RT_MARKET_MEDIAN_PCT, market_stats.1, series_len);
     }
+    if used.rt_trading_minutes {
+        insert_latest_rt_field(
+            runtime,
+            RT_TRADING_MINUTES,
+            calc_realtime_trading_minutes(&quote.time),
+            series_len,
+        );
+    }
 
     if !entry.indicator_cache.is_empty() {
         calc_inds_into_rt_lossy(&entry.indicator_cache, runtime, series_len);
     }
 
     Ok(series_len)
+}
+
+pub fn calc_realtime_trading_minutes(quote_time: &str) -> Option<f64> {
+    let normalized = normalize_quote_time(quote_time)?;
+    let hour: u32 = normalized[0..2].parse().ok()?;
+    let minute: u32 = normalized[3..5].parse().ok()?;
+    let second: u32 = normalized[6..8].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let seconds = hour * 3600 + minute * 60 + second;
+    match seconds {
+        0..34200 => None,
+        34200..=41400 => Some((seconds - 34200) as f64 / 60.0),
+        41401..46800 => Some(120.0),
+        46800..=54000 => Some(120.0 + (seconds - 46800) as f64 / 60.0),
+        _ => Some(240.0),
+    }
 }
 
 pub fn estimate_realtime_virtual_volume(
@@ -1589,21 +1620,11 @@ pub fn estimate_realtime_virtual_volume(
     pct_chg: Option<f64>,
     average_volume: Option<f64>,
 ) -> (Option<f64>, Option<f64>) {
-    let elapsed_and_share = normalize_quote_time(quote_time).and_then(|normalized| {
-        let hour: u32 = normalized[0..2].parse().ok()?;
-        let minute: u32 = normalized[3..5].parse().ok()?;
-        let second: u32 = normalized[6..8].parse().ok()?;
-        if hour > 23 || minute > 59 || second > 59 {
-            return None;
+    let elapsed_and_share = calc_realtime_trading_minutes(quote_time).map(|raw_elapsed| {
+        if raw_elapsed >= 240.0 {
+            return (240.0, 1.0);
         }
-        let seconds = hour * 3600 + minute * 60 + second;
-        let elapsed_minutes = match seconds {
-            0..34200 => return None,
-            34200..=41400 => ((seconds - 34200) as f64 / 60.0).max(1.0),
-            41401..46800 => 120.0,
-            46800..=54000 => 120.0 + (seconds - 46800) as f64 / 60.0,
-            _ => return Some((240.0, 1.0)),
-        };
+        let elapsed_minutes = raw_elapsed.max(1.0);
         let knots = [
             (0.0, 0.0000),
             (1.0, 0.0256),
@@ -1631,10 +1652,10 @@ pub fn estimate_realtime_virtual_volume(
             let (t1, w1) = pair[1];
             if elapsed_minutes <= t1 {
                 let frac = (elapsed_minutes - t0) / (t1 - t0);
-                return Some((elapsed_minutes, w0 + (w1 - w0) * frac));
+                return (elapsed_minutes, w0 + (w1 - w0) * frac);
             }
         }
-        Some((240.0, 1.0))
+        (240.0, 1.0)
     });
     match elapsed_and_share {
         Some((elapsed, w)) if vol.is_finite() && vol >= 0.0 => {
@@ -2427,9 +2448,10 @@ pub fn get_all_market_monitor_snapshot(
                         else {
                             continue;
                         };
-                        trigger.similarity_score = eval_other_sort_value(&mut runtime, compiled, series_len)
-                            .ok()
-                            .flatten();
+                        trigger.similarity_score =
+                            eval_other_sort_value(&mut runtime, compiled, series_len)
+                                .ok()
+                                .flatten();
                     }
                 });
             }
@@ -3301,9 +3323,9 @@ mod tests {
             );
         }
 
-        // 20节点U型分时曲线 + 线性时变对数收缩 + 涨跌停封板折扣，及 RT_VVR/RT_RL/RT_MKT 核对
-        for (time, price, ma5, expected_vvol) in [
-            ("09:25:00", 9.9, Some(2000.0), None),
+        // 20节点U型分时曲线 + 线性时变对数收缩 + 涨跌停封板折扣，及 RT_VVR/RT_RL/RT_MKT/RT_MINS 核对
+        for (time, price, ma5, expected_vvol, expected_mins) in [
+            ("09:25:00", 9.9, Some(2000.0), None, None),
             (
                 "10:00:00",
                 9.9,
@@ -3312,8 +3334,9 @@ mod tests {
                     1000.0
                         + (1000.0_f64 / 0.2804).powf(0.35) * 2000.0_f64.powf(0.65) * (1.0 - 0.2804),
                 ),
+                Some(30.0),
             ),
-            ("10:00:00", 9.9, None, Some(1000.0 / 0.2804)),
+            ("10:00:00", 9.9, None, Some(1000.0 / 0.2804), Some(30.0)),
             // 主板涨停封板（+10%）：剩余成交量按 0.25 折扣
             (
                 "10:00:00",
@@ -3326,6 +3349,7 @@ mod tests {
                             * (1.0 - 0.2804)
                             * 0.25,
                 ),
+                Some(30.0),
             ),
             (
                 "12:00:00",
@@ -3335,6 +3359,7 @@ mod tests {
                     1000.0
                         + (1000.0_f64 / 0.6196).powf(0.50) * 2000.0_f64.powf(0.50) * (1.0 - 0.6196),
                 ),
+                Some(120.0),
             ),
             (
                 "14:00:00",
@@ -3344,8 +3369,9 @@ mod tests {
                     1000.0
                         + (1000.0_f64 / 0.7902).powf(0.60) * 2000.0_f64.powf(0.40) * (1.0 - 0.7902),
                 ),
+                Some(180.0),
             ),
-            ("15:00:03", 9.9, Some(2000.0), Some(1000.0)),
+            ("15:00:03", 9.9, Some(2000.0), Some(1000.0), Some(240.0)),
         ] {
             let mut quote = quotes["000001.SZ"].clone();
             quote.time = time.to_string();
@@ -3374,6 +3400,7 @@ mod tests {
             );
             assert_eq!(get_last(RT_MARKET_AVG_PCT), Some(-0.8));
             assert_eq!(get_last(RT_MARKET_MEDIAN_PCT), Some(-0.6));
+            assert_eq!(get_last(RT_TRADING_MINUTES), expected_mins);
             let actual_vvol = get_last(RT_VIRTUAL_VOLUME);
             let actual_vamt = get_last(RT_VIRTUAL_AMOUNT);
             let actual_vvr = get_last(RT_VIRTUAL_VOLUME_RATIO);
@@ -3698,12 +3725,18 @@ mod tests {
 
     #[test]
     fn compute_trigger_composite_score_respects_rule_weights_and_missing_dims() {
-        let full = compute_trigger_composite_score(Some(60.0), Some(50.0), Some(80.0), [2.0, 2.0, 1.0]);
+        let full =
+            compute_trigger_composite_score(Some(60.0), Some(50.0), Some(80.0), [2.0, 2.0, 1.0]);
         assert!((full.unwrap() - 60.0).abs() < 1e-9);
-        let pre_open = compute_trigger_composite_score(Some(60.0), None, Some(90.0), [2.0, 2.0, 1.0]);
+        let pre_open =
+            compute_trigger_composite_score(Some(60.0), None, Some(90.0), [2.0, 2.0, 1.0]);
         assert!((pre_open.unwrap() - 70.0).abs() < 1e-9);
-        let no_watch = compute_trigger_composite_score(Some(60.0), Some(10.0), Some(90.0), [2.0, 0.0, 1.0]);
+        let no_watch =
+            compute_trigger_composite_score(Some(60.0), Some(10.0), Some(90.0), [2.0, 0.0, 1.0]);
         assert!((no_watch.unwrap() - 70.0).abs() < 1e-9);
-        assert_eq!(compute_trigger_composite_score(None, None, None, [2.0, 2.0, 1.0]), None);
+        assert_eq!(
+            compute_trigger_composite_score(None, None, None, [2.0, 2.0, 1.0]),
+            None
+        );
     }
 }

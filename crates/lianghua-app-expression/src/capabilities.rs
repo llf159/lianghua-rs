@@ -13,6 +13,7 @@ pub const RT_VIRTUAL_VOLUME_RATIO: &str = "RT_VVR";
 pub const RT_REBOUND_FROM_LOW_PCT: &str = "RT_RL";
 pub const RT_MARKET_AVG_PCT: &str = "RT_MKT_AVG";
 pub const RT_MARKET_MEDIAN_PCT: &str = "RT_MKT_MED";
+pub const RT_TRADING_MINUTES: &str = "RT_MINS";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExpressionFieldDefinition {
@@ -76,6 +77,11 @@ pub const INTRADAY_REALTIME_FIELDS: &[ExpressionFieldDefinition] = &[
         name: RT_MARKET_MEDIAN_PCT,
         description: "本轮全市场有效股票的实时涨幅中位数（%），所有股票共享同一读数，用于区分当日多数个股强弱环境。",
         example: "RT_MKT_MED >= 0.5",
+    },
+    ExpressionFieldDefinition {
+        name: RT_TRADING_MINUTES,
+        description: "当前已连续交易分钟数（0～240，不含午休：09:30=0、10:00=30、11:30/午休=120、14:00=180、14:50=230、15:00及盘后=240；开盘前及历史日为空），用于盘中观察分按上午/下午分时段切换。",
+        example: "RT_MINS <= 90",
     },
 ];
 
@@ -158,6 +164,7 @@ mod tests {
             "RT_RL",
             "RT_MKT_AVG",
             "RT_MKT_MED",
+            "RT_MINS",
         ] {
             assert!(
                 field_names.contains(core_field),

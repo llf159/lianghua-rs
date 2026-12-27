@@ -1248,6 +1248,7 @@ impl FusedCandidateMatrix {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn is_enabled(&self) -> bool {
         self.enabled

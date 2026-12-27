@@ -229,7 +229,7 @@ mod tests {
     fn template_validation_supports_current_realtime_and_injected_fields() {
         validate_intraday_monitor_template_expression(
             None,
-            "S_RANK <= 100 AND RT_OP >= 1 AND RT_FH <= 1 AND RT_RL >= 1 AND RT_VR > RT_VR5H AND RT_VVOL > REF(V, 1) AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_MKT_AVG <= -0.5 AND RT_MKT_MED <= -0.5 AND CYQ_TPR >= 0"
+            "S_RANK <= 100 AND RT_OP >= 1 AND RT_FH <= 1 AND RT_RL >= 1 AND RT_VR > RT_VR5H AND RT_VVOL > REF(V, 1) AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_MKT_AVG <= -0.5 AND RT_MKT_MED <= -0.5 AND RT_MINS <= 90 AND CYQ_TPR >= 0"
                 .to_string(),
         )
         .expect("current realtime and injected fields should validate");
@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn intraday_template_runtime_key_collection_skips_injected_fields() {
         let program = parse_expression_program(
-            "M := MA(C, 5); M > MY_RT_IND AND S_RANK <= 50 AND RT_VR > RT_VR5H AND RT_VVOL > 0 AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_RL >= 1 AND RT_MKT_AVG <= 0 AND RT_MKT_MED <= 0 AND TOTAL_MV_YI > 10 AND CYQ_TPR > 0.6",
+            "M := MA(C, 5); M > MY_RT_IND AND S_RANK <= 50 AND RT_VR > RT_VR5H AND RT_VVOL > 0 AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_RL >= 1 AND RT_MKT_AVG <= 0 AND RT_MKT_MED <= 0 AND RT_MINS >= 180 AND TOTAL_MV_YI > 10 AND CYQ_TPR > 0.6",
         )
         .expect("expression should parse");
 
@@ -263,6 +263,7 @@ mod tests {
             "RT_RL",
             "RT_MKT_AVG",
             "RT_MKT_MED",
+            "RT_MINS",
             "TOTAL_MV_YI",
             "ZHANG",
             "CYQ_TPR",

@@ -58,7 +58,7 @@
 - **已接入 `StrategyRule` 的基本面字段**（`fundamental_fields.rs`）：`FREE_MV`（自由流通市值）、`HOLDER_CHG1`（最新一期股东户数变化率）、`HOLDER_CHG2`（上期股东户数变化率）
 - **板块与涨跌幅约束**：`ZHANG`（涨跌停幅度 0.10/0.20/0.30）、`BOARD_ID`
 - **指数序列前缀**（除 `IndicatorStock` 外可用）：`I`, `ISZ`, `I300`, `I500`, `ICY`, `I50`, `I1000`（如 `I300_C`, `I1000_C`）
-- **盘中实时监控（`IntradayMonitor` / `intraday_watch`）**：`RT_OP`（开盘至今涨幅 `(C-O)/REF(C,1)*100`；集合竞价高开幅度请直接用 `(DIV(O, MAX(REF(C,1), 0.01)) - 1) * 100`）、`RT_FH`（高点回落）、`RT_RL`（低点反弹）、`RT_VR`（实时量比）、`RT_VR5H`（5日高点量比）、`RT_AVG`（分时均价）、`RT_VVOL`（虚拟全天成交量，P0 对数收缩算法）、`RT_VAMT`（虚拟全天成交额）、`RT_VVR`（虚拟量比）、`RT_MKT_AVG`（市场均值涨幅）、`RT_MKT_MED`（市场中位数涨幅）；另支持 `RANK`, `SCORE`, `S_RANK`（相似榜同波优势排名）, `S_DEF_RANK`（相似榜防守排雷排名）
+- **盘中实时监控（`IntradayMonitor` / `intraday_watch`）**：`RT_OP`（开盘至今涨幅 `(C-O)/REF(C,1)*100`；集合竞价高开幅度请直接用 `(DIV(O, MAX(REF(C,1), 0.01)) - 1) * 100`）、`RT_FH`（高点回落）、`RT_RL`（低点反弹）、`RT_VR`（实时量比）、`RT_VR5H`（5日高点量比）、`RT_AVG`（分时均价）、`RT_VVOL`（虚拟全天成交量，P0 对数收缩算法）、`RT_VAMT`（虚拟全天成交额）、`RT_VVR`（虚拟量比）、`RT_MKT_AVG`（市场均值涨幅）、`RT_MKT_MED`（市场中位数涨幅）、`RT_MINS`（当前已连续交易分钟数 0～240，不含午休）；另支持 `RANK`, `SCORE`, `S_RANK`（相似榜同波优势排名）, `S_DEF_RANK`（相似榜防守排雷排名）
 - **面板/横截面专用**：`SESSION`, `LISTED_DAYS`, `INDUSTRY_ID`, `CONCEPT_ID`
 - **筹码变动策略专用（`ChipChangeBuy` / `ChipChangeSell`）**：`RATEO`, `RATEH`, `RATEL`, `RATEC`, `MAIN_CHIP_RATIO`, `MAIN_CHIP_TOTAL`, `RETAIL_CHIP_TOTAL`, `CYQ_MAIN_KNOWN`, `CYQ_MAIN_RECENT20`, `CYQ_MAIN_RECENT20_COST`, `AGE`
 

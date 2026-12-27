@@ -2404,10 +2404,9 @@ impl Runtime {
                         let Some(rhs) = self.eval_expr_bool_at(&args[1], locals, day_index)? else {
                             return Ok(None);
                         };
-                        let value =
-                            day_value_as_num(lhs)
-                                .zip(day_value_as_num(rhs))
-                                .map(|(l, r)| if r.abs() < EPS { 0.0 } else { l / r });
+                        let value = day_value_as_num(lhs)
+                            .zip(day_value_as_num(rhs))
+                            .map(|(l, r)| if r.abs() < EPS { 0.0 } else { l / r });
                         Ok(Some(DayValue::Num(value)))
                     }
                     Some(ExpressionFunction::If) => {

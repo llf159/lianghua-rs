@@ -28,6 +28,7 @@ const INTRADAY_REALTIME_FIELD_NAMES: &[&str] = &[
     "RT_RL",
     "RT_MKT_AVG",
     "RT_MKT_MED",
+    "RT_MINS",
 ];
 
 const CHIP_RATE_FIELDS: &[&str] = &["RATEO", "RATEH", "RATEL", "RATEC"];
@@ -46,6 +47,7 @@ const SCOPED_FIELD_HINTS: &[(&str, &str)] = &[
     ("RT_RL", "实时监控模板"),
     ("RT_MKT_AVG", "实时监控模板"),
     ("RT_MKT_MED", "实时监控模板"),
+    ("RT_MINS", "实时监控模板"),
     ("RANK", "表达式选股 / 实时监控 / 详情图表"),
     ("SCORE", "表达式选股 / 实时监控 / 详情图表"),
     ("S_RANK", "策略相似层 / 表达式选股 / 实时监控 / 详情图表"),
