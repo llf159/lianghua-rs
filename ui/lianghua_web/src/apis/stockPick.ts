@@ -34,7 +34,7 @@ export type ExpressionStockPickTemplateValidationData = {
 
 export type ExpressionStockPickQuery = {
   sourcePath: string
-  board?: string
+  boards?: string[]
   excludeStBoard?: boolean
   referenceTradeDate?: string
   lookbackPeriods?: number
@@ -45,7 +45,7 @@ export type ExpressionStockPickQuery = {
 
 export type ConceptStockPickQuery = {
   sourcePath: string
-  board?: string
+  boards?: string[]
   excludeStBoard?: boolean
   tradeDate?: string
   includeConcepts: string[]

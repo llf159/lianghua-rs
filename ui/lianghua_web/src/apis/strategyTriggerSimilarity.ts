@@ -230,7 +230,7 @@ export type StrategyTriggerRankingQuery = {
   sampleGapTradeDays?: number
   benchmarkIndexCode?: string
   limit?: number
-  board?: string
+  boards?: string[]
   excludeStBoard?: boolean
   totalMvMin?: number
   totalMvMax?: number

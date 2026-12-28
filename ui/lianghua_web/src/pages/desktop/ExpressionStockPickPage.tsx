@@ -1,18 +1,23 @@
 import { useEffect, useMemo, useState } from 'react'
+import BoardMultiSelect from '../../shared/BoardMultiSelect'
 import TradeDateCalendarPicker from '../../shared/TradeDateCalendarPicker'
 import { useNavigate } from 'react-router-dom'
 import { runExpressionStockPick, type StockPickRow } from '../../apis/stockPick'
 import {
-  buildBoardFilterOptions,
-  STOCK_PICK_BOARD_OPTIONS,
   STOCK_PICK_SCOPE_OPTIONS,
   StockPickResultTable,
   formatDateLabel,
 } from '../../shared/stockPickShared'
-import { isStBoard, useConceptExclusions } from '../../shared/conceptExclusions'
+import { useConceptExclusions } from '../../shared/conceptExclusions'
 import { useStockPickOutletContext } from './StockPickPage'
 import { readJsonStorage, writeJsonStorage } from '../../shared/storage'
-import { readStoredDefaultBoardFilter } from '../../shared/defaultBoardFilter'
+import {
+  areBoardSelectionsEqual,
+  formatBoardSelectionLabel,
+  normalizeBoardSelection,
+  readStoredDefaultBoardFilter,
+  type BoardCategory,
+} from '../../shared/defaultBoardFilter'
 import {
   INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY,
   writeStoredIntradayMonitorWatchlist,
@@ -38,8 +43,9 @@ const COPY_SEPARATOR_OPTIONS = [
 type CopySeparatorOption = (typeof COPY_SEPARATOR_OPTIONS)[number]['value']
 
 type PersistedExpressionStockPickFilterState = {
-  board: (typeof STOCK_PICK_BOARD_OPTIONS)[number]
-  defaultBoardFilter: (typeof STOCK_PICK_BOARD_OPTIONS)[number]
+  boards: BoardCategory[]
+  board?: string
+  defaultBoardFilter: BoardCategory[] | string
   referenceTradeDate: string
   startTradeDate: string
   scopeWay: (typeof STOCK_PICK_SCOPE_OPTIONS)[number]
@@ -132,13 +138,17 @@ export default function ExpressionStockPickPage() {
       return null
     }
 
+    const currentDefaultBoards = readStoredDefaultBoardFilter()
+    const savedDefaultBoards = normalizeBoardSelection(merged.defaultBoardFilter)
+    const hasSavedBoards = merged.boards !== undefined || merged.board !== undefined
+    const resolvedBoards =
+      hasSavedBoards && areBoardSelectionsEqual(savedDefaultBoards, currentDefaultBoards)
+        ? normalizeBoardSelection(merged.boards ?? merged.board)
+        : currentDefaultBoards
+
     return {
-      board:
-        merged.defaultBoardFilter === readStoredDefaultBoardFilter() &&
-        merged.board && STOCK_PICK_BOARD_OPTIONS.includes(merged.board)
-          ? merged.board
-          : readStoredDefaultBoardFilter(),
-      defaultBoardFilter: readStoredDefaultBoardFilter(),
+      boards: resolvedBoards,
+      defaultBoardFilter: currentDefaultBoards,
       referenceTradeDate:
         typeof merged.referenceTradeDate === 'string'
           ? merged.referenceTradeDate
@@ -179,8 +189,8 @@ export default function ExpressionStockPickPage() {
       .map(normalizeTemplate)
       .filter((item): item is ExpressionStockPickTemplate => item !== null)
   }, [])
-  const [board, setBoard] = useState<(typeof STOCK_PICK_BOARD_OPTIONS)[number]>(
-    () => persistedState?.board ?? readStoredDefaultBoardFilter(),
+  const [boards, setBoards] = useState<BoardCategory[]>(
+    () => persistedState?.boards ?? readStoredDefaultBoardFilter(),
   )
   const [referenceTradeDate, setReferenceTradeDate] = useState(() => persistedState?.referenceTradeDate ?? '')
   const [startTradeDate, setStartTradeDate] = useState(() => persistedState?.startTradeDate ?? '')
@@ -204,9 +214,9 @@ export default function ExpressionStockPickPage() {
   const [selectedTemplateId, setSelectedTemplateId] = useState('')
   const [templateModalOpen, setTemplateModalOpen] = useState(false)
   const [templateNotice, setTemplateNotice] = useState('')
-  const boardOptions = useMemo(
-    () => buildBoardFilterOptions(STOCK_PICK_BOARD_OPTIONS, excludeStBoard),
-    [excludeStBoard],
+  const effectiveBoards = useMemo(
+    () => normalizeBoardSelection(boards, excludeStBoard),
+    [boards, excludeStBoard],
   )
   useEffect(() => {
     if (!latestTradeDate) {
@@ -214,12 +224,6 @@ export default function ExpressionStockPickPage() {
     }
     setReferenceTradeDate((current) => current || latestTradeDate)
   }, [latestTradeDate])
-
-  useEffect(() => {
-    if (excludeStBoard && isStBoard(board)) {
-      setBoard('全部')
-    }
-  }, [board, excludeStBoard])
 
   const { earliestTradeDate, latestAvailableTradeDate } = useMemo(() => {
     if (tradeDateOptions.length === 0) {
@@ -259,7 +263,7 @@ export default function ExpressionStockPickPage() {
       window.sessionStorage,
       EXPRESSION_STOCK_PICK_FILTER_STATE_KEY,
       {
-        board,
+        boards,
         defaultBoardFilter: readStoredDefaultBoardFilter(),
         referenceTradeDate,
         startTradeDate: effectiveStartTradeDate,
@@ -268,7 +272,7 @@ export default function ExpressionStockPickPage() {
         expression,
       } satisfies PersistedExpressionStockPickFilterState,
     )
-  }, [board, referenceTradeDate, effectiveStartTradeDate, scopeWay, consecThreshold, expression])
+  }, [boards, referenceTradeDate, effectiveStartTradeDate, scopeWay, consecThreshold, expression])
 
   useEffect(() => {
     writeJsonStorage(
@@ -319,7 +323,7 @@ export default function ExpressionStockPickPage() {
     try {
       const result = await runExpressionStockPick({
         sourcePath,
-        board,
+        boards: effectiveBoards.length > 0 ? effectiveBoards : undefined,
         excludeStBoard: excludeStBoard || undefined,
         referenceTradeDate,
         lookbackPeriods: scopeWay === 'LAST' ? undefined : selectedLookbackPeriods,
@@ -436,7 +440,7 @@ export default function ExpressionStockPickPage() {
       importedAt: new Date().toISOString(),
       expression,
       scopeWay,
-      board,
+      board: formatBoardSelectionLabel(effectiveBoards),
       referenceTradeDate: (referenceTradeDate || '').replaceAll('-', ''),
       resolvedStartDate: (resolvedStartDate || '').replaceAll('-', ''),
       resolvedEndDate: (resolvedReferenceTradeDate || '').replaceAll('-', ''),
@@ -455,13 +459,13 @@ export default function ExpressionStockPickPage() {
       <div className="stock-pick-form-grid stock-pick-form-grid-expression">
         <label className="stock-pick-field">
           <span>选股范围</span>
-          <select value={board} onChange={(event) => setBoard(event.target.value as typeof board)} disabled={optionsLoading}>
-            {boardOptions.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
+          <BoardMultiSelect
+            selectedBoards={effectiveBoards}
+            onChange={setBoards}
+            excludeStBoard={excludeStBoard}
+            disabled={optionsLoading}
+            ariaLabel="选股范围"
+          />
         </label>
 
         <label className="stock-pick-field">

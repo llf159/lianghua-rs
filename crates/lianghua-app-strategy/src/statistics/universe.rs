@@ -86,30 +86,36 @@ fn build_board_maps(
 }
 
 pub(in crate::statistics) fn resolve_board_filter(
-    requested: Option<String>,
+    requested: Option<Vec<String>>,
     board_options: &[String],
-) -> Option<String> {
-    let requested = requested
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    if let Some(board) = requested {
-        if board_options.iter().any(|item| item == &board) {
-            return Some(board);
+) -> Vec<String> {
+    let mut resolved = Vec::new();
+    for value in requested.unwrap_or_default() {
+        let board = value.trim();
+        if board.is_empty() || board == "全部" {
+            continue;
+        }
+        if board_options.iter().any(|item| item == board)
+            && !resolved.iter().any(|item| item == board)
+        {
+            resolved.push(board.to_string());
         }
     }
-    None
+    resolved
 }
 
 pub(in crate::statistics) fn match_board_filter_with_st(
     board_list: &[String],
-    selected_board: Option<&str>,
+    selected_boards: &[String],
     exclude_st_board: bool,
 ) -> bool {
     if exclude_st_board && board_list.iter().any(|board| board == "ST") {
         return false;
     }
-    let Some(selected_board) = selected_board else {
+    if selected_boards.is_empty() {
         return true;
-    };
-    board_list.iter().any(|board| board == selected_board)
+    }
+    board_list
+        .iter()
+        .any(|board| selected_boards.iter().any(|selected| selected == board))
 }

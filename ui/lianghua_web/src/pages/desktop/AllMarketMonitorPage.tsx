@@ -43,6 +43,14 @@ import {
   writeStoredIntradayMonitorWatchlist,
 } from "../../shared/intradayMonitorWatchlist";
 import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
+import BoardMultiSelect from "../../shared/BoardMultiSelect";
+import {
+  matchesMonitorBoardFilter,
+  normalizeMonitorBoardFilter,
+  serializeMonitorBoardFilter,
+  toggleMonitorBoardFilter,
+  type MonitorBoardFilter,
+} from "../../shared/defaultBoardFilter";
 import { useIsMobile } from "../../shared/useViewport";
 import {
   MobileSortBar,
@@ -160,7 +168,7 @@ type TemplateDisplayMode = "off" | "mark" | "hits_only";
 type HitPanelMode =
   "all" | "realtime_change_pct" | "realtime_vol_ratio" | "speed_pct";
 type SpeedPeriod = (typeof SPEED_PERIOD_OPTIONS)[number];
-type BoardFilter = (typeof STOCK_PICK_BOARD_OPTIONS)[number] | "自选";
+type BoardFilter = MonitorBoardFilter;
 type SortKey =
   | "composite_score"
   | "strategy_trigger"
@@ -835,21 +843,13 @@ export default function AllMarketMonitorPage() {
   );
   const [boardFilter, setBoardFilter] = useState<BoardFilter>(() => {
     try {
-      const stored = localStorage.getItem(
-        INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY,
+      return normalizeMonitorBoardFilter(
+        localStorage.getItem(INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY),
       );
-      if (
-        stored === "自选" ||
-        STOCK_PICK_BOARD_OPTIONS.includes(
-          stored as (typeof STOCK_PICK_BOARD_OPTIONS)[number],
-        )
-      ) {
-        return stored as BoardFilter;
-      }
     } catch {
       // localStorage unavailable
     }
-    return "全部";
+    return [];
   });
   const [strategyTriggeredOnly, setStrategyTriggeredOnly] = useState(() =>
     readLocalStorageBoolean("am_strategy_triggered_only", false),
@@ -950,16 +950,8 @@ export default function AllMarketMonitorPage() {
   const [volumeRankMaxText, setVolumeRankMaxText] = useState(() =>
     String(volumeRankMax),
   );
-  const [volumeBoardFilter, setVolumeBoardFilter] = useState<BoardFilter>(
-    () => {
-      const stored = readLocalStorageText("am_volume_board_filter");
-      return stored === "自选" ||
-        STOCK_PICK_BOARD_OPTIONS.includes(
-          stored as (typeof STOCK_PICK_BOARD_OPTIONS)[number],
-        )
-        ? (stored as BoardFilter)
-        : "全部";
-    },
+  const [volumeBoardFilter, setVolumeBoardFilter] = useState<BoardFilter>(() =>
+    normalizeMonitorBoardFilter(readLocalStorageText("am_volume_board_filter")),
   );
   const [normalVisibleColumns, setNormalVisibleColumns] = useState<
     NormalColumnKey[]
@@ -997,7 +989,7 @@ export default function AllMarketMonitorPage() {
         am_volume_strategy_triggered_only: volumeStrategyTriggeredOnly,
         am_trigger_lookback_days: triggerLookbackDays,
         am_volume_rank_max: volumeRankMax,
-        am_volume_board_filter: volumeBoardFilter,
+        am_volume_board_filter: serializeMonitorBoardFilter(volumeBoardFilter),
       }))
         localStorage.setItem(key, String(value));
     } catch {
@@ -1272,7 +1264,7 @@ export default function AllMarketMonitorPage() {
     try {
       localStorage.setItem(
         INTRADAY_MONITOR_BOARD_FILTER_STORAGE_KEY,
-        boardFilter,
+        serializeMonitorBoardFilter(boardFilter),
       );
     } catch {
       // localStorage unavailable
@@ -1490,10 +1482,11 @@ export default function AllMarketMonitorPage() {
         const dayHigh = newDay ? high : Math.max(high, previous.high);
         // 首次补齐时仅当前正处于新高才提示，避免把中途启动前的历史突破补报。
         if (
-          (conditions.volumeBoardFilter === "自选"
-            ? conditions.watchlistCodes.has(row.ts_code)
-            : conditions.volumeBoardFilter === "全部" ||
-              row.board === conditions.volumeBoardFilter) &&
+          matchesMonitorBoardFilter(
+            conditions.volumeBoardFilter,
+            row.board,
+            conditions.watchlistCodes.has(row.ts_code),
+          ) &&
           (conditions.volumeBodyMin === 0 ||
             (isFiniteNumber(row.realtime_change_open_pct) &&
               (conditions.volumeBodyAbsolute
@@ -1927,9 +1920,11 @@ export default function AllMarketMonitorPage() {
       .filter(
         (row) =>
           searchStock ||
-          (boardFilter === "自选"
-            ? watchlistCodeSet.has(row.ts_code)
-            : boardFilter === "全部" || row.board === boardFilter),
+          matchesMonitorBoardFilter(
+            boardFilter,
+            row.board,
+            watchlistCodeSet.has(row.ts_code),
+          ),
       )
       .filter(
         (row) =>
@@ -2147,9 +2142,11 @@ export default function AllMarketMonitorPage() {
           (event.kind !== "speed_pct" || event.period === speedPeriod) &&
           (!groupCodes || groupCodes.has(row.ts_code)) &&
           (searchStock ||
-            (boardFilter === "自选"
-              ? watchlistCodeSet.has(row.ts_code)
-              : boardFilter === "全部" || row.board === boardFilter)) &&
+            matchesMonitorBoardFilter(
+              boardFilter,
+              row.board,
+              watchlistCodeSet.has(row.ts_code),
+            )) &&
           (searchStock ||
             !strategyTriggeredOnly ||
             getStrategyTriggers(row).length > 0) &&
@@ -3187,28 +3184,37 @@ export default function AllMarketMonitorPage() {
               role="group"
               aria-label="板块与搜索"
             >
-              {([...STOCK_PICK_BOARD_OPTIONS, "自选"] as const).map((board) => (
-                <button
-                  key={board}
-                  type="button"
-                  className={
-                    !searchStock && boardFilter === board ? "is-active" : ""
-                  }
-                  aria-pressed={!searchStock && boardFilter === board}
-                  onClick={() => {
-                    setSearchStock(null);
-                    setBoardFilter(board);
-                  }}
-                >
-                  {board === "科创板"
-                    ? "科创"
-                    : board === "创业板"
-                      ? "创业"
-                      : board === "北交所"
-                        ? "北交"
-                        : board}
-                </button>
-              ))}
+              {([...STOCK_PICK_BOARD_OPTIONS, "自选"] as const).map((board) => {
+                const isActive =
+                  !searchStock &&
+                  (board === "自选"
+                    ? boardFilter === "自选"
+                    : board === "全部"
+                      ? boardFilter !== "自选" && boardFilter.length === 0
+                      : boardFilter !== "自选" && boardFilter.includes(board));
+                return (
+                  <button
+                    key={board}
+                    type="button"
+                    className={isActive ? "is-active" : ""}
+                    aria-pressed={isActive}
+                    onClick={() => {
+                      setSearchStock(null);
+                      setBoardFilter((current) =>
+                        toggleMonitorBoardFilter(current, board),
+                      );
+                    }}
+                  >
+                    {board === "科创板"
+                      ? "科创"
+                      : board === "创业板"
+                        ? "创业"
+                        : board === "北交所"
+                          ? "北交"
+                          : board}
+                  </button>
+                );
+              })}
               <span className="all-market-board-divider" aria-hidden="true" />
               <button
                 type="button"
@@ -4146,20 +4152,15 @@ export default function AllMarketMonitorPage() {
                 <h4 className="all-market-config-heading">量比异动</h4>
                 <label className="settings-field">
                   <span>板块范围</span>
-                  <select
-                    value={volumeBoardFilter}
-                    onChange={(event) => {
-                      setVolumeBoardFilter(event.target.value as BoardFilter);
-                    }}
-                  >
-                    {([...STOCK_PICK_BOARD_OPTIONS, "自选"] as const).map(
-                      (board) => (
-                        <option key={board} value={board}>
-                          {board}
-                        </option>
-                      ),
-                    )}
-                  </select>
+                  <BoardMultiSelect
+                    selectedBoards={
+                      volumeBoardFilter === "自选" ? [] : volumeBoardFilter
+                    }
+                    watchlistSelected={volumeBoardFilter === "自选"}
+                    onChange={(nextBoards) => setVolumeBoardFilter(nextBoards)}
+                    onSelectWatchlist={() => setVolumeBoardFilter("自选")}
+                    ariaLabel="量比异动板块范围"
+                  />
                   <small>仅筛选量比异动；主行情仍全市场刷新</small>
                 </label>
                 <label className="settings-field">

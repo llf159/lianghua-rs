@@ -11,6 +11,7 @@ pub mod download_state;
 pub mod dragon_tiger_data;
 pub mod expr_validation;
 pub mod extras;
+pub mod five_day_intraday_data;
 pub mod fundamental_fields;
 pub mod panel;
 mod panel_scale;
@@ -101,6 +102,10 @@ pub fn source_db_path(source_dir: &str) -> PathBuf {
 
 pub fn dragon_tiger_db_path(source_dir: &str) -> PathBuf {
     Path::new(source_dir).join("dragon_tiger.db")
+}
+
+pub fn five_day_intraday_db_path(source_dir: &str) -> PathBuf {
+    Path::new(source_dir).join("five_day_intraday.db")
 }
 
 pub fn result_db_path(source_dir: &str) -> PathBuf {

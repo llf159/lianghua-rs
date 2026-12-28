@@ -8,9 +8,14 @@ import {
 } from "../../apis/strategyTrigger";
 import DetailsLink from "../../shared/DetailsLink";
 import { splitTsCode } from "../../shared/stockCode";
-import { filterBoardItems, isStBoard, useConceptExclusions } from "../../shared/conceptExclusions";
+import { useConceptExclusions } from "../../shared/conceptExclusions";
 import { readJsonStorage, readStoredSourcePath, writeJsonStorage } from "../../shared/storage";
-import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
+import BoardMultiSelect from "../../shared/BoardMultiSelect";
+import {
+  formatBoardSelectionLabel,
+  normalizeBoardSelection,
+  type BoardCategory,
+} from "../../shared/defaultBoardFilter";
 import DragonTigerMarketPanel from "./components/DragonTigerMarketPanel";
 import MarketStatePanel from "./components/MarketStatePanel";
 import { CollapsibleFilterBar } from "../../shared/ResponsiveDataView";
@@ -139,10 +144,6 @@ function MoneyFlowRanking({
   );
 }
 
-const MARKET_BOARD_FILTER_OPTIONS = STOCK_PICK_BOARD_OPTIONS.filter(
-  (item) => item !== "全部",
-);
-
 const MARKET_ANALYSIS_PARAMS_STORAGE_KEY = "lh_market_analysis_params_v1";
 
 type MarketAnalysisParamsDraft = {
@@ -151,7 +152,8 @@ type MarketAnalysisParamsDraft = {
   subIntervalPeriod: string;
   minListedTradeDays: string;
   minBoardStockCount: string;
-  selectedBoard: string;
+  selectedBoards: BoardCategory[];
+  selectedBoard?: string;
   carryInterval: boolean;
 };
 
@@ -162,7 +164,7 @@ function readMarketAnalysisParamsDraft(): MarketAnalysisParamsDraft {
     subIntervalPeriod: "3",
     minListedTradeDays: "60",
     minBoardStockCount: "1",
-    selectedBoard: "",
+    selectedBoards: [],
     carryInterval: true,
   };
   const parsed = readJsonStorage<Partial<MarketAnalysisParamsDraft>>(
@@ -179,7 +181,7 @@ function readMarketAnalysisParamsDraft(): MarketAnalysisParamsDraft {
     subIntervalPeriod: typeof parsed.subIntervalPeriod === "string" ? parsed.subIntervalPeriod : fallback.subIntervalPeriod,
     minListedTradeDays: typeof parsed.minListedTradeDays === "string" ? parsed.minListedTradeDays : fallback.minListedTradeDays,
     minBoardStockCount: typeof parsed.minBoardStockCount === "string" ? parsed.minBoardStockCount : fallback.minBoardStockCount,
-    selectedBoard: typeof parsed.selectedBoard === "string" ? parsed.selectedBoard : fallback.selectedBoard,
+    selectedBoards: normalizeBoardSelection(parsed.selectedBoards ?? parsed.selectedBoard),
     carryInterval: typeof parsed.carryInterval === "boolean" ? parsed.carryInterval : fallback.carryInterval,
   };
 }
@@ -194,7 +196,7 @@ export default function MarketAnalysisPage() {
   const [minListedTradeDays, setMinListedTradeDays] = useState(persistedParams.minListedTradeDays);
   const [minBoardStockCount, setMinBoardStockCount] = useState(persistedParams.minBoardStockCount);
   const [referenceDateInput, setReferenceDateInput] = useState("");
-  const [selectedBoard, setSelectedBoard] = useState(persistedParams.selectedBoard);
+  const [selectedBoardsInput, setSelectedBoards] = useState<BoardCategory[]>(persistedParams.selectedBoards);
   const [carryInterval, setCarryInterval] = useState(persistedParams.carryInterval);
   const [initializing, setInitializing] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -204,9 +206,9 @@ export default function MarketAnalysisPage() {
   const [contributionError, setContributionError] = useState("");
   const [contributionResult, setContributionResult] = useState<MarketContributionData | null>(null);
   const [isContributionModalOpen, setIsContributionModalOpen] = useState(false);
-  const boardFilterOptions = useMemo(
-    () => filterBoardItems(MARKET_BOARD_FILTER_OPTIONS, excludeStBoard),
-    [excludeStBoard],
+  const selectedBoards = useMemo(
+    () => normalizeBoardSelection(selectedBoardsInput, excludeStBoard),
+    [selectedBoardsInput, excludeStBoard],
   );
 
   useEffect(() => {
@@ -237,19 +239,13 @@ export default function MarketAnalysisPage() {
   }, []);
 
   useEffect(() => {
-    if (excludeStBoard && isStBoard(selectedBoard)) {
-      setSelectedBoard("");
-    }
-  }, [excludeStBoard, selectedBoard]);
-
-  useEffect(() => {
     writeJsonStorage(window.localStorage, MARKET_ANALYSIS_PARAMS_STORAGE_KEY, {
       lookbackPeriod,
       stockRankLimit,
       subIntervalPeriod,
       minListedTradeDays,
       minBoardStockCount,
-      selectedBoard,
+      selectedBoards: selectedBoardsInput,
       carryInterval,
     });
   }, [
@@ -257,7 +253,7 @@ export default function MarketAnalysisPage() {
     lookbackPeriod,
     minBoardStockCount,
     minListedTradeDays,
-    selectedBoard,
+    selectedBoardsInput,
     stockRankLimit,
     subIntervalPeriod,
   ]);
@@ -277,7 +273,7 @@ export default function MarketAnalysisPage() {
         sourcePath,
         lookbackPeriod: Math.max(1, Number(lookbackPeriod) || 1),
         referenceTradeDate: normalizedRefDate || undefined,
-        board: selectedBoard.trim() || undefined,
+        boards: selectedBoards.length > 0 ? selectedBoards : undefined,
         excludeStBoard: excludeStBoard || undefined,
         minListedTradeDays: Math.max(0, Number(minListedTradeDays) || 0),
         minBoardStockCount: Math.max(1, Number(minBoardStockCount) || 1),
@@ -288,7 +284,7 @@ export default function MarketAnalysisPage() {
       setContributionResult(null);
       setContributionError("");
       setReferenceDateInput(compactDateToInput(data.resolved_reference_trade_date));
-      setSelectedBoard(data.resolved_board ?? "");
+      setSelectedBoards(normalizeBoardSelection(data.resolved_boards, excludeStBoard));
     } catch (runError) {
       setResult(null);
       setError(`执行市场分析失败: ${String(runError)}`);
@@ -480,7 +476,7 @@ export default function MarketAnalysisPage() {
           summaryItems={[
             `回看 ${lookbackPeriod || "20"} 日`,
             referenceDateInput ? `参考日 ${referenceDateInput}` : "最新交易日",
-            selectedBoard || "全部板块",
+            formatBoardSelectionLabel(selectedBoards, "全部板块"),
             `个股榜 ${stockRankLimit || "20"}`,
             `子区间 ${subIntervalPeriod || "3"} 日`,
           ]}
@@ -552,14 +548,13 @@ export default function MarketAnalysisPage() {
           </label>
           <label className="scene-layer-field">
             <span>板块筛选（应用到个股榜）</span>
-            <select value={selectedBoard} onChange={(event) => setSelectedBoard(event.target.value)}>
-              <option value="">全部板块</option>
-              {boardFilterOptions.map((board) => (
-                <option key={board} value={board}>
-                  {board}
-                </option>
-              ))}
-            </select>
+            <BoardMultiSelect
+              selectedBoards={selectedBoards}
+              onChange={setSelectedBoards}
+              excludeStBoard={excludeStBoard}
+              allLabel="全部板块"
+              ariaLabel="板块筛选（应用到个股榜）"
+            />
           </label>
           <label className="scene-layer-field">
             <span>跳转携带</span>

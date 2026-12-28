@@ -2063,31 +2063,33 @@ const DetailChartFocusOverlay = memo(function DetailChartFocusOverlay({
               <div className="details-chart-tooltip-head">
                 <strong>{dateLabel}</strong>
               </div>
-              <div className="details-chart-tooltip-body">
-                {tooltipSections.map((section) => (
-                  <div
-                    className={[
-                      "details-chart-tooltip-grid",
-                      section.variant === "ohlc"
-                        ? "details-chart-tooltip-grid-ohlc"
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    key={section.key}
-                  >
-                    {section.rows.map((row) => (
-                      <div
-                        className="details-chart-tooltip-row"
-                        key={`${section.key}-${row.label}`}
-                      >
-                        <span>{row.label}</span>
-                        <strong>{row.value}</strong>
-                      </div>
-                    ))}
-                  </div>
-                ))}
-              </div>
+              {tooltipSections.length > 0 ? (
+                <div className="details-chart-tooltip-body">
+                  {tooltipSections.map((section) => (
+                    <div
+                      className={[
+                        "details-chart-tooltip-grid",
+                        section.variant === "ohlc"
+                          ? "details-chart-tooltip-grid-ohlc"
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
+                      key={section.key}
+                    >
+                      {section.rows.map((row) => (
+                        <div
+                          className="details-chart-tooltip-row"
+                          key={`${section.key}-${row.label}`}
+                        >
+                          <span>{row.label}</span>
+                          <strong>{row.value}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </>

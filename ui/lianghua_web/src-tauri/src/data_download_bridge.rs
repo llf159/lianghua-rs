@@ -7,6 +7,7 @@ use lianghua_app_data::download::{
     prepare_concept_most_related_repair_run as core_prepare_concept_most_related_repair_run,
     prepare_data_download_run as core_prepare_data_download_run,
     prepare_dragon_tiger_download_run as core_prepare_dragon_tiger_download_run,
+    prepare_five_day_intraday_download_run as core_prepare_five_day_intraday_download_run,
     prepare_missing_stock_repair_run as core_prepare_missing_stock_repair_run,
     prepare_panel_indicators_rebuild_run as core_prepare_panel_indicators_rebuild_run,
     prepare_shareholder_count_download_run as core_prepare_shareholder_count_download_run,
@@ -17,6 +18,7 @@ use lianghua_app_data::download::{
     run_prepared_concept_most_related_repair as core_run_prepared_concept_most_related_repair,
     run_prepared_data_download as core_run_prepared_data_download,
     run_prepared_dragon_tiger_download as core_run_prepared_dragon_tiger_download,
+    run_prepared_five_day_intraday_download as core_run_prepared_five_day_intraday_download,
     run_prepared_missing_stock_repair as core_run_prepared_missing_stock_repair,
     run_prepared_panel_indicators_rebuild as core_run_prepared_panel_indicators_rebuild,
     run_prepared_stock_data_indicator_columns_delete as core_run_prepared_stock_data_indicator_columns_delete,
@@ -27,6 +29,7 @@ use lianghua_app_data::download::{
     ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
     DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
     DragonTigerDownloadRunInput as CoreDragonTigerDownloadRunInput,
+    FiveDayIntradayDownloadRunInput as CoreFiveDayIntradayDownloadRunInput,
     IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
     MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
     PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
@@ -453,6 +456,59 @@ pub async fn run_data_download(
                     "{label} 已完成，成功 {} 只，失败 {} 只{}。",
                     r.summary.success_count,
                     r.summary.failed_count,
+                    format_completion_detail_tail(&r.completion_details)
+                ),
+            )
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiveDayIntradayDownloadRequest {
+    download_id: String,
+    #[serde(default)]
+    task_group: Option<String>,
+    source_path: String,
+    #[serde(default)]
+    workers_per_source: Option<usize>,
+    #[serde(default)]
+    include_tonghuashun: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn run_five_day_intraday_download(
+    app: tauri::AppHandle,
+    request: FiveDayIntradayDownloadRequest,
+) -> Result<DataDownloadRunResult, String> {
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "five_day_intraday",
+        "已启动，正在准备多源并发下载五日分钟走势。",
+        move || {
+            let p = core_prepare_five_day_intraday_download_run(
+                CoreFiveDayIntradayDownloadRunInput {
+                    source_path,
+                    workers_per_source: request.workers_per_source,
+                    include_tonghuashun: request.include_tonghuashun,
+                },
+            )?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_five_day_intraday_download(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!(
+                    "{label} 已完成，成功 {} 只，失败 {} 只，写入 {} 条分钟记录{}。",
+                    r.summary.success_count,
+                    r.summary.failed_count,
+                    r.summary.saved_rows,
                     format_completion_detail_tail(&r.completion_details)
                 ),
             )

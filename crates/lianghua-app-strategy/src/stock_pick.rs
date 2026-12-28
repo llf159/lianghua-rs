@@ -340,10 +340,19 @@ fn inject_runtime_rank_score_series(
     row_data.validate()
 }
 
+fn normalize_board_filters(boards: Option<Vec<String>>) -> Vec<String> {
+    boards
+        .unwrap_or_default()
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != BOARD_ALL)
+        .collect()
+}
+
 fn filter_board(
     ts_code: &str,
     stock_name: Option<&str>,
-    board: Option<&str>,
+    boards: &[String],
     exclude_st_board: bool,
 ) -> bool {
     let current_board = board_category(ts_code, stock_name);
@@ -351,18 +360,15 @@ fn filter_board(
         return false;
     }
 
-    let Some(board) = board else {
-        return true;
-    };
-    if board.is_empty() || board == BOARD_ALL {
+    if boards.is_empty() {
         return true;
     }
-    current_board == board
+    boards.iter().any(|board| board == current_board)
 }
 
 pub fn run_expression_stock_pick(
     source_path: &str,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     reference_trade_date: Option<String>,
     lookback_periods: Option<usize>,
@@ -453,10 +459,7 @@ pub fn run_expression_stock_pick(
         &resolved_start_date,
         &resolved_end_date,
     )?;
-    let board_filter = board
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let board_filters = normalize_board_filters(boards);
     let exclude_st_board = exclude_st_board.unwrap_or(false);
     let st_list = load_st_list(source_path)?;
     let name_map = build_name_map(source_path).unwrap_or_default();
@@ -471,7 +474,7 @@ pub fn run_expression_stock_pick(
         .into_iter()
         .filter(|ts_code| {
             let stock_name = name_map.get(ts_code).map(|value| value.as_str());
-            filter_board(ts_code, stock_name, board_filter, exclude_st_board)
+            filter_board(ts_code, stock_name, &board_filters, exclude_st_board)
         })
         .collect::<Vec<_>>();
 
@@ -687,7 +690,7 @@ pub fn run_expression_stock_pick(
 
 pub fn run_concept_stock_pick(
     source_path: &str,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     trade_date: Option<String>,
     include_areas: Vec<String>,
@@ -748,10 +751,7 @@ pub fn run_concept_stock_pick(
     let area_map = build_area_map(source_path).unwrap_or_default();
     let industry_map = build_industry_map(source_path).unwrap_or_default();
     let total_mv_map = build_total_mv_map(source_path).unwrap_or_default();
-    let board_filter = board
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let board_filters = normalize_board_filters(boards);
     let exclude_st_board = exclude_st_board.unwrap_or(false);
 
     let industry_filters = include_industries.iter().cloned().collect::<HashSet<_>>();
@@ -762,7 +762,7 @@ pub fn run_concept_stock_pick(
         .into_iter()
         .filter_map(|ts_code| {
             let stock_name = name_map.get(&ts_code).map(|value| value.as_str());
-            if !filter_board(&ts_code, stock_name, board_filter, exclude_st_board) {
+            if !filter_board(&ts_code, stock_name, &board_filters, exclude_st_board) {
                 return None;
             }
 
@@ -994,7 +994,7 @@ mod tests {
 
         let main_board_only = run_expression_stock_pick(
             source_path,
-            Some("主板".to_string()),
+            Some(vec!["主板".to_string()]),
             Some(true),
             Some("20240103".to_string()),
             Some(1),
@@ -1008,6 +1008,26 @@ mod tests {
         assert_eq!(
             main_board_only.rows[0].latest_trigger_trade_date.as_deref(),
             Some("20240103")
+        );
+
+        let multi_board = run_expression_stock_pick(
+            source_path,
+            Some(vec!["主板".to_string(), "创业板".to_string()]),
+            Some(true),
+            Some("20240103".to_string()),
+            Some(1),
+            "LAST".to_string(),
+            "C > REF(C, 1) AND C > 10.5".to_string(),
+            None,
+        )
+        .expect("multi board stock pick should succeed");
+        assert_eq!(
+            multi_board
+                .rows
+                .iter()
+                .map(|row| row.ts_code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["000001.SZ", "300001.SZ"]
         );
 
         fs::remove_dir_all(source_dir).ok();

@@ -66,11 +66,22 @@ export type DragonTigerDbStatus = {
   topInstRows: number
 }
 
+export type FiveDayIntradayDbStatus = {
+  fileName: string
+  exists: boolean
+  stockCount: number
+  barCount: number
+  minTradeDate: string | null
+  maxTradeDate: string | null
+  lastSyncedAt: string | null
+}
+
 export type DataDownloadStatus = {
   sourcePath: string
   sourceDb: RankComputeDbRange
   conceptPerformanceDb: RankComputeDbRange
   dragonTigerDb: DragonTigerDbStatus
+  fiveDayIntradayDb: FiveDayIntradayDbStatus
   fundamentalsDb: CompanyDbStatus
   shareholderCountsDb: CompanyDbStatus
   stockList: DataDownloadFileStatus
@@ -170,12 +181,24 @@ export type CompanyFundamentalsDownloadRequest = CompanyDownloadBaseRequest & {
 
 export type CompanyShareholderDownloadRequest = CompanyDownloadBaseRequest
 
+export type FiveDayIntradayDownloadRequest = {
+  downloadId: string
+  taskGroup?: string
+  sourcePath: string
+  workersPerSource?: number
+  includeTonghuashun?: boolean
+}
+
 export async function runCompanyFundamentalsDownload(request: CompanyFundamentalsDownloadRequest) {
   return invoke<DataDownloadRunResult>('run_company_fundamentals_download', { request })
 }
 
 export async function runShareholderCountDownload(request: CompanyShareholderDownloadRequest) {
   return invoke<DataDownloadRunResult>('run_shareholder_count_download', { request })
+}
+
+export async function runFiveDayIntradayDownload(request: FiveDayIntradayDownloadRequest) {
+  return invoke<DataDownloadRunResult>('run_five_day_intraday_download', { request })
 }
 
 export type ThsConceptDownloadRequest = {

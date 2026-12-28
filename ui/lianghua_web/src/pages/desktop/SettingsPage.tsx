@@ -48,9 +48,12 @@ import {
 } from '../../shared/chartSettings'
 import {
   DEFAULT_BOARD_FILTER_OPTIONS,
+  formatBoardSelectionLabel,
   readStoredDefaultBoardFilter,
+  toggleBoardSelection,
   writeStoredDefaultBoardFilter,
   type DefaultBoardFilter,
+  type DefaultBoardFilterOption,
 } from '../../shared/defaultBoardFilter'
 import {
   getRealtimeQuoteProviderLabel,
@@ -470,7 +473,8 @@ export default function SettingsPage() {
     setChartDefaultVisibleBarsNotice('已保存。之后打开个股详情时会使用新的默认交易日范围。')
   }
 
-  function onSelectDefaultBoardFilter(nextValue: DefaultBoardFilter) {
+  function onToggleDefaultBoardFilter(option: DefaultBoardFilterOption) {
+    const nextValue = toggleBoardSelection(defaultBoardFilter, option)
     const normalizedValue = writeStoredDefaultBoardFilter(nextValue)
     setDefaultBoardFilter(normalizedValue)
   }
@@ -556,9 +560,9 @@ export default function SettingsPage() {
           <button className="settings-list-item" type="button" onClick={openDefaultBoardFilterSetting}>
             <div className="settings-list-item-main">
               <strong>默认板块筛选</strong>
-              <span>作为排名展示和选股页面没有当前会话筛选时的默认板块。</span>
+              <span>作为排名展示和选股页面没有当前会话筛选时的默认板块（支持多选）。</span>
             </div>
-            <span className="settings-list-item-value">{defaultBoardFilter}</span>
+            <span className="settings-list-item-value">{formatBoardSelectionLabel(defaultBoardFilter)}</span>
           </button>
 
           <button className="settings-list-item" type="button" onClick={openStSetting}>
@@ -799,7 +803,7 @@ export default function SettingsPage() {
             <div className="settings-modal-head">
               <div>
                 <h3 className="settings-subtitle-head">默认板块筛选</h3>
-                <p className="settings-section-note">排名展示和选股页面首次进入时会默认选择该板块；页面内临时选择仍会在当前会话保留。</p>
+                <p className="settings-section-note">排名展示和选股页面首次进入时会默认选中这些板块，支持多选；点击「全部」可重置。页面内临时选择仍会在当前会话保留。</p>
               </div>
               <button className="settings-primary-btn" type="button" onClick={closeActiveModal}>
                 完成
@@ -807,16 +811,23 @@ export default function SettingsPage() {
             </div>
 
             <div className="settings-actions settings-actions-left">
-              {DEFAULT_BOARD_FILTER_OPTIONS.map((board) => (
-                <button
-                  key={board}
-                  className={defaultBoardFilter === board ? 'settings-secondary-btn is-active' : 'settings-secondary-btn'}
-                  type="button"
-                  onClick={() => onSelectDefaultBoardFilter(board)}
-                >
-                  {board}
-                </button>
-              ))}
+              {DEFAULT_BOARD_FILTER_OPTIONS.map((board) => {
+                const isActive =
+                  board === '全部'
+                    ? defaultBoardFilter.length === 0
+                    : defaultBoardFilter.includes(board)
+                return (
+                  <button
+                    key={board}
+                    className={isActive ? 'settings-secondary-btn is-active' : 'settings-secondary-btn'}
+                    type="button"
+                    aria-pressed={isActive}
+                    onClick={() => onToggleDefaultBoardFilter(board)}
+                  >
+                    {board}
+                  </button>
+                )
+              })}
             </div>
           </section>
         </div>

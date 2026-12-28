@@ -1,4 +1,5 @@
 pub mod concept;
+pub mod five_day_intraday;
 pub mod intraday;
 pub mod volume_ratio;
 

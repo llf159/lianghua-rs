@@ -1,30 +1,35 @@
 import { useEffect, useMemo, useState } from 'react'
+import BoardMultiSelect from '../../shared/BoardMultiSelect'
 import TradeDateCalendarPicker from '../../shared/TradeDateCalendarPicker'
 import { runConceptStockPick, type StockPickRow } from '../../apis/stockPick'
 import {
   ConceptSinglePanel,
   ConceptIncludeExcludePanels,
   buildAvailableConceptOptions,
-  buildBoardFilterOptions,
   formatDateLabel,
   normalizeStringArray,
-  STOCK_PICK_BOARD_OPTIONS,
   STOCK_PICK_MATCH_MODE_OPTIONS,
   StockPickResultTable,
   toggleStringSelection,
 } from '../../shared/stockPickShared'
-import { filterConceptItems, isStBoard, useConceptExclusions } from '../../shared/conceptExclusions'
+import { filterConceptItems, useConceptExclusions } from '../../shared/conceptExclusions'
 import { useStockPickOutletContext } from './StockPickPage'
 import { readJsonStorage, writeJsonStorage } from '../../shared/storage'
-import { readStoredDefaultBoardFilter } from '../../shared/defaultBoardFilter'
+import {
+  areBoardSelectionsEqual,
+  normalizeBoardSelection,
+  readStoredDefaultBoardFilter,
+  type BoardCategory,
+} from '../../shared/defaultBoardFilter'
 
 const CONCEPT_STOCK_PICK_STATE_KEY = 'concept-stock-pick-state-v1'
 const CONCEPT_STOCK_PICK_FILTER_STATE_KEY = 'concept-stock-pick-filter-state-v3'
 const CONCEPT_STOCK_PICK_RESULT_STATE_KEY = 'concept-stock-pick-result-state-v2'
 
 type PersistedConceptStockPickFilterState = {
-  board: (typeof STOCK_PICK_BOARD_OPTIONS)[number]
-  defaultBoardFilter: (typeof STOCK_PICK_BOARD_OPTIONS)[number]
+  boards: BoardCategory[]
+  board?: string
+  defaultBoardFilter: BoardCategory[] | string
   tradeDate: string
   matchMode: (typeof STOCK_PICK_MATCH_MODE_OPTIONS)[number]
   conceptKeyword: string
@@ -87,13 +92,17 @@ export default function ConceptStockPickPage() {
       return null
     }
 
+    const currentDefaultBoards = readStoredDefaultBoardFilter()
+    const savedDefaultBoards = normalizeBoardSelection(merged.defaultBoardFilter)
+    const hasSavedBoards = merged.boards !== undefined || merged.board !== undefined
+    const resolvedBoards =
+      hasSavedBoards && areBoardSelectionsEqual(savedDefaultBoards, currentDefaultBoards)
+        ? normalizeBoardSelection(merged.boards ?? merged.board)
+        : currentDefaultBoards
+
     return {
-      board:
-        merged.defaultBoardFilter === readStoredDefaultBoardFilter() &&
-        merged.board && STOCK_PICK_BOARD_OPTIONS.includes(merged.board)
-          ? merged.board
-          : readStoredDefaultBoardFilter(),
-      defaultBoardFilter: readStoredDefaultBoardFilter(),
+      boards: resolvedBoards,
+      defaultBoardFilter: currentDefaultBoards,
       tradeDate: typeof merged.tradeDate === 'string' ? merged.tradeDate : '',
       matchMode:
         merged.matchMode && STOCK_PICK_MATCH_MODE_OPTIONS.includes(merged.matchMode)
@@ -132,8 +141,8 @@ export default function ConceptStockPickPage() {
       resolvedTradeDate: typeof merged.resolvedTradeDate === 'string' ? merged.resolvedTradeDate : '',
     } satisfies PersistedConceptStockPickState
   }, [])
-  const [board, setBoard] = useState<(typeof STOCK_PICK_BOARD_OPTIONS)[number]>(
-    () => persistedState?.board ?? readStoredDefaultBoardFilter(),
+  const [boards, setBoards] = useState<BoardCategory[]>(
+    () => persistedState?.boards ?? readStoredDefaultBoardFilter(),
   )
   const [tradeDate, setTradeDate] = useState(() => persistedState?.tradeDate ?? '')
   const [matchMode, setMatchMode] = useState<(typeof STOCK_PICK_MATCH_MODE_OPTIONS)[number]>(() => persistedState?.matchMode ?? 'OR')
@@ -150,9 +159,9 @@ export default function ConceptStockPickPage() {
   const [resolvedTradeDate, setResolvedTradeDate] = useState(() => persistedState?.resolvedTradeDate ?? '')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const boardOptions = useMemo(
-    () => buildBoardFilterOptions(STOCK_PICK_BOARD_OPTIONS, excludeStBoard),
-    [excludeStBoard],
+  const effectiveBoards = useMemo(
+    () => normalizeBoardSelection(boards, excludeStBoard),
+    [boards, excludeStBoard],
   )
 
   useEffect(() => {
@@ -161,12 +170,6 @@ export default function ConceptStockPickPage() {
     }
     setTradeDate((current) => current || latestTradeDate)
   }, [latestTradeDate])
-
-  useEffect(() => {
-    if (excludeStBoard && isStBoard(board)) {
-      setBoard('全部')
-    }
-  }, [board, excludeStBoard])
 
   useEffect(() => {
     setIncludeConcepts((current) => {
@@ -215,7 +218,7 @@ export default function ConceptStockPickPage() {
       window.sessionStorage,
       CONCEPT_STOCK_PICK_FILTER_STATE_KEY,
       {
-        board,
+        boards,
         defaultBoardFilter: readStoredDefaultBoardFilter(),
         tradeDate,
         matchMode,
@@ -231,7 +234,7 @@ export default function ConceptStockPickPage() {
       } satisfies PersistedConceptStockPickFilterState,
     )
   }, [
-    board,
+    boards,
     tradeDate,
     matchMode,
     conceptKeyword,
@@ -299,7 +302,7 @@ export default function ConceptStockPickPage() {
     try {
       const result = await runConceptStockPick({
         sourcePath,
-        board,
+        boards: effectiveBoards.length > 0 ? effectiveBoards : undefined,
         excludeStBoard: excludeStBoard || undefined,
         tradeDate,
         includeAreas: includeAreas.slice(0, 1),
@@ -332,13 +335,13 @@ export default function ConceptStockPickPage() {
       <div className="stock-pick-form-grid">
         <label className="stock-pick-field">
           <span>板块</span>
-          <select value={board} onChange={(event) => setBoard(event.target.value as typeof board)} disabled={optionsLoading}>
-            {boardOptions.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
+          <BoardMultiSelect
+            selectedBoards={effectiveBoards}
+            onChange={setBoards}
+            excludeStBoard={excludeStBoard}
+            disabled={optionsLoading}
+            ariaLabel="板块"
+          />
         </label>
 
         <label className="stock-pick-field">

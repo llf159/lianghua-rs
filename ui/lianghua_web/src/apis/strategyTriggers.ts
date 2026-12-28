@@ -42,7 +42,7 @@ export type StrategyTriggerOverviewPageData = {
 export type StrategyTriggerOverviewQuery = {
   sourcePath: string;
   tradeDate?: string;
-  board?: string;
+  boards?: string[];
   excludeStBoard?: boolean;
   totalMvMin?: number;
   totalMvMax?: number;

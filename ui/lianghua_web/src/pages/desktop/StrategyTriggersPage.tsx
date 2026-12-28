@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import BoardMultiSelect from "../../shared/BoardMultiSelect";
 import TradeDateCalendarPicker from "../../shared/TradeDateCalendarPicker";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
@@ -8,7 +9,6 @@ import {
   type TriggerFieldValue,
 } from "../../apis/strategyTriggers";
 import {
-  filterBoardItems,
   filterConceptItems,
   formatConceptText,
   isStBoard,
@@ -16,7 +16,11 @@ import {
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
 import {
+  areBoardSelectionsEqual,
+  formatBoardSelectionLabel,
+  normalizeBoardSelection,
   readStoredDefaultBoardFilter,
+  type BoardCategory,
   type DefaultBoardFilter,
 } from "../../shared/defaultBoardFilter";
 import DetailsLink from "../../shared/DetailsLink";
@@ -28,7 +32,6 @@ import {
   readStoredSourcePath,
   writeJsonStorage,
 } from "../../shared/storage";
-import { STOCK_PICK_BOARD_OPTIONS } from "../../shared/stockPickShared";
 import {
   TableSortButton,
   getAriaSort,
@@ -207,12 +210,17 @@ function readInitialFilterState(): PersistedTriggersFilterState {
     window.localStorage,
     TRIGGERS_FILTER_STATE_KEY,
   );
+  const savedDefaultBoard = normalizeBoardSelection(saved?.defaultBoardFilter);
+  const hasSavedBoard =
+    saved !== null &&
+    saved !== undefined &&
+    "boardFilter" in saved &&
+    saved.boardFilter !== undefined;
   const resolvedBoard =
     saved &&
-    saved.defaultBoardFilter === currentDefaultBoard &&
-    saved.boardFilter &&
-    STOCK_PICK_BOARD_OPTIONS.includes(saved.boardFilter)
-      ? saved.boardFilter
+    hasSavedBoard &&
+    areBoardSelectionsEqual(savedDefaultBoard, currentDefaultBoard)
+      ? normalizeBoardSelection(saved.boardFilter)
       : currentDefaultBoard;
 
   return {
@@ -294,11 +302,9 @@ export default function StrategyTriggersPage() {
   const [boardFilterInput, setBoardFilter] = useState<DefaultBoardFilter>(
     initial.boardFilter,
   );
-  const boardFilter: DefaultBoardFilter =
-    excludeStBoard && isStBoard(boardFilterInput) ? "全部" : boardFilterInput;
-  const boardOptions = useMemo(
-    () => filterBoardItems(STOCK_PICK_BOARD_OPTIONS, excludeStBoard),
-    [excludeStBoard],
+  const boardFilter = useMemo(
+    () => normalizeBoardSelection(boardFilterInput, excludeStBoard),
+    [boardFilterInput, excludeStBoard],
   );
 
   const [mvMinDraft, setMvMinDraft] = useState(initial.mvMinDraft);
@@ -417,14 +423,17 @@ export default function StrategyTriggersPage() {
     fieldFilterKey,
   ]);
 
-  const defaultBoardNow = readStoredDefaultBoardFilter();
+  const defaultBoardNow = normalizeBoardSelection(
+    readStoredDefaultBoardFilter(),
+    excludeStBoard,
+  );
   const hasCustomFilter = Boolean(
     keyword.trim() ||
       selectedTag !== "全部" ||
       selectedRuleId !== "全部" ||
       minProgressDraft.trim() ||
       firstOnly ||
-      boardFilter !== defaultBoardNow ||
+      !areBoardSelectionsEqual(boardFilter, defaultBoardNow) ||
       mvMinDraft.trim() ||
       mvMaxDraft.trim() ||
       selectedGroupStat !== null ||
@@ -448,7 +457,12 @@ export default function StrategyTriggersPage() {
 
     return rows.filter((row) => {
       if (excludeStBoard && isStBoard(row.board)) return false;
-      if (boardFilter !== "全部" && row.board !== boardFilter) return false;
+      if (
+        boardFilter.length > 0 &&
+        !boardFilter.includes(row.board as BoardCategory)
+      ) {
+        return false;
+      }
       if (!matchRange(row.totalMvYi, mvMinDraft, mvMaxDraft)) return false;
       if (selectedTag !== "全部" && !row.tags.includes(selectedTag)) {
         return false;
@@ -1285,7 +1299,7 @@ export default function StrategyTriggersPage() {
           toggleLabel="筛选条件"
           activeCount={
             activeAdvancedCount +
-            (boardFilter !== "全部" ? 1 : 0) +
+            (boardFilter.length > 0 ? 1 : 0) +
             (selectedTag !== "全部" ? 1 : 0) +
             (selectedRuleId !== "全部" ? 1 : 0) +
             (keyword.trim() ? 1 : 0) +
@@ -1294,7 +1308,9 @@ export default function StrategyTriggersPage() {
           }
           summaryItems={[
             `交易日 ${data?.resolvedTradeDate || tradeDate || "--"}`,
-            boardFilter !== "全部" ? boardFilter : "全板块",
+            boardFilter.length > 0
+              ? formatBoardSelectionLabel(boardFilter)
+              : "全板块",
             selectedTag !== "全部" ? `标签:${selectedTag}` : null,
             selectedRuleId !== "全部" ? "已选策略" : null,
             firstOnly ? "仅首触" : null,
@@ -1337,18 +1353,12 @@ export default function StrategyTriggersPage() {
 
           <label className="overview-field">
             <span>板块筛选</span>
-            <select
-              value={boardFilter}
-              onChange={(e) =>
-                setBoardFilter(e.target.value as DefaultBoardFilter)
-              }
-            >
-              {boardOptions.map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
-            </select>
+            <BoardMultiSelect
+              selectedBoards={boardFilter}
+              onChange={setBoardFilter}
+              excludeStBoard={excludeStBoard}
+              ariaLabel="板块筛选"
+            />
           </label>
 
           <label className="overview-field">

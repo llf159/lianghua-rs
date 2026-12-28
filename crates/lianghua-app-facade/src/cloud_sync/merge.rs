@@ -365,10 +365,19 @@ pub(super) fn merge_watchlist_files(
         }
         if let Some(bytes) = files.get("settings/am_board_filter") {
             let value = std::str::from_utf8(bytes).map_err(|_| "监控板块范围格式无效")?;
-            if matches!(
+            let is_valid = matches!(
                 value,
                 "全部" | "主板" | "科创板" | "创业板" | "北交所" | "ST" | "自选"
-            ) {
+            ) || serde_json::from_str::<Vec<String>>(value).is_ok_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|item| {
+                        matches!(
+                            item.as_str(),
+                            "主板" | "科创板" | "创业板" | "北交所" | "ST"
+                        )
+                    })
+            });
+            if is_valid {
                 board_filter = bytes.clone();
             }
         }

@@ -10,13 +10,15 @@ import {
 import DetailsLink from '../../shared/DetailsLink'
 import type { DetailsNavigationItem } from '../../shared/detailsLinkState'
 import {
-  filterBoardItems,
   formatConceptText,
-  isStBoard,
   useConceptExclusions,
 } from '../../shared/conceptExclusions'
-import { STOCK_PICK_BOARD_OPTIONS } from '../../shared/stockPickShared'
-import { readStoredDefaultBoardFilter } from '../../shared/defaultBoardFilter'
+import BoardMultiSelect from '../../shared/BoardMultiSelect'
+import {
+  formatBoardSelectionLabel,
+  normalizeBoardSelection,
+  readStoredDefaultBoardFilter,
+} from '../../shared/defaultBoardFilter'
 import {
   buildStockLookupCandidates,
   findExactStockLookupMatch,
@@ -69,7 +71,10 @@ export default function OverviewSimilarityRankingPage() {
   const { excludedConcepts, excludeStBoard } = useConceptExclusions()
   const [limitInput, setLimitInput] = useState('100')
   const [boardFilterInput, setBoardFilter] = useState(() => readStoredDefaultBoardFilter())
-  const boardFilter = excludeStBoard && isStBoard(boardFilterInput) ? '全部' : boardFilterInput
+  const boardFilter = useMemo(
+    () => normalizeBoardSelection(boardFilterInput, excludeStBoard),
+    [boardFilterInput, excludeStBoard],
+  )
   const [lookupRows, setLookupRows] = useState<StockLookupRow[]>([])
   const [lookupInput, setLookupInput] = useState('')
   const [lookupFocused, setLookupFocused] = useState(false)
@@ -79,14 +84,10 @@ export default function OverviewSimilarityRankingPage() {
   const [sortMode, setSortMode] = useState<SimilarityRankingSortMode>('advantage')
   const readRequestRef = useRef(0)
   const initialAutoReadFiltersRef = useRef({
-    board:
-      boardFilter === '全部' || (excludeStBoard && isStBoard(boardFilter))
-        ? undefined
-        : boardFilter,
+    boards: boardFilter.length > 0 ? boardFilter : undefined,
     excludeStBoard: excludeStBoard || undefined,
   })
 
-  const boardOptions = useMemo(() => filterBoardItems(STOCK_PICK_BOARD_OPTIONS, excludeStBoard), [excludeStBoard])
   const deferredLookupInput = useDeferredValue(lookupInput)
   const stockCandidates = useMemo(
     () => buildStockLookupCandidates(lookupRows, deferredLookupInput, 12),
@@ -150,7 +151,7 @@ export default function OverviewSimilarityRankingPage() {
         const initialData = await getStrategyTriggerSimilarityRankingPage({
           sourcePath: path,
           limit: 100,
-          board: initialAutoReadFiltersRef.current.board,
+          boards: initialAutoReadFiltersRef.current.boards,
           excludeStBoard: initialAutoReadFiltersRef.current.excludeStBoard,
           sortMode: 'advantage',
         })
@@ -226,7 +227,7 @@ export default function OverviewSimilarityRankingPage() {
         sourcePath,
         tradeDate: latest ? undefined : tradeDate || undefined,
         limit,
-        board: boardFilter === '全部' ? undefined : boardFilter,
+        boards: boardFilter.length > 0 ? boardFilter : undefined,
         excludeStBoard: excludeStBoard || undefined,
         totalMvMin,
         totalMvMax,
@@ -292,14 +293,14 @@ export default function OverviewSimilarityRankingPage() {
         <CollapsibleFilterBar
           toggleLabel="筛选条件"
           activeCount={
-            (boardFilter !== '全部' ? 1 : 0) +
+            (boardFilter.length > 0 ? 1 : 0) +
             (targetTsCode ? 1 : 0) +
             (totalMvMinInput.trim() || totalMvMaxInput.trim() ? 1 : 0)
           }
           summaryItems={[
             `日期 ${data?.resolvedTradeDate || tradeDate || '--'}`,
             sortModeLabel,
-            boardFilter !== '全部' ? boardFilter : '全板块',
+            boardFilter.length > 0 ? formatBoardSelectionLabel(boardFilter) : '全板块',
             `前 ${limitInput || '100'} 名`,
             targetTsCode ? `个股:${lookupInput || targetTsCode}` : null,
           ]}
@@ -371,16 +372,12 @@ export default function OverviewSimilarityRankingPage() {
           </label>
           <label className="overview-field">
             <span>板块筛选</span>
-            <select
-              value={boardFilter}
-              onChange={(event) => setBoardFilter(event.target.value as (typeof STOCK_PICK_BOARD_OPTIONS)[number])}
-            >
-              {boardOptions.map((board) => (
-                <option key={board} value={board}>
-                  {board}
-                </option>
-              ))}
-            </select>
+            <BoardMultiSelect
+              selectedBoards={boardFilter}
+              onChange={setBoardFilter}
+              excludeStBoard={excludeStBoard}
+              ariaLabel="板块筛选"
+            />
           </label>
           <label className="overview-field">
             <span>股票搜索{targetTsCode ? `：${targetTsCode}` : ''}</span>

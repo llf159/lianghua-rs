@@ -137,7 +137,7 @@ pub struct MarketAnalysisData {
     pub latest_trade_date: Option<String>,
     pub resolved_reference_trade_date: Option<String>,
     pub board_options: Vec<String>,
-    pub resolved_board: Option<String>,
+    pub resolved_boards: Vec<String>,
     pub interval: MarketAnalysisSnapshot,
     pub daily: MarketAnalysisSnapshot,
 }
@@ -353,7 +353,7 @@ pub fn get_market_analysis(
     source_path: String,
     lookback_period: Option<usize>,
     reference_trade_date: Option<String>,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     min_listed_trade_days: Option<usize>,
     stock_rank_limit: Option<usize>,
@@ -450,7 +450,7 @@ pub fn get_market_analysis(
         let stock_rows = load_stock_list(source_path)?;
         Ok(build_industry_maps_from_rows(stock_rows))
     })(&source_path)?;
-    let resolved_board = resolve_board_filter(board, &board_options);
+    let resolved_boards = resolve_board_filter(boards, &board_options);
     let exclude_st_board = exclude_st_board.unwrap_or(false);
     let sample_eligibility =
         build_backtest_sample_eligibility(&source_path, min_listed_trade_days)?;
@@ -464,7 +464,7 @@ pub fn get_market_analysis(
             latest_trade_date,
             resolved_reference_trade_date: None,
             board_options,
-            resolved_board,
+            resolved_boards,
             interval: MarketAnalysisSnapshot {
                 trade_date: None,
                 concept_top: Vec::new(),
@@ -527,7 +527,7 @@ pub fn get_market_analysis(
             latest_trade_date,
             resolved_reference_trade_date: Some(ref_date.clone()),
             board_options,
-            resolved_board,
+            resolved_boards,
             interval: MarketAnalysisSnapshot {
                 trade_date: None,
                 concept_top: Vec::new(),
@@ -709,7 +709,7 @@ pub fn get_market_analysis(
         let Some(board_list) = ts_board_map.get(&ts_code) else {
             continue;
         };
-        if !match_board_filter_with_st(board_list, resolved_board.as_deref(), exclude_st_board) {
+        if !match_board_filter_with_st(board_list, &resolved_boards, exclude_st_board) {
             continue;
         }
         interval_gain_acc
@@ -969,7 +969,7 @@ pub fn get_market_analysis(
         let Some(board_list) = ts_board_map.get(&ts_code) else {
             continue;
         };
-        if !match_board_filter_with_st(board_list, resolved_board.as_deref(), exclude_st_board) {
+        if !match_board_filter_with_st(board_list, &resolved_boards, exclude_st_board) {
             continue;
         }
 
@@ -1175,7 +1175,7 @@ pub fn get_market_analysis(
         latest_trade_date,
         resolved_reference_trade_date: Some(ref_date.clone()),
         board_options,
-        resolved_board,
+        resolved_boards,
         interval: MarketAnalysisSnapshot {
             trade_date: Some(format!("{}~{}", interval_start, interval_end)),
             concept_top: interval_concept_top,

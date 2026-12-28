@@ -30,7 +30,9 @@ use crate::data::{
         ensure_stock_data_ready_for_derived, load_missing_stock_codes, load_pending_stock_repairs,
         open_source_db_readonly,
     },
-    dragon_tiger_db_path, ind_toml_path, load_stock_list, load_ths_concepts_list,
+    dragon_tiger_db_path,
+    five_day_intraday_data::query_five_day_intraday_db_summary,
+    ind_toml_path, load_stock_list, load_ths_concepts_list,
     load_trade_date_list, source_db_path, stock_list_path, ths_concepts_path, trade_calendar_path,
 };
 
@@ -39,6 +41,10 @@ use lianghua_download::download::{
     AdjType, DownloadSummary,
     dragon_tiger::{
         DragonTigerDownloadConfig, download_dragon_tiger as core_download_dragon_tiger,
+    },
+    five_day_intraday::{
+        FiveDayIntradayDownloadConfig,
+        download_five_day_intraday as core_download_five_day_intraday,
     },
     ind_calc::{cache_ind_build, calc_inds_with_cache},
     runner::{
@@ -98,11 +104,24 @@ pub struct CompanyDbStatus {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FiveDayIntradayDbStatus {
+    pub file_name: String,
+    pub exists: bool,
+    pub stock_count: u64,
+    pub bar_count: u64,
+    pub min_trade_date: Option<String>,
+    pub max_trade_date: Option<String>,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DataDownloadStatus {
     pub source_path: String,
     pub source_db: DataDownloadDbRange,
     pub concept_performance_db: DataDownloadDbRange,
     pub dragon_tiger_db: DragonTigerDbStatus,
+    pub five_day_intraday_db: FiveDayIntradayDbStatus,
     pub fundamentals_db: CompanyDbStatus,
     pub shareholder_counts_db: CompanyDbStatus,
     pub stock_list: DataDownloadFileStatus,
@@ -172,6 +191,20 @@ pub struct DragonTigerDownloadRunInput {
     pub end_date: String,
     pub retry_times: usize,
     pub limit_calls_per_min: usize,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiveDayIntradayDownloadRunInput {
+    pub source_path: String,
+    pub workers_per_source: Option<usize>,
+    pub include_tonghuashun: Option<bool>,
+}
+
+pub struct PreparedFiveDayIntradayDownloadRun {
+    pub config: FiveDayIntradayDownloadConfig,
+    pub action: String,
+    pub action_label: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1210,11 +1243,22 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
         trimmed,
         lianghua_data::data::company_data::CompanyDbKind::ShareholderCounts,
     )?;
+    let five_day_summary = query_five_day_intraday_db_summary(trimmed)?;
+    let five_day_intraday_db = FiveDayIntradayDbStatus {
+        file_name: "five_day_intraday.db".to_string(),
+        exists: five_day_summary.exists,
+        stock_count: five_day_summary.stock_count,
+        bar_count: five_day_summary.bar_count,
+        min_trade_date: five_day_summary.min_trade_date,
+        max_trade_date: five_day_summary.max_trade_date,
+        last_synced_at: five_day_summary.last_synced_at,
+    };
     Ok(DataDownloadStatus {
         source_path: trimmed.to_string(),
         source_db,
         concept_performance_db,
         dragon_tiger_db,
+        five_day_intraday_db,
         fundamentals_db,
         shareholder_counts_db,
         stock_list,
@@ -1398,6 +1442,30 @@ pub fn prepare_dragon_tiger_download_run(
         limit_calls_per_min: input.limit_calls_per_min.max(1),
         action: "download-dragon-tiger".to_string(),
         action_label: "龙虎榜下载".to_string(),
+    })
+}
+
+pub fn prepare_five_day_intraday_download_run(
+    input: FiveDayIntradayDownloadRunInput,
+) -> Result<PreparedFiveDayIntradayDownloadRun, String> {
+    let source_path = input.source_path.trim().to_string();
+    if source_path.is_empty() {
+        return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
+    }
+    let status = get_data_download_status(&source_path)?;
+    if !status.stock_list.exists || status.stock_list.row_count == 0 {
+        return Err("股票列表不存在或为空，请先完成主行情基础数据下载。".to_string());
+    }
+
+    Ok(PreparedFiveDayIntradayDownloadRun {
+        config: FiveDayIntradayDownloadConfig {
+            source_dir: source_path,
+            workers_per_source: input.workers_per_source.unwrap_or(4).clamp(1, 16),
+            include_tonghuashun: input.include_tonghuashun.unwrap_or(false),
+            ..FiveDayIntradayDownloadConfig::default()
+        },
+        action: "download-five-day-intraday".to_string(),
+        action_label: "五日分钟走势下载".to_string(),
     })
 }
 
@@ -2145,6 +2213,35 @@ pub fn run_prepared_dragon_tiger_download(
             format!("跳过 {} 个已同步交易日", summary.skipped_trade_dates),
             format!("暂缓 {} 个尚未更新交易日", summary.deferred_trade_dates),
         ],
+        status,
+    })
+}
+
+pub fn run_prepared_five_day_intraday_download(
+    prepared: &PreparedFiveDayIntradayDownloadRun,
+    progress_cb: Option<&DownloadProgressCallback<'_>>,
+) -> Result<DataDownloadRunResult, String> {
+    let summary = core_download_five_day_intraday(&prepared.config, progress_cb)?;
+    let status = get_data_download_status(&prepared.config.source_dir)?;
+    let mut completion_details: Vec<String> = summary
+        .succeeded_by_source
+        .iter()
+        .map(|(source, count)| format!("{} {} 只", source.label(), count))
+        .collect();
+    completion_details.sort();
+
+    Ok(DataDownloadRunResult {
+        action: prepared.action.clone(),
+        action_label: prepared.action_label.clone(),
+        elapsed_ms: 0,
+        summary: DataDownloadSummary {
+            success_count: summary.succeeded_stocks as u64,
+            failed_count: summary.failed_stocks as u64,
+            saved_rows: summary.saved_bars as u64,
+            concept_performance_rows: 0,
+            failed_items: summary.failed_items,
+        },
+        completion_details,
         status,
     })
 }

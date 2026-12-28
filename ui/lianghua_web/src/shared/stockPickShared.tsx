@@ -4,7 +4,6 @@ import DetailsLink from "./DetailsLink";
 import { useRouteScrollRegion } from "./routeScroll";
 import {
   formatConceptText,
-  filterBoardItems,
   filterConceptItems,
   useConceptExclusions,
 } from "./conceptExclusions";
@@ -265,13 +264,6 @@ export function ConceptSinglePanel({
   }
 
   return <div className="stock-pick-concept-grid">{panel}</div>;
-}
-
-export function buildBoardFilterOptions(
-  options: readonly (typeof STOCK_PICK_BOARD_OPTIONS)[number][],
-  excludeStBoard: boolean,
-) {
-  return filterBoardItems(options, excludeStBoard) as (typeof STOCK_PICK_BOARD_OPTIONS)[number][];
 }
 
 export function formatDateLabel(value?: string | null) {

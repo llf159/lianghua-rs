@@ -256,7 +256,8 @@ impl Drop for SimilarityDisplaySleepInhibitor {
 use data_download_bridge::{
     check_databases, get_data_download_status, get_indicator_manage_page, repair_database_issues,
     run_company_fundamentals_download, run_concept_most_related_repair, run_data_download,
-    run_dragon_tiger_download, run_missing_stock_repair, run_panel_indicators_rebuild,
+    run_dragon_tiger_download, run_five_day_intraday_download, run_missing_stock_repair,
+    run_panel_indicators_rebuild,
     run_shareholder_count_download, run_stock_data_indicator_columns_delete,
     run_stock_data_indicator_columns_rebuild, run_ths_concept_download, save_indicator_manage_page,
 };
@@ -554,7 +555,7 @@ fn get_trigger_trade_date_options(source_path: String) -> Result<Vec<String>, St
 fn get_strategy_trigger_overview_page(
     source_path: String,
     trade_date: Option<String>,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     total_mv_min: Option<f64>,
     total_mv_max: Option<f64>,
@@ -565,7 +566,7 @@ fn get_strategy_trigger_overview_page(
     core_get_strategy_trigger_overview_page(
         &source_path,
         trade_date,
-        board,
+        boards,
         exclude_st_board,
         total_mv_min,
         total_mv_max,
@@ -887,7 +888,7 @@ async fn get_strategy_trigger_similarity_ranking_page(
     outcome_trade_days: Option<u32>,
     benchmark_index_code: Option<String>,
     limit: Option<u32>,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     total_mv_min: Option<f64>,
     total_mv_max: Option<f64>,
@@ -907,7 +908,7 @@ async fn get_strategy_trigger_similarity_ranking_page(
             outcome_trade_days,
             benchmark_index_code,
             limit,
-            board,
+            boards,
             exclude_st_board,
             total_mv_min,
             total_mv_max,
@@ -940,7 +941,7 @@ async fn run_strategy_trigger_similarity_ranking(
     outcome_trade_days: Option<u32>,
     benchmark_index_code: Option<String>,
     limit: Option<u32>,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     total_mv_min: Option<f64>,
     total_mv_max: Option<f64>,
@@ -961,7 +962,7 @@ async fn run_strategy_trigger_similarity_ranking(
                 outcome_trade_days,
                 benchmark_index_code,
                 limit,
-                board,
+                boards,
                 exclude_st_board,
                 total_mv_min,
                 total_mv_max,
@@ -1084,7 +1085,7 @@ async fn get_market_analysis(
     source_path: String,
     lookback_period: Option<usize>,
     reference_trade_date: Option<String>,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     min_listed_trade_days: Option<usize>,
     stock_rank_limit: Option<usize>,
@@ -1099,7 +1100,7 @@ async fn get_market_analysis(
             source_path,
             lookback_period,
             reference_trade_date,
-            board,
+            boards,
             exclude_st_board,
             min_listed_trade_days,
             stock_rank_limit,
@@ -2026,7 +2027,7 @@ async fn validate_expression_stock_pick_template_expression(
 #[tauri::command]
 async fn run_expression_stock_pick(
     source_path: String,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     reference_trade_date: Option<String>,
     lookback_periods: Option<usize>,
@@ -2045,7 +2046,7 @@ async fn run_expression_stock_pick(
             .unwrap_or_else(|e| e.into_inner());
         core_run_expression_stock_pick(
             &source_path,
-            board,
+            boards,
             exclude_st_board,
             reference_trade_date,
             lookback_periods,
@@ -2061,7 +2062,7 @@ async fn run_expression_stock_pick(
 #[tauri::command]
 fn run_concept_stock_pick(
     source_path: String,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     trade_date: Option<String>,
     include_areas: Vec<String>,
@@ -2077,7 +2078,7 @@ fn run_concept_stock_pick(
         .unwrap_or_else(|e| e.into_inner());
     core_run_concept_stock_pick(
         &source_path,
-        board,
+        boards,
         exclude_st_board,
         trade_date,
         include_areas,
@@ -2289,6 +2290,7 @@ pub fn run() {
             run_panel_indicators_rebuild,
             run_data_download,
             run_dragon_tiger_download,
+            run_five_day_intraday_download,
             run_company_fundamentals_download,
             run_shareholder_count_download,
             run_missing_stock_repair,

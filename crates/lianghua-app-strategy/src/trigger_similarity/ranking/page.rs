@@ -24,7 +24,7 @@ pub fn get_strategy_trigger_similarity_ranking_page(
     outcome_trade_days: Option<u32>,
     benchmark_index_code: Option<String>,
     limit: Option<u32>,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st_board: Option<bool>,
     total_mv_min: Option<f64>,
     total_mv_max: Option<f64>,
@@ -492,10 +492,12 @@ pub fn get_strategy_trigger_similarity_ranking_page(
     let name_map = build_name_map(&source_path).unwrap_or_default();
     let total_mv_map = build_total_mv_map(&source_path).unwrap_or_default();
     let exclude_st_board = exclude_st_board.unwrap_or(false);
-    let board_filter = board
-        .as_ref()
+    let board_filters: Vec<String> = boards
+        .unwrap_or_default()
+        .into_iter()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty() && value != "全部");
+        .filter(|value| !value.is_empty() && value != "全部")
+        .collect();
     let mut items = items;
     items = items
         .into_iter()
@@ -508,10 +510,8 @@ pub fn get_strategy_trigger_similarity_ranking_page(
             if exclude_st_board && board_value == "ST" {
                 return None;
             }
-            if let Some(ref board_value_filter) = board_filter {
-                if &board_value != board_value_filter {
-                    return None;
-                }
+            if !board_filters.is_empty() && !board_filters.iter().any(|b| b == &board_value) {
+                return None;
             }
             let total_mv = total_mv_map.get(&row.ts_code).copied();
             if let Some(min_v) = total_mv_min {

@@ -31,7 +31,7 @@ export type MarketAnalysisData = {
   latest_trade_date?: string | null
   resolved_reference_trade_date?: string | null
   board_options: string[]
-  resolved_board?: string | null
+  resolved_boards: string[]
   interval: MarketAnalysisSnapshot
   daily: MarketAnalysisSnapshot
 }
@@ -289,7 +289,7 @@ export async function getMarketAnalysis(query: {
   sourcePath: string
   lookbackPeriod?: number
   referenceTradeDate?: string
-  board?: string
+  boards?: string[]
   excludeStBoard?: boolean
   minListedTradeDays?: number
   stockRankLimit?: number

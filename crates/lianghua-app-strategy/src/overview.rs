@@ -138,7 +138,7 @@ fn load_cyq_snapshot_map(
 pub fn get_strategy_trigger_overview_page(
     source_path: &str,
     trade_date: Option<String>,
-    board: Option<String>,
+    boards: Option<Vec<String>>,
     exclude_st: Option<bool>,
     total_mv_min: Option<f64>,
     total_mv_max: Option<f64>,
@@ -266,9 +266,12 @@ pub fn get_strategy_trigger_overview_page(
         }
     }
 
-    let board_filter = board
+    let board_filters: Vec<String> = boards
+        .unwrap_or_default()
+        .into_iter()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "全部");
+        .filter(|s| !s.is_empty() && s != "全部")
+        .collect();
     let exclude_st = exclude_st.unwrap_or(false);
 
     let mut all_field_keys: BTreeSet<String> = BTreeSet::new();
@@ -282,9 +285,7 @@ pub fn get_strategy_trigger_overview_page(
         if exclude_st && row_board == BOARD_ST {
             continue;
         }
-        if let Some(target_board) = &board_filter
-            && row_board != *target_board
-        {
+        if !board_filters.is_empty() && !board_filters.iter().any(|b| b == &row_board) {
             continue;
         }
         let total_mv_yi = total_mv_map.get(&item.ts_code).copied();
