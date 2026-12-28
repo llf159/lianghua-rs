@@ -232,7 +232,9 @@ pub fn impl_expr_warmup(
                 | ExpressionFunction::AllMax
                 | ExpressionFunction::AllCount
                 | ExpressionFunction::AllKurt
-                | ExpressionFunction::AllCorr => {
+                | ExpressionFunction::AllCorr
+                | ExpressionFunction::DayFirst
+                | ExpressionFunction::DayLast => {
                     for arg in args {
                         max_need = max_need.max(impl_expr_warmup(arg, locals, consts)?);
                     }

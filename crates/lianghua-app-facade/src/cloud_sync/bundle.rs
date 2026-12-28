@@ -10,9 +10,8 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub const ALL_SLOTS: &[&str] = &[
     "strategies",
-    "configs",
-    "watchlists",
     "settings",
+    "watchlists",
     "triggers",
     "similarity",
 ];
@@ -20,44 +19,69 @@ pub const ALL_SLOTS: &[&str] = &[
 pub const WATCHLIST_SETTING_KEYS: &[&str] =
     &["lh_intraday_monitor_watchlist_v1", "am_board_filter"];
 
+pub const SETTINGS_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "settings/general.json",
+        &[
+            "lh_concept_exclusions",
+            "lh_exclude_st_board",
+            "lh_realtime_quote_provider_v1",
+            "lh_detail_cyq_model_v1",
+            "lh_details_nav_long_press_interval_seconds_v1",
+            "lh_details_similarity_nav_mode_v1",
+        ],
+    ),
+    (
+        "settings/chart.json",
+        &[
+            "lh_chart_main_width_ratio_v1",
+            "lh_chart_indicator_width_ratio_v1",
+            "lh_chart_main_height_mode_v1",
+            "lh_chart_main_percent_pixels_v1",
+            "lh_chart_main_percent_min_height_v1",
+            "lh_chart_main_percent_max_height_v1",
+            "lh_chart_default_visible_bars_v1",
+        ],
+    ),
+    (
+        "settings/monitor.json",
+        &[
+            "lh_intraday_monitor_realtime_templates_v1",
+            "am_refresh_seconds",
+            "am_volume_body_min",
+            "am_volume_body_absolute",
+            "am_volume_above_average",
+            "am_volume_rank_max",
+            "am_volume_strategy_triggered_only",
+            "am_volume_ratio_notifications",
+            "am_mixed_quotes",
+            "am_speed_period",
+            "am_speed_threshold",
+            "am_speed_min_ticks",
+            "am_volume_ratio_threshold",
+            "am_rank_highlight_threshold",
+            "am_top_limit",
+            "am_other_sort_expression",
+            "am_other_sort_direction",
+            "am_compact_mode",
+            "am_side_list_visibility",
+            "am_template_display_mode",
+        ],
+    ),
+    (
+        "settings/templates.json",
+        &["lh_expression_stock_pick_templates_v1"],
+    ),
+];
+
 pub fn setting_keys() -> &'static [&'static str] {
     &[
         "lh_concept_exclusions",
         "lh_exclude_st_board",
-        "lh_default_board_filter_v1",
         "lh_realtime_quote_provider_v1",
-        "lh_expression_stock_pick_templates_v1",
-        "expression-stock-pick-filter-state-v2",
-        "concept-stock-pick-filter-state-v3",
-        "lh_market_analysis_params_v1",
-        "lh_cyq_chen_test_draft_v1",
-        "lh_strategy_triggers_filter_state_v1",
-        "lh_intraday_monitor_realtime_templates_v1",
-        "lh_intraday_monitor_watchlist_v1",
         "lh_detail_cyq_model_v1",
         "lh_details_nav_long_press_interval_seconds_v1",
         "lh_details_similarity_nav_mode_v1",
-        "am_refresh_seconds",
-        "am_volume_body_min",
-        "am_volume_body_absolute",
-        "am_volume_above_average",
-        "am_volume_rank_max",
-        "am_volume_strategy_triggered_only",
-        "am_volume_ratio_notifications",
-        "am_volume_board_filter",
-        "am_mixed_quotes",
-        "am_speed_period",
-        "am_speed_threshold",
-        "am_speed_min_ticks",
-        "am_volume_ratio_threshold",
-        "am_rank_highlight_threshold",
-        "am_top_limit",
-        "am_board_filter",
-        "am_other_sort_expression",
-        "am_other_sort_direction",
-        "am_compact_mode",
-        "am_side_list_visibility",
-        "am_template_display_mode",
         "lh_chart_main_width_ratio_v1",
         "lh_chart_indicator_width_ratio_v1",
         "lh_chart_main_height_mode_v1",
@@ -65,7 +89,37 @@ pub fn setting_keys() -> &'static [&'static str] {
         "lh_chart_main_percent_min_height_v1",
         "lh_chart_main_percent_max_height_v1",
         "lh_chart_default_visible_bars_v1",
+        "lh_intraday_monitor_realtime_templates_v1",
+        "am_refresh_seconds",
+        "am_volume_body_min",
+        "am_volume_body_absolute",
+        "am_volume_above_average",
+        "am_volume_rank_max",
+        "am_volume_strategy_triggered_only",
+        "am_volume_ratio_notifications",
+        "am_mixed_quotes",
+        "am_speed_period",
+        "am_speed_threshold",
+        "am_speed_min_ticks",
+        "am_volume_ratio_threshold",
+        "am_rank_highlight_threshold",
+        "am_top_limit",
+        "am_other_sort_expression",
+        "am_other_sort_direction",
+        "am_compact_mode",
+        "am_side_list_visibility",
+        "am_template_display_mode",
+        "lh_expression_stock_pick_templates_v1",
+        "lh_intraday_monitor_watchlist_v1",
+        "am_board_filter",
     ]
+}
+
+fn group_keys_for_path(path: &str) -> Option<&'static [&'static str]> {
+    SETTINGS_GROUPS
+        .iter()
+        .find(|(group_path, _)| *group_path == path)
+        .map(|(_, keys)| *keys)
 }
 
 pub fn allowed_setting(key: &str) -> bool {
@@ -98,16 +152,16 @@ pub(super) fn slot_for_member(path: &str) -> Option<&'static str> {
         if WATCHLIST_SETTING_KEYS.contains(&key) {
             return Some("watchlists");
         }
-        return allowed_setting(key).then_some("settings");
+        return group_keys_for_path(path).map(|_| "settings");
     }
     if let Some(relative) = path.strip_prefix("source/") {
+        if relative == "chart_indicators.toml" {
+            return Some("settings");
+        }
         if matches!(
             relative,
-            "ind.toml" | "chart_indicators.toml" | "market_panel.toml"
+            "score_rule.toml" | "chip_change_rule.toml" | "ind.toml" | "market_panel.toml"
         ) {
-            return Some("configs");
-        }
-        if matches!(relative, "score_rule.toml" | "chip_change_rule.toml") {
             return Some("strategies");
         }
         if (relative.starts_with("strategy_backups/")
@@ -173,7 +227,12 @@ pub(super) fn collect_slot_files(
     let mut files = BTreeMap::new();
     match slot {
         "strategies" => {
-            for name in ["score_rule.toml", "chip_change_rule.toml"] {
+            for name in [
+                "score_rule.toml",
+                "chip_change_rule.toml",
+                "ind.toml",
+                "market_panel.toml",
+            ] {
                 let path = source.join(name);
                 if path.exists() {
                     files.insert(
@@ -184,17 +243,6 @@ pub(super) fn collect_slot_files(
             }
             collect_dir_files(source, "strategy_backups", &mut files)?;
             collect_dir_files(source, "chip_change_rule_backups", &mut files)?;
-        }
-        "configs" => {
-            for name in ["ind.toml", "chart_indicators.toml", "market_panel.toml"] {
-                let path = source.join(name);
-                if path.exists() {
-                    files.insert(
-                        format!("source/{name}"),
-                        fs::read(path).map_err(|e| e.to_string())?,
-                    );
-                }
-            }
         }
         "watchlists" => {
             let watch = app_data.join("watch_observe.json");
@@ -211,9 +259,23 @@ pub(super) fn collect_slot_files(
             }
         }
         "settings" => {
-            for (key, value) in settings {
-                if allowed_setting(key) && !WATCHLIST_SETTING_KEYS.contains(&key.as_str()) {
-                    files.insert(format!("settings/{key}"), value.as_bytes().to_vec());
+            let chart_ind = source.join("chart_indicators.toml");
+            if chart_ind.exists() {
+                files.insert(
+                    "source/chart_indicators.toml".into(),
+                    fs::read(chart_ind).map_err(|e| e.to_string())?,
+                );
+            }
+            for (group_path, keys) in SETTINGS_GROUPS {
+                let mut grouped = BTreeMap::<&str, &str>::new();
+                for key in *keys {
+                    if let Some(value) = settings.get(*key) {
+                        grouped.insert(*key, value.as_str());
+                    }
+                }
+                if !grouped.is_empty() {
+                    let bytes = serde_json::to_vec_pretty(&grouped).map_err(|e| e.to_string())?;
+                    files.insert((*group_path).to_string(), bytes);
                 }
             }
         }
@@ -275,6 +337,14 @@ pub(super) fn unpack(
                     std::str::from_utf8(&raw).map_err(|_| format!("{path} 不是有效文本"))?,
                 )
                 .map_err(|e| format!("{path} TOML 语法无效：{e}"))?;
+            } else if let Some(allowed_keys) = group_keys_for_path(&path) {
+                let map: BTreeMap<String, String> = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("{path} 设置分组 JSON 无效：{e}"))?;
+                for key in map.keys() {
+                    if !allowed_keys.contains(&key.as_str()) {
+                        return Err(format!("{path} 包含未授权设置项：{key}"));
+                    }
+                }
             } else if path.ends_with(".json") {
                 serde_json::from_slice::<serde_json::Value>(&raw)
                     .map_err(|e| format!("{path} JSON 无效：{e}"))?;
@@ -353,6 +423,16 @@ pub(super) fn apply_files(
 ) -> Result<BTreeMap<String, String>, String> {
     let mut out_settings = BTreeMap::new();
     for (path, bytes) in files {
+        if let Some(allowed_keys) = group_keys_for_path(path) {
+            let map: BTreeMap<String, String> = serde_json::from_slice(bytes)
+                .map_err(|e| format!("{path} 设置分组 JSON 无效：{e}"))?;
+            for (key, value) in map {
+                if allowed_keys.contains(&key.as_str()) {
+                    out_settings.insert(key, value);
+                }
+            }
+            continue;
+        }
         if let Some(key) = path.strip_prefix("settings/") {
             let text = String::from_utf8(bytes.clone()).map_err(|_| "设置项不是有效 UTF-8")?;
             out_settings.insert(key.to_string(), text);

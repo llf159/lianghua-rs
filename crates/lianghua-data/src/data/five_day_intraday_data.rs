@@ -10,9 +10,7 @@ use rayon::prelude::*;
 
 use crate::data::{
     IndData,
-    five_day_fields::{
-        compute_five_day_features, eval_five_day_indicators, load_five_day_indicator_defs,
-    },
+    five_day_fields::{eval_five_day_indicators, load_five_day_indicator_defs},
     five_day_intraday_db_path,
 };
 
@@ -78,31 +76,7 @@ pub fn open_five_day_intraday_db(source_dir: &str) -> Result<Connection, String>
             updated_at VARCHAR NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS five_day_intraday_features (
-            ts_code VARCHAR NOT NULL,
-            trade_date VARCHAR NOT NULL,
-            f5_kurt DOUBLE,
-            f5_vol_cv DOUBLE,
-            f5_dn_damp DOUBLE,
-            f5_roller DOUBLE,
-            f5_d0_wick DOUBLE,
-            f5_d0_top_dwell DOUBLE,
-            f5_d0_top_dump DOUBLE,
-            f5_d0_worst_1m DOUBLE,
-            f5_pulse_asym DOUBLE,
-            f5_dn_pulse DOUBLE,
-            f5_vwap_dev DOUBLE,
-            f5_d0_vwap_dev DOUBLE,
-            f5_med_amt DOUBLE,
-            f5_open30_ret DOUBLE,
-            f5_tail30_ret DOUBLE,
-            f5_pm_am_vol DOUBLE,
-            f5_ret_ac DOUBLE,
-            updated_at VARCHAR NOT NULL,
-            PRIMARY KEY (ts_code, trade_date)
-        );
-        ALTER TABLE five_day_intraday_features ADD COLUMN IF NOT EXISTS f5_pm_am_vol DOUBLE;
-        ALTER TABLE five_day_intraday_features ADD COLUMN IF NOT EXISTS f5_ret_ac DOUBLE;
+        DROP TABLE IF EXISTS five_day_intraday_features;
 
         CREATE TABLE IF NOT EXISTS five_day_intraday_ind (
             ts_code VARCHAR NOT NULL,
@@ -213,52 +187,6 @@ pub fn replace_five_day_intraday_batch_with_inds(
         }
     }
 
-    {
-        let mut upsert_feat = tx
-            .prepare(
-                "INSERT OR REPLACE INTO five_day_intraday_features (
-                    ts_code, trade_date, f5_kurt, f5_vol_cv, f5_dn_damp, f5_roller,
-                    f5_d0_wick, f5_d0_top_dwell, f5_d0_top_dump, f5_d0_worst_1m,
-                    f5_pulse_asym, f5_dn_pulse, f5_vwap_dev, f5_d0_vwap_dev,
-                    f5_med_amt, f5_open30_ret, f5_tail30_ret, f5_pm_am_vol, f5_ret_ac, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .map_err(|error| format!("预编译写入五日分钟特征失败: {error}"))?;
-        for item in items {
-            if let Some(feat) = compute_five_day_features(item) {
-                upsert_feat
-                    .execute(params![
-                        feat.ts_code.as_str(),
-                        feat.trade_date.as_str(),
-                        feat.kurt,
-                        feat.vol_cv,
-                        feat.dn_damp,
-                        feat.roller,
-                        feat.d0_wick,
-                        feat.d0_top_dwell,
-                        feat.d0_top_dump,
-                        feat.d0_worst_1m,
-                        feat.pulse_asym,
-                        feat.dn_pulse,
-                        feat.vwap_dev,
-                        feat.d0_vwap_dev,
-                        feat.med_amt,
-                        feat.open30_ret,
-                        feat.tail30_ret,
-                        feat.pm_am_vol,
-                        feat.ret_ac,
-                        updated_at.as_str(),
-                    ])
-                    .map_err(|error| {
-                        format!(
-                            "写入五日分钟特征失败 {} {}: {error}",
-                            feat.ts_code, feat.trade_date
-                        )
-                    })?;
-            }
-        }
-    }
-
     if !ind_defs.is_empty() {
         let mut upsert_ind = tx
             .prepare(
@@ -305,7 +233,7 @@ pub fn checkpoint_five_day_intraday(conn: &Connection) -> Result<(), String> {
 }
 
 /// 基于本地已下载的 `five_day_intraday_bars` 与 `five_day_intraday_days` 离线全量重算
-/// `five_day_intraday_features` 与 `ind.toml` 中所有 `scope = "five_day"` 指标（`five_day_intraday_ind`）。
+/// `ind.toml` 中所有 `scope = "five_day"` 指标（`five_day_intraday_ind`）。
 /// 返回 `(重算股票数, 写入动态指标行数)`。
 pub fn recompute_five_day_indicators_from_db(source_dir: &str) -> Result<(usize, usize), String> {
     let db_path = five_day_intraday_db_path(source_dir);
@@ -406,7 +334,6 @@ pub fn recompute_five_day_indicators_from_db(source_dir: &str) -> Result<(usize,
     let computed: Vec<_> = items
         .par_iter()
         .map(|item| {
-            let feat = compute_five_day_features(item);
             let last_date = item
                 .days
                 .last()
@@ -417,7 +344,7 @@ pub fn recompute_five_day_indicators_from_db(source_dir: &str) -> Result<(usize,
             } else {
                 Vec::new()
             };
-            (item.ts_code.clone(), last_date, feat, inds)
+            (item.ts_code.clone(), last_date, inds)
         })
         .collect();
 
@@ -431,16 +358,6 @@ pub fn recompute_five_day_indicators_from_db(source_dir: &str) -> Result<(usize,
 
     let mut ind_rows = 0usize;
     {
-        let mut upsert_feat = tx
-            .prepare(
-                "INSERT OR REPLACE INTO five_day_intraday_features (
-                    ts_code, trade_date, f5_kurt, f5_vol_cv, f5_dn_damp, f5_roller,
-                    f5_d0_wick, f5_d0_top_dwell, f5_d0_top_dump, f5_d0_worst_1m,
-                    f5_pulse_asym, f5_dn_pulse, f5_vwap_dev, f5_d0_vwap_dev,
-                    f5_med_amt, f5_open30_ret, f5_tail30_ret, f5_pm_am_vol, f5_ret_ac, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .map_err(|error| format!("预编译写入五日分钟特征失败: {error}"))?;
         let mut upsert_ind = tx
             .prepare(
                 "INSERT OR REPLACE INTO five_day_intraday_ind \
@@ -448,38 +365,7 @@ pub fn recompute_five_day_indicators_from_db(source_dir: &str) -> Result<(usize,
             )
             .map_err(|error| format!("预编译写入五日分时指标失败: {error}"))?;
 
-        for (ts_code, last_date, feat, inds) in computed {
-            if let Some(feat) = feat {
-                upsert_feat
-                    .execute(params![
-                        feat.ts_code.as_str(),
-                        feat.trade_date.as_str(),
-                        feat.kurt,
-                        feat.vol_cv,
-                        feat.dn_damp,
-                        feat.roller,
-                        feat.d0_wick,
-                        feat.d0_top_dwell,
-                        feat.d0_top_dump,
-                        feat.d0_worst_1m,
-                        feat.pulse_asym,
-                        feat.dn_pulse,
-                        feat.vwap_dev,
-                        feat.d0_vwap_dev,
-                        feat.med_amt,
-                        feat.open30_ret,
-                        feat.tail30_ret,
-                        feat.pm_am_vol,
-                        feat.ret_ac,
-                        updated_at.as_str(),
-                    ])
-                    .map_err(|error| {
-                        format!(
-                            "重算写入五日分钟特征失败 {} {}: {error}",
-                            feat.ts_code, feat.trade_date
-                        )
-                    })?;
-            }
+        for (ts_code, last_date, inds) in computed {
             if let Some(td) = last_date {
                 for (name, val) in inds {
                     upsert_ind

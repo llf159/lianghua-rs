@@ -26,7 +26,7 @@ use crate::{
             CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
             collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
             collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-            five_day_runtime_key_names, fundamental_runtime_key_names, inject_stock_extra_fields,
+            fundamental_runtime_key_names, inject_stock_extra_fields,
             load_st_list, load_total_share_map,
         },
     },
@@ -172,14 +172,12 @@ fn collect_rule_runtime_keys(rule: &CachedRule) -> HashSet<String> {
     let programs = rule.expression_programs();
     let cyq_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
-    let five_day_keys = five_day_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&programs);
     let injected_keys = ["ZHANG", "TOTAL_MV_YI"]
         .iter()
         .copied()
         .chain(cyq_keys)
         .chain(fundamental_keys)
-        .chain(five_day_keys)
         .collect::<Vec<_>>();
     let mut keys = collect_runtime_keys_from_expr_programs(
         &programs,
@@ -394,7 +392,7 @@ pub fn run_opportunity_research(
         };
         let cached = cache_rules(vec![draft_rule])?;
         let rule = &cached[0];
-        let req_keys = collect_rule_runtime_keys(rule);
+        let mut req_keys = collect_rule_runtime_keys(rule);
         let st_list = load_st_list(&req.source_path).unwrap_or_default();
         let total_share_map = load_total_share_map(&req.source_path).unwrap_or_default();
         let used_cyq_keys = collect_used_cyq_chen_runtime_keys(&rule.expression_programs());
@@ -404,6 +402,7 @@ pub fn run_opportunity_research(
             &req.source_path,
             &rule.expression_programs(),
         );
+        req_keys.retain(|k| !used_five_day_keys.contains(k));
 
         let min_date = periods
             .iter()

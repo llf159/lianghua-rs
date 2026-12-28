@@ -143,7 +143,7 @@ impl MockDav {
 static CLOUD_SYNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
-fn syncs_configs_including_market_panel_and_resolves_per_file_conflict() {
+fn syncs_three_strategies_including_market_panel_and_resolves_per_file_conflict() {
     let _guard = CLOUD_SYNC_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -160,17 +160,18 @@ fn syncs_configs_including_market_panel_and_resolves_per_file_conflict() {
     fs::write(src_a.path().join("score_rule.toml"), "version = 1\n").unwrap();
 
     let first = sync(app_a.path(), src_a.path(), BTreeMap::new(), false, |_| {}).unwrap();
-    assert_eq!(first.uploaded, 2);
+    assert_eq!(first.uploaded, 1);
+    assert_eq!(first.uploaded_slots, vec!["strategies".to_string()]);
     assert!(first.conflicts.is_empty());
 
     let pulled = sync(app_b.path(), src_b.path(), BTreeMap::new(), false, |_| {}).unwrap();
-    assert_eq!(pulled.downloaded, 2);
+    assert_eq!(pulled.downloaded, 1);
     assert_eq!(
         fs::read_to_string(src_b.path().join("market_panel.toml")).unwrap(),
         "title = \"A1\"\n"
     );
 
-    // 两台电脑分别修改不同配置文件：A 改 ind.toml，B 改 market_panel.toml
+    // 两台电脑分别修改不同策略文件：A 改 ind.toml，B 改 market_panel.toml
     fs::write(src_a.path().join("ind.toml"), "version = 2\n").unwrap();
     fs::write(src_b.path().join("market_panel.toml"), "title = \"B2\"\n").unwrap();
 
@@ -178,9 +179,9 @@ fn syncs_configs_including_market_panel_and_resolves_per_file_conflict() {
     assert_eq!(up_a.uploaded, 1);
 
     let conflict_b = sync(app_b.path(), src_b.path(), BTreeMap::new(), false, |_| {}).unwrap();
-    assert_eq!(conflict_b.conflicts, vec!["configs".to_string()]);
+    assert_eq!(conflict_b.conflicts, vec!["strategies".to_string()]);
 
-    let preview = preview_slot(app_b.path(), src_b.path(), "configs", &BTreeMap::new()).unwrap();
+    let preview = preview_slot(app_b.path(), src_b.path(), "strategies", &BTreeMap::new()).unwrap();
     assert!(preview.base_available);
     let ind = preview
         .files
@@ -199,7 +200,7 @@ fn syncs_configs_including_market_panel_and_resolves_per_file_conflict() {
     let merged = resolve_slot(
         app_b.path(),
         src_b.path(),
-        "configs",
+        "strategies",
         SlotResolution::MergeFiles {
             choices: BTreeMap::from([
                 ("source/ind.toml".into(), "cloud".into()),
@@ -413,7 +414,98 @@ fn merges_watchlists_by_union() {
 }
 
 #[test]
-fn management_scope_excludes_strategies_and_strategies_scope_syncs_independently() {
+fn settings_sync_groups_into_four_json_files_and_ignores_ephemeral_board_filters() {
+    let _guard = CLOUD_SYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dav = MockDav::start();
+    let app_a = tempfile::tempdir().unwrap();
+    let src_a = tempfile::tempdir().unwrap();
+    let app_b = tempfile::tempdir().unwrap();
+    let src_b = tempfile::tempdir().unwrap();
+    save_config(app_a.path(), dav.config()).unwrap();
+    save_config(app_b.path(), dav.config()).unwrap();
+
+    fs::write(src_a.path().join("chart_indicators.toml"), "version = 1\n").unwrap();
+    let mut settings_a = BTreeMap::from([
+        ("lh_exclude_st_board".into(), "true".into()),
+        ("lh_chart_default_visible_bars_v1".into(), "120".into()),
+        ("am_refresh_seconds".into(), "5".into()),
+        ("lh_expression_stock_pick_templates_v1".into(), "[]".into()),
+        // 临时板块筛选不应参与同步
+        ("lh_default_board_filter_v1".into(), "主板".into()),
+        ("am_volume_board_filter".into(), "创业板".into()),
+    ]);
+
+    let up = sync_scoped(
+        app_a.path(),
+        src_a.path(),
+        settings_a.clone(),
+        false,
+        SyncScope::Settings,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(up.uploaded_slots, vec!["settings".to_string()]);
+
+    // 仅调整板块筛选时，settings 不应产生变动
+    settings_a.insert("lh_default_board_filter_v1".into(), "科创板".into());
+    settings_a.insert("am_volume_board_filter".into(), "全部".into());
+    let noop = sync_scoped(
+        app_a.path(),
+        src_a.path(),
+        settings_a.clone(),
+        false,
+        SyncScope::Settings,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(noop.uploaded, 0);
+    assert_eq!(noop.skipped, 1);
+
+    let preview = preview_slot(app_b.path(), src_b.path(), "settings", &BTreeMap::new()).unwrap();
+    let paths: Vec<&str> = preview.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "settings/chart.json",
+            "settings/general.json",
+            "settings/monitor.json",
+            "settings/templates.json",
+            "source/chart_indicators.toml",
+        ]
+    );
+
+    let down = sync_scoped(
+        app_b.path(),
+        src_b.path(),
+        BTreeMap::new(),
+        false,
+        SyncScope::Settings,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(down.downloaded_slots, vec!["settings".to_string()]);
+    assert_eq!(
+        down.settings.get("lh_exclude_st_board").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        down.settings.get("am_refresh_seconds").map(String::as_str),
+        Some("5")
+    );
+    assert!(!down.settings.contains_key("lh_default_board_filter_v1"));
+    assert_eq!(
+        fs::read_to_string(src_b.path().join("chart_indicators.toml")).unwrap(),
+        "version = 1\n"
+    );
+}
+
+#[test]
+fn scopes_sync_strategies_settings_and_results_independently() {
     let _guard = CLOUD_SYNC_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -427,19 +519,7 @@ fn management_scope_excludes_strategies_and_strategies_scope_syncs_independently
 
     fs::write(src_a.path().join("score_rule.toml"), "version = 1\n").unwrap();
     fs::write(src_a.path().join("ind.toml"), "version = 1\n").unwrap();
-
-    let mgmt = sync_scoped(
-        app_a.path(),
-        src_a.path(),
-        BTreeMap::new(),
-        false,
-        SyncScope::Management,
-        None,
-        |_| {},
-    )
-    .unwrap();
-    assert!(mgmt.uploaded_slots.contains(&"configs".to_string()));
-    assert!(!mgmt.uploaded_slots.contains(&"strategies".to_string()));
+    fs::write(src_a.path().join("chart_indicators.toml"), "version = 1\n").unwrap();
 
     let strat_up = sync_scoped(
         app_a.path(),
@@ -453,18 +533,30 @@ fn management_scope_excludes_strategies_and_strategies_scope_syncs_independently
     .unwrap();
     assert_eq!(strat_up.uploaded_slots, vec!["strategies".to_string()]);
 
-    let mgmt_b = sync_scoped(
-        app_b.path(),
-        src_b.path(),
+    let settings_up = sync_scoped(
+        app_a.path(),
+        src_a.path(),
         BTreeMap::new(),
         false,
-        SyncScope::Management,
+        SyncScope::Settings,
         None,
         |_| {},
     )
     .unwrap();
-    assert!(mgmt_b.downloaded_slots.contains(&"configs".to_string()));
-    assert!(!mgmt_b.downloaded_slots.contains(&"strategies".to_string()));
+    assert_eq!(settings_up.uploaded_slots, vec!["settings".to_string()]);
+
+    let settings_down = sync_scoped(
+        app_b.path(),
+        src_b.path(),
+        BTreeMap::new(),
+        false,
+        SyncScope::Settings,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(settings_down.downloaded_slots, vec!["settings".to_string()]);
+    assert!(src_b.path().join("chart_indicators.toml").exists());
     assert!(!src_b.path().join("score_rule.toml").exists());
 
     let strat_down = sync_scoped(
@@ -480,6 +572,10 @@ fn management_scope_excludes_strategies_and_strategies_scope_syncs_independently
     assert_eq!(strat_down.downloaded_slots, vec!["strategies".to_string()]);
     assert_eq!(
         fs::read_to_string(src_b.path().join("score_rule.toml")).unwrap(),
+        "version = 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(src_b.path().join("ind.toml")).unwrap(),
         "version = 1\n"
     );
 }

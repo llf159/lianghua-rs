@@ -1113,6 +1113,7 @@ fn cached_template_runtime(
     let fundamental_runtime_keys = collect_used_fundamental_runtime_keys(&ready_programs);
     let five_day_runtime_keys =
         collect_used_five_day_runtime_keys_with_source(source_path, &ready_programs);
+    required_runtime_keys.retain(|k| !five_day_runtime_keys.contains(k));
     let similarity_rank_keys = SIMILARITY_RUNTIME_FIELDS
         .iter()
         .copied()
@@ -2446,11 +2447,12 @@ pub fn get_all_market_monitor_snapshot(
             })
             .max()
             .unwrap_or(0);
-        let sim_runtime_keys = collect_intraday_template_runtime_keys(&ready_sim_programs);
+        let mut sim_runtime_keys = collect_intraday_template_runtime_keys(&ready_sim_programs);
         let sim_cyq_keys = collect_intraday_template_cyq_chen_keys(&ready_sim_programs);
         let sim_fund_keys = collect_used_fundamental_runtime_keys(&ready_sim_programs);
         let sim_five_day_keys =
             collect_used_five_day_runtime_keys_with_source(source_path, &ready_sim_programs);
+        sim_runtime_keys.retain(|k| !sim_five_day_keys.contains(k));
         let needs_history_for_sim = sim_warmup > 0
             || !sim_runtime_keys.is_empty()
             || !sim_cyq_keys.is_empty()

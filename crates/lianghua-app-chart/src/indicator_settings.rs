@@ -151,6 +151,9 @@ fn parse_and_compile_chart_indicator_settings(
     let mut db_columns = load_stock_data_columns_if_available(source_path)?;
     if let Some(columns) = &mut db_columns {
         columns.extend(panel_fields.iter().cloned());
+        columns.extend(crate::data::five_day_fields::five_day_indicator_names(
+            source_path,
+        ));
     }
     compile_chart_indicator_config(&config, db_columns.as_ref())?;
     let summary = summarize_chart_indicator_config_with_columns(
@@ -227,9 +230,7 @@ fn summarize_chart_indicator_config_with_columns(
             .map(str::to_string),
     );
     database_indicator_columns.extend(
-        crate::data::five_day_fields::five_day_runtime_key_names()
-            .into_iter()
-            .map(str::to_string),
+        crate::data::five_day_fields::five_day_indicator_names(source_path),
     );
     database_indicator_columns.sort();
     database_indicator_columns.dedup();

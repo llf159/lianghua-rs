@@ -24,7 +24,7 @@ use std::{
 // 普通 IPC 任务持共享锁；云端同步在本地快照读取或写入落盘阶段独占。
 pub static SOURCE_ACCESS: RwLock<()> = RwLock::new(());
 
-const MANIFEST_FORMAT: u32 = 20;
+const MANIFEST_FORMAT: u32 = 21;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,19 +184,19 @@ pub enum SyncScope {
     Management,
     Watchlists,
     Strategies,
+    Settings,
+    Results,
 }
 
 impl SyncScope {
     fn slots(self) -> Vec<&'static str> {
         match self {
             Self::All => ALL_SLOTS.to_vec(),
-            Self::Management => ALL_SLOTS
-                .iter()
-                .copied()
-                .filter(|s| *s != "watchlists" && *s != "strategies")
-                .collect(),
+            Self::Management => vec!["strategies", "settings", "triggers", "similarity"],
             Self::Watchlists => vec!["watchlists"],
             Self::Strategies => vec!["strategies"],
+            Self::Settings => vec!["settings"],
+            Self::Results => vec!["triggers", "similarity"],
         }
     }
 }

@@ -10,7 +10,7 @@ use crate::{
         SimilarityRankFieldInjector, calc_query_need_rows, calc_query_start_date,
         collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
         collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-        five_day_runtime_key_names, fundamental_runtime_key_names, inject_stock_extra_fields,
+        fundamental_runtime_key_names, inject_stock_extra_fields,
         load_st_list, load_total_share_map, rt_max_len,
     },
     data::{
@@ -263,7 +263,6 @@ fn estimate_custom_warmup(stmts: &Stmts, scope_way: PickScopeWay) -> Result<usiz
 fn collect_expression_stock_pick_runtime_keys(stmts: &Stmts) -> HashSet<String> {
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
-    let five_day_keys = five_day_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&[stmts]);
     let injected_keys = (["RANK", "SCORE", "ZHANG", "TOTAL_MV_YI"])
         .iter()
@@ -271,7 +270,6 @@ fn collect_expression_stock_pick_runtime_keys(stmts: &Stmts) -> HashSet<String> 
         .chain(crate::data::SIMILARITY_RUNTIME_FIELDS)
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
-        .chain(five_day_keys)
         .collect::<Vec<_>>();
 
     let mut keys = collect_runtime_keys_from_expr_programs(
@@ -439,11 +437,12 @@ pub fn run_expression_stock_pick(
     validate_expression_functions(&stmts)?;
 
     let warmup_need = estimate_custom_warmup(&stmts, parsed_scope_way)?;
-    let required_runtime_keys = collect_expression_stock_pick_runtime_keys(&stmts);
+    let mut required_runtime_keys = collect_expression_stock_pick_runtime_keys(&stmts);
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&[&stmts]);
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&[&stmts]);
     let used_five_day_keys =
         collect_used_five_day_runtime_keys_with_source(source_path, &[&stmts]);
+    required_runtime_keys.retain(|k| !used_five_day_keys.contains(k));
     let needs_rank_score = expr_program_uses_runtime_key(&stmts, "RANK")
         || expr_program_uses_runtime_key(&stmts, "SCORE");
     let needs_similarity_rank = crate::data::SIMILARITY_RUNTIME_FIELDS

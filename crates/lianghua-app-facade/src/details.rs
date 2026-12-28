@@ -889,20 +889,27 @@ fn query_kline_with_compiled_for_adj_type(
     watermark_name: Option<String>,
     execute_indicators: bool,
 ) -> Result<(DetailKlinePayload, CompiledChartIndicatorConfig), String> {
-    let db_columns = load_stock_data_columns(source_conn)?;
+    let mut db_columns = load_stock_data_columns(source_conn)?;
+    let panel_fields = crate::data::panel::configured_fields(source_path)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<HashSet<_>>();
+    let five_day_fields = crate::data::five_day_fields::five_day_indicator_names(source_path)
+        .into_iter()
+        .map(|name| name.to_ascii_uppercase())
+        .collect::<HashSet<_>>();
+    db_columns.extend(panel_fields.iter().cloned());
+    db_columns.extend(five_day_fields.iter().cloned());
     let compiled = load_compiled_chart_indicator_config(source_path, Some(&db_columns))?;
     let panels = detail_kline_panels_from_compiled(&compiled);
 
     let column_lookup = build_case_insensitive_column_lookup(&db_columns);
     let base_columns = resolve_kline_base_columns(&column_lookup)?;
-    let panel_fields = crate::data::panel::configured_fields(source_path)?
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect::<HashSet<_>>();
     let dependency_columns = compiled
         .database_indicator_columns
         .iter()
         .filter(|db_col| !panel_fields.contains(&db_col.to_ascii_uppercase()))
+        .filter(|db_col| !five_day_fields.contains(&db_col.to_ascii_uppercase()))
         .filter(|db_col| {
             !base_columns
                 .iter()

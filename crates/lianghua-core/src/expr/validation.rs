@@ -421,6 +421,12 @@ fn validate_expr(
                     }
                     Ok(StaticValue::Scalar)
                 }
+                ExpressionFunction::DayFirst | ExpressionFunction::DayLast => {
+                    if !(1..=2).contains(&arg_values.len()) {
+                        return Err(format!("{canonical}需要1或2个参数"));
+                    }
+                    Ok(StaticValue::Series)
+                }
                 ExpressionFunction::If => {
                     if arg_values.len() != 3 {
                         return Err("IF需要3个参数".to_string());

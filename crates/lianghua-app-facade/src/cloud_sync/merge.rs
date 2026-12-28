@@ -212,7 +212,10 @@ fn merge_strategy_files(
         for (path, bytes) in files {
             if matches!(
                 path.as_str(),
-                "source/score_rule.toml" | "source/chip_change_rule.toml"
+                "source/score_rule.toml"
+                    | "source/chip_change_rule.toml"
+                    | "source/ind.toml"
+                    | "source/market_panel.toml"
             ) {
                 continue;
             }
@@ -315,6 +318,18 @@ fn merge_strategy_files(
             });
         }
         merged.insert(active.to_string(), chosen.clone());
+    }
+    // 3. 市场指标配置按 choices 选择。
+    for active in ["source/ind.toml", "source/market_panel.toml"] {
+        let pick_cloud = choices.get(active).map(String::as_str) == Some("cloud");
+        let chosen = if pick_cloud {
+            cloud.get(active).or_else(|| local.get(active))
+        } else {
+            local.get(active).or_else(|| cloud.get(active))
+        };
+        if let Some(bytes) = chosen {
+            merged.insert(active.to_string(), bytes.clone());
+        }
     }
     Ok(merged)
 }

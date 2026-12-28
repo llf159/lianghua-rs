@@ -20,11 +20,18 @@ export type CloudConfig = {
 
 export type CloudSlot =
   | "strategies"
-  | "configs"
-  | "watchlists"
   | "settings"
+  | "watchlists"
   | "triggers"
   | "similarity";
+
+export type CloudSyncScope =
+  | "management"
+  | "strategies"
+  | "settings"
+  | "results"
+  | "watchlists"
+  | "all";
 
 export type SlotRecord = {
   rev: number;
@@ -115,10 +122,9 @@ export function cloudSlotLabel(slot: string) {
   return (
     (
       {
-        strategies: "策略与历史备份",
-        configs: "指标与市场面板配置",
+        strategies: "资产（三个策略与备份）",
+        settings: "偏好设置与详情图指标",
         watchlists: "自选观察与监控名单",
-        settings: "前端习惯设置",
         triggers: "策略触发结果（同策略最多 5 日）",
         similarity: "走势相似排名（最新 1 日）",
       } as Record<string, string>
@@ -132,9 +138,13 @@ export function cloudMemberLabel(path: string) {
       {
         "source/score_rule.toml": "机会策略 (score_rule.toml)",
         "source/chip_change_rule.toml": "筹码策略 (chip_change_rule.toml)",
-        "source/ind.toml": "指标定义 (ind.toml)",
-        "source/chart_indicators.toml": "详情图指标 (chart_indicators.toml)",
+        "source/ind.toml": "市场指标定义 (ind.toml)",
         "source/market_panel.toml": "市场状态面板 (market_panel.toml)",
+        "source/chart_indicators.toml": "详情图指标 (chart_indicators.toml)",
+        "settings/general.json": "通用偏好 (general.json)",
+        "settings/chart.json": "图表布局 (chart.json)",
+        "settings/monitor.json": "实时监控参数 (monitor.json)",
+        "settings/templates.json": "选股模板 (templates.json)",
       } as Record<string, string>
     )[path] ?? path.replace(/^source\//, "").replace(/^settings\//, "设置 / ")
   );
@@ -280,7 +290,7 @@ export function checkWatchlistCloudAtStartup() {
 
 export async function syncCloud(
   downloadOnly = false,
-  scope: "management" | "watchlists" | "strategies" | "all" = "management",
+  scope: CloudSyncScope = "management",
 ) {
   const { settings, before } = await collectSettings();
   const includeWatch = scope === "watchlists" || scope === "all";

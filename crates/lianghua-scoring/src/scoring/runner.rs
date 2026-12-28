@@ -27,7 +27,7 @@ use crate::scoring::{
         CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
         calc_query_need_rows, calc_query_start_date, collect_used_cyq_chen_runtime_keys,
         collect_used_five_day_runtime_keys_with_source, collect_used_fundamental_runtime_keys,
-        cyq_chen_runtime_key_names, five_day_runtime_key_names, fundamental_runtime_key_names,
+        cyq_chen_runtime_key_names, fundamental_runtime_key_names,
         inject_stock_extra_fields, load_st_list, load_total_share_map,
         preview_optional_cyq_chen_injection_warnings, warmup_rows_estimate,
     },
@@ -70,14 +70,12 @@ fn collect_scoring_runtime_keys(rules_cache: &[CachedRule]) -> HashSet<String> {
         .collect::<Vec<_>>();
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
-    let five_day_keys = five_day_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&programs);
     let injected_keys = ["ZHANG", "TOTAL_MV_YI"]
         .iter()
         .copied()
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
-        .chain(five_day_keys)
         .collect::<Vec<_>>();
 
     let mut keys = collect_runtime_keys_from_expr_programs(
@@ -287,7 +285,8 @@ pub fn scoring_all_to_db(
         warmup_need,
         &used_cyq_chen_keys,
     );
-    let required_runtime_keys = collect_scoring_runtime_keys(&rules_cache);
+    let mut required_runtime_keys = collect_scoring_runtime_keys(&rules_cache);
+    required_runtime_keys.retain(|k| !used_five_day_keys.contains(k));
     let mut dr = DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?;
     let tc_list = DataReader::list_ts_code(&dr, adj_type, start_date, end_date)?;
     let computed_trade_dates = dr.list_trade_dates(adj_type, start_date, end_date)?;

@@ -11,7 +11,7 @@ use lianghua_core::expr::{
 use super::{
     RUNTIME_INDEX_COLS, STOCK_DATA_KEY_COLUMN_DEFS, STOCK_DATA_RUNTIME_FIELDS,
     chip_fields::CYQ_CHEN_RUNTIME_FIELDS, download_state,
-    five_day_fields::{FIVE_DAY_BAR_INPUT_FIELDS, FIVE_DAY_RUNTIME_FIELDS},
+    five_day_fields::{FIVE_DAY_BAR_INPUT_FIELDS, load_five_day_indicator_defs},
     fundamental_fields::FUNDAMENTAL_RUNTIME_FIELDS, panel, read_with_retry, source_db_path,
 };
 
@@ -166,9 +166,6 @@ impl RegionValidationContext {
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
-                for key in FIVE_DAY_RUNTIME_FIELDS {
-                    allowed_fields.insert((*key).to_string());
-                }
             }
             ExpressionRegion::ExpressionStockPick | ExpressionRegion::ChartIndicator => {
                 allowed_fields.insert("ZHANG".to_string());
@@ -182,9 +179,6 @@ impl RegionValidationContext {
                     allowed_fields.insert((*key).to_string());
                 }
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
-                    allowed_fields.insert((*key).to_string());
-                }
-                for key in FIVE_DAY_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }
@@ -203,9 +197,6 @@ impl RegionValidationContext {
                     allowed_fields.insert((*key).to_string());
                 }
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
-                    allowed_fields.insert((*key).to_string());
-                }
-                for key in FIVE_DAY_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }
@@ -383,6 +374,9 @@ fn load_source_runtime_columns(source_dir: &str) -> Option<(HashSet<String>, Has
         for (name, _) in configured_panel {
             runtime_keys.insert(name);
         }
+    }
+    for def in load_five_day_indicator_defs(source_dir) {
+        runtime_keys.insert(def.name);
     }
 
     Some((runtime_keys, index_suffixes))

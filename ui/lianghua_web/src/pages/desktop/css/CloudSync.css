@@ -36,7 +36,116 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px 20px;
-  padding: 15px 58px 12px 15px;
+  padding: 15px 15px 12px;
+}
+
+.cloud-sync-sections {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px 15px 15px;
+  border-top: 1px solid #edf1f5;
+  background: #fbfcfd;
+}
+
+.cloud-section-card {
+  display: grid;
+  gap: 10px;
+  align-content: space-between;
+  padding: 13px 14px;
+  border: 1px solid #dfe7ef;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.cloud-section-card.has-conflict {
+  border-color: #f1cf7a;
+  background: #fffdf7;
+}
+
+.cloud-section-card-wide {
+  grid-column: 1 / -1;
+}
+
+.cloud-section-head p {
+  margin: 5px 0 0;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.cloud-section-meta {
+  grid-template-columns: minmax(120px, 1.4fr) repeat(2, minmax(72px, 1fr));
+}
+
+.cloud-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cloud-section-actions button {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  box-shadow: none;
+}
+
+.cloud-section-results-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.cloud-result-subgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cloud-result-subitem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e6edf4;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.cloud-result-subitem-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cloud-result-subitem-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: #64748b;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-result-subitem > button {
+  flex: 0 0 auto;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+@media (max-width: 780px) {
+  .cloud-sync-sections,
+  .cloud-result-subgrid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .cloud-sync-heading {

@@ -66,6 +66,9 @@ type DataDownloadDraft = {
   thsConceptRetryIntervalSecs: number
   thsConceptConcurrentEnabled: boolean
   thsConceptWorkerThreads: number
+  syncFiveDayIntraday: boolean
+  fiveDayWorkersPerSource: number
+  fiveDayIncludeThs: boolean
 }
 
 const STALE_STOCK_LIST_CONFIRM_REQUIRED_PREFIX = 'STALE_STOCK_LIST_CONFIRM_REQUIRED:'
@@ -432,6 +435,9 @@ function readDraft(): DataDownloadDraft {
     thsConceptRetryIntervalSecs: 30,
     thsConceptConcurrentEnabled: false,
     thsConceptWorkerThreads: 4,
+    syncFiveDayIntraday: false,
+    fiveDayWorkersPerSource: 4,
+    fiveDayIncludeThs: false,
   }
 
   const parsed = readJsonStorage<Partial<DataDownloadDraft>>(window.localStorage, DATA_DOWNLOAD_DRAFT_STORAGE_KEY)
@@ -503,6 +509,21 @@ function readDraft(): DataDownloadDraft {
       typeof parsed.thsConceptWorkerThreads === 'number' && Number.isFinite(parsed.thsConceptWorkerThreads)
         ? parsed.thsConceptWorkerThreads
         : fallback.thsConceptWorkerThreads,
+    syncFiveDayIntraday:
+      typeof parsed.syncFiveDayIntraday === 'boolean'
+        ? parsed.syncFiveDayIntraday
+        : fallback.syncFiveDayIntraday,
+    fiveDayWorkersPerSource:
+      typeof parsed.fiveDayWorkersPerSource === 'number' &&
+      Number.isInteger(parsed.fiveDayWorkersPerSource) &&
+      parsed.fiveDayWorkersPerSource >= 1 &&
+      parsed.fiveDayWorkersPerSource <= 16
+        ? parsed.fiveDayWorkersPerSource
+        : fallback.fiveDayWorkersPerSource,
+    fiveDayIncludeThs:
+      typeof parsed.fiveDayIncludeThs === 'boolean'
+        ? parsed.fiveDayIncludeThs
+        : fallback.fiveDayIncludeThs,
   }
 }
 
@@ -520,8 +541,11 @@ function useIndependentDownload(onComplete: (result: DataDownloadRunResult) => v
 
   useEffect(() => () => { unlisten.current?.() }, [])
 
-  async function run(executor: (downloadId: string) => Promise<DataDownloadRunResult>) {
-    if (activeId.current) return
+  async function run(
+    executor: (downloadId: string) => Promise<DataDownloadRunResult>,
+    rethrowOnError = false,
+  ): Promise<DataDownloadRunResult | null> {
+    if (activeId.current) return null
     const id = `download-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     activeId.current = id
     setTaskId(id)
@@ -537,7 +561,7 @@ function useIndependentDownload(onComplete: (result: DataDownloadRunResult) => v
           (next.phase === previous.phase && next.total === previous.total && next.finished < previous.finished)
         ) ? previous : next)
         setPercent((previous) => {
-          const nextPercent = calcProgressPercent(next, getProgressWorkflow, ['company_fundamentals_done', 'shareholder_counts_done'])
+          const nextPercent = calcProgressPercent(next, getProgressWorkflow, ['company_fundamentals_done', 'shareholder_counts_done', 'five_day_intraday_done'])
           return nextPercent === null ? previous : Math.max(previous ?? 0, nextPercent)
         })
       })
@@ -545,9 +569,12 @@ function useIndependentDownload(onComplete: (result: DataDownloadRunResult) => v
       onComplete(result)
       setNotice(`${result.actionLabel}结束，用时 ${formatElapsedMs(result.elapsedMs)}；成功 ${result.summary.successCount} 只，写入 ${result.summary.savedRows} 行，失败 ${result.summary.failedCount} 只${formatCompletionDetailTail(result.completionDetails)}。`)
       if (result.summary.failedCount > 0) setError(result.summary.failedItems.slice(0, 5).join('；'))
+      return result
     } catch (error) {
       if (String(error).startsWith('任务已停止')) setNotice(String(error))
       else setError(`执行下载失败: ${String(error)}`)
+      if (rethrowOnError) throw error
+      return null
     } finally {
       unlisten.current?.()
       unlisten.current = null
@@ -573,7 +600,7 @@ function IndependentDownloadProgress({ task, label }: {
       phaseStepStatText={step ? ` ${step.current}/${step.total}` : ''}
       actionLabel={task.progress?.actionLabel ?? label}
       progressPercent={task.percent}
-      progressSegments={getProgressSegments(task.progress?.action, task.progress?.phase, getProgressWorkflow, ['company_fundamentals_done', 'shareholder_counts_done'], formatPhaseLabel)}
+      progressSegments={getProgressSegments(task.progress?.action, task.progress?.phase, getProgressWorkflow, ['company_fundamentals_done', 'shareholder_counts_done', 'five_day_intraday_done'], formatPhaseLabel)}
       elapsedText={formatElapsedMs(task.timing.elapsedMs)}
       shownProgressPercent={task.shownPercent}
       progressCounterText={getProgressCounterText(task.progress, formatPhaseLabel)}
@@ -587,12 +614,24 @@ function IndependentDownloadProgress({ task, label }: {
   </>
 }
 
+export type FiveDayWorkflowProgress = {
+  running: boolean
+  percent: number | null
+  finished: number
+  total: number
+  message: string
+  error: string
+}
+
 type DataDownloadPageProps = {
   mergedMode?: boolean
   onMainTaskComplete?: () => void
   sharedToken?: string
   onSharedTokenChange?: (token: string) => void
   hideSharedTokenSection?: boolean
+  syncFiveDayIntraday?: boolean
+  onSyncFiveDayIntradayChange?: (checked: boolean) => void
+  onFiveDayProgressChange?: (state: FiveDayWorkflowProgress) => void
 }
 
 export type DailyDownloadOutcome = {
@@ -603,6 +642,8 @@ export type DailyDownloadOutcome = {
 
 export type DataDownloadPageHandle = {
   runDailyIncrementalUpdate: (taskGroup?: string) => Promise<DailyDownloadOutcome>
+  runFiveDayIntradayForWorkflow: () => Promise<boolean>
+  stopFiveDayIntraday: () => Promise<void>
 }
 
 const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProps>(function DataDownloadPage(
@@ -612,6 +653,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     sharedToken,
     onSharedTokenChange,
     hideSharedTokenSection = false,
+    syncFiveDayIntraday: sharedSyncFiveDayIntraday,
+    onSyncFiveDayIntradayChange,
+    onFiveDayProgressChange,
   },
   ref,
 ) {
@@ -643,8 +687,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   const [thsConceptRetryIntervalSecs, setThsConceptRetryIntervalSecs] = useState(String(draft.thsConceptRetryIntervalSecs))
   const [thsConceptConcurrentEnabled, setThsConceptConcurrentEnabled] = useState(draft.thsConceptConcurrentEnabled)
   const [thsConceptWorkerThreads, setThsConceptWorkerThreads] = useState(String(draft.thsConceptWorkerThreads))
-  const [fiveDayWorkersPerSource, setFiveDayWorkersPerSource] = useState('4')
-  const [fiveDayIncludeThs, setFiveDayIncludeThs] = useState(false)
+  const [localSyncFiveDayIntraday, setLocalSyncFiveDayIntraday] = useState(draft.syncFiveDayIntraday)
+  const [fiveDayWorkersPerSource, setFiveDayWorkersPerSource] = useState(String(draft.fiveDayWorkersPerSource))
+  const [fiveDayIncludeThs, setFiveDayIncludeThs] = useState(draft.fiveDayIncludeThs)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [staleStockListConfirmMessage, setStaleStockListConfirmMessage] = useState('')
@@ -665,10 +710,16 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   const busyActionRef = useRef(busyAction)
   busyActionRef.current = busyAction
   const token = sharedToken ?? localToken
+  const syncFiveDayIntraday = sharedSyncFiveDayIntraday ?? localSyncFiveDayIntraday
 
   function setToken(nextToken: string) {
     setLocalToken(nextToken)
     onSharedTokenChange?.(nextToken)
+  }
+
+  function setSyncFiveDayIntraday(checked: boolean) {
+    setLocalSyncFiveDayIntraday(checked)
+    onSyncFiveDayIntradayChange?.(checked)
   }
 
   const fundamentalsTask = useIndependentDownload((result) => {
@@ -680,6 +731,25 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   const fiveDayIntradayTask = useIndependentDownload((result) => {
     setStatus((current) => current ? { ...current, fiveDayIntradayDb: result.status.fiveDayIntradayDb } : result.status)
   })
+
+  useEffect(() => {
+    onFiveDayProgressChange?.({
+      running: fiveDayIntradayTask.running,
+      percent: fiveDayIntradayTask.percent,
+      finished: fiveDayIntradayTask.progress?.finished ?? 0,
+      total: fiveDayIntradayTask.progress?.total ?? 0,
+      message: fiveDayIntradayTask.progress?.message ?? '',
+      error: fiveDayIntradayTask.error,
+    })
+  }, [
+    onFiveDayProgressChange,
+    fiveDayIntradayTask.running,
+    fiveDayIntradayTask.percent,
+    fiveDayIntradayTask.progress?.finished,
+    fiveDayIntradayTask.progress?.total,
+    fiveDayIntradayTask.progress?.message,
+    fiveDayIntradayTask.error,
+  ])
 
   const sourcePath = status?.sourcePath?.trim() ?? ''
   const isBusy = busyAction !== 'idle'
@@ -756,6 +826,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       thsConceptRetryIntervalSecs: Number(thsConceptRetryIntervalSecs),
       thsConceptConcurrentEnabled,
       thsConceptWorkerThreads: Number(thsConceptWorkerThreads),
+      syncFiveDayIntraday,
+      fiveDayWorkersPerSource: Number(fiveDayWorkersPerSource),
+      fiveDayIncludeThs,
     })
   }, [
     endDateInput,
@@ -774,6 +847,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     thsConceptRetryTimes,
     thsConceptConcurrentEnabled,
     thsConceptWorkerThreads,
+    syncFiveDayIntraday,
+    fiveDayWorkersPerSource,
+    fiveDayIncludeThs,
     threads,
     token,
     useTodayEnd,
@@ -1000,7 +1076,13 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       return
     }
 
-    return runDataTask('main', (downloadId, taskGroup) =>
+    const shouldRunFiveDayConcurrently =
+      !isFirstDownload && syncFiveDayIntraday && !taskGroupRef.current
+    const fiveDayPromise = shouldRunFiveDayConcurrently
+      ? onRunFiveDayIntradayDownload()
+      : null
+
+    const result = await runDataTask('main', (downloadId, taskGroup) =>
       runDataDownload({
         downloadId,
         taskGroup,
@@ -1017,6 +1099,12 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
         chipModel,
       }),
     )
+
+    if (fiveDayPromise) {
+      await fiveDayPromise
+    }
+
+    return result
   }
 
   useImperativeHandle(ref, () => ({
@@ -1044,6 +1132,15 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
         }
       } finally {
         taskGroupRef.current = undefined
+      }
+    },
+    async runFiveDayIntradayForWorkflow() {
+      const result = await onRunFiveDayIntradayDownload(true)
+      return Boolean(result && result.summary.successCount > 0)
+    },
+    async stopFiveDayIntraday() {
+      if (fiveDayIntradayTask.running) {
+        await fiveDayIntradayTask.control.stop()
       }
     },
   }))
@@ -1180,23 +1277,25 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     }))
   }
 
-  async function onRunFiveDayIntradayDownload() {
+  async function onRunFiveDayIntradayDownload(rethrowOnError = false) {
     if (!sourcePath) {
       fiveDayIntradayTask.setError('当前数据目录为空，请先到数据管理页确认目录。')
-      return
+      return null
     }
     const workers = Number(fiveDayWorkersPerSource.trim())
     if (!Number.isInteger(workers) || workers < 1 || workers > 16) {
       fiveDayIntradayTask.setError('每源并发数须为 1 到 16 之间的整数。')
-      return
+      return null
     }
-    await fiveDayIntradayTask.run((downloadId) =>
-      runFiveDayIntradayDownload({
-        downloadId,
-        sourcePath,
-        workersPerSource: workers,
-        includeTonghuashun: fiveDayIncludeThs,
-      }),
+    return fiveDayIntradayTask.run(
+      (downloadId) =>
+        runFiveDayIntradayDownload({
+          downloadId,
+          sourcePath,
+          workersPerSource: workers,
+          includeTonghuashun: fiveDayIncludeThs,
+        }),
+      rethrowOnError,
     )
   }
 
@@ -1537,6 +1636,17 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
               当前下载流程固定使用前复权 qfq。
             </span>
           </div>
+          {!isFirstDownload ? (
+            <label className="data-download-check data-download-check-compact">
+              <input
+                type="checkbox"
+                checked={syncFiveDayIntraday}
+                onChange={(event) => setSyncFiveDayIntraday(event.target.checked)}
+                disabled={isBusy || fiveDayIntradayTask.running}
+              />
+              <span>同步五日分钟</span>
+            </label>
+          ) : null}
           <button
             className="data-download-primary-btn"
             type="button"
@@ -1572,6 +1682,71 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
         {showMainNotice ? <div className="data-download-notice">{notice}</div> : null}
         {showMainError ? <div className="data-download-error">{error}</div> : null}
+      </section>
+
+      <section className="data-download-card">
+        <section className="data-download-panel">
+          <div className="data-download-panel-head">
+            <h3>五日分钟走势下载</h3>
+            <p>
+              免 Token 多源并发拉取全市场最近 5 个交易日 1 分钟走势（东财、腾讯、新浪、华尔街见闻分流，可选同花顺兜底），独立写入 five_day_intraday.db，适合盘后同步。
+            </p>
+          </div>
+
+          <div className="data-download-dragon-status">
+            <strong>
+              {status?.fiveDayIntradayDb
+                ? status.fiveDayIntradayDb.exists && status.fiveDayIntradayDb.minTradeDate && status.fiveDayIntradayDb.maxTradeDate
+                  ? `${formatTradeDate(status.fiveDayIntradayDb.minTradeDate)} 至 ${formatTradeDate(status.fiveDayIntradayDb.maxTradeDate)}`
+                  : '尚未下载五日分钟走势'
+                : '正在读取五日分钟库状态'}
+            </strong>
+            <span>
+              {status?.fiveDayIntradayDb
+                ? `${status.fiveDayIntradayDb.stockCount} 只股票 · ${status.fiveDayIntradayDb.barCount} 条分钟记录${status.fiveDayIntradayDb.lastSyncedAt ? ` · 最近同步 ${status.fiveDayIntradayDb.lastSyncedAt}` : ''}`
+                : ''}
+            </span>
+          </div>
+
+          <div className="data-download-dragon-row">
+            <label className="data-download-field data-download-field-compact">
+              <span>每源并发</span>
+              <input
+                type="number"
+                min="1"
+                max="16"
+                step="1"
+                inputMode="numeric"
+                value={fiveDayWorkersPerSource}
+                onChange={(event) => setFiveDayWorkersPerSource(event.target.value)}
+              />
+            </label>
+
+            <label className="data-download-check data-download-check-compact">
+              <input
+                type="checkbox"
+                checked={fiveDayIncludeThs}
+                onChange={(event) => setFiveDayIncludeThs(event.target.checked)}
+              />
+              <span>启用同花顺兜底</span>
+            </label>
+
+            <button
+              className="data-download-secondary-btn"
+              type="button"
+              onClick={() => void onRunFiveDayIntradayDownload()}
+              disabled={fiveDayIntradayTask.running || !sourcePath}
+            >
+              {fiveDayIntradayTask.running
+                ? '五日分钟下载中...'
+                : status?.fiveDayIntradayDb?.stockCount
+                  ? '重新同步'
+                  : '开始下载'}
+            </button>
+          </div>
+
+          <IndependentDownloadProgress task={fiveDayIntradayTask} label="五日分钟走势下载" />
+        </section>
       </section>
 
       <DatabaseIntegrityPanel
@@ -1714,71 +1889,6 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
           </div>
 
           <IndependentDownloadProgress task={shareholderTask} label="股东人数下载" />
-        </section>
-      </section>
-
-      <section className="data-download-card">
-        <section className="data-download-panel">
-          <div className="data-download-panel-head">
-            <h3>五日分钟走势下载</h3>
-            <p>
-              免 Token 多源并发拉取全市场最近 5 个交易日 1 分钟走势（东财、腾讯、新浪、华尔街见闻分流，可选同花顺兜底），独立写入 five_day_intraday.db，适合盘后同步。
-            </p>
-          </div>
-
-          <div className="data-download-dragon-status">
-            <strong>
-              {status?.fiveDayIntradayDb
-                ? status.fiveDayIntradayDb.exists && status.fiveDayIntradayDb.minTradeDate && status.fiveDayIntradayDb.maxTradeDate
-                  ? `${formatTradeDate(status.fiveDayIntradayDb.minTradeDate)} 至 ${formatTradeDate(status.fiveDayIntradayDb.maxTradeDate)}`
-                  : '尚未下载五日分钟走势'
-                : '正在读取五日分钟库状态'}
-            </strong>
-            <span>
-              {status?.fiveDayIntradayDb
-                ? `${status.fiveDayIntradayDb.stockCount} 只股票 · ${status.fiveDayIntradayDb.barCount} 条分钟记录${status.fiveDayIntradayDb.lastSyncedAt ? ` · 最近同步 ${status.fiveDayIntradayDb.lastSyncedAt}` : ''}`
-                : ''}
-            </span>
-          </div>
-
-          <div className="data-download-dragon-row">
-            <label className="data-download-field data-download-field-compact">
-              <span>每源并发</span>
-              <input
-                type="number"
-                min="1"
-                max="16"
-                step="1"
-                inputMode="numeric"
-                value={fiveDayWorkersPerSource}
-                onChange={(event) => setFiveDayWorkersPerSource(event.target.value)}
-              />
-            </label>
-
-            <label className="data-download-check data-download-check-compact">
-              <input
-                type="checkbox"
-                checked={fiveDayIncludeThs}
-                onChange={(event) => setFiveDayIncludeThs(event.target.checked)}
-              />
-              <span>启用同花顺兜底</span>
-            </label>
-
-            <button
-              className="data-download-secondary-btn"
-              type="button"
-              onClick={() => void onRunFiveDayIntradayDownload()}
-              disabled={fiveDayIntradayTask.running || !sourcePath}
-            >
-              {fiveDayIntradayTask.running
-                ? '五日分钟下载中...'
-                : status?.fiveDayIntradayDb?.stockCount
-                  ? '重新同步'
-                  : '开始下载'}
-            </button>
-          </div>
-
-          <IndependentDownloadProgress task={fiveDayIntradayTask} label="五日分钟走势下载" />
         </section>
       </section>
 

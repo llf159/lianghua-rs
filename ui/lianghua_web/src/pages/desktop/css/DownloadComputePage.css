@@ -84,6 +84,26 @@
   box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
 }
 
+.download-compute-five-day-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #fff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.download-compute-five-day-toggle input {
+  margin: 0;
+  accent-color: #4f46e5;
+}
+
 .download-compute-daily-btn {
   flex: 0 0 auto;
   padding: 9px 18px;
@@ -113,6 +133,10 @@
   align-items: stretch;
 }
 
+.download-compute-steps-bar.has-four-steps {
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+}
+
 .download-compute-step-pill {
   display: flex;
   gap: 10px;
@@ -126,6 +150,11 @@
 .download-compute-step-pill.is-done {
   border-color: #b7e4c7;
   background: #f3fbf6;
+}
+
+.download-compute-step-pill.is-active {
+  border-color: #a5b4fc;
+  background: #eef2ff;
 }
 
 .download-compute-step-pill.is-warn {
@@ -143,6 +172,10 @@
 
 .download-compute-step-pill.is-done .download-compute-step-dot {
   background: #16a34a;
+}
+
+.download-compute-step-pill.is-active .download-compute-step-dot {
+  background: #4f46e5;
 }
 
 .download-compute-step-pill.is-warn .download-compute-step-dot {
@@ -167,8 +200,101 @@
   color: #15803d;
 }
 
+.download-compute-step-pill.is-active small {
+  color: #4338ca;
+}
+
 .download-compute-step-pill.is-warn small {
   color: #b45309;
+}
+
+.download-compute-progress-stack {
+  display: grid;
+  gap: 10px;
+}
+
+.download-compute-parallel-lanes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.download-compute-parallel-lane {
+  display: grid;
+  gap: 6px;
+  padding: 9px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.download-compute-parallel-lane.is-done {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+
+.download-compute-parallel-lane.is-failed {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.download-compute-parallel-lane-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.download-compute-parallel-lane-head strong {
+  color: #1e293b;
+}
+
+.download-compute-parallel-lane-head span {
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.download-compute-parallel-lane.is-done .download-compute-parallel-lane-head span {
+  color: #15803d;
+  font-weight: 600;
+}
+
+.download-compute-parallel-lane.is-failed .download-compute-parallel-lane-head span {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+.download-compute-parallel-bar {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.download-compute-parallel-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #4f46e5;
+  transition: width 0.25s ease;
+}
+
+.download-compute-parallel-lane.is-done .download-compute-parallel-bar-fill {
+  background: #16a34a;
+}
+
+.download-compute-parallel-lane.is-failed .download-compute-parallel-bar-fill {
+  background: #dc2626;
+}
+
+.download-compute-parallel-bar-fill.is-indeterminate {
+  animation: download-compute-parallel-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes download-compute-parallel-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.95; }
 }
 
 .download-compute-refresh-btn {
@@ -311,7 +437,8 @@
 }
 
 @media (max-width: 900px) {
-  .download-compute-steps-bar {
+  .download-compute-steps-bar,
+  .download-compute-parallel-lanes {
     grid-template-columns: 1fr;
   }
 

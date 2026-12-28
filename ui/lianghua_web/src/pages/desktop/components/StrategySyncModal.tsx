@@ -145,8 +145,8 @@ export default function StrategySyncModal({
       >
         <div className="cloud-config-head">
           <div>
-            <h3>策略同步</h3>
-            <p>机会策略、筹码策略与历史备份（独立同步，不随榜单与配置变动）</p>
+            <h3>策略资产同步</h3>
+            <p>机会策略、筹码策略、市场指标（ind.toml / market_panel.toml）与历史备份</p>
           </div>
           <button
             className="cloud-config-close"

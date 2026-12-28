@@ -56,7 +56,7 @@
 
 ### 3.4 基本面与特殊上下文变量
 - **已接入 `StrategyRule` 的基本面字段**（`fundamental_fields.rs`）：`FREE_MV`（自由流通市值）、`HOLDER_CHG1`（最新一期股东户数变化率）、`HOLDER_CHG2`（上期股东户数变化率）
-- **已接入 `StrategyRule` / `ExpressionStockPick` / `IntradayMonitor` / `ChartIndicator` 的五日分钟微观字段**（`five_day_fields.rs`，由 `five_day_intraday.db` 的 `five_day_intraday_features` 按 `(ts_code, trade_date)` 精确注入，无历史日为 `NULL`）：`F5_KURT`、`F5_VOL_CV`、`F5_DN_DAMP`、`F5_ROLLER`、`F5_D0_WICK`、`F5_D0_TOP_DWELL`、`F5_D0_TOP_DUMP`、`F5_D0_WORST_1M`、`F5_PULSE_ASYM`、`F5_DN_PULSE`、`F5_VWAP_DEV`、`F5_D0_VWAP_DEV`、`F5_MED_AMT`、`F5_OPEN30_RET`、`F5_TAIL30_RET`、`F5_PM_AM_VOL`、`F5_RET_AC`
+- **已接入 `StrategyRule` / `ExpressionStockPick` / `IntradayMonitor` / `ChartIndicator` 的五日分钟微观字段**（`five_day_fields.rs`，统一通过 `ind.toml` 的 `scope = "five_day"` 表达式定义并落库至 `five_day_intraday.db` 的 `five_day_intraday_ind`，按 `(ts_code, trade_date)` 精确注入，无历史日为 `NULL`；可用输入字段 `P/V/AMT/AVG/RET/HHMM/DAY_IDX/IS_D0/IS_DAY_END/PRE_C/DAY_O/DAY_H/DAY_L/DAY_C`，支持 `ALL_*` 与 `DAY_FIRST/DAY_LAST`）
 - **板块与涨跌幅约束**：`ZHANG`（涨跌停幅度 0.10/0.20/0.30）、`BOARD_ID`
 - **指数序列前缀**（除 `IndicatorStock` 外可用）：`I`, `ISZ`, `I300`, `I500`, `ICY`, `I50`, `I1000`（如 `I300_C`, `I1000_C`）
 - **盘中实时监控（`IntradayMonitor` / `intraday_watch`）**：`RT_OP`（开盘至今涨幅 `(C-O)/REF(C,1)*100`；集合竞价高开幅度请直接用 `(DIV(O, MAX(REF(C,1), 0.01)) - 1) * 100`）、`RT_FH`（高点回落）、`RT_RL`（低点反弹）、`RT_VR`（实时量比）、`RT_VR5H`（5日高点量比）、`RT_AVG`（分时均价）、`RT_VVOL`（虚拟全天成交量，P0 对数收缩算法）、`RT_VAMT`（虚拟全天成交额）、`RT_VVR`（虚拟量比）、`RT_MKT_AVG`（市场均值涨幅）、`RT_MKT_MED`（市场中位数涨幅）、`RT_MINS`（当前已连续交易分钟数 0～240，不含午休）；另支持 `RANK`, `SCORE`, `S_RANK`（相似榜同波优势排名）, `S_DEF_RANK`（相似榜防守排雷排名）
@@ -87,4 +87,4 @@
 | `concept_performance.db` | `concept_performance`（207 万行概念板块日表现） | 主要用于三因子残差与市场指标 |
 | `real_trading_behavior.db` | `behavior_events`（1,910 条）、`holding_checks`（434 条，证监会处罚案例诊断参考） | 离线研究参考库 |
 | `intraday_volume_ratio.sqlite3` | 盘中分时量比与基准缓存 | 盘中监控使用 |
-| `five_day_intraday.db` | `five_day_intraday_bars`（最新 5 日 1m 价量）、`five_day_intraday_days`、`five_day_intraday_features`（17 项 `F5_*` 逐日累计特征快照） | `F5_*` 已接入 `StrategyRule` / 选股 / 监控 / 沙盒 / 图表 |
+| `five_day_intraday.db` | `five_day_intraday_bars`（最新 5 日 1m 价量）、`five_day_intraday_days`、`five_day_intraday_ind`（`ind.toml` 中所有 `scope = "five_day"` 指标） | `F5_*` 已接入 `StrategyRule` / 选股 / 监控 / 沙盒 / 图表 |

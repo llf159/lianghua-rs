@@ -312,7 +312,7 @@ function formatCompositeScoreTitle(row: DisplayRow) {
   const fmtDim = (label: string, value: number | null | undefined) =>
     isFiniteNumber(value) ? `${label} ${value.toFixed(1)}` : `${label} --`;
   const wText =
-    Array.isArray(best.composite_weights) && best.composite_weights.length === 3
+    Array.isArray(best.composite_weights) && best.composite_weights.length === 4
       ? ` · 权重 ${best.composite_weights.join(":")}`
       : "";
   return `综合 ${row.composite_score.toFixed(1)} · ${best.rule_name}（${fmtDim("推进", best.progress)} · ${fmtDim("观察", best.intraday_watch)} · ${fmtDim("相似", best.similarity_score)}${wText}）`;

@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  DATA_DOWNLOAD_DRAFT_STORAGE_KEY,
   readStoredDragonTigerDownloadSettings,
 } from '../../apis/dataDownload'
 import { getDownloadComputeOverview } from '../../apis/downloadCompute'
 import { inspectManagedSourceStatus } from '../../apis/managedSource'
 import DataTaskProgress from '../../shared/DataTaskProgress'
+import { readJsonStorage } from '../../shared/storage'
 import { beginTaskGroup, finishTaskGroup, useTaskControl } from '../../shared/taskControl'
-import DataDownloadPage, { type DataDownloadPageHandle } from './DataDownloadPage'
+import DataDownloadPage, {
+  type DataDownloadPageHandle,
+  type FiveDayWorkflowProgress,
+} from './DataDownloadPage'
 import RankingComputePage, { type RankingComputePageHandle } from './RankingComputePage'
 import './css/DownloadComputePage.css'
 
 type DailyWorkflowStage = 'idle' | 'download' | 'ranking' | 'similarity' | 'completed' | 'skipped' | 'failed' | 'stopped'
+type ParallelBranchState = 'idle' | 'running' | 'done' | 'failed'
 type WorkspaceTab = 'download' | 'compute' | 'maintenance'
 
 type DailyCompletion = {
@@ -18,6 +24,8 @@ type DailyCompletion = {
   targetTradeDate: string | null
   download: boolean
   downloadDate: string | null
+  fiveDay: boolean
+  fiveDayDate: string | null
   ranking: boolean
   rankingDate: string | null
   similarity: boolean
@@ -31,11 +39,22 @@ const EMPTY_DAILY_COMPLETION: DailyCompletion = {
   targetTradeDate: null,
   download: false,
   downloadDate: null,
+  fiveDay: false,
+  fiveDayDate: null,
   ranking: false,
   rankingDate: null,
   similarity: false,
   similarityDate: null,
   rankingStrategyChanged: false,
+  error: '',
+}
+
+const EMPTY_FIVE_DAY_PROGRESS: FiveDayWorkflowProgress = {
+  running: false,
+  percent: null,
+  finished: 0,
+  total: 0,
+  message: '',
   error: '',
 }
 
@@ -59,11 +78,22 @@ export default function DownloadComputePage() {
   const [sharedToken, setSharedToken] = useState(
     () => readStoredDragonTigerDownloadSettings().token,
   )
+  const [syncFiveDayIntraday, setSyncFiveDayIntraday] = useState(() =>
+    Boolean(
+      readJsonStorage<{ syncFiveDayIntraday?: boolean }>(
+        window.localStorage,
+        DATA_DOWNLOAD_DRAFT_STORAGE_KEY,
+      )?.syncFiveDayIntraday,
+    ),
+  )
   const [dailyWorkflowStage, setDailyWorkflowStage] = useState<DailyWorkflowStage>('idle')
   const [dailyWorkflowMessage, setDailyWorkflowMessage] = useState('顺序执行增量更新、最新交易日机会触发计算和走势相似度排名。')
   const [dailyWorkflowStartedAt, setDailyWorkflowStartedAt] = useState<number | null>(null)
   const [dailyWorkflowElapsedMs, setDailyWorkflowElapsedMs] = useState(0)
   const [dailyCompletion, setDailyCompletion] = useState<DailyCompletion>(EMPTY_DAILY_COMPLETION)
+  const [mainDownloadState, setMainDownloadState] = useState<ParallelBranchState>('idle')
+  const [fiveDayBranchState, setFiveDayBranchState] = useState<ParallelBranchState>('idle')
+  const [fiveDayProgress, setFiveDayProgress] = useState<FiveDayWorkflowProgress>(EMPTY_FIVE_DAY_PROGRESS)
   const downloadPageRef = useRef<DataDownloadPageHandle>(null)
   const rankingPageRef = useRef<RankingComputePageHandle>(null)
   const dailyWorkflowRunningRef = useRef(false)
@@ -73,6 +103,7 @@ export default function DownloadComputePage() {
   const dailyAllCompleted =
     Boolean(dailyCompletion.targetTradeDate) &&
     dailyCompletion.download &&
+    (!syncFiveDayIntraday || dailyCompletion.fiveDay) &&
     dailyCompletion.ranking &&
     dailyCompletion.similarity
 
@@ -88,6 +119,7 @@ export default function DownloadComputePage() {
       const reachesTarget = (latestTradeDate: string | null | undefined) =>
         Boolean(targetTradeDate && latestTradeDate && latestTradeDate >= targetTradeDate)
       const downloadDate = downloadStatus.sourceDb.maxTradeDate ?? null
+      const fiveDayDate = downloadStatus.fiveDayIntradayDb.maxTradeDate ?? null
       const rankingDate = rankingStatus.resultDb.maxTradeDate ?? null
       const similarityDate = rankingStatus.similarityRankDb.maxTradeDate ?? null
       setDailyCompletion({
@@ -97,6 +129,8 @@ export default function DownloadComputePage() {
           reachesTarget(downloadDate) &&
           downloadStatus.missingStockRepair.missingCount === 0,
         downloadDate,
+        fiveDay: reachesTarget(fiveDayDate),
+        fiveDayDate,
         ranking: !rankingStrategyChanged && reachesTarget(rankingDate),
         rankingDate,
         similarity: reachesTarget(similarityDate),
@@ -128,17 +162,71 @@ export default function DownloadComputePage() {
     return () => window.clearInterval(timer)
   }, [dailyWorkflowRunning, dailyWorkflowStartedAt])
 
+  const dailyStageLabels = syncFiveDayIntraday
+    ? ['行情与五日并行同步', '机会触发计算', '相似度计算']
+    : ['增量更新', '机会触发计算', '相似度计算']
   const dailyStageIndex =
-    dailyWorkflowStage === 'download' ? 0 : dailyWorkflowStage === 'ranking' ? 1 : 2
-  const dailyStageLabels = ['增量更新', '机会触发计算', '相似度计算']
+    dailyWorkflowStage === 'download'
+      ? 0
+      : dailyWorkflowStage === 'ranking'
+        ? 1
+        : 2
+
+  const parallelStageSubPercent = (() => {
+    if (!syncFiveDayIntraday || dailyWorkflowStage !== 'download') {
+      return null
+    }
+    const mainShare = mainDownloadState === 'done' ? 50 : 0
+    const fiveDayShare =
+      fiveDayBranchState === 'done'
+        ? 50
+        : fiveDayProgress.percent !== null
+          ? Math.min(50, Math.max(0, fiveDayProgress.percent * 0.5))
+          : 0
+    return Math.round(mainShare + fiveDayShare)
+  })()
+
   const dailyProgressPercent = dailyWorkflowRunning
-    ? Math.round((dailyStageIndex / dailyStageLabels.length) * 100)
+    ? dailyWorkflowStage === 'download' && parallelStageSubPercent !== null
+      ? Math.round((parallelStageSubPercent / 100) * (100 / dailyStageLabels.length))
+      : Math.round((dailyStageIndex / dailyStageLabels.length) * 100)
     : null
+
   const dailyProgressSegments = dailyStageLabels.map((label, index) => ({
     key: label,
     label,
     state: index < dailyStageIndex ? 'done' as const : index === dailyStageIndex ? 'active' as const : 'pending' as const,
+    progress: index === 0 && dailyWorkflowStage === 'download' ? parallelStageSubPercent : undefined,
   }))
+
+  const liveWorkflowMessage = (() => {
+    if (workflowControl.message) return workflowControl.message
+    if (dailyWorkflowStage === 'download' && syncFiveDayIntraday) {
+      const mainText =
+        mainDownloadState === 'done'
+          ? '行情增量已完成'
+          : mainDownloadState === 'failed'
+            ? '行情增量失败'
+            : '行情增量进行中'
+      const fiveDayText =
+        fiveDayBranchState === 'done'
+          ? '五日分钟已完成'
+          : fiveDayBranchState === 'failed'
+            ? '五日分钟失败'
+            : fiveDayProgress.total > 0
+              ? `五日分钟 ${fiveDayProgress.finished}/${fiveDayProgress.total}`
+              : '五日分钟进行中'
+      return `并行同步：${mainText} · ${fiveDayText}（两者汇合后进入机会触发计算）`
+    }
+    return dailyWorkflowMessage
+  })()
+
+  async function stopDailyWorkflow() {
+    await Promise.allSettled([
+      workflowControl.stop(),
+      downloadPageRef.current?.stopFiveDayIntraday() ?? Promise.resolve(),
+    ])
+  }
 
   async function runDailyWorkflow() {
     if (!downloadPageRef.current || !rankingPageRef.current) {
@@ -149,7 +237,13 @@ export default function DownloadComputePage() {
     setDailyWorkflowStartedAt(Date.now())
     setDailyWorkflowElapsedMs(0)
     setDailyWorkflowStage('download')
-    setDailyWorkflowMessage('正在执行行情增量更新；如新筹码策略有变化，将自动跳过新筹码维护。')
+    setMainDownloadState('running')
+    setFiveDayBranchState(syncFiveDayIntraday ? 'running' : 'idle')
+    setDailyWorkflowMessage(
+      syncFiveDayIntraday
+        ? '正在并行执行行情增量更新与五日分钟同步；两者完成后自动进入机会触发计算。'
+        : '正在执行行情增量更新；如新筹码策略有变化，将自动跳过新筹码维护。',
+    )
     const taskId = `daily-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     let groupStarted = false
     setWorkflowTaskId(taskId)
@@ -157,10 +251,52 @@ export default function DownloadComputePage() {
       const managed = await inspectManagedSourceStatus()
       await beginTaskGroup(taskId, managed.sourcePath)
       groupStarted = true
-      const downloadResult = await downloadPageRef.current.runDailyIncrementalUpdate(taskId)
+
+      const mainPromise = downloadPageRef.current
+        .runDailyIncrementalUpdate(taskId)
+        .then((res) => {
+          setMainDownloadState(res.completed && res.latestTradeDate ? 'done' : 'failed')
+          return res
+        })
+        .catch((err) => {
+          setMainDownloadState('failed')
+          throw err
+        })
+
+      const fiveDayPromise = syncFiveDayIntraday
+        ? downloadPageRef.current
+            .runFiveDayIntradayForWorkflow()
+            .then((ok) => {
+              setFiveDayBranchState(ok ? 'done' : 'failed')
+              return ok
+            })
+            .catch((err) => {
+              setFiveDayBranchState('failed')
+              throw err
+            })
+        : Promise.resolve(true)
+
+      const [mainSettled, fiveDaySettled] = await Promise.allSettled([
+        mainPromise,
+        fiveDayPromise,
+      ])
+
+      if (mainSettled.status === 'rejected') {
+        throw mainSettled.reason
+      }
+      const downloadResult = mainSettled.value
       if (!downloadResult.completed || !downloadResult.latestTradeDate) {
         setDailyWorkflowStage('failed')
         setDailyWorkflowMessage('增量更新未完成，工作流已停止；请查看下载任务提示。')
+        return
+      }
+
+      if (fiveDaySettled.status === 'rejected') {
+        throw fiveDaySettled.reason
+      }
+      if (syncFiveDayIntraday && !fiveDaySettled.value) {
+        setDailyWorkflowStage('failed')
+        setDailyWorkflowMessage('五日分钟同步未完成，工作流已停止；请查看五日分钟下载提示。')
         return
       }
 
@@ -185,14 +321,14 @@ export default function DownloadComputePage() {
       if (rankingResult.strategyChanged) {
         setDailyWorkflowStage('skipped')
         setDailyWorkflowMessage(
-          `每日工作流完成：增量更新和 ${downloadResult.latestTradeDate} 走势相似度排名已完成；机会触发计算因策略变化已跳过${downloadResult.chipStrategySkipped ? '；新筹码维护因需全量重建已跳过' : ''}。`,
+          `每日工作流完成：增量更新${syncFiveDayIntraday ? '、五日分钟同步' : ''}和 ${downloadResult.latestTradeDate} 走势相似度排名已完成；机会触发计算因策略变化已跳过${downloadResult.chipStrategySkipped ? '；新筹码维护因需全量重建已跳过' : ''}。`,
         )
         return
       }
 
       setDailyWorkflowStage('completed')
       setDailyWorkflowMessage(
-        `每日工作流完成：增量更新、${downloadResult.latestTradeDate} 机会触发计算和走势相似度排名均已完成${downloadResult.chipStrategySkipped ? '；新筹码维护因需全量重建已跳过' : ''}。`,
+        `每日工作流完成：增量更新${syncFiveDayIntraday ? '、五日分钟同步' : ''}、${downloadResult.latestTradeDate} 机会触发计算和走势相似度排名均已完成${downloadResult.chipStrategySkipped ? '；新筹码维护因需全量重建已跳过' : ''}。`,
       )
     } catch (workflowError) {
       setDailyWorkflowStage(String(workflowError).includes('已停止') ? 'stopped' : 'failed')
@@ -206,6 +342,8 @@ export default function DownloadComputePage() {
         }
       }
       setWorkflowTaskId(null)
+      setMainDownloadState('idle')
+      setFiveDayBranchState('idle')
       await refreshDailyCompletion()
       dailyWorkflowRunningRef.current = false
       setRankingStatusRefreshSignal((current) => current + 1)
@@ -233,6 +371,15 @@ export default function DownloadComputePage() {
                 placeholder="Tushare Token"
               />
             </label>
+            <label className="download-compute-five-day-toggle" title="勾选后与行情增量并行同步五日分钟走势，两者汇合后再执行机会触发计算">
+              <input
+                type="checkbox"
+                checked={syncFiveDayIntraday}
+                onChange={(event) => setSyncFiveDayIntraday(event.target.checked)}
+                disabled={dailyWorkflowRunning}
+              />
+              <span>并行同步五日分钟</span>
+            </label>
             <button
               className="download-compute-daily-btn"
               type="button"
@@ -244,28 +391,95 @@ export default function DownloadComputePage() {
           </div>
         </div>
 
-        <div className="download-compute-steps-bar">
-          <div className={`download-compute-step-pill${dailyCompletion.download ? ' is-done' : ''}`}>
+        <div className={`download-compute-steps-bar${syncFiveDayIntraday ? ' has-four-steps' : ''}`}>
+          <div
+            className={`download-compute-step-pill${
+              dailyWorkflowStage === 'download' && mainDownloadState === 'running'
+                ? ' is-active'
+                : dailyWorkflowStage === 'download' && mainDownloadState === 'failed'
+                  ? ' is-warn'
+                  : dailyCompletion.download || mainDownloadState === 'done'
+                    ? ' is-done'
+                    : ''
+            }`}
+          >
             <span className="download-compute-step-dot" />
             <div>
-              <strong>1. 行情增量</strong>
-              <small>{formatCompactTradeDate(dailyCompletion.downloadDate)} · {dailyCompletion.download ? '已完成' : '待更新'}</small>
+              <strong>{syncFiveDayIntraday ? '1A. 行情增量' : '1. 行情增量'}</strong>
+              <small>
+                {dailyWorkflowStage === 'download' && mainDownloadState === 'running'
+                  ? '同步中...'
+                  : dailyWorkflowStage === 'download' && mainDownloadState === 'done'
+                    ? '本轮已完成'
+                    : `${formatCompactTradeDate(dailyCompletion.downloadDate)} · ${dailyCompletion.download ? '已完成' : '待更新'}`}
+              </small>
             </div>
           </div>
-          <div className={`download-compute-step-pill${dailyCompletion.ranking ? ' is-done' : dailyCompletion.rankingStrategyChanged ? ' is-warn' : ''}`}>
+          {syncFiveDayIntraday ? (
+            <div
+              className={`download-compute-step-pill${
+                dailyWorkflowStage === 'download' && fiveDayBranchState === 'running'
+                  ? ' is-active'
+                  : dailyWorkflowStage === 'download' && fiveDayBranchState === 'failed'
+                    ? ' is-warn'
+                    : dailyCompletion.fiveDay || fiveDayBranchState === 'done'
+                      ? ' is-done'
+                      : ''
+              }`}
+            >
+              <span className="download-compute-step-dot" />
+              <div>
+                <strong>1B. 五日分钟（并行）</strong>
+                <small>
+                  {dailyWorkflowStage === 'download' && fiveDayBranchState === 'running'
+                    ? fiveDayProgress.total > 0
+                      ? `同步中 ${fiveDayProgress.finished}/${fiveDayProgress.total}`
+                      : '并行同步中...'
+                    : dailyWorkflowStage === 'download' && fiveDayBranchState === 'done'
+                      ? '本轮已完成'
+                      : `${formatCompactTradeDate(dailyCompletion.fiveDayDate)} · ${dailyCompletion.fiveDay ? '已完成' : '待同步'}`}
+                </small>
+              </div>
+            </div>
+          ) : null}
+          <div
+            className={`download-compute-step-pill${
+              dailyWorkflowStage === 'ranking'
+                ? ' is-active'
+                : dailyCompletion.ranking
+                  ? ' is-done'
+                  : dailyCompletion.rankingStrategyChanged
+                    ? ' is-warn'
+                    : ''
+            }`}
+          >
             <span className="download-compute-step-dot" />
             <div>
               <strong>2. 机会触发计算</strong>
               <small>
-                {formatCompactTradeDate(dailyCompletion.rankingDate)} · {dailyCompletion.rankingStrategyChanged ? '策略变化' : dailyCompletion.ranking ? '已完成' : '待计算'}
+                {dailyWorkflowStage === 'ranking'
+                  ? '计算中...'
+                  : `${formatCompactTradeDate(dailyCompletion.rankingDate)} · ${dailyCompletion.rankingStrategyChanged ? '策略变化' : dailyCompletion.ranking ? '已完成' : '待计算'}`}
               </small>
             </div>
           </div>
-          <div className={`download-compute-step-pill${dailyCompletion.similarity ? ' is-done' : ''}`}>
+          <div
+            className={`download-compute-step-pill${
+              dailyWorkflowStage === 'similarity'
+                ? ' is-active'
+                : dailyCompletion.similarity
+                  ? ' is-done'
+                  : ''
+            }`}
+          >
             <span className="download-compute-step-dot" />
             <div>
               <strong>3. 走势相似度</strong>
-              <small>{formatCompactTradeDate(dailyCompletion.similarityDate)} · {dailyCompletion.similarity ? '已完成' : '待计算'}</small>
+              <small>
+                {dailyWorkflowStage === 'similarity'
+                  ? '计算中...'
+                  : `${formatCompactTradeDate(dailyCompletion.similarityDate)} · ${dailyCompletion.similarity ? '已完成' : '待计算'}`}
+              </small>
             </div>
           </div>
           <button
@@ -287,22 +501,73 @@ export default function DownloadComputePage() {
         ) : null}
 
         {dailyWorkflowRunning ? (
-          <DataTaskProgress
-            onCancel={() => void workflowControl.stop()}
-            cancelDisabled={workflowControl.disabled}
-            phaseLabel={dailyStageLabels[dailyStageIndex]}
-            phaseStepPillText={` · ${dailyStageIndex + 1}/3`}
-            phaseStepStatText={` ${dailyStageIndex + 1}/3`}
-            actionLabel="每日工作流"
-            progressPercent={dailyProgressPercent}
-            progressSegments={dailyProgressSegments}
-            elapsedText={formatElapsedMs(dailyWorkflowElapsedMs)}
-            shownProgressPercent={dailyProgressPercent ?? 0}
-            progressCounterText={`${dailyStageIndex + 1} / 3`}
-            currentObjectText={formatCompactTradeDate(dailyCompletion.targetTradeDate)}
-            message={workflowControl.message || dailyWorkflowMessage}
-            fallbackMessage="每日工作流正在执行。"
-          />
+          <div className="download-compute-progress-stack">
+            <DataTaskProgress
+              onCancel={() => void stopDailyWorkflow()}
+              cancelDisabled={workflowControl.disabled}
+              phaseLabel={dailyStageLabels[dailyStageIndex]}
+              phaseStepPillText={` · ${dailyStageIndex + 1}/${dailyStageLabels.length}`}
+              phaseStepStatText={` ${dailyStageIndex + 1}/${dailyStageLabels.length}`}
+              actionLabel="每日工作流"
+              progressPercent={dailyProgressPercent}
+              progressSegments={dailyProgressSegments}
+              elapsedText={formatElapsedMs(dailyWorkflowElapsedMs)}
+              shownProgressPercent={dailyProgressPercent ?? 0}
+              progressCounterText={`${dailyStageIndex + 1} / ${dailyStageLabels.length}`}
+              currentObjectText={formatCompactTradeDate(dailyCompletion.targetTradeDate)}
+              message={liveWorkflowMessage}
+              fallbackMessage="每日工作流正在执行。"
+            />
+
+            {syncFiveDayIntraday && dailyWorkflowStage === 'download' ? (
+              <div className="download-compute-parallel-lanes" aria-label="并行下载子进度">
+                <div className={`download-compute-parallel-lane is-${mainDownloadState}`}>
+                  <div className="download-compute-parallel-lane-head">
+                    <strong>1A. 行情增量</strong>
+                    <span>
+                      {mainDownloadState === 'done'
+                        ? '已完成'
+                        : mainDownloadState === 'failed'
+                          ? '失败'
+                          : '执行中（详见下方进度）'}
+                    </span>
+                  </div>
+                  <div className="download-compute-parallel-bar">
+                    <div
+                      className={`download-compute-parallel-bar-fill${mainDownloadState === 'running' ? ' is-indeterminate' : ''}`}
+                      style={{ width: mainDownloadState === 'done' ? '100%' : '35%' }}
+                    />
+                  </div>
+                </div>
+
+                <div className={`download-compute-parallel-lane is-${fiveDayBranchState}`}>
+                  <div className="download-compute-parallel-lane-head">
+                    <strong>1B. 五日分钟（独立通道并行）</strong>
+                    <span>
+                      {fiveDayBranchState === 'done'
+                        ? '已完成'
+                        : fiveDayBranchState === 'failed'
+                          ? '失败'
+                          : fiveDayProgress.total > 0
+                            ? `${fiveDayProgress.finished} / ${fiveDayProgress.total} (${Math.round(fiveDayProgress.percent ?? 0)}%)`
+                            : '准备中...'}
+                    </span>
+                  </div>
+                  <div className="download-compute-parallel-bar">
+                    <div
+                      className={`download-compute-parallel-bar-fill${fiveDayBranchState === 'running' && fiveDayProgress.percent === null ? ' is-indeterminate' : ''}`}
+                      style={{
+                        width:
+                          fiveDayBranchState === 'done'
+                            ? '100%'
+                            : `${Math.max(0, Math.min(100, fiveDayProgress.percent ?? 35))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
         ) : null}
       </section>
 
@@ -343,6 +608,9 @@ export default function DownloadComputePage() {
           sharedToken={sharedToken}
           onSharedTokenChange={setSharedToken}
           hideSharedTokenSection
+          syncFiveDayIntraday={syncFiveDayIntraday}
+          onSyncFiveDayIntradayChange={setSyncFiveDayIntraday}
+          onFiveDayProgressChange={setFiveDayProgress}
           onMainTaskComplete={() => {
             if (!dailyWorkflowRunningRef.current) {
               void refreshDailyCompletion()

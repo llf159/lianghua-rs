@@ -1306,6 +1306,70 @@ impl Runtime {
         }
     }
 
+    fn impl_day_pick(&mut self, func: ExpressionFunction, args: &[Expr]) -> Result<Value, EvalErr> {
+        if !(1..=2).contains(&args.len()) {
+            return Err(EvalErr {
+                msg: format!("{}需要1或2个参数：序列[, 条件]", func.name()),
+            });
+        }
+        let val = self.eval_expr(&args[0])?;
+        let cond_val = if args.len() == 2 {
+            Some(self.eval_expr(&args[1])?)
+        } else {
+            None
+        };
+        let mut len = Value::len_of(&val);
+        if let Some(c) = &cond_val {
+            len = len.max(Value::len_of(c));
+        }
+        let day_series = match self.vars.get("DAY_IDX") {
+            Some(v) => {
+                len = len.max(Value::len_of(v));
+                Some(Value::as_num_series(v, len)?)
+            }
+            None => None,
+        };
+        let series = Value::as_num_series(&val, len)?;
+        let cond = match &cond_val {
+            Some(c) => Some(Value::as_bool_series(c, len)?),
+            None => None,
+        };
+        let take_first = matches!(func, ExpressionFunction::DayFirst);
+        let mut picked: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+        for i in 0..len {
+            if let Some(mask) = &cond
+                && !mask[i]
+            {
+                continue;
+            }
+            let Some(x) = series[i].filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let day_key = day_series
+                .as_ref()
+                .and_then(|ds| ds[i])
+                .filter(|d| d.is_finite())
+                .map(|d| d.round() as i64)
+                .unwrap_or(0);
+            if take_first {
+                picked.entry(day_key).or_insert(x);
+            } else {
+                picked.insert(day_key, x);
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let day_key = day_series
+                .as_ref()
+                .and_then(|ds| ds[i])
+                .filter(|d| d.is_finite())
+                .map(|d| d.round() as i64)
+                .unwrap_or(0);
+            out.push(picked.get(&day_key).copied());
+        }
+        Ok(Value::NumSeries(out))
+    }
+
     fn impl_if(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
         if args.len() != 3 {
             return Err(EvalErr {
@@ -2083,6 +2147,8 @@ define_expression_functions! {
     AllCount => "ALL_COUNT",
     AllKurt => "ALL_KURT",
     AllCorr => "ALL_CORR",
+    DayFirst => "DAY_FIRST",
+    DayLast => "DAY_LAST",
 }
 
 pub fn supported_expression_functions() -> impl ExactSizeIterator<Item = &'static str> {
@@ -2237,6 +2303,9 @@ impl Runtime {
             | ExpressionFunction::AllKurt => self.impl_all_agg(function, args),
             ExpressionFunction::AllCount => self.impl_all_count(args),
             ExpressionFunction::AllCorr => self.impl_all_corr(args),
+            ExpressionFunction::DayFirst | ExpressionFunction::DayLast => {
+                self.impl_day_pick(function, args)
+            }
             ExpressionFunction::MddRet => {
                 if args.len() != 2 {
                     return Err(EvalErr {
