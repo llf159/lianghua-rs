@@ -16,6 +16,7 @@ use crate::expr::validation::{
 };
 
 pub use crate::data::chip_fields::*;
+pub use crate::data::five_day_fields::*;
 pub use crate::data::fundamental_fields::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

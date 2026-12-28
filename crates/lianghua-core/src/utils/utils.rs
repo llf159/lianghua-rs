@@ -224,6 +224,19 @@ pub fn impl_expr_warmup(
 
                     max_need = src_need + win_need.saturating_mul(2);
                 }
+                ExpressionFunction::AllSum
+                | ExpressionFunction::AllMean
+                | ExpressionFunction::AllStd
+                | ExpressionFunction::AllMedian
+                | ExpressionFunction::AllMin
+                | ExpressionFunction::AllMax
+                | ExpressionFunction::AllCount
+                | ExpressionFunction::AllKurt
+                | ExpressionFunction::AllCorr => {
+                    for arg in args {
+                        max_need = max_need.max(impl_expr_warmup(arg, locals, consts)?);
+                    }
+                }
                 ExpressionFunction::Hhv
                 | ExpressionFunction::Llv
                 | ExpressionFunction::Ma

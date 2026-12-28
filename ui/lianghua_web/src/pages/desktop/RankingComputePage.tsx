@@ -778,6 +778,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
               <option value="stock">逐股</option>
               <option value="market">市场（每日共享）</option>
               <option value="cross_section">横截面（每日各股）</option>
+              <option value="five_day">五日分时（分钟切片聚合）</option>
             </select>
           </label>
           <label className="data-download-field">
@@ -2515,7 +2516,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
                           <div className="data-download-indicator-card-head">
                             <div>
                               <div className="data-download-indicator-card-name">{item.name}</div>
-                              <div className="data-download-indicator-card-meta">{item.scope === 'market' ? '市场' : item.scope === 'cross_section' ? '横截面' : '逐股'} · 精度 {item.prec}</div>
+                              <div className="data-download-indicator-card-meta">{item.scope === 'market' ? '市场' : item.scope === 'cross_section' ? '横截面' : item.scope === 'five_day' ? '五日分时' : '逐股'} · 精度 {item.prec}</div>
                             </div>
                             <div className="data-download-indicator-card-actions">
                               <button

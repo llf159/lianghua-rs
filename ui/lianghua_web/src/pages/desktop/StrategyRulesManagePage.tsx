@@ -35,9 +35,11 @@ function emptyDraft(): {
   fieldRows: FieldRow[];
   intradayWatch: string;
   similarityScore: string;
+  fiveDayScore: string;
   compositeWeightProgress: string;
   compositeWeightWatch: string;
   compositeWeightSim: string;
+  compositeWeightFiveDay: string;
   watchHint: string;
 } {
   return {
@@ -50,9 +52,11 @@ function emptyDraft(): {
     fieldRows: [],
     intradayWatch: "",
     similarityScore: "",
+    fiveDayScore: "",
     compositeWeightProgress: "",
     compositeWeightWatch: "",
     compositeWeightSim: "",
+    compositeWeightFiveDay: "",
     watchHint: "",
   };
 }
@@ -174,6 +178,7 @@ export default function StrategyRulesManagePage() {
       })),
       intradayWatch: rule.intradayWatch ?? "",
       similarityScore: rule.similarityScore ?? "",
+      fiveDayScore: rule.fiveDayScore ?? "",
       compositeWeightProgress: rule.compositeWeights
         ? String(rule.compositeWeights[0])
         : "",
@@ -182,6 +187,9 @@ export default function StrategyRulesManagePage() {
         : "",
       compositeWeightSim: rule.compositeWeights
         ? String(rule.compositeWeights[2])
+        : "",
+      compositeWeightFiveDay: rule.compositeWeights
+        ? String(rule.compositeWeights[3] ?? 0)
         : "",
       watchHint: rule.watchHint ?? "",
     });
@@ -205,6 +213,7 @@ export default function StrategyRulesManagePage() {
       })),
       intradayWatch: rule.intradayWatch ?? "",
       similarityScore: rule.similarityScore ?? "",
+      fiveDayScore: rule.fiveDayScore ?? "",
       compositeWeightProgress: rule.compositeWeights
         ? String(rule.compositeWeights[0])
         : "",
@@ -213,6 +222,9 @@ export default function StrategyRulesManagePage() {
         : "",
       compositeWeightSim: rule.compositeWeights
         ? String(rule.compositeWeights[2])
+        : "",
+      compositeWeightFiveDay: rule.compositeWeights
+        ? String(rule.compositeWeights[3] ?? 0)
         : "",
       watchHint: rule.watchHint ?? "",
     });
@@ -232,22 +244,24 @@ export default function StrategyRulesManagePage() {
       form.compositeWeightProgress.trim(),
       form.compositeWeightWatch.trim(),
       form.compositeWeightSim.trim(),
+      form.compositeWeightFiveDay.trim(),
     ];
-    let compositeWeights: [number, number, number] | null = null;
+    let compositeWeights: [number, number, number, number] | null = null;
     if (rawWeights.some((item) => item.length > 0)) {
-      if (rawWeights.some((item) => item.length === 0)) {
-        throw new Error("综合分权重须同时填写触发/观察/相似 3 项，或全部留空使用默认 1:1:1");
+      if (rawWeights.slice(0, 3).some((item) => item.length === 0)) {
+        throw new Error("综合分权重须填写触发/观察/相似前 3 项（五日项留空默认 0），或全部留空");
       }
-      const parsed = rawWeights.map((item) => Number(item)) as [
-        number,
-        number,
-        number,
-      ];
+      const parsed = [
+        Number(rawWeights[0]),
+        Number(rawWeights[1]),
+        Number(rawWeights[2]),
+        rawWeights[3].length > 0 ? Number(rawWeights[3]) : 0,
+      ] as [number, number, number, number];
       if (
         parsed.some((n) => !Number.isFinite(n) || n < 0) ||
-        parsed[0] + parsed[1] + parsed[2] <= 0
+        parsed[0] + parsed[1] + parsed[2] + parsed[3] <= 0
       ) {
-        throw new Error("综合分权重须为 3 个非负数字且总和大于 0");
+        throw new Error("综合分权重须为非负数字且总和大于 0");
       }
       compositeWeights = parsed;
     }
@@ -264,6 +278,7 @@ export default function StrategyRulesManagePage() {
       fields,
       intradayWatch: form.intradayWatch.trim() || null,
       similarityScore: form.similarityScore.trim() || null,
+      fiveDayScore: form.fiveDayScore.trim() || null,
       compositeWeights,
       watchHint: form.watchHint.trim() || null,
     };
@@ -607,6 +622,7 @@ export default function StrategyRulesManagePage() {
                   <StrategyExpressionPreview expression={r.when} />
                   {(Object.keys(r.fields).length > 0 ||
                     r.similarityScore ||
+                    r.fiveDayScore ||
                     r.compositeWeights) && (
                     <div className="rules-manage-item-fields">
                       {Object.keys(r.fields).length > 0 && (
@@ -622,6 +638,11 @@ export default function StrategyRulesManagePage() {
                       {r.similarityScore && (
                         <span className="rules-manage-field-chip">
                           相似层: {r.similarityScore}
+                        </span>
+                      )}
+                      {r.fiveDayScore && (
+                        <span className="rules-manage-field-chip">
+                          五日层: {r.fiveDayScore}
                         </span>
                       )}
                       {r.compositeWeights && (
@@ -851,15 +872,30 @@ export default function StrategyRulesManagePage() {
                 </section>
                 <section className="rules-manage-editor-section">
                   <div className="rules-manage-editor-section-head">
-                    <span>综合分合成权重（触发 : 观察 : 相似，留空默认 1:1:1）</span>
+                    <span>五日排雷层（five_day_score，可选）</span>
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
+                  <textarea
+                    className="rules-manage-textarea"
+                    rows={2}
+                    spellCheck={false}
+                    placeholder="留空则不计算五日排雷分；可自由使用 F5_* 分时指标及 ATR20_PCT 等日线字段（不触发历史策略库重算）"
+                    value={form.fiveDayScore}
+                    onChange={(e) =>
+                      setForm({ ...form, fiveDayScore: e.target.value })
+                    }
+                  />
+                </section>
+                <section className="rules-manage-editor-section">
+                  <div className="rules-manage-editor-section-head">
+                    <span>综合分合成权重（触发 : 观察 : 相似 : 五日，留空默认 1:1:1:0）</span>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 8 }}>
                     <input
                       type="number"
                       min="0"
                       step="0.5"
                       className="rules-manage-input"
-                      placeholder="触发分权重（如 2）"
+                      placeholder="触发（如 2）"
                       value={form.compositeWeightProgress}
                       onChange={(e) =>
                         setForm({ ...form, compositeWeightProgress: e.target.value })
@@ -870,7 +906,7 @@ export default function StrategyRulesManagePage() {
                       min="0"
                       step="0.5"
                       className="rules-manage-input"
-                      placeholder="观察分权重（如 2）"
+                      placeholder="观察（如 2）"
                       value={form.compositeWeightWatch}
                       onChange={(e) =>
                         setForm({ ...form, compositeWeightWatch: e.target.value })
@@ -881,10 +917,21 @@ export default function StrategyRulesManagePage() {
                       min="0"
                       step="0.5"
                       className="rules-manage-input"
-                      placeholder="相似分权重（如 1）"
+                      placeholder="相似（如 0）"
                       value={form.compositeWeightSim}
                       onChange={(e) =>
                         setForm({ ...form, compositeWeightSim: e.target.value })
+                      }
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.5"
+                      className="rules-manage-input"
+                      placeholder="五日（如 0）"
+                      value={form.compositeWeightFiveDay}
+                      onChange={(e) =>
+                        setForm({ ...form, compositeWeightFiveDay: e.target.value })
                       }
                     />
                   </div>

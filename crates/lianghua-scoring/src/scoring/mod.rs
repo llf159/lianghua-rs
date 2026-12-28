@@ -234,6 +234,7 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             intraday_watch: None,
             similarity_score: None,
+            five_day_score: None,
             composite_weights: None,
             watch_hint: None,
         }

@@ -11,6 +11,7 @@ use lianghua_core::expr::{
 use super::{
     RUNTIME_INDEX_COLS, STOCK_DATA_KEY_COLUMN_DEFS, STOCK_DATA_RUNTIME_FIELDS,
     chip_fields::CYQ_CHEN_RUNTIME_FIELDS, download_state,
+    five_day_fields::{FIVE_DAY_BAR_INPUT_FIELDS, FIVE_DAY_RUNTIME_FIELDS},
     fundamental_fields::FUNDAMENTAL_RUNTIME_FIELDS, panel, read_with_retry, source_db_path,
 };
 
@@ -97,6 +98,7 @@ pub enum ExpressionRegion {
     IndicatorStock,
     IndicatorMarket,
     IndicatorCrossSection,
+    IndicatorFiveDay,
     ChipChangeBuy,
     ChipChangeSell,
     ChartIndicator,
@@ -108,7 +110,7 @@ impl ExpressionRegion {
     }
 
     fn allows_index_fields(self) -> bool {
-        !matches!(self, Self::IndicatorStock)
+        !matches!(self, Self::IndicatorStock | Self::IndicatorFiveDay)
     }
 
     fn allows_cross_section(self) -> bool {
@@ -118,7 +120,10 @@ impl ExpressionRegion {
     fn allows_last(self) -> bool {
         !matches!(
             self,
-            Self::StrategyRule | Self::IndicatorMarket | Self::IndicatorCrossSection
+            Self::StrategyRule
+                | Self::IndicatorMarket
+                | Self::IndicatorCrossSection
+                | Self::IndicatorFiveDay
         )
     }
 }
@@ -139,11 +144,17 @@ impl RegionValidationContext {
         extra_allowed: Option<&HashSet<String>>,
     ) -> Self {
         let mut allowed_fields = HashSet::new();
-        for field in STOCK_DATA_RUNTIME_FIELDS {
-            allowed_fields.insert(field.runtime_key.to_string());
+        if region == ExpressionRegion::IndicatorFiveDay {
+            for key in FIVE_DAY_BAR_INPUT_FIELDS {
+                allowed_fields.insert((*key).to_string());
+            }
+        } else {
+            for field in STOCK_DATA_RUNTIME_FIELDS {
+                allowed_fields.insert(field.runtime_key.to_string());
+            }
+            allowed_fields.insert("TOR_R".to_string());
+            allowed_fields.insert("TOTAL_MV_YI".to_string());
         }
-        allowed_fields.insert("TOR_R".to_string());
-        allowed_fields.insert("TOTAL_MV_YI".to_string());
 
         match region {
             ExpressionRegion::StrategyRule => {
@@ -153,6 +164,9 @@ impl RegionValidationContext {
                     allowed_fields.insert((*key).to_string());
                 }
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
+                for key in FIVE_DAY_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }
@@ -168,6 +182,9 @@ impl RegionValidationContext {
                     allowed_fields.insert((*key).to_string());
                 }
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
+                for key in FIVE_DAY_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }
@@ -188,8 +205,11 @@ impl RegionValidationContext {
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
+                for key in FIVE_DAY_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
             }
-            ExpressionRegion::IndicatorStock => {}
+            ExpressionRegion::IndicatorStock | ExpressionRegion::IndicatorFiveDay => {}
             ExpressionRegion::IndicatorMarket | ExpressionRegion::IndicatorCrossSection => {
                 for key in PANEL_SPECIAL_FIELDS {
                     allowed_fields.insert((*key).to_string());

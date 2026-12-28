@@ -9,6 +9,7 @@ use lianghua_app_data::download::{
     prepare_dragon_tiger_download_run as core_prepare_dragon_tiger_download_run,
     prepare_five_day_intraday_download_run as core_prepare_five_day_intraday_download_run,
     prepare_missing_stock_repair_run as core_prepare_missing_stock_repair_run,
+    prepare_five_day_indicators_rebuild_run as core_prepare_five_day_indicators_rebuild_run,
     prepare_panel_indicators_rebuild_run as core_prepare_panel_indicators_rebuild_run,
     prepare_shareholder_count_download_run as core_prepare_shareholder_count_download_run,
     prepare_stock_data_indicator_columns_delete_run as core_prepare_stock_data_indicator_columns_delete_run,
@@ -20,6 +21,7 @@ use lianghua_app_data::download::{
     run_prepared_dragon_tiger_download as core_run_prepared_dragon_tiger_download,
     run_prepared_five_day_intraday_download as core_run_prepared_five_day_intraday_download,
     run_prepared_missing_stock_repair as core_run_prepared_missing_stock_repair,
+    run_prepared_five_day_indicators_rebuild as core_run_prepared_five_day_indicators_rebuild,
     run_prepared_panel_indicators_rebuild as core_run_prepared_panel_indicators_rebuild,
     run_prepared_stock_data_indicator_columns_delete as core_run_prepared_stock_data_indicator_columns_delete,
     run_prepared_stock_data_indicator_columns_rebuild as core_run_prepared_stock_data_indicator_columns_rebuild,
@@ -32,6 +34,7 @@ use lianghua_app_data::download::{
     FiveDayIntradayDownloadRunInput as CoreFiveDayIntradayDownloadRunInput,
     IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
     MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
+    FiveDayIndicatorsRebuildRunInput as CoreFiveDayIndicatorsRebuildRunInput,
     PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
     PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
     StockDataIndicatorColumnsDeleteRunInput as CoreStockDataIndicatorColumnsDeleteRunInput,
@@ -377,6 +380,40 @@ pub async fn run_stock_data_indicator_columns_rebuild(
                 total_processed(r),
                 format!(
                     "{label} 已完成，共补算 {} 组，回写 {} 行。",
+                    r.summary.success_count, r.summary.saved_rows
+                ),
+            )
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn run_five_day_indicators_rebuild(
+    app: tauri::AppHandle,
+    request: SourceTaskRequest,
+) -> Result<DataDownloadRunResult, String> {
+    let source_path = request.source_path.clone();
+    run_managed_download_task(
+        app,
+        request.download_id,
+        request.source_path,
+        request.task_group,
+        "main",
+        "已启动，正在基于本地五日分钟库离线重算五日分时指标。",
+        move || {
+            let p =
+                core_prepare_five_day_indicators_rebuild_run(CoreFiveDayIndicatorsRebuildRunInput {
+                    source_path,
+                })?;
+            Ok((p.action.clone(), p.action_label.clone(), p))
+        },
+        |p, cb| core_run_prepared_five_day_indicators_rebuild(p, Some(cb)),
+        |label, r| {
+            (
+                total_processed(r),
+                format!(
+                    "{label} 已完成，共重算 {} 只股票（写入 {} 条指标记录）。",
                     r.summary.success_count, r.summary.saved_rows
                 ),
             )

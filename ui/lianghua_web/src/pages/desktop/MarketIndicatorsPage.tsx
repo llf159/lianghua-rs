@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ensureManagedSourcePath } from "../../apis/managedSource";
 import {
   getIndicatorManagePage,
+  runFiveDayIndicatorsRebuild,
   runPanelIndicatorsRebuild,
   saveIndicatorManagePage,
   type IndicatorDbCompare,
@@ -16,12 +17,12 @@ import MarketPanelConfigEditor from "./components/MarketPanelConfigEditor";
 import StrategySyntaxGuideModal from "./components/StrategySyntaxGuideModal";
 import "./css/MarketStatePanel.css";
 
-type ScopeFilter = "market" | "cross_section" | "stock" | "all";
+type ScopeFilter = "market" | "cross_section" | "stock" | "five_day" | "all";
 
 type EditorDraft = {
   originalName: string | null;
   name: string;
-  scope: "market" | "cross_section" | "stock";
+  scope: "market" | "cross_section" | "stock" | "five_day";
   precDraft: string;
   expr: string;
 };
@@ -29,6 +30,7 @@ type EditorDraft = {
 function formatScopeLabel(scope: IndicatorManageItem["scope"]) {
   if (scope === "market") return "市场";
   if (scope === "cross_section") return "横截面";
+  if (scope === "five_day") return "五日分时";
   return "逐股";
 }
 
@@ -51,6 +53,7 @@ export default function MarketIndicatorsPage() {
   const [editorDraft, setEditorDraft] = useState<EditorDraft | null>(null);
   const [syntaxGuideOpen, setSyntaxGuideOpen] = useState(false);
   const [confirmRebuildOpen, setConfirmRebuildOpen] = useState(false);
+  const [confirmFiveDayRebuildOpen, setConfirmFiveDayRebuildOpen] = useState(false);
   const [pendingDeleteItem, setPendingDeleteItem] = useState<IndicatorManageItem | null>(null);
 
   useEffect(() => {
@@ -95,12 +98,14 @@ export default function MarketIndicatorsPage() {
     let market = 0;
     let crossSection = 0;
     let stock = 0;
+    let fiveDay = 0;
     for (const item of items) {
       if (item.scope === "market") market += 1;
       else if (item.scope === "cross_section") crossSection += 1;
+      else if (item.scope === "five_day") fiveDay += 1;
       else stock += 1;
     }
-    return { market, crossSection, stock, total: items.length };
+    return { market, crossSection, stock, fiveDay, total: items.length };
   }, [items]);
 
   const dbDiffByKey = useMemo(() => {
@@ -245,6 +250,28 @@ export default function MarketIndicatorsPage() {
     }
   };
 
+  const onRebuildFiveDayIndicators = async () => {
+    const trimmed = sourcePath.trim();
+    if (!trimmed) return;
+    setRebuilding(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await runFiveDayIndicatorsRebuild({
+        sourcePath: trimmed,
+        downloadId: `mi-f5-rebuild-${Date.now()}`,
+      });
+      setNotice(
+        `五日分时指标离线重算完成：重算 ${result.summary.successCount} 只股票、写入 ${result.summary.savedRows} 条指标记录（耗时 ${(result.elapsedMs / 1000).toFixed(1)}s）。`,
+      );
+      void loadIndicators();
+    } catch (err) {
+      setError(`重算五日分时指标失败: ${String(err)}`);
+    } finally {
+      setRebuilding(false);
+    }
+  };
+
   return (
     <div className="mi-page">
       <section className="mi-card">
@@ -314,6 +341,7 @@ export default function MarketIndicatorsPage() {
                   ["market", `市场 (${counts.market})`],
                   ["cross_section", `横截面 (${counts.crossSection})`],
                   ["stock", `逐股 (${counts.stock})`],
+                  ["five_day", `五日分时 (${counts.fiveDay})`],
                   ["all", `全部 (${counts.total})`],
                 ] as const
               ).map(([key, label]) => (
@@ -353,13 +381,28 @@ export default function MarketIndicatorsPage() {
               </button>
               <button
                 type="button"
+                className="msp-btn"
+                disabled={rebuilding || saving}
+                onClick={() => setConfirmFiveDayRebuildOpen(true)}
+              >
+                {rebuilding ? "重算中..." : "重算五日分时指标"}
+              </button>
+              <button
+                type="button"
                 className="msp-btn msp-btn-primary"
                 disabled={saving}
                 onClick={() =>
                   setEditorDraft({
                     originalName: null,
                     name: "",
-                    scope: scopeFilter === "cross_section" ? "cross_section" : scopeFilter === "stock" ? "stock" : "market",
+                    scope:
+                      scopeFilter === "cross_section"
+                        ? "cross_section"
+                        : scopeFilter === "stock"
+                          ? "stock"
+                          : scopeFilter === "five_day"
+                            ? "five_day"
+                            : "market",
                     precDraft: "4",
                     expr: "",
                   })
@@ -404,6 +447,7 @@ export default function MarketIndicatorsPage() {
                     <option value="market">市场（每日全市场共享值）</option>
                     <option value="cross_section">横截面（每日逐股排名/相对值）</option>
                     <option value="stock">逐股（单股历史序列）</option>
+                    <option value="five_day">五日分时（5日分钟切片聚合，下载时维护）</option>
                   </select>
                 </label>
                 <label className="msp-field">
@@ -574,6 +618,20 @@ export default function MarketIndicatorsPage() {
         onConfirm={() => {
           setConfirmRebuildOpen(false);
           void onRebuildPanelIndicators();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmFiveDayRebuildOpen}
+        title="确认离线重算五日分时指标"
+        message={`即将基于本地已下载的五日分钟明细，按当前 ind.toml 重算全部五日分时特征与 scope="five_day" 指标（无需联网，不改动主行情库）。确认开始？`}
+        confirmText="开始重算"
+        cancelText="取消"
+        busy={rebuilding}
+        onCancel={() => setConfirmFiveDayRebuildOpen(false)}
+        onConfirm={() => {
+          setConfirmFiveDayRebuildOpen(false);
+          void onRebuildFiveDayIndicators();
         }}
       />
 

@@ -176,6 +176,7 @@ type SortKey =
   | "similarity_score"
   | "similarity_rank"
   | "similarity_defense_rank"
+  | "five_day_score"
   | "other_sort_value"
   | "realtime_change_pct"
   | "return_5d_pct"
@@ -192,6 +193,7 @@ const NORMAL_MODE_COLUMN_OPTIONS = [
   { key: "similarity_score", label: "策略相似" },
   { key: "similarity_rank", label: "相似优势" },
   { key: "similarity_defense_rank", label: "相似排雷" },
+  { key: "five_day_score", label: "五日排雷" },
   { key: "return_5d_pct", label: "五日涨幅" },
   { key: "realtime_change_pct", label: "涨幅" },
   { key: "speed_pct", label: "涨速" },
@@ -1959,6 +1961,9 @@ export default function AllMarketMonitorPage() {
       similarity_defense_rank: {
         value: (row: DisplayRow) => row.similarity_defense_rank,
       },
+      five_day_score: {
+        value: (row: DisplayRow) => row.max_five_day_score,
+      },
       other_sort_value: { value: (row: DisplayRow) => row.other_sort_value },
       realtime_change_pct: {
         value: (row: DisplayRow) => row.realtime_change_pct,
@@ -2538,6 +2543,18 @@ export default function AllMarketMonitorPage() {
                       title="相似榜防守排雷排名（纯 10 日爆雷率 dd8 升序，越靠前越稳）"
                     >
                       {formatNumber(row.similarity_defense_rank, 0)}
+                    </td>
+                  ) : null}
+                  {normalVisibleColumnSet.has("five_day_score") ? (
+                    <td
+                      className={
+                        row.max_five_day_score != null && row.max_five_day_score < 45
+                          ? "all-market-rank-cell all-market-basic-col is-down"
+                          : "all-market-rank-cell all-market-basic-col"
+                      }
+                      title="策略五日排雷分（由各规则 five_day_score 表达式计算）"
+                    >
+                      {formatNumber(row.max_five_day_score, 1)}
                     </td>
                   ) : null}
                   {normalVisibleColumnSet.has("return_5d_pct") ? (
@@ -3257,6 +3274,7 @@ export default function AllMarketMonitorPage() {
                         { key: "realtime_vol_ratio", label: "量比" },
                         { key: "similarity_rank", label: "相似优势" },
                         { key: "similarity_defense_rank", label: "相似排雷" },
+                        { key: "five_day_score", label: "五日排雷" },
                         { key: "return_5d_pct", label: "5日涨幅" },
                         { key: "total_mv_yi", label: "总市值" },
                       ] as readonly MobileSortOption<SortKey>[]
@@ -3495,6 +3513,19 @@ export default function AllMarketMonitorPage() {
                         title="防守排雷榜排名（纯 10 日爆雷率 dd8 升序，越靠前越稳）"
                       >
                         {renderSortHeader("相似排雷", "similarity_defense_rank")}
+                      </th>
+                    ) : null}
+                    {!compactMode &&
+                    normalVisibleColumnSet.has("five_day_score") ? (
+                      <th
+                        className="all-market-basic-col"
+                        aria-sort={getAriaSort(
+                          sortKey === "five_day_score",
+                          sortDirection,
+                        )}
+                        title="策略五日排雷分（由各规则 five_day_score 表达式计算）"
+                      >
+                        {renderSortHeader("五日排雷", "five_day_score")}
                       </th>
                     ) : null}
                     {compactMode ||

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import type { IndicatorDbCompare, IndicatorDbDiffItem } from '../../../apis/dataDownload'
 import '../css/IndicatorDbComparePanel.css'
 
-type FilterMode = 'all' | 'diff' | 'market' | 'cross_section' | 'stock'
+type FilterMode = 'all' | 'diff' | 'market' | 'cross_section' | 'stock' | 'five_day'
 
 type IndicatorDbComparePanelProps = {
   compare: IndicatorDbCompare | null
@@ -15,6 +15,7 @@ type IndicatorDbComparePanelProps = {
 function formatScope(scope: IndicatorDbDiffItem['scope']) {
   if (scope === 'market') return '市场'
   if (scope === 'cross_section') return '横截面'
+  if (scope === 'five_day') return '五日分时'
   return '逐股'
 }
 
@@ -62,6 +63,7 @@ export default function IndicatorDbComparePanel({
       if (filterMode === 'diff') return item.status !== 'synced'
       if (filterMode === 'market') return item.scope === 'market'
       if (filterMode === 'cross_section') return item.scope === 'cross_section'
+      if (filterMode === 'five_day') return item.scope === 'five_day'
       if (filterMode === 'stock') return item.scope === 'stock'
       return true
     })
@@ -233,6 +235,7 @@ export default function IndicatorDbComparePanel({
                   ['diff', `仅差异 (${diffCount})`],
                   ['market', '市场'],
                   ['cross_section', '横截面'],
+                  ['five_day', '五日分时'],
                   ['stock', '逐股'],
                 ] as const
               ).map(([mode, label]) => (

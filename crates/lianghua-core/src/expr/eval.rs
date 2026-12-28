@@ -1151,6 +1151,161 @@ impl Runtime {
         Ok(Value::NumSeries(out))
     }
 
+    fn impl_all_agg(&mut self, func: ExpressionFunction, args: &[Expr]) -> Result<Value, EvalErr> {
+        if !(1..=2).contains(&args.len()) {
+            return Err(EvalErr {
+                msg: format!("{}需要1或2个参数：序列[, 条件]", func.name()),
+            });
+        }
+        let val = self.eval_expr(&args[0])?;
+        let cond_val = if args.len() == 2 {
+            Some(self.eval_expr(&args[1])?)
+        } else {
+            None
+        };
+        let len = match &cond_val {
+            Some(c) => Value::len_of(&val).max(Value::len_of(c)),
+            None => Value::len_of(&val),
+        };
+        let series = Value::as_num_series(&val, len)?;
+        let cond = match &cond_val {
+            Some(c) => Some(Value::as_bool_series(c, len)?),
+            None => None,
+        };
+
+        let mut samples: Vec<f64> = Vec::new();
+        for i in 0..len {
+            if let Some(mask) = &cond
+                && !mask[i]
+            {
+                continue;
+            }
+            if let Some(x) = series[i].filter(|v| v.is_finite()) {
+                samples.push(x);
+            }
+        }
+        if samples.is_empty() {
+            return Ok(Value::Num(f64::NAN));
+        }
+
+        let res = match func {
+            ExpressionFunction::AllSum => samples.iter().sum::<f64>(),
+            ExpressionFunction::AllMean => samples.iter().sum::<f64>() / samples.len() as f64,
+            ExpressionFunction::AllMin => samples.iter().copied().fold(f64::INFINITY, f64::min),
+            ExpressionFunction::AllMax => {
+                samples.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            }
+            ExpressionFunction::AllMedian => {
+                samples.sort_by(|a, b| a.total_cmp(b));
+                let n = samples.len();
+                if n % 2 == 1 {
+                    samples[n / 2]
+                } else {
+                    0.5 * (samples[n / 2 - 1] + samples[n / 2])
+                }
+            }
+            ExpressionFunction::AllStd => {
+                let n = samples.len() as f64;
+                let mean = samples.iter().sum::<f64>() / n;
+                let var = samples.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n;
+                var.sqrt()
+            }
+            ExpressionFunction::AllKurt => {
+                let n = samples.len() as f64;
+                let mean = samples.iter().sum::<f64>() / n;
+                let var = samples.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n;
+                let std = var.sqrt();
+                if std > 1e-6 {
+                    samples
+                        .iter()
+                        .map(|&x| ((x - mean) / std).powi(4))
+                        .sum::<f64>()
+                        / n
+                } else {
+                    3.0
+                }
+            }
+            _ => f64::NAN,
+        };
+        Ok(Value::Num(res))
+    }
+
+    fn impl_all_count(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
+        if args.len() != 1 {
+            return Err(EvalErr {
+                msg: "ALL_COUNT需要1个参数：条件".to_string(),
+            });
+        }
+        let cond_val = self.eval_expr(&args[0])?;
+        let len = Value::len_of(&cond_val);
+        let cond = Value::as_bool_series(&cond_val, len)?;
+        let cnt = cond.iter().filter(|&&b| b).count();
+        Ok(Value::Num(cnt as f64))
+    }
+
+    fn impl_all_corr(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
+        if !(2..=3).contains(&args.len()) {
+            return Err(EvalErr {
+                msg: "ALL_CORR需要2或3个参数：序列X, 序列Y[, 条件]".to_string(),
+            });
+        }
+        let vx = self.eval_expr(&args[0])?;
+        let vy = self.eval_expr(&args[1])?;
+        let cond_val = if args.len() == 3 {
+            Some(self.eval_expr(&args[2])?)
+        } else {
+            None
+        };
+        let mut len = Value::len_of(&vx).max(Value::len_of(&vy));
+        if let Some(c) = &cond_val {
+            len = len.max(Value::len_of(c));
+        }
+        let sx = Value::as_num_series(&vx, len)?;
+        let sy = Value::as_num_series(&vy, len)?;
+        let cond = match &cond_val {
+            Some(c) => Some(Value::as_bool_series(c, len)?),
+            None => None,
+        };
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for i in 0..len {
+            if let Some(mask) = &cond
+                && !mask[i]
+            {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (
+                sx[i].filter(|v| v.is_finite()),
+                sy[i].filter(|v| v.is_finite()),
+            ) {
+                xs.push(x);
+                ys.push(y);
+            }
+        }
+        if xs.len() < 3 {
+            return Ok(Value::Num(f64::NAN));
+        }
+        let n = xs.len() as f64;
+        let mx = xs.iter().sum::<f64>() / n;
+        let my = ys.iter().sum::<f64>() / n;
+        let mut cov = 0.0;
+        let mut vx_sum = 0.0;
+        let mut vy_sum = 0.0;
+        for (&x, &y) in xs.iter().zip(ys.iter()) {
+            let dx = x - mx;
+            let dy = y - my;
+            cov += dx * dy;
+            vx_sum += dx * dx;
+            vy_sum += dy * dy;
+        }
+        let denom = (vx_sum * vy_sum).sqrt();
+        if denom > 1e-12 {
+            Ok(Value::Num((cov / denom).clamp(-1.0, 1.0)))
+        } else {
+            Ok(Value::Num(0.0))
+        }
+    }
+
     fn impl_if(&mut self, args: &[Expr]) -> Result<Value, EvalErr> {
         if args.len() != 3 {
             return Err(EvalErr {
@@ -1919,6 +2074,15 @@ define_expression_functions! {
     Deriv2 => "DERIV2",
     Slope => "SLOPE",
     Integral => "INTEGRAL",
+    AllSum => "ALL_SUM",
+    AllMean => "ALL_MEAN",
+    AllStd => "ALL_STD",
+    AllMedian => "ALL_MEDIAN",
+    AllMin => "ALL_MIN",
+    AllMax => "ALL_MAX",
+    AllCount => "ALL_COUNT",
+    AllKurt => "ALL_KURT",
+    AllCorr => "ALL_CORR",
 }
 
 pub fn supported_expression_functions() -> impl ExactSizeIterator<Item = &'static str> {
@@ -2064,6 +2228,15 @@ impl Runtime {
             ExpressionFunction::Deriv2 => self.impl_deriv2(args),
             ExpressionFunction::Slope => self.impl_slope(args),
             ExpressionFunction::Integral => self.impl_integral(args),
+            ExpressionFunction::AllSum
+            | ExpressionFunction::AllMean
+            | ExpressionFunction::AllStd
+            | ExpressionFunction::AllMedian
+            | ExpressionFunction::AllMin
+            | ExpressionFunction::AllMax
+            | ExpressionFunction::AllKurt => self.impl_all_agg(function, args),
+            ExpressionFunction::AllCount => self.impl_all_count(args),
+            ExpressionFunction::AllCorr => self.impl_all_corr(args),
             ExpressionFunction::MddRet => {
                 if args.len() != 2 {
                     return Err(EvalErr {

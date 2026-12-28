@@ -454,7 +454,7 @@ pub fn check_databases(source_path: &str) -> Result<DatabaseCheckReport, String>
         let defs = panel::definitions(source_path)?;
         let panel_defs_count = defs
             .iter()
-            .filter(|d| d.scope != IndicatorScope::Stock)
+            .filter(|d| matches!(d.scope, IndicatorScope::Market | IndicatorScope::CrossSection))
             .count();
         if panel_defs_count == 0 {
             return Ok(DatabaseCheck {

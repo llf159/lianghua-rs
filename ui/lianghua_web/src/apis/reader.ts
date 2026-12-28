@@ -22,8 +22,9 @@ export type AllMarketStrategyTrigger = {
   progress?: number | null;
   intraday_watch?: number | null;
   similarity_score?: number | null;
+  five_day_score?: number | null;
   composite_score?: number | null;
-  composite_weights?: [number, number, number] | null;
+  composite_weights?: [number, number, number, number] | null;
 };
 
 export type AllMarketMonitorRow = {
@@ -36,6 +37,7 @@ export type AllMarketMonitorRow = {
   max_trigger_progress?: number | null;
   max_intraday_watch?: number | null;
   max_similarity_score?: number | null;
+  max_five_day_score?: number | null;
   composite_score?: number | null;
   similarity_rank?: number | null;
   similarity_defense_rank?: number | null;

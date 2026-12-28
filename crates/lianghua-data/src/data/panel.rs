@@ -66,6 +66,11 @@ pub fn validate_definitions_with_source(
         source_dir,
         None,
     );
+    let mut five_day_validator = super::expr_validation::RegionValidationContext::new(
+        super::expr_validation::ExpressionRegion::IndicatorFiveDay,
+        source_dir,
+        None,
+    );
     let mut available = HashSet::new();
     let mut scales = HashMap::new();
     for def in defs {
@@ -81,17 +86,18 @@ pub fn validate_definitions_with_source(
         {
             return Err("表达式不能使用内部前缀__CS_INTERNAL_".into());
         }
-        if def.scope != IndicatorScope::Stock
-            && program.item.iter().any(|stmt| match stmt {
-                Stmt::Expr(e) | Stmt::Assign { value: e, .. } => contains_last(e),
-            })
-        {
+        if matches!(
+            def.scope,
+            IndicatorScope::Market | IndicatorScope::CrossSection | IndicatorScope::FiveDay
+        ) && program.item.iter().any(|stmt| match stmt {
+            Stmt::Expr(e) | Stmt::Assign { value: e, .. } => contains_last(e),
+        }) {
             return Err(format!(
                 "指标{}不能使用LAST：它将区间末日广播到历史，请使用REF",
                 def.name
             ));
         }
-        if def.scope == IndicatorScope::Stock
+        if matches!(def.scope, IndicatorScope::Stock | IndicatorScope::FiveDay)
             && expression_input_identifiers(&program)
                 .iter()
                 .any(|key| matches!(key.as_str(), "INDUSTRY_ID" | "CONCEPT_ID"))
@@ -101,7 +107,7 @@ pub fn validate_definitions_with_source(
                 def.name
             ));
         }
-        if def.scope == IndicatorScope::Stock
+        if matches!(def.scope, IndicatorScope::Stock | IndicatorScope::FiveDay)
             && program.item.iter().any(|s| match s {
                 Stmt::Expr(e) | Stmt::Assign { value: e, .. } => uses_context(e, false),
             })
@@ -119,9 +125,17 @@ pub fn validate_definitions_with_source(
                         def.name
                     ));
                 }
-                if def.scope == IndicatorScope::Stock && *scope != IndicatorScope::Stock {
+                if def.scope == IndicatorScope::Stock
+                    && matches!(*scope, IndicatorScope::Market | IndicatorScope::CrossSection)
+                {
                     return Err(format!(
                         "指标{}依赖跨股票指标{key}，请将范围改为横截面",
+                        def.name
+                    ));
+                }
+                if def.scope == IndicatorScope::FiveDay && *scope != IndicatorScope::FiveDay {
+                    return Err(format!(
+                        "五日分时指标{}不能引用日线/截面指标{key}，仅可引用分钟序列及前序五日分时指标",
                         def.name
                     ));
                 }
@@ -131,24 +145,39 @@ pub fn validate_definitions_with_source(
             IndicatorScope::Stock => &stock_validator,
             IndicatorScope::Market => &market_validator,
             IndicatorScope::CrossSection => &cross_section_validator,
+            IndicatorScope::FiveDay => &five_day_validator,
         };
         validator
             .validate_program(&program)
             .map_err(|error| format!("指标{}：{error}", def.name))?;
-        let scale = super::panel_scale::program_scale(&program, &scales);
-        if def.scope != IndicatorScope::Stock && scale != Some([0.; 8]) {
-            return Err(format!(
-                "市场/横截面指标{}未消除或无法确认价格尺度；请在截面聚合前使用C/O、(C-O)/O等相对表达式",
-                def.name
-            ));
+        if matches!(def.scope, IndicatorScope::Market | IndicatorScope::CrossSection) {
+            let scale = super::panel_scale::program_scale(&program, &scales);
+            if scale != Some([0.; 8]) {
+                return Err(format!(
+                    "市场/横截面指标{}未消除或无法确认价格尺度；请在截面聚合前使用C/O、(C-O)/O等相对表达式",
+                    def.name
+                ));
+            }
+            scales.insert(def.name.clone(), scale);
+        } else if def.scope == IndicatorScope::Stock {
+            let scale = super::panel_scale::program_scale(&program, &scales);
+            scales.insert(def.name.clone(), scale);
         }
-        scales.insert(def.name.clone(), scale);
         available.insert(def.name.clone());
-        if def.scope == IndicatorScope::Stock {
-            stock_validator.add_allowed_field(def.name.clone());
+        match def.scope {
+            IndicatorScope::Stock => {
+                stock_validator.add_allowed_field(def.name.clone());
+                market_validator.add_allowed_field(def.name.clone());
+                cross_section_validator.add_allowed_field(def.name.clone());
+            }
+            IndicatorScope::Market | IndicatorScope::CrossSection => {
+                market_validator.add_allowed_field(def.name.clone());
+                cross_section_validator.add_allowed_field(def.name.clone());
+            }
+            IndicatorScope::FiveDay => {
+                five_day_validator.add_allowed_field(def.name.clone());
+            }
         }
-        market_validator.add_allowed_field(def.name.clone());
-        cross_section_validator.add_allowed_field(def.name.clone());
     }
     Ok(())
 }
@@ -192,7 +221,7 @@ fn load_group_labels(
     let mut inputs = HashSet::new();
     for def in definitions
         .iter()
-        .filter(|def| def.scope != IndicatorScope::Stock)
+        .filter(|def| matches!(def.scope, IndicatorScope::Market | IndicatorScope::CrossSection))
     {
         inputs.extend(expression_input_identifiers(
             &parse_expression_program(&def.expr).map_err(|e| e.msg)?,
@@ -275,7 +304,7 @@ pub fn signature_matches(saved: &str, expected: &str) -> bool {
 pub fn configured_fields(source: &str) -> Result<Vec<(String, IndicatorScope)>, String> {
     let mut fields = definitions(source)?
         .into_iter()
-        .filter(|d| d.scope != IndicatorScope::Stock)
+        .filter(|d| matches!(d.scope, IndicatorScope::Market | IndicatorScope::CrossSection))
         .map(|d| (d.name, d.scope))
         .collect::<Vec<_>>();
     // Chip responses use the same market session; PREV aliases retain explicit lag semantics.
@@ -792,7 +821,7 @@ fn refresh_inner(
     let defs = definitions(source)?;
     let panel_defs = defs
         .iter()
-        .filter(|d| d.scope != IndicatorScope::Stock)
+        .filter(|d| matches!(d.scope, IndicatorScope::Market | IndicatorScope::CrossSection))
         .collect::<Vec<_>>();
     if panel_defs.is_empty() && !has_values(conn)? {
         return Ok(0);

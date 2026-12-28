@@ -1080,6 +1080,7 @@ fn is_injected_runtime_key(key: &str) -> bool {
         || crate::data::SIMILARITY_RUNTIME_FIELDS.contains(&key)
         || crate::data::chip_fields::cyq_chen_runtime_key_names().contains(&key)
         || crate::data::fundamental_fields::fundamental_runtime_key_names().contains(&key)
+        || crate::data::five_day_fields::five_day_runtime_key_names().contains(&key)
 }
 
 fn injected_runtime_db_dependency(key: &str) -> Option<&'static str> {

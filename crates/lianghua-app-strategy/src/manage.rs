@@ -24,7 +24,8 @@ pub struct StrategyManageRuleItem {
     pub fields: BTreeMap<String, String>,
     pub intraday_watch: Option<String>,
     pub similarity_score: Option<String>,
-    pub composite_weights: Option<[f64; 3]>,
+    pub five_day_score: Option<String>,
+    pub composite_weights: Option<[f64; 4]>,
     pub watch_hint: Option<String>,
 }
 
@@ -48,7 +49,9 @@ pub struct StrategyManageRuleDraft {
     #[serde(default)]
     pub similarity_score: Option<String>,
     #[serde(default)]
-    pub composite_weights: Option<[f64; 3]>,
+    pub five_day_score: Option<String>,
+    #[serde(default, deserialize_with = "crate::data::deserialize_composite_weights")]
+    pub composite_weights: Option<[f64; 4]>,
     #[serde(default)]
     pub watch_hint: Option<String>,
 }
@@ -103,6 +106,7 @@ fn build_page_data(cfg: &ScoreConfig, raw_toml: String) -> StrategyManagePageDat
             fields: r.fields.clone(),
             intraday_watch: r.intraday_watch.clone(),
             similarity_score: r.similarity_score.clone(),
+            five_day_score: r.five_day_score.clone(),
             composite_weights: r.composite_weights,
             watch_hint: r.watch_hint.clone(),
         })
@@ -142,6 +146,10 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         .similarity_score
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let five_day_score = draft
+        .five_day_score
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let watch_hint = draft
         .watch_hint
         .map(|s| s.trim().to_string())
@@ -156,6 +164,7 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         fields,
         intraday_watch,
         similarity_score,
+        five_day_score,
         composite_weights: draft.composite_weights,
         watch_hint,
     }

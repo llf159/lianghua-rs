@@ -13,9 +13,10 @@ use lianghua_provider::crawler::five_day_intraday::{
 
 use crate::{
     data::{
+        five_day_fields::load_five_day_indicator_defs,
         five_day_intraday_data::{
             checkpoint_five_day_intraday, open_five_day_intraday_db,
-            replace_five_day_intraday_batch,
+            replace_five_day_intraday_batch_with_inds,
         },
         load_stock_list, load_trade_date_list,
     },
@@ -122,6 +123,7 @@ pub fn download_five_day_intraday(
     );
 
     let conn = Mutex::new(open_five_day_intraday_db(config.source_dir.as_str())?);
+    let five_day_ind_defs = load_five_day_indicator_defs(config.source_dir.as_str());
     let buffer: Mutex<Vec<FiveDayIntradayData>> = Mutex::new(Vec::with_capacity(64));
     let failed_items: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let write_error: Mutex<Option<String>> = Mutex::new(None);
@@ -144,7 +146,11 @@ pub fn download_five_day_intraday(
                 };
                 if let Some(batch) = flush_batch {
                     let mut guard = conn.lock().unwrap();
-                    match replace_five_day_intraday_batch(&mut guard, &batch) {
+                    match replace_five_day_intraday_batch_with_inds(
+                        &mut guard,
+                        &batch,
+                        &five_day_ind_defs,
+                    ) {
                         Ok(n) => {
                             saved_bars.fetch_add(n, Ordering::Relaxed);
                         }
@@ -186,7 +192,11 @@ pub fn download_five_day_intraday(
         let remaining = std::mem::take(&mut *buffer.lock().unwrap());
         let mut guard = conn.lock().unwrap();
         if !remaining.is_empty() {
-            let n = replace_five_day_intraday_batch(&mut guard, &remaining)?;
+            let n = replace_five_day_intraday_batch_with_inds(
+                &mut guard,
+                &remaining,
+                &five_day_ind_defs,
+            )?;
             saved_bars.fetch_add(n, Ordering::Relaxed);
         }
         checkpoint_five_day_intraday(&guard)?;

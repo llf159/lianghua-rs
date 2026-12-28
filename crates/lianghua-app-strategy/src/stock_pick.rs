@@ -6,11 +6,12 @@ use serde::Serialize;
 
 use crate::{
     data::tools::{
-        CyqChenFieldInjector, FundamentalFieldInjector, SimilarityRankFieldInjector,
-        calc_query_need_rows, calc_query_start_date, collect_used_cyq_chen_runtime_keys,
+        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
+        SimilarityRankFieldInjector, calc_query_need_rows, calc_query_start_date,
+        collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
         collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-        fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
-        load_total_share_map, rt_max_len,
+        five_day_runtime_key_names, fundamental_runtime_key_names, inject_stock_extra_fields,
+        load_st_list, load_total_share_map, rt_max_len,
     },
     data::{
         DataReader, RuntimeKeyCollectOptions, ScoreRule, collect_runtime_keys_from_expr_programs,
@@ -262,6 +263,7 @@ fn estimate_custom_warmup(stmts: &Stmts, scope_way: PickScopeWay) -> Result<usiz
 fn collect_expression_stock_pick_runtime_keys(stmts: &Stmts) -> HashSet<String> {
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
+    let five_day_keys = five_day_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&[stmts]);
     let injected_keys = (["RANK", "SCORE", "ZHANG", "TOTAL_MV_YI"])
         .iter()
@@ -269,6 +271,7 @@ fn collect_expression_stock_pick_runtime_keys(stmts: &Stmts) -> HashSet<String> 
         .chain(crate::data::SIMILARITY_RUNTIME_FIELDS)
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
+        .chain(five_day_keys)
         .collect::<Vec<_>>();
 
     let mut keys = collect_runtime_keys_from_expr_programs(
@@ -439,6 +442,8 @@ pub fn run_expression_stock_pick(
     let required_runtime_keys = collect_expression_stock_pick_runtime_keys(&stmts);
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&[&stmts]);
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&[&stmts]);
+    let used_five_day_keys =
+        collect_used_five_day_runtime_keys_with_source(source_path, &[&stmts]);
     let needs_rank_score = expr_program_uses_runtime_key(&stmts, "RANK")
         || expr_program_uses_runtime_key(&stmts, "SCORE");
     let needs_similarity_rank = crate::data::SIMILARITY_RUNTIME_FIELDS
@@ -483,6 +488,7 @@ pub fn run_expression_stock_pick(
         CyqChenFieldInjector::new(source_path, &used_cyq_chen_keys),
         SimilarityRankFieldInjector::new(source_path, needs_similarity_rank),
         FundamentalFieldInjector::new(source_path, &used_fundamental_keys),
+        FiveDayFieldInjector::new(source_path, &used_five_day_keys),
     ));
     let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
     let rows = compute_pool
@@ -497,6 +503,7 @@ pub fn run_expression_stock_pick(
                             sources.1.try_clone()?,
                             sources.2.try_clone()?,
                             sources.3.try_clone()?,
+                            sources.4.try_clone()?,
                         ))
                     },
                     |worker, ts_group| -> Result<Vec<StockPickRow>, String> {
@@ -506,6 +513,7 @@ pub fn run_expression_stock_pick(
                             cyq_chen_injector,
                             similarity_rank_injector,
                             fundamental_injector,
+                            five_day_injector,
                         ) = worker.as_ref().map_err(Clone::clone)?;
                         let mut loaded = worker_reader.load_batch_tail_rows(
                             ts_group,
@@ -523,6 +531,7 @@ pub fn run_expression_stock_pick(
                             .collect::<Vec<_>>();
                         let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
                         let _ = fundamental_injector.inject_batch(&mut stock_rows);
+                        let _ = five_day_injector.inject_batch(&mut stock_rows);
                         if needs_similarity_rank {
                             similarity_rank_injector.inject_batch(&mut stock_rows)?;
                         }

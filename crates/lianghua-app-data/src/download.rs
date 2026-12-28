@@ -267,6 +267,12 @@ pub struct PanelIndicatorsRebuildRunInput {
     pub source_path: String,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiveDayIndicatorsRebuildRunInput {
+    pub source_path: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataDownloadSummary {
@@ -481,6 +487,13 @@ pub struct PreparedStockDataIndicatorColumnsRebuildRun {
 
 #[derive(Clone)]
 pub struct PreparedPanelIndicatorsRebuildRun {
+    pub source_path: String,
+    pub action: String,
+    pub action_label: String,
+}
+
+#[derive(Clone)]
+pub struct PreparedFiveDayIndicatorsRebuildRun {
     pub source_path: String,
     pub action: String,
     pub action_label: String,
@@ -1729,6 +1742,29 @@ pub fn prepare_panel_indicators_rebuild_run(
     })
 }
 
+pub fn prepare_five_day_indicators_rebuild_run(
+    input: FiveDayIndicatorsRebuildRunInput,
+) -> Result<PreparedFiveDayIndicatorsRebuildRun, String> {
+    let source_path = input.source_path.trim().to_string();
+    if source_path.is_empty() {
+        return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
+    }
+
+    let f5_path = crate::data::five_day_intraday_db_path(&source_path);
+    if !f5_path.exists() {
+        return Err("五日分钟库尚未创建，请先执行五日分钟数据下载。".to_string());
+    }
+
+    ensure_default_indicator_manage_file(&source_path)?;
+    crate::data::IndsData::load_inds(&source_path)?;
+
+    Ok(PreparedFiveDayIndicatorsRebuildRun {
+        source_path,
+        action: "rebuild-five-day-indicators".to_string(),
+        action_label: "五日分时指标重算".to_string(),
+    })
+}
+
 pub fn run_prepared_data_download(
     prepared: &PreparedDataDownloadRun,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
@@ -2729,6 +2765,57 @@ pub fn run_prepared_panel_indicators_rebuild(
     })
 }
 
+pub fn run_prepared_five_day_indicators_rebuild(
+    prepared: &PreparedFiveDayIndicatorsRebuildRun,
+    progress_cb: Option<&DownloadProgressCallback<'_>>,
+) -> Result<DataDownloadRunResult, String> {
+    ensure_default_indicator_manage_file(&prepared.source_path)?;
+
+    if let Some(cb) = progress_cb {
+        cb(DownloadProgress {
+            phase: "five_day_indicators".into(),
+            finished: 0,
+            total: 1,
+            current_label: None,
+            message: "开始基于本地五日分钟明细离线重算五日分时指标。".into(),
+        });
+    }
+
+    let (stock_count, ind_rows) =
+        crate::data::five_day_intraday_data::recompute_five_day_indicators_from_db(
+            &prepared.source_path,
+        )?;
+
+    if let Some(cb) = progress_cb {
+        cb(DownloadProgress {
+            phase: "five_day_indicators".into(),
+            finished: 1,
+            total: 1,
+            current_label: None,
+            message: format!("五日分时指标重算完成：{stock_count} 只股票，{ind_rows} 条指标记录。"),
+        });
+    }
+
+    let status = get_data_download_status(&prepared.source_path)?;
+
+    Ok(DataDownloadRunResult {
+        action: prepared.action.clone(),
+        action_label: prepared.action_label.clone(),
+        elapsed_ms: 0,
+        summary: DataDownloadSummary {
+            success_count: stock_count as u64,
+            failed_count: 0,
+            saved_rows: ind_rows as u64,
+            concept_performance_rows: 0,
+            failed_items: Vec::new(),
+        },
+        completion_details: vec![format!(
+            "已基于本地五日分钟库重算 {stock_count} 只股票、写入 {ind_rows} 条动态五日分时指标记录。"
+        )],
+        status,
+    })
+}
+
 pub fn get_indicator_manage_page(source_path: &str) -> Result<IndicatorManagePageData, String> {
     let trimmed = source_path.trim();
     if trimmed.is_empty() {
@@ -2801,6 +2888,9 @@ fn build_indicator_db_compare(
                 IndicatorScope::Market => "indicator_panel_values (ts_code='')".to_string(),
                 IndicatorScope::CrossSection => {
                     "indicator_panel_values (ts_code=股票代码)".to_string()
+                }
+                IndicatorScope::FiveDay => {
+                    "five_day_intraday.db (five_day_intraday_ind)".to_string()
                 }
             };
             compare.items.push(IndicatorDbDiffItem {
@@ -2883,7 +2973,9 @@ fn build_indicator_db_compare(
 
     let mut saved_defs_map: HashMap<String, crate::data::IndData> = HashMap::new();
     let mut db_panel_map: HashMap<String, (String, bool, bool)> = HashMap::new();
-    let has_panel_defs = defs.iter().any(|d| d.scope != IndicatorScope::Stock);
+    let has_panel_defs = defs
+        .iter()
+        .any(|d| matches!(d.scope, IndicatorScope::Market | IndicatorScope::CrossSection));
 
     if panel_table_exists {
         if let Ok((version, saved_sig, dirty_from)) = conn.query_row(
@@ -2984,6 +3076,39 @@ fn build_indicator_db_compare(
                     });
                 }
             }
+            IndicatorScope::FiveDay => {
+                let db_path = crate::data::five_day_intraday_db_path(source_path);
+                let in_db = db_path.exists()
+                    && crate::data::open_db_readonly(&db_path)
+                        .ok()
+                        .and_then(|c| {
+                            c.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM five_day_intraday_ind WHERE name = ?)",
+                                [def.name.as_str()],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(false);
+                compare.items.push(IndicatorDbDiffItem {
+                    name: def.name.clone(),
+                    scope: IndicatorScope::FiveDay,
+                    in_toml: true,
+                    in_db,
+                    db_storage: "five_day_intraday.db (five_day_intraday_ind)".to_string(),
+                    status: if in_db {
+                        "synced".to_string()
+                    } else {
+                        "missing_in_db".to_string()
+                    },
+                    detail: if in_db {
+                        "five_day_intraday_ind 存在对应分时指标".to_string()
+                    } else {
+                        "five_day_intraday.db 尚未落库该分时指标（下载五日分钟数据时自动维护）"
+                            .to_string()
+                    },
+                });
+            }
             IndicatorScope::Market | IndicatorScope::CrossSection => {
                 let db_storage = if def.scope == IndicatorScope::Market {
                     "indicator_panel_values (ts_code='')".to_string()
@@ -2995,7 +3120,7 @@ fn build_indicator_db_compare(
                     let granularity_ok = match def.scope {
                         IndicatorScope::Market => *has_market && !*has_cross,
                         IndicatorScope::CrossSection => *has_cross && !*has_market,
-                        IndicatorScope::Stock => false,
+                        IndicatorScope::Stock | IndicatorScope::FiveDay => false,
                     };
                     let mut diffs = Vec::new();
                     if !granularity_ok {

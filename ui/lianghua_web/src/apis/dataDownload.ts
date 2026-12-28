@@ -272,7 +272,7 @@ export type DataDownloadProgress = {
 }
 
 export type IndicatorManageItem = {
-  scope: "stock" | "market" | "cross_section"
+  scope: "stock" | "market" | "cross_section" | "five_day"
   index: number
   name: string
   expr: string
@@ -280,7 +280,7 @@ export type IndicatorManageItem = {
 }
 
 export type IndicatorManageDraft = {
-  scope: "stock" | "market" | "cross_section"
+  scope: "stock" | "market" | "cross_section" | "five_day"
   name: string
   expr: string
   prec: number
@@ -300,7 +300,7 @@ export type IndicatorDbDiffStatus =
 
 export type IndicatorDbDiffItem = {
   name: string
-  scope: 'stock' | 'market' | 'cross_section'
+  scope: 'stock' | 'market' | 'cross_section' | 'five_day'
   inToml: boolean
   inDb: boolean
   dbStorage: string
@@ -374,6 +374,10 @@ export async function runStockDataIndicatorColumnsRebuild(
 
 export async function runPanelIndicatorsRebuild(request: PanelIndicatorsRebuildRequest) {
   return invoke<DataDownloadRunResult>('run_panel_indicators_rebuild', { request })
+}
+
+export async function runFiveDayIndicatorsRebuild(request: PanelIndicatorsRebuildRequest) {
+  return invoke<DataDownloadRunResult>('run_five_day_indicators_rebuild', { request })
 }
 
 export async function getIndicatorManagePage(sourcePath: string) {

@@ -23,10 +23,11 @@ use crate::{
         runtime::row_into_rt,
         source_db_path,
         tools::{
-            CyqChenFieldInjector, FundamentalFieldInjector, collect_used_cyq_chen_runtime_keys,
+            CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
+            collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
             collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-            fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
-            load_total_share_map,
+            five_day_runtime_key_names, fundamental_runtime_key_names, inject_stock_extra_fields,
+            load_st_list, load_total_share_map,
         },
     },
     research::{
@@ -171,12 +172,14 @@ fn collect_rule_runtime_keys(rule: &CachedRule) -> HashSet<String> {
     let programs = rule.expression_programs();
     let cyq_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
+    let five_day_keys = five_day_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&programs);
     let injected_keys = ["ZHANG", "TOTAL_MV_YI"]
         .iter()
         .copied()
         .chain(cyq_keys)
         .chain(fundamental_keys)
+        .chain(five_day_keys)
         .collect::<Vec<_>>();
     let mut keys = collect_runtime_keys_from_expr_programs(
         &programs,
@@ -385,6 +388,7 @@ pub fn run_opportunity_research(
             fields: req.fields.clone(),
             intraday_watch: None,
             similarity_score: None,
+            five_day_score: None,
             composite_weights: None,
             watch_hint: None,
         };
@@ -396,6 +400,10 @@ pub fn run_opportunity_research(
         let used_cyq_keys = collect_used_cyq_chen_runtime_keys(&rule.expression_programs());
         let used_fundamental_keys =
             collect_used_fundamental_runtime_keys(&rule.expression_programs());
+        let used_five_day_keys = collect_used_five_day_runtime_keys_with_source(
+            &req.source_path,
+            &rule.expression_programs(),
+        );
 
         let min_date = periods
             .iter()
@@ -420,6 +428,7 @@ pub fn run_opportunity_research(
                 let cyq_injector = CyqChenFieldInjector::new(&source_path, &used_cyq_keys);
                 let fundamental_injector =
                     FundamentalFieldInjector::new(&source_path, &used_fundamental_keys);
+                let five_day_injector = FiveDayFieldInjector::new(&source_path, &used_five_day_keys);
                 let mut rows_map = reader.load_batch(&group, "qfq", "20100101", max_date)?;
                 let mut stock_rows: Vec<(String, RowData)> = Vec::with_capacity(group.len());
                 for ts in &group {
@@ -431,6 +440,7 @@ pub fn run_opportunity_research(
                 }
                 let _ = cyq_injector.inject_batch(&mut stock_rows);
                 let _ = fundamental_injector.inject_batch(&mut stock_rows);
+                let _ = five_day_injector.inject_batch(&mut stock_rows);
 
                 let mut local_hits = Vec::new();
                 for (ts, mut row) in stock_rows {

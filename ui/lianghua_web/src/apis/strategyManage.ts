@@ -11,7 +11,8 @@ export type StrategyManageRuleItem = {
   fields: Record<string, string>;
   intradayWatch?: string | null;
   similarityScore?: string | null;
-  compositeWeights?: [number, number, number] | null;
+  fiveDayScore?: string | null;
+  compositeWeights?: [number, number, number, number] | null;
   watchHint?: string | null;
 };
 
@@ -25,7 +26,8 @@ export type StrategyManageRuleDraft = {
   fields: Record<string, string>;
   intradayWatch?: string | null;
   similarityScore?: string | null;
-  compositeWeights?: [number, number, number] | null;
+  fiveDayScore?: string | null;
+  compositeWeights?: [number, number, number, number] | null;
   watchHint?: string | null;
 };
 

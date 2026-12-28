@@ -221,7 +221,13 @@ pub fn preview_managed_source_dataset(
             let definitions = crate::data::panel::definitions(source_path_str)?;
             let names = definitions
                 .iter()
-                .filter(|field| field.scope != crate::data::IndicatorScope::Stock)
+                .filter(|field| {
+                    matches!(
+                        field.scope,
+                        crate::data::IndicatorScope::Market
+                            | crate::data::IndicatorScope::CrossSection
+                    )
+                })
                 .map(|field| field.name.to_ascii_uppercase())
                 .collect::<HashSet<_>>();
             columns.retain(|name| !names.contains(&name.to_ascii_uppercase()));

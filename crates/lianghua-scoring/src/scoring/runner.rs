@@ -24,11 +24,12 @@ use crate::scoring::{
     CachedRule, evaluate_cached_rule_triggers,
     rule_cache::cache_rule_build,
     tools::{
-        CyqChenFieldInjector, FundamentalFieldInjector, calc_query_need_rows,
-        calc_query_start_date, collect_used_cyq_chen_runtime_keys,
-        collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-        fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
-        load_total_share_map, preview_optional_cyq_chen_injection_warnings, warmup_rows_estimate,
+        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
+        calc_query_need_rows, calc_query_start_date, collect_used_cyq_chen_runtime_keys,
+        collect_used_five_day_runtime_keys_with_source, collect_used_fundamental_runtime_keys,
+        cyq_chen_runtime_key_names, five_day_runtime_key_names, fundamental_runtime_key_names,
+        inject_stock_extra_fields, load_st_list, load_total_share_map,
+        preview_optional_cyq_chen_injection_warnings, warmup_rows_estimate,
     },
 };
 
@@ -69,12 +70,14 @@ fn collect_scoring_runtime_keys(rules_cache: &[CachedRule]) -> HashSet<String> {
         .collect::<Vec<_>>();
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
+    let five_day_keys = five_day_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&programs);
     let injected_keys = ["ZHANG", "TOTAL_MV_YI"]
         .iter()
         .copied()
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
+        .chain(five_day_keys)
         .collect::<Vec<_>>();
 
     let mut keys = collect_runtime_keys_from_expr_programs(
@@ -176,6 +179,7 @@ fn eval_stock_group_batch(
     total_share_map: &HashMap<String, f64>,
     cyq_chen_injector: &CyqChenFieldInjector,
     fundamental_injector: &FundamentalFieldInjector,
+    five_day_injector: &FiveDayFieldInjector,
     ts_group: &[String],
     check_stop: bool,
 ) -> Result<TriggerBatch, String> {
@@ -207,6 +211,7 @@ fn eval_stock_group_batch(
 
     let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
     let _ = fundamental_injector.inject_batch(&mut stock_rows);
+    let _ = five_day_injector.inject_batch(&mut stock_rows);
 
     let mut group_batch = TriggerBatch::default();
     for (ts_code, mut row) in stock_rows {
@@ -273,6 +278,8 @@ pub fn scoring_all_to_db(
         .collect::<Vec<_>>();
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&programs);
+    let used_five_day_keys =
+        collect_used_five_day_runtime_keys_with_source(source_dir, &programs);
     let warnings = preview_optional_cyq_chen_injection_warnings(
         source_dir,
         start_date,
@@ -365,6 +372,7 @@ pub fn scoring_all_to_db(
             dr,
             CyqChenFieldInjector::new(source_dir, &used_cyq_chen_keys),
             FundamentalFieldInjector::new(source_dir, &used_fundamental_keys),
+            FiveDayFieldInjector::new(source_dir, &used_five_day_keys),
         ));
         let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
         let res = compute_pool.install(|| {
@@ -376,12 +384,18 @@ pub fn scoring_all_to_db(
                         sources.0.try_clone()?,
                         sources.1.try_clone()?,
                         sources.2.try_clone()?,
+                        sources.3.try_clone()?,
                     ))
                 },
                 |worker, ts_group| -> Result<(), String> {
                     lianghua_model::task::checkpoint()?;
-                    let (sender, worker_reader, cyq_chen_injector, fundamental_injector) =
-                        worker.as_ref().map_err(Clone::clone)?;
+                    let (
+                        sender,
+                        worker_reader,
+                        cyq_chen_injector,
+                        fundamental_injector,
+                        five_day_injector,
+                    ) = worker.as_ref().map_err(Clone::clone)?;
                     let batch = eval_stock_group_batch(
                         worker_reader,
                         adj_type,
@@ -394,6 +408,7 @@ pub fn scoring_all_to_db(
                         &total_share_map,
                         cyq_chen_injector,
                         fundamental_injector,
+                        five_day_injector,
                         ts_group,
                         true,
                     )?;
@@ -480,6 +495,7 @@ mod tests {
             fields: BTreeMap::from([("vol".to_string(), "V".to_string())]),
             intraday_watch: None,
             similarity_score: None,
+            five_day_score: None,
             composite_weights: None,
             watch_hint: None,
         }])

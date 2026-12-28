@@ -17,14 +17,14 @@ use serde::Serialize;
 use crate::{
     crawler::{SinaQuote, default_realtime_index_ts_codes},
     data::tools::{
-        CyqChenFieldInjector, FundamentalFieldInjector, SimilarityRankFieldInjector,
-        calc_zhang_pct, collect_used_fundamental_runtime_keys, inject_stock_extra_fields,
-        rt_max_len,
+        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
+        SimilarityRankFieldInjector, calc_zhang_pct, collect_used_five_day_runtime_keys_with_source,
+        collect_used_fundamental_runtime_keys, inject_stock_extra_fields, rt_max_len,
     },
     data::{
-        DataReader, RowData, SIMILARITY_RUNTIME_FIELDS, ind_toml_path, load_stock_list,
-        load_trade_date_list, result_db_path, score_rule_path, similarity_active_config_key,
-        similarity_db_path, source_db_path,
+        DataReader, RowData, SIMILARITY_RUNTIME_FIELDS, five_day_intraday_db_path, ind_toml_path,
+        load_stock_list, load_trade_date_list, result_db_path, score_rule_path,
+        similarity_active_config_key, similarity_db_path, source_db_path,
     },
     download::ind_calc::{IndsCache, cache_ind_build, calc_inds_into_rt_lossy},
     expr::{
@@ -110,9 +110,10 @@ pub struct AllMarketStrategyTrigger {
     pub progress: Option<f64>,
     pub intraday_watch: Option<f64>,
     pub similarity_score: Option<f64>,
+    pub five_day_score: Option<f64>,
     pub composite_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub composite_weights: Option<[f64; 3]>,
+    pub composite_weights: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -148,6 +149,7 @@ pub struct AllMarketMonitorRow {
     pub max_trigger_progress: Option<f64>,
     pub max_intraday_watch: Option<f64>,
     pub max_similarity_score: Option<f64>,
+    pub max_five_day_score: Option<f64>,
     pub composite_score: Option<f64>,
     pub similarity_rank: Option<i64>,
     pub similarity_defense_rank: Option<i64>,
@@ -299,7 +301,8 @@ struct ScoreRuleLayerCacheEntry {
     stamp: Option<(Option<std::time::SystemTime>, u64)>,
     watch_templates: Arc<Vec<IntradayMonitorTemplate>>,
     similarity_templates: Arc<Vec<IntradayMonitorTemplate>>,
-    composite_weights: Arc<HashMap<String, [f64; 3]>>,
+    five_day_templates: Arc<Vec<IntradayMonitorTemplate>>,
+    composite_weights: Arc<HashMap<String, [f64; 4]>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -637,6 +640,7 @@ fn load_rank_context(
                         progress,
                         intraday_watch: None,
                         similarity_score: None,
+                        five_day_score: None,
                         composite_score: None,
                         composite_weights: None,
                     });
@@ -911,6 +915,7 @@ fn cached_score_rule_layers(source_path: &str) -> Arc<ScoreRuleLayerCacheEntry> 
     }
     let mut watch_templates = Vec::new();
     let mut similarity_templates = Vec::new();
+    let mut five_day_templates = Vec::new();
     let mut composite_weights = HashMap::new();
     if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
         for r in cfg.rule.into_iter().filter(|r| r.enabled) {
@@ -939,13 +944,26 @@ fn cached_score_rule_layers(source_path: &str) -> Arc<ScoreRuleLayerCacheEntry> 
                     expression: expr.to_string(),
                 });
             }
-            composite_weights.insert(id, r.composite_weights.unwrap_or([1.0, 1.0, 1.0]));
+            if let Some(expr) = r
+                .five_day_score
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                five_day_templates.push(IntradayMonitorTemplate {
+                    id: id.clone(),
+                    name: r.name.clone(),
+                    expression: expr.to_string(),
+                });
+            }
+            composite_weights.insert(id, r.composite_weights.unwrap_or([1.0, 1.0, 1.0, 0.0]));
         }
     }
     let entry = Arc::new(ScoreRuleLayerCacheEntry {
         stamp,
         watch_templates: Arc::new(watch_templates),
         similarity_templates: Arc::new(similarity_templates),
+        five_day_templates: Arc::new(five_day_templates),
         composite_weights: Arc::new(composite_weights),
     });
     if let Ok(mut guard) = cache.lock() {
@@ -958,7 +976,8 @@ fn compute_trigger_composite_score(
     progress: Option<f64>,
     intraday_watch: Option<f64>,
     similarity_score: Option<f64>,
-    weights: [f64; 3],
+    five_day_score: Option<f64>,
+    weights: [f64; 4],
 ) -> Option<f64> {
     let mut weighted_sum = 0.0_f64;
     let mut active_weight = 0.0_f64;
@@ -966,6 +985,7 @@ fn compute_trigger_composite_score(
         (progress, weights[0]),
         (intraday_watch, weights[1]),
         (similarity_score, weights[2]),
+        (five_day_score, weights[3]),
     ] {
         if weight.is_finite()
             && weight > 0.0
@@ -1038,6 +1058,7 @@ fn cached_template_runtime(
         result_db_path(source_path),
         ind_toml_path(source_path),
         similarity_db_path(source_path),
+        five_day_intraday_db_path(source_path),
     ]
     .map(|path| {
         std::fs::metadata(path)
@@ -1090,6 +1111,8 @@ fn cached_template_runtime(
     let mut required_runtime_keys = collect_intraday_template_runtime_keys(&ready_programs);
     let cyq_chen_runtime_keys = collect_intraday_template_cyq_chen_keys(&ready_programs);
     let fundamental_runtime_keys = collect_used_fundamental_runtime_keys(&ready_programs);
+    let five_day_runtime_keys =
+        collect_used_five_day_runtime_keys_with_source(source_path, &ready_programs);
     let similarity_rank_keys = SIMILARITY_RUNTIME_FIELDS
         .iter()
         .copied()
@@ -1135,7 +1158,8 @@ fn cached_template_runtime(
         || indicator_warmup_need > 0
         || uses_similarity_rank
         || !cyq_chen_runtime_keys.is_empty()
-        || !fundamental_runtime_keys.is_empty();
+        || !fundamental_runtime_keys.is_empty()
+        || !five_day_runtime_keys.is_empty();
     let need_rows = template_warmup_need.max(indicator_warmup_need) + 1;
     let ts_codes = stocks
         .iter()
@@ -1230,6 +1254,7 @@ fn cached_template_runtime(
     let cyq_injector = CyqChenFieldInjector::new(source_path, &cyq_chen_runtime_keys);
     let fundamental_injector =
         FundamentalFieldInjector::new(source_path, &fundamental_runtime_keys);
+    let five_day_injector = FiveDayFieldInjector::new(source_path, &five_day_runtime_keys);
     let similarity_rank_injector =
         SimilarityRankFieldInjector::new(source_path, uses_similarity_rank);
 
@@ -1258,6 +1283,10 @@ fn cached_template_runtime(
         for (ts_code, row_data) in &mut prepared_rows {
             let _ = fundamental_injector.inject(row_data, ts_code);
         }
+    }
+
+    if !five_day_runtime_keys.is_empty() {
+        let _ = five_day_injector.inject_batch(&mut prepared_rows);
     }
 
     let base_stocks: HashMap<String, CachedStockRuntimeBase> = prepared_rows
@@ -1802,6 +1831,7 @@ fn build_rows(
                 max_trigger_progress: rank.and_then(|item| item.max_trigger_progress),
                 max_intraday_watch: None,
                 max_similarity_score: None,
+                max_five_day_score: None,
                 composite_score: None,
                 similarity_rank: rank.and_then(|item| item.similarity_rank),
                 similarity_defense_rank: rank.and_then(|item| item.similarity_defense_rank),
@@ -2104,11 +2134,14 @@ pub fn get_all_market_monitor_snapshot(
     let rank_source_stamp = {
         let result_db = result_db_path(source_path);
         let similarity_db = similarity_db_path(source_path);
+        let five_day_db = five_day_intraday_db_path(source_path);
         let stamps = [
             result_db.with_extension("db.wal"),
             result_db,
             similarity_db.with_extension("db.wal"),
             similarity_db,
+            five_day_db.with_extension("db.wal"),
+            five_day_db,
             score_rule_path(source_path),
         ]
         .map(|path| {
@@ -2416,10 +2449,13 @@ pub fn get_all_market_monitor_snapshot(
         let sim_runtime_keys = collect_intraday_template_runtime_keys(&ready_sim_programs);
         let sim_cyq_keys = collect_intraday_template_cyq_chen_keys(&ready_sim_programs);
         let sim_fund_keys = collect_used_fundamental_runtime_keys(&ready_sim_programs);
+        let sim_five_day_keys =
+            collect_used_five_day_runtime_keys_with_source(source_path, &ready_sim_programs);
         let needs_history_for_sim = sim_warmup > 0
             || !sim_runtime_keys.is_empty()
             || !sim_cyq_keys.is_empty()
-            || !sim_fund_keys.is_empty();
+            || !sim_fund_keys.is_empty()
+            || !sim_five_day_keys.is_empty();
 
         if needs_history_for_sim {
             if let Ok(entry) = cached_template_runtime(
@@ -2531,6 +2567,43 @@ pub fn get_all_market_monitor_snapshot(
                 });
         }
     }
+    if let Some(layers) = &rule_layers
+        && !layers.five_day_templates.is_empty()
+        && !triggered_stocks.is_empty()
+        && let Ok(entry) = cached_template_runtime(
+            source_path,
+            &triggered_stocks,
+            &layers.five_day_templates,
+            TemplateRuntimeDataMode::History,
+        )
+    {
+        rows.par_iter_mut().for_each(|row| {
+            let has_five_day_trigger = row.strategy_triggers.iter().any(|trigger| {
+                matches!(
+                    entry.compiled_templates.get(&trigger.rule_id),
+                    Some(CompiledIntradayMonitorTemplate::Ready(_))
+                )
+            });
+            if !has_five_day_trigger {
+                return;
+            }
+            let Some(base) = entry.base_stocks.get(&row.ts_code) else {
+                return;
+            };
+            let (mut runtime, series_len) = build_historical_runtime(&entry, base);
+            for trigger in &mut row.strategy_triggers {
+                let Some(CompiledIntradayMonitorTemplate::Ready(compiled)) =
+                    entry.compiled_templates.get(&trigger.rule_id)
+                else {
+                    continue;
+                };
+                trigger.five_day_score =
+                    eval_other_sort_value(&mut runtime, compiled, series_len)
+                        .ok()
+                        .flatten();
+            }
+        });
+    }
     if let Some(layers) = &rule_layers {
         for row in &mut rows {
             if row.strategy_triggers.is_empty() {
@@ -2541,12 +2614,13 @@ pub fn get_all_market_monitor_snapshot(
                     .composite_weights
                     .get(&trigger.rule_id)
                     .copied()
-                    .unwrap_or([1.0, 1.0, 1.0]);
+                    .unwrap_or([1.0, 1.0, 1.0, 0.0]);
                 trigger.composite_weights = Some(weights);
                 trigger.composite_score = compute_trigger_composite_score(
                     trigger.progress,
                     trigger.intraday_watch,
                     trigger.similarity_score,
+                    trigger.five_day_score,
                     weights,
                 );
             }
@@ -2554,6 +2628,11 @@ pub fn get_all_market_monitor_snapshot(
                 .strategy_triggers
                 .iter()
                 .filter_map(|trigger| trigger.similarity_score)
+                .reduce(f64::max);
+            row.max_five_day_score = row
+                .strategy_triggers
+                .iter()
+                .filter_map(|trigger| trigger.five_day_score)
                 .reduce(f64::max);
             row.composite_score = row
                 .strategy_triggers
@@ -3186,6 +3265,7 @@ mod tests {
                     progress: Some(82.0),
                     intraday_watch: None,
                     similarity_score: None,
+                    five_day_score: None,
                     composite_score: None,
                     composite_weights: None,
                 }],
@@ -3725,17 +3805,40 @@ mod tests {
 
     #[test]
     fn compute_trigger_composite_score_respects_rule_weights_and_missing_dims() {
-        let full =
-            compute_trigger_composite_score(Some(60.0), Some(50.0), Some(80.0), [2.0, 2.0, 1.0]);
+        let full = compute_trigger_composite_score(
+            Some(60.0),
+            Some(50.0),
+            Some(80.0),
+            Some(40.0),
+            [2.0, 2.0, 1.0, 0.0],
+        );
         assert!((full.unwrap() - 60.0).abs() < 1e-9);
-        let pre_open =
-            compute_trigger_composite_score(Some(60.0), None, Some(90.0), [2.0, 2.0, 1.0]);
+        let with_f5 = compute_trigger_composite_score(
+            Some(60.0),
+            Some(50.0),
+            Some(80.0),
+            Some(40.0),
+            [2.0, 2.0, 1.0, 1.0],
+        );
+        assert!((with_f5.unwrap() - 340.0 / 6.0).abs() < 1e-9);
+        let pre_open = compute_trigger_composite_score(
+            Some(60.0),
+            None,
+            Some(90.0),
+            None,
+            [2.0, 2.0, 1.0, 1.0],
+        );
         assert!((pre_open.unwrap() - 70.0).abs() < 1e-9);
-        let no_watch =
-            compute_trigger_composite_score(Some(60.0), Some(10.0), Some(90.0), [2.0, 0.0, 1.0]);
+        let no_watch = compute_trigger_composite_score(
+            Some(60.0),
+            Some(10.0),
+            Some(90.0),
+            None,
+            [2.0, 0.0, 1.0, 0.0],
+        );
         assert!((no_watch.unwrap() - 70.0).abs() < 1e-9);
         assert_eq!(
-            compute_trigger_composite_score(None, None, None, [2.0, 2.0, 1.0]),
+            compute_trigger_composite_score(None, None, None, None, [2.0, 2.0, 1.0, 1.0]),
             None
         );
     }

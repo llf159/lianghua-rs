@@ -11,6 +11,7 @@ pub mod download_state;
 pub mod dragon_tiger_data;
 pub mod expr_validation;
 pub mod extras;
+pub mod five_day_fields;
 pub mod five_day_intraday_data;
 pub mod fundamental_fields;
 pub mod panel;
@@ -1833,6 +1834,22 @@ fn default_enabled() -> bool {
     true
 }
 
+pub fn deserialize_composite_weights<'de, D>(deserializer: D) -> Result<Option<[f64; 4]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<f64>>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(v) if v.len() == 3 => Ok(Some([v[0], v[1], v[2], 0.0])),
+        Some(v) if v.len() == 4 => Ok(Some([v[0], v[1], v[2], v[3]])),
+        Some(v) => Err(serde::de::Error::custom(format!(
+            "composite_weights 须为 3 或 4 个数字，当前长度={}",
+            v.len()
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoreRule {
@@ -1853,7 +1870,13 @@ pub struct ScoreRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity_score: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub composite_weights: Option<[f64; 3]>,
+    pub five_day_score: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_composite_weights"
+    )]
+    pub composite_weights: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_hint: Option<String>,
 }
@@ -1950,6 +1973,7 @@ pub fn strip_score_rule_non_calc_fields(text: &str) -> String {
         let matched_non_calc_val = [
             "intraday_watch",
             "similarity_score",
+            "five_day_score",
             "composite_weights",
             "watch_hint",
             "explain",
@@ -2116,17 +2140,31 @@ impl ScoreConfig {
                 lianghua_core::tracking::TrackExpression::compile(similarity_expr, &HashSet::new())
                     .map_err(|error| format!("第{n}条规则({name}) similarity_score：{error}"))?;
             }
-            if let Some([w_progress, w_watch, w_sim]) = r.composite_weights {
+            if let Some(five_day_expr) = r
+                .five_day_score
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                validator
+                    .validate_expression(five_day_expr)
+                    .map_err(|error| format!("第{n}条规则({name}) five_day_score：{error}"))?;
+                lianghua_core::tracking::TrackExpression::compile(five_day_expr, &HashSet::new())
+                    .map_err(|error| format!("第{n}条规则({name}) five_day_score：{error}"))?;
+            }
+            if let Some([w_progress, w_watch, w_sim, w_five_day]) = r.composite_weights {
                 if !w_progress.is_finite()
                     || !w_watch.is_finite()
                     || !w_sim.is_finite()
+                    || !w_five_day.is_finite()
                     || w_progress < 0.0
                     || w_watch < 0.0
                     || w_sim < 0.0
-                    || (w_progress + w_watch + w_sim) <= 0.0
+                    || w_five_day < 0.0
+                    || (w_progress + w_watch + w_sim + w_five_day) <= 0.0
                 {
                     return Err(format!(
-                        "第{n}条规则({name}) composite_weights 须为3个非负有限数字且总和大于0"
+                        "第{n}条规则({name}) composite_weights 须为非负有限数字且总和大于0"
                     ));
                 }
             }
@@ -2166,6 +2204,7 @@ pub enum IndicatorScope {
     Stock,
     Market,
     CrossSection,
+    FiveDay,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -2210,7 +2249,7 @@ impl IndsData {
             if name.starts_with("__CS_INTERNAL_") {
                 return Err("指标名不能使用内部前缀__CS_INTERNAL_".into());
             }
-            if ind.scope != IndicatorScope::Stock
+            if matches!(ind.scope, IndicatorScope::Market | IndicatorScope::CrossSection)
                 && (STOCK_DATA_RUNTIME_FIELDS.iter().any(|field| {
                     field.runtime_key == name || field.db_column.eq_ignore_ascii_case(name)
                 }) || RUNTIME_INDEX_COLS.iter().any(|(_, key)| *key == name)

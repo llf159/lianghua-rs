@@ -397,6 +397,30 @@ fn validate_expr(
                     }
                     Ok(StaticValue::Series)
                 }
+                ExpressionFunction::AllSum
+                | ExpressionFunction::AllMean
+                | ExpressionFunction::AllStd
+                | ExpressionFunction::AllMedian
+                | ExpressionFunction::AllMin
+                | ExpressionFunction::AllMax
+                | ExpressionFunction::AllKurt => {
+                    if !(1..=2).contains(&arg_values.len()) {
+                        return Err(format!("{canonical}需要1或2个参数"));
+                    }
+                    Ok(StaticValue::Scalar)
+                }
+                ExpressionFunction::AllCount => {
+                    if arg_values.len() != 1 {
+                        return Err("ALL_COUNT需要1个参数".to_string());
+                    }
+                    Ok(StaticValue::Scalar)
+                }
+                ExpressionFunction::AllCorr => {
+                    if !(2..=3).contains(&arg_values.len()) {
+                        return Err("ALL_CORR需要2或3个参数".to_string());
+                    }
+                    Ok(StaticValue::Scalar)
+                }
                 ExpressionFunction::If => {
                     if arg_values.len() != 3 {
                         return Err("IF需要3个参数".to_string());
