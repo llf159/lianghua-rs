@@ -3,12 +3,14 @@ import type { IndicatorDbCompare, IndicatorDbDiffItem } from '../../../apis/data
 import '../css/IndicatorDbComparePanel.css'
 
 type FilterMode = 'all' | 'diff' | 'market' | 'cross_section' | 'stock' | 'five_day'
+type ScopeGroup = 'all' | 'main' | 'five_day'
 
 type IndicatorDbComparePanelProps = {
   compare: IndicatorDbCompare | null
   loading?: boolean
   defaultExpanded?: boolean
   defaultFilter?: FilterMode
+  scopeGroup?: ScopeGroup
   onRefresh?: () => void
 }
 
@@ -37,6 +39,7 @@ export default function IndicatorDbComparePanel({
   loading = false,
   defaultExpanded = true,
   defaultFilter = 'all',
+  scopeGroup = 'all',
   onRefresh,
 }: IndicatorDbComparePanelProps) {
   const [expanded, setExpanded] = useState(defaultExpanded)
@@ -52,14 +55,61 @@ export default function IndicatorDbComparePanel({
     [compare],
   )
 
-  const diffCount =
-    (compare?.missingInDbCount ?? 0) +
-    (compare?.extraInDbCount ?? 0) +
-    (compare?.changedCount ?? 0)
+  const scopedItems = useMemo(() => {
+    const items = compare?.items ?? []
+    if (scopeGroup === 'main') {
+      return items.filter((item) => item.scope !== 'five_day')
+    }
+    if (scopeGroup === 'five_day') {
+      return items.filter((item) => item.scope === 'five_day')
+    }
+    return items
+  }, [compare, scopeGroup])
+
+  const scopedStats = useMemo(() => {
+    let synced = 0
+    let missing = 0
+    let extra = 0
+    let changed = 0
+    for (const item of scopedItems) {
+      if (item.status === 'synced') synced += 1
+      else if (item.status === 'missing_in_db') missing += 1
+      else if (item.status === 'extra_in_db') extra += 1
+      else if (item.status === 'definition_changed') changed += 1
+    }
+    const panelSigMismatch = scopeGroup !== 'five_day' && compare?.panelSignatureMatches === false
+    const panelDirty = scopeGroup !== 'five_day' && Boolean(compare?.panelDirtyFrom)
+    const hasDiff = missing > 0 || extra > 0 || changed > 0 || panelSigMismatch || panelDirty
+    let summary = ''
+    if (scopeGroup === 'all' && compare) {
+      summary = compare.summary
+    } else if (!hasDiff) {
+      summary =
+        scopeGroup === 'five_day'
+          ? `五日分时指标与 five_day_intraday.db 完全一致（共 ${synced} 项）`
+          : `ind.toml 与主行情库完全一致（共 ${synced} 项）`
+    } else {
+      const parts: string[] = []
+      if (missing > 0) parts.push(`库中缺失 ${missing} 项`)
+      if (changed > 0) parts.push(`定义变更 ${changed} 项`)
+      if (extra > 0) parts.push(`库中多余 ${extra} 项`)
+      if (panelSigMismatch && changed === 0) parts.push('面板签名不一致')
+      if (panelDirty && compare?.panelDirtyFrom) parts.push(`面板待刷新起点 ${compare.panelDirtyFrom}`)
+      summary = `存在差异：${parts.join('，')}`
+    }
+    return {
+      synced,
+      missing,
+      extra,
+      changed,
+      diffCount: missing + extra + changed,
+      hasDiff,
+      summary,
+    }
+  }, [compare, scopedItems, scopeGroup])
 
   const filteredItems = useMemo(() => {
-    const items = compare?.items ?? []
-    return items.filter((item) => {
+    return scopedItems.filter((item) => {
       if (filterMode === 'diff') return item.status !== 'synced'
       if (filterMode === 'market') return item.scope === 'market'
       if (filterMode === 'cross_section') return item.scope === 'cross_section'
@@ -67,14 +117,21 @@ export default function IndicatorDbComparePanel({
       if (filterMode === 'stock') return item.scope === 'stock'
       return true
     })
-  }, [compare, filterMode])
+  }, [scopedItems, filterMode])
+
+  const panelTitle =
+    scopeGroup === 'five_day'
+      ? '五日分时指标与 five_day_intraday.db 对比'
+      : scopeGroup === 'main'
+        ? 'ind.toml 与主行情库结构对比'
+        : 'ind.toml 与数据库结构对比'
 
   if (!compare) {
     return (
       <div className="ind-cmp-panel">
         <div className="ind-cmp-head">
           <div className="ind-cmp-title-group">
-            <strong>ind.toml 与数据库结构对比</strong>
+            <strong>{panelTitle}</strong>
             <span className="ind-cmp-muted">
               {loading ? '正在读取数据库结构...' : '暂无对比数据'}
             </span>
@@ -96,12 +153,12 @@ export default function IndicatorDbComparePanel({
 
   const badgeClass = compare.error
     ? 'ind-cmp-badge is-error'
-    : compare.hasDiff
+    : scopedStats.hasDiff
       ? 'ind-cmp-badge is-warn'
       : 'ind-cmp-badge is-ok'
   const badgeText = compare.error
     ? '读取失败'
-    : compare.hasDiff
+    : scopedStats.hasDiff
       ? '存在差异'
       : '完全一致'
 
@@ -109,24 +166,26 @@ export default function IndicatorDbComparePanel({
     <div className="ind-cmp-panel">
       <div className="ind-cmp-head">
         <div className="ind-cmp-title-group">
-          <strong>ind.toml 与数据库结构对比</strong>
+          <strong>{panelTitle}</strong>
           <span className={badgeClass}>{badgeText}</span>
-          <span className="ind-cmp-summary">{compare.summary}</span>
+          <span className="ind-cmp-summary">{scopedStats.summary}</span>
         </div>
         <div className="ind-cmp-actions">
-          <button
-            type="button"
-            className="ind-cmp-btn"
-            onClick={() => setShowSchema((v) => !v)}
-          >
-            {showSchema ? '收起库表结构' : '查看库表结构'}
-          </button>
+          {scopeGroup !== 'five_day' ? (
+            <button
+              type="button"
+              className="ind-cmp-btn"
+              onClick={() => setShowSchema((v) => !v)}
+            >
+              {showSchema ? '收起库表结构' : '查看库表结构'}
+            </button>
+          ) : null}
           <button
             type="button"
             className="ind-cmp-btn"
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded ? '收起对比明细' : `展开对比明细 (${compare.items.length})`}
+            {expanded ? '收起对比明细' : `展开对比明细 (${scopedItems.length})`}
           </button>
           {onRefresh ? (
             <button
@@ -145,6 +204,24 @@ export default function IndicatorDbComparePanel({
         <div className="ind-cmp-error">{compare.error}</div>
       ) : null}
 
+      {scopeGroup === 'five_day' ? (
+        <div className="ind-cmp-struct-grid">
+          <div className="ind-cmp-struct-card">
+            <div className="ind-cmp-struct-title">
+              <span>五日分时指标表 · five_day_intraday_ind</span>
+              <span className={!scopedStats.hasDiff ? 'ind-cmp-pill is-ok' : 'ind-cmp-pill is-warn'}>
+                {!scopedStats.hasDiff ? '已对齐' : '待同步'}
+              </span>
+            </div>
+            <div className="ind-cmp-struct-meta">
+              <span>配置 {scopedItems.filter((item) => item.inToml).length} 项</span>
+              <span>已落库 {scopedStats.synced} 项</span>
+              <span>缺失 {scopedStats.missing} 项</span>
+              {scopedStats.extra > 0 ? <span>残留 {scopedStats.extra} 项</span> : null}
+            </div>
+          </div>
+        </div>
+      ) : (
       <div className="ind-cmp-struct-grid">
         <div className="ind-cmp-struct-card">
           <div className="ind-cmp-struct-title">
@@ -194,8 +271,9 @@ export default function IndicatorDbComparePanel({
           </div>
         </div>
       </div>
+      )}
 
-      {showSchema ? (
+      {scopeGroup !== 'five_day' && showSchema ? (
         <div className="ind-cmp-schema-box">
           <div className="ind-cmp-schema-path">数据库路径：{compare.dbPath}</div>
           <div className="ind-cmp-schema-row">
@@ -230,14 +308,27 @@ export default function IndicatorDbComparePanel({
           <div className="ind-cmp-filter-row">
             <div className="ind-cmp-filter-tabs">
               {(
-                [
-                  ['all', `全部 (${compare.items.length})`],
-                  ['diff', `仅差异 (${diffCount})`],
-                  ['market', '市场'],
-                  ['cross_section', '横截面'],
-                  ['five_day', '五日分时'],
-                  ['stock', '逐股'],
-                ] as const
+                scopeGroup === 'five_day'
+                  ? ([
+                      ['all', `全部 (${scopedItems.length})`],
+                      ['diff', `仅差异 (${scopedStats.diffCount})`],
+                    ] as const)
+                  : scopeGroup === 'main'
+                    ? ([
+                        ['all', `全部 (${scopedItems.length})`],
+                        ['diff', `仅差异 (${scopedStats.diffCount})`],
+                        ['market', '市场'],
+                        ['cross_section', '横截面'],
+                        ['stock', '逐股'],
+                      ] as const)
+                    : ([
+                        ['all', `全部 (${scopedItems.length})`],
+                        ['diff', `仅差异 (${scopedStats.diffCount})`],
+                        ['market', '市场'],
+                        ['cross_section', '横截面'],
+                        ['five_day', '五日分时'],
+                        ['stock', '逐股'],
+                      ] as const)
               ).map(([mode, label]) => (
                 <button
                   key={mode}

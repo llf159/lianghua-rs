@@ -109,6 +109,30 @@ pub fn replace_five_day_intraday_batch_with_inds(
     if items.is_empty() {
         return Ok(0);
     }
+    let precomputed: Vec<(FiveDayIntradayData, Vec<(String, f64)>)> = items
+        .par_iter()
+        .map(|item| {
+            let inds = if ind_defs.is_empty() {
+                Vec::new()
+            } else {
+                eval_five_day_indicators(item, ind_defs)
+            };
+            (item.clone(), inds)
+        })
+        .collect();
+    let (saved_bars, _) = replace_five_day_intraday_batch_precomputed(conn, &precomputed)?;
+    Ok(saved_bars)
+}
+
+/// 批量写入已在工作线程预计算完五日指标的股票数据，避免持库锁占用 CPU。
+/// 返回 `(写入分钟条数, 写入指标条数)`。
+pub fn replace_five_day_intraday_batch_precomputed(
+    conn: &mut Connection,
+    items: &[(FiveDayIntradayData, Vec<(String, f64)>)],
+) -> Result<(usize, usize), String> {
+    if items.is_empty() {
+        return Ok((0, 0));
+    }
 
     let updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let tx = conn
@@ -122,7 +146,7 @@ pub fn replace_five_day_intraday_batch_with_inds(
         let mut del_days = tx
             .prepare("DELETE FROM five_day_intraday_days WHERE ts_code = ?")
             .map_err(|error| format!("预编译删除旧日摘要失败: {error}"))?;
-        for item in items {
+        for (item, _) in items {
             del_bars
                 .execute(params![item.ts_code.as_str()])
                 .map_err(|error| format!("删除旧分钟行失败 {}: {error}", item.ts_code))?;
@@ -141,7 +165,7 @@ pub fn replace_five_day_intraday_batch_with_inds(
             .appender("five_day_intraday_days")
             .map_err(|error| format!("创建日摘要 Appender 失败: {error}"))?;
 
-        for item in items {
+        for (item, _) in items {
             let src = source_code(item.source);
             for day in &item.days {
                 days_app
@@ -187,14 +211,19 @@ pub fn replace_five_day_intraday_batch_with_inds(
         }
     }
 
-    if !ind_defs.is_empty() {
+    let mut saved_inds = 0usize;
+    let has_any_inds = items.iter().any(|(_, inds)| !inds.is_empty());
+    if has_any_inds {
         let mut upsert_ind = tx
             .prepare(
                 "INSERT OR REPLACE INTO five_day_intraday_ind \
                  (ts_code, trade_date, name, value, updated_at) VALUES (?, ?, ?, ?, ?)",
             )
             .map_err(|error| format!("预编译写入五日分时指标失败: {error}"))?;
-        for item in items {
+        for (item, inds) in items {
+            if inds.is_empty() {
+                continue;
+            }
             let Some(last_date) = item
                 .days
                 .last()
@@ -203,7 +232,7 @@ pub fn replace_five_day_intraday_batch_with_inds(
             else {
                 continue;
             };
-            for (name, val) in eval_five_day_indicators(item, ind_defs) {
+            for (name, val) in inds {
                 upsert_ind
                     .execute(params![
                         item.ts_code.as_str(),
@@ -218,13 +247,14 @@ pub fn replace_five_day_intraday_batch_with_inds(
                             item.ts_code, last_date, name
                         )
                     })?;
+                saved_inds += 1;
             }
         }
     }
 
     tx.commit()
         .map_err(|error| format!("提交五日分钟写入事务失败: {error}"))?;
-    Ok(saved_bars)
+    Ok((saved_bars, saved_inds))
 }
 
 pub fn checkpoint_five_day_intraday(conn: &Connection) -> Result<(), String> {

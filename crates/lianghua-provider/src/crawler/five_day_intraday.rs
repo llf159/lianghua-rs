@@ -119,6 +119,26 @@ impl Default for FiveDayBatchConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FiveDaySourceStatus {
+    pub source: &'static str,
+    pub state: &'static str,
+    pub succeeded: usize,
+    pub errors: usize,
+}
+
+impl FiveDayIntradaySource {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Eastmoney => "eastmoney",
+            Self::Tencent => "tencent",
+            Self::Sina => "sina",
+            Self::Wscn => "wscn",
+            Self::Tonghuashun => "tonghuashun",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct FiveDayBatchSummary {
     pub total: usize,
@@ -639,8 +659,37 @@ struct BatchState {
     queue: VecDeque<BatchTask>,
     next_start: Vec<Instant>,
     cooldown_until: Vec<Option<Instant>>,
+    last_ok: Vec<Option<bool>>,
     in_flight: usize,
     summary: FiveDayBatchSummary,
+}
+
+impl BatchState {
+    fn snapshot_source_statuses(&self, sources: &[FiveDayIntradaySource], now: Instant) -> Vec<FiveDaySourceStatus> {
+        sources
+            .iter()
+            .enumerate()
+            .map(|(idx, source)| {
+                let succeeded = *self.summary.succeeded_by_source.get(source).unwrap_or(&0);
+                let errors = *self.summary.errors_by_source.get(source).unwrap_or(&0);
+                let state = if self.cooldown_until[idx].is_some_and(|until| until > now) {
+                    "cooling_down"
+                } else if self.last_ok[idx] == Some(true) {
+                    "available"
+                } else if self.last_ok[idx] == Some(false) {
+                    "retrying"
+                } else {
+                    "waiting"
+                };
+                FiveDaySourceStatus {
+                    source: source.key(),
+                    state,
+                    succeeded,
+                    errors,
+                }
+            })
+            .collect()
+    }
 }
 
 /// 多源分流并发批量拉取五日分钟走势：
@@ -655,6 +704,18 @@ pub fn fetch_five_day_intraday_batch<F>(
 where
     F: Fn(Result<FiveDayIntradayData, (String, String)>) + Send + Sync,
 {
+    fetch_five_day_intraday_batch_with_status(ts_codes, config, |res, _statuses| on_result(res))
+}
+
+/// 与 [`fetch_five_day_intraday_batch`] 相同，但在每次回调时额外提供各数据源实时状态快照。
+pub fn fetch_five_day_intraday_batch_with_status<F>(
+    ts_codes: &[String],
+    config: &FiveDayBatchConfig,
+    on_result: F,
+) -> FiveDayBatchSummary
+where
+    F: Fn(Result<FiveDayIntradayData, (String, String)>, Vec<FiveDaySourceStatus>) + Send + Sync,
+{
     let sources: Vec<FiveDayIntradaySource> = if config.sources.is_empty() {
         FiveDayBatchConfig::default().sources
     } else {
@@ -662,6 +723,15 @@ where
     };
     let source_count = sources.len().min(8);
     let sources = sources[..source_count].to_vec();
+    let initial_statuses: Vec<FiveDaySourceStatus> = sources
+        .iter()
+        .map(|s| FiveDaySourceStatus {
+            source: s.key(),
+            state: "waiting",
+            succeeded: 0,
+            errors: 0,
+        })
+        .collect();
     let mut queue = VecDeque::with_capacity(ts_codes.len());
     let mut unsupported_failed = 0usize;
     for code in ts_codes {
@@ -673,10 +743,13 @@ where
         }
         if mask == 0 {
             unsupported_failed += 1;
-            on_result(Err((
-                code.clone(),
-                format!("当前配置的数据源均不支持标的: {code}"),
-            )));
+            on_result(
+                Err((
+                    code.clone(),
+                    format!("当前配置的数据源均不支持标的: {code}"),
+                )),
+                initial_statuses.clone(),
+            );
         } else {
             queue.push_back(BatchTask {
                 ts_code: code.clone(),
@@ -691,6 +764,7 @@ where
             queue,
             next_start: vec![now; source_count],
             cooldown_until: vec![None; source_count],
+            last_ok: vec![None; source_count],
             in_flight: 0,
             summary: FiveDayBatchSummary {
                 total: ts_codes.len(),
@@ -704,6 +778,7 @@ where
     let workers_per_source = config.workers_per_source.max(1);
 
     thread::scope(|scope| {
+        let sources_ref = &sources;
         for (src_idx, &source) in sources.iter().enumerate() {
             let bit = 1u8 << src_idx;
             for _ in 0..workers_per_source {
@@ -771,26 +846,32 @@ where
                         );
 
                         let (lock, cvar) = &*shared;
-                        let mut deliver: Option<Result<FiveDayIntradayData, (String, String)>> =
-                            None;
+                        let mut deliver: Option<(
+                            Result<FiveDayIntradayData, (String, String)>,
+                            Vec<FiveDaySourceStatus>,
+                        )> = None;
                         {
                             let mut state = match lock.lock() {
                                 Ok(s) => s,
                                 Err(_) => return,
                             };
+                            let now = Instant::now();
                             state.in_flight -= 1;
                             match res {
                                 Ok(data) => {
+                                    state.last_ok[src_idx] = Some(true);
                                     state.summary.succeeded += 1;
                                     *state.summary.succeeded_by_source.entry(source).or_insert(0) +=
                                         1;
-                                    deliver = Some(Ok(data));
+                                    let statuses =
+                                        state.snapshot_source_statuses(sources_ref, now);
+                                    deliver = Some((Ok(data), statuses));
                                 }
                                 Err(err) => {
+                                    state.last_ok[src_idx] = Some(false);
                                     *state.summary.errors_by_source.entry(source).or_insert(0) += 1;
                                     if is_throttle_error(&err) {
-                                        state.cooldown_until[src_idx] =
-                                            Some(Instant::now() + cooldown);
+                                        state.cooldown_until[src_idx] = Some(now + cooldown);
                                     }
                                     let next_mask = task.remaining_mask & !bit;
                                     if next_mask != 0 {
@@ -800,14 +881,16 @@ where
                                         });
                                     } else {
                                         state.summary.failed += 1;
-                                        deliver = Some(Err((task.ts_code, err)));
+                                        let statuses =
+                                            state.snapshot_source_statuses(sources_ref, now);
+                                        deliver = Some((Err((task.ts_code, err)), statuses));
                                     }
                                 }
                             }
                             cvar.notify_all();
                         }
-                        if let Some(item) = deliver {
-                            on_result(item);
+                        if let Some((item, statuses)) = deliver {
+                            on_result(item, statuses);
                         }
                     }
                 });

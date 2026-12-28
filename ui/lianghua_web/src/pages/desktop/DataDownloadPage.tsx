@@ -146,9 +146,11 @@ function formatPhaseLabel(phase: string | null | undefined) {
     case 'dragon_tiger_done':
       return '龙虎榜下载完成'
     case 'download_five_day_intraday':
-      return '多源并发拉取五日分钟'
+      return '拉取并计算指标'
+    case 'checkpoint_five_day_intraday':
+      return '整理落库'
     case 'five_day_intraday_done':
-      return '五日分钟下载完成'
+      return '五日分钟同步完成'
     case 'rebuild_incremental_concept_performance':
       return '维护本轮概念表现'
     case 'rebuild_concept_performance':
@@ -310,7 +312,7 @@ function getProgressWorkflow(action: string | null | undefined) {
     case 'rebuild-concept-performance':
       return ['rebuild_concept_performance'] as ProgressWorkflowStep[]
     case 'download-five-day-intraday':
-      return ['download_five_day_intraday'] as ProgressWorkflowStep[]
+      return ['download_five_day_intraday', 'checkpoint_five_day_intraday'] as ProgressWorkflowStep[]
     case 'repair-concept-most-related':
       return ['repair_concept_most_related'] as ProgressWorkflowStep[]
     default:
@@ -601,6 +603,7 @@ function IndependentDownloadProgress({ task, label }: {
       actionLabel={task.progress?.actionLabel ?? label}
       progressPercent={task.percent}
       progressSegments={getProgressSegments(task.progress?.action, task.progress?.phase, getProgressWorkflow, ['company_fundamentals_done', 'shareholder_counts_done', 'five_day_intraday_done'], formatPhaseLabel)}
+      sourceStatuses={task.progress?.sourceStatuses}
       elapsedText={formatElapsedMs(task.timing.elapsedMs)}
       shownProgressPercent={task.shownPercent}
       progressCounterText={getProgressCounterText(task.progress, formatPhaseLabel)}

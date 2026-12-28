@@ -5,6 +5,29 @@ export type DataTaskProgressSegment = {
   progress?: number | null
 }
 
+export type DataTaskSourceStatus = {
+  source: string
+  state: string
+  succeeded?: number
+  errors?: number
+}
+
+const SOURCE_LABELS: Record<string, string> = {
+  eastmoney: '东财',
+  tencent: '腾讯',
+  sina: '新浪',
+  wscn: '见闻',
+  tonghuashun: '同花顺',
+}
+
+const SOURCE_STATE_LABELS: Record<string, string> = {
+  available: '正常',
+  cooling_down: '冷却中',
+  retrying: '待重试',
+  waiting: '等待中',
+  paused: '已暂停',
+}
+
 type DataTaskProgressProps = {
   phaseLabel: string
   phaseStepPillText: string
@@ -12,6 +35,7 @@ type DataTaskProgressProps = {
   actionLabel: string
   progressPercent: number | null
   progressSegments?: DataTaskProgressSegment[] | null
+  sourceStatuses?: DataTaskSourceStatus[] | null
   elapsedText: string
   estimatedRemainingText?: string
   estimatedTotalText?: string
@@ -33,6 +57,7 @@ export default function DataTaskProgress({
   actionLabel,
   progressPercent,
   progressSegments,
+  sourceStatuses,
   elapsedText,
   estimatedRemainingText,
   estimatedTotalText,
@@ -133,6 +158,20 @@ export default function DataTaskProgress({
         <div className="data-download-progress-text">
           <div>{message ?? fallbackMessage}</div>
           {estimateNote ? <div>{estimateNote}</div> : null}
+          {sourceStatuses && sourceStatuses.length > 0 ? (
+            <div className="data-download-source-statuses" role="status" aria-label="数据源状态">
+              {sourceStatuses.map((item) => (
+                <span
+                  key={item.source}
+                  className={`data-download-source-pill is-${item.state}`}
+                  title={`成功 ${item.succeeded ?? 0} · 失败 ${item.errors ?? 0}`}
+                >
+                  <span>{SOURCE_LABELS[item.source] ?? item.source}</span>
+                  <strong>{SOURCE_STATE_LABELS[item.state] ?? item.state}</strong>
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
         {onCancel || onRollback ? (
           <div className="data-download-progress-actions">

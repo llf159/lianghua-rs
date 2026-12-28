@@ -66,7 +66,11 @@ pub fn eval_five_day_indicators(
         if valid_bars.is_empty() {
             continue;
         }
-        let day_o = valid_bars.first().map(|b| b.price);
+        let day_o = valid_bars.first().map(|b| {
+            b.open
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(b.price)
+        });
         let day_c = valid_bars.last().map(|b| b.price);
         let day_h = valid_bars
             .iter()

@@ -11,6 +11,7 @@ import {
 import {
   getIndicatorManagePage,
   listenDataDownloadProgress,
+  runFiveDayIndicatorsRebuild,
   runPanelIndicatorsRebuild,
   runStockDataIndicatorColumnsDelete,
   runStockDataIndicatorColumnsRebuild,
@@ -81,8 +82,9 @@ type BusyAction =
   | 'discarding-cyq-chen-rebuild'
   | 'indicator-running'
   | 'panel-indicator-running'
+  | 'five-day-indicator-running'
 type IndicatorEditorMode = 'create' | 'edit'
-type FeedbackSlot = 'status' | 'rank' | 'similarityRank' | 'otherData' | 'cyq' | 'cyqChen' | 'indicatorTask'
+type FeedbackSlot = 'status' | 'rank' | 'similarityRank' | 'otherData' | 'cyq' | 'cyqChen' | 'indicatorTask' | 'fiveDayIndicatorTask'
 type CardFeedback = Record<FeedbackSlot, { notice: string; error: string }>
 type PendingConfirmState =
   | { kind: 'delete-indicator'; item: IndicatorManageItem }
@@ -135,6 +137,7 @@ function createEmptyCardFeedback(): CardFeedback {
     cyq: { notice: '', error: '' },
     cyqChen: { notice: '', error: '' },
     indicatorTask: { notice: '', error: '' },
+    fiveDayIndicatorTask: { notice: '', error: '' },
   }
 }
 
@@ -397,8 +400,10 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
   const isBusy = busyAction !== 'idle'
   const showIndicatorProgress =
     busyAction === 'indicator-running' || busyAction === 'panel-indicator-running'
+  const showFiveDayIndicatorProgress = busyAction === 'five-day-indicator-running'
   const showComputeProgress =
     showIndicatorProgress ||
+    showFiveDayIndicatorProgress ||
     busyAction === 'cyq-computing' ||
     busyAction === 'cyq-chen-computing' ||
     busyAction === 'recomputing-cyq-chen-db'
@@ -1118,6 +1123,35 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         }),
       'panel-indicator-running',
     )
+  }
+
+  async function onRunFiveDayIndicatorsRebuild() {
+    if (!sourcePath) {
+      setFeedbackError('fiveDayIndicatorTask', '当前数据目录为空，请先到数据管理页确认目录。')
+      return
+    }
+
+    setBusyAction('five-day-indicator-running')
+    clearFeedback('fiveDayIndicatorTask')
+    setProgress(null)
+
+    const downloadId = await startProgressListener('download')
+    try {
+      const result = await runFiveDayIndicatorsRebuild({
+        downloadId,
+        sourcePath,
+      })
+      setFeedbackNotice(
+        'fiveDayIndicatorTask',
+        `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}；重算 ${result.summary.successCount} 只股票，写入 ${result.summary.savedRows} 条五日分时指标记录。`,
+      )
+      void refreshIndicatorCompare(sourcePath)
+    } catch (runError) {
+      setFeedbackError('fiveDayIndicatorTask', `执行五日分时指标重算失败: ${String(runError)}`)
+    } finally {
+      stopProgressListener()
+      setBusyAction('idle')
+    }
   }
 
   async function runRankingComputeForRange(startDate: string, endDate: string, successPrefix = '机会触发计算完成') {
@@ -2345,6 +2379,53 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
           compare={indicatorDbCompare}
           loading={indicatorLoading}
           defaultExpanded={false}
+          scopeGroup="main"
+          onRefresh={() => void refreshIndicatorCompare(sourcePath)}
+        />
+      </section>
+
+      <section className="ranking-compute-card">
+        <div className="ranking-compute-summary">
+          <div className="ranking-compute-summary-item">
+            <span>五日分时指标维护</span>
+            <strong>ind.toml (five_day) + five_day_intraday.db</strong>
+            <small>
+              基于本地已下载的五日分钟明细，离线全量重算并覆盖所有五日分时指标（同时清理已删除指标的残留数据），无需联网，不影响主行情库和市场面板指标。
+            </small>
+          </div>
+        </div>
+
+        <div className="ranking-compute-actions">
+          <button
+            className="ranking-compute-secondary-btn"
+            type="button"
+            onClick={() => void openIndicatorManager()}
+            disabled={isBusy}
+          >
+            指标管理
+          </button>
+
+          <button
+            className="ranking-compute-secondary-btn"
+            type="button"
+            onClick={() => void onRunFiveDayIndicatorsRebuild()}
+            disabled={isBusy || sourcePath === ''}
+          >
+            {busyAction === 'five-day-indicator-running' ? '重算中...' : '重算五日分时指标'}
+          </button>
+        </div>
+
+        {showFiveDayIndicatorProgress
+          ? renderProgressCard('正在基于本地五日分钟库离线重算五日分时指标。', true)
+          : null}
+
+        {renderCardFeedback('fiveDayIndicatorTask')}
+
+        <IndicatorDbComparePanel
+          compare={indicatorDbCompare}
+          loading={indicatorLoading}
+          defaultExpanded={false}
+          scopeGroup="five_day"
           onRefresh={() => void refreshIndicatorCompare(sourcePath)}
         />
       </section>

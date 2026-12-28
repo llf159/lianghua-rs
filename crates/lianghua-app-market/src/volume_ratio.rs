@@ -25,6 +25,15 @@ pub const VOLUME_RATIO_SOURCES: [&str; 7] = [
     "szse",
 ];
 
+fn source_min_interval_ms(source: usize) -> u64 {
+    // 微软 MSN 源对高频并发较敏感，单独放宽启动间隔，减少间歇限流重试。
+    if source == 2 { 300 } else { 60 }
+}
+
+fn source_max_in_flight(source: usize) -> u8 {
+    if source == 2 { 2 } else { 4 }
+}
+
 pub fn load_volume_ratio_averages(
     source_path: &str,
     trade_date: &str,
@@ -384,9 +393,10 @@ impl Cache {
     }
 
     fn reserve_source(&mut self, source: usize, now: Instant) -> Option<Duration> {
-        if self.in_flight[source] >= 4 {
+        if self.in_flight[source] >= source_max_in_flight(source) {
             return None;
         }
+        let min_interval = source_min_interval_ms(source);
         let wait = self.next_request_at[source]
             .into_iter()
             .chain(self.cooldown_until[source])
@@ -395,7 +405,7 @@ impl Cache {
             .saturating_duration_since(now);
         if wait.is_zero() {
             self.next_request_at[source] =
-                Some(now + Duration::from_millis(self.request_interval_ms[source].max(60)));
+                Some(now + Duration::from_millis(self.request_interval_ms[source].max(min_interval)));
             self.in_flight[source] += 1;
         }
         Some(wait)
@@ -466,11 +476,12 @@ impl Cache {
     }
 
     fn throttle_source(&mut self, source: usize, now: Instant) {
+        let min_interval = source_min_interval_ms(source);
         self.cooldown_until[source] = Some(now + Duration::from_secs(20));
         self.recovery_at[source] = Some(now + Duration::from_secs(40));
         self.source_successes[source] = 0;
         self.request_interval_ms[source] = self.request_interval_ms[source]
-            .max(60)
+            .max(min_interval)
             .saturating_mul(2)
             .min(2000);
     }
@@ -497,14 +508,15 @@ impl Cache {
         if self.cooldown_until[source].is_some_and(|until| started < until) {
             return;
         }
-        if self.request_interval_ms[source] <= 60 {
+        let min_interval = source_min_interval_ms(source);
+        if self.request_interval_ms[source] <= min_interval {
             return;
         }
         self.source_successes[source] = self.source_successes[source].saturating_add(1);
         if self.source_successes[source] >= 8
             && self.recovery_at[source].is_some_and(|at| now >= at)
         {
-            self.request_interval_ms[source] = (self.request_interval_ms[source] / 2).max(60);
+            self.request_interval_ms[source] = (self.request_interval_ms[source] / 2).max(min_interval);
             self.source_successes[source] = 0;
             self.recovery_at[source] = Some(now + Duration::from_secs(20));
         }

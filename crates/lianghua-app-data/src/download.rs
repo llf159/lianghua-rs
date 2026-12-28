@@ -43,8 +43,9 @@ use lianghua_download::download::{
         DragonTigerDownloadConfig, download_dragon_tiger as core_download_dragon_tiger,
     },
     five_day_intraday::{
-        FiveDayIntradayDownloadConfig,
+        FiveDayIntradayDownloadConfig, FiveDaySourceStatus,
         download_five_day_intraday as core_download_five_day_intraday,
+        latest_five_day_source_statuses as core_latest_five_day_source_statuses,
     },
     ind_calc::{cache_ind_build, calc_inds_with_cache},
     runner::{
@@ -2253,6 +2254,10 @@ pub fn run_prepared_dragon_tiger_download(
     })
 }
 
+pub fn latest_five_day_source_statuses() -> Vec<FiveDaySourceStatus> {
+    core_latest_five_day_source_statuses()
+}
+
 pub fn run_prepared_five_day_intraday_download(
     prepared: &PreparedFiveDayIntradayDownloadRun,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
@@ -2265,6 +2270,9 @@ pub fn run_prepared_five_day_intraday_download(
         .map(|(source, count)| format!("{} {} 只", source.label(), count))
         .collect();
     completion_details.sort();
+    if summary.saved_ind_rows > 0 {
+        completion_details.push(format!("已计算五日指标 {} 条", summary.saved_ind_rows));
+    }
 
     Ok(DataDownloadRunResult {
         action: prepared.action.clone(),
@@ -3038,9 +3046,30 @@ fn build_indicator_db_compare(
         compare.panel_signature_matches = Some(false);
     }
 
+    // 2.5 一次性读取 five_day_intraday.db 已落库的五日指标名称集合
+    let five_day_db_path = crate::data::five_day_intraday_db_path(source_path);
+    let mut db_five_day_names: HashMap<String, String> = HashMap::new();
+    if five_day_db_path.exists() {
+        if let Ok(f5_conn) = crate::data::open_db_readonly(&five_day_db_path) {
+            if let Ok(mut stmt) =
+                f5_conn.prepare("SELECT DISTINCT name FROM five_day_intraday_ind ORDER BY name")
+            {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(row)) = rows.next() {
+                        let name: String = row.get(0).unwrap_or_default();
+                        if !name.is_empty() {
+                            db_five_day_names.insert(name.to_ascii_uppercase(), name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 3. 逐项对比 ind.toml 与库
     let mut matched_stock_cols = std::collections::HashSet::new();
     let mut matched_panel_names = std::collections::HashSet::new();
+    let mut matched_five_day_names = std::collections::HashSet::new();
 
     for def in defs {
         let key = def.name.to_ascii_uppercase();
@@ -3077,19 +3106,10 @@ fn build_indicator_db_compare(
                 }
             }
             IndicatorScope::FiveDay => {
-                let db_path = crate::data::five_day_intraday_db_path(source_path);
-                let in_db = db_path.exists()
-                    && crate::data::open_db_readonly(&db_path)
-                        .ok()
-                        .and_then(|c| {
-                            c.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM five_day_intraday_ind WHERE name = ?)",
-                                [def.name.as_str()],
-                                |row| row.get::<_, bool>(0),
-                            )
-                            .ok()
-                        })
-                        .unwrap_or(false);
+                let in_db = db_five_day_names.contains_key(&key);
+                if in_db {
+                    matched_five_day_names.insert(key.clone());
+                }
                 compare.items.push(IndicatorDbDiffItem {
                     name: def.name.clone(),
                     scope: IndicatorScope::FiveDay,
@@ -3103,8 +3123,10 @@ fn build_indicator_db_compare(
                     },
                     detail: if in_db {
                         "five_day_intraday_ind 存在对应分时指标".to_string()
+                    } else if !five_day_db_path.exists() {
+                        "five_day_intraday.db 尚未下载，请先执行「五日分钟走势下载」".to_string()
                     } else {
-                        "five_day_intraday.db 尚未落库该分时指标（下载五日分钟数据时自动维护）"
+                        "five_day_intraday.db 尚未落库该分时指标，可执行「重算五日分时指标」"
                             .to_string()
                     },
                 });
@@ -3230,6 +3252,24 @@ fn build_indicator_db_compare(
             db_storage,
             status: "extra_in_db".to_string(),
             detail: "ind.toml 中已无此面板指标，库中为残留数据".to_string(),
+        });
+    }
+
+    let mut extra_five_days = db_five_day_names
+        .iter()
+        .filter(|(k, _)| !matched_five_day_names.contains(*k))
+        .map(|(_, v)| v.clone())
+        .collect::<Vec<_>>();
+    extra_five_days.sort();
+    for name in extra_five_days {
+        compare.items.push(IndicatorDbDiffItem {
+            name,
+            scope: IndicatorScope::FiveDay,
+            in_toml: false,
+            in_db: true,
+            db_storage: "five_day_intraday.db (five_day_intraday_ind)".to_string(),
+            status: "extra_in_db".to_string(),
+            detail: "ind.toml 中已无此五日分时指标，库中为残留数据，可重算清理".to_string(),
         });
     }
 

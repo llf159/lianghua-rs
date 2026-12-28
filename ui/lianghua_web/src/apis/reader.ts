@@ -71,6 +71,11 @@ export type AllMarketIndexRow = {
   realtime_amount?: number | null;
 };
 
+export type RealtimeSourceStatus = {
+  source: "tencent" | "sina" | "wscn";
+  state: "paused" | "available" | "retrying" | "waiting";
+};
+
 export type VolumeRatioSourceStatus = {
   source: "tencent" | "eastmoney" | "microsoft" | "tonghuashun" | "xueqiu" | "sse" | "szse" | "local";
   state:
@@ -112,6 +117,7 @@ export type AllMarketMonitorSnapshotData = {
   volume_ratio_status_message?: string | null;
   volume_ratio_has_tasks?: boolean;
   volume_ratio_source_statuses?: VolumeRatioSourceStatus[];
+  realtime_source_statuses?: RealtimeSourceStatus[];
   timings?: AllMarketMonitorTimings;
 };
 

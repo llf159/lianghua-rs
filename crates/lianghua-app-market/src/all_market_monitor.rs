@@ -214,6 +214,7 @@ pub struct AllMarketMonitorSnapshotData {
     pub volume_ratio_status_message: Option<String>,
     pub volume_ratio_has_tasks: bool,
     pub volume_ratio_source_statuses: Vec<super::volume_ratio::VolumeRatioSourceStatus>,
+    pub realtime_source_statuses: Vec<super::realtime::RealtimeSourceStatus>,
     pub timings: AllMarketMonitorTimings,
 }
 
@@ -2041,14 +2042,45 @@ pub fn get_all_market_monitor_snapshot(
                 RealtimeQuoteProvider::Sina => {
                     let (quotes, fetch_meta) =
                         fetch_all_market_realtime_quote_map_for_codes(&ts_codes)?;
-                    (quotes, HashMap::new(), HashMap::new(), fetch_meta)
+                    let source_statuses = vec![
+                        super::realtime::RealtimeSourceStatus {
+                            source: "tencent",
+                            state: "paused",
+                        },
+                        super::realtime::RealtimeSourceStatus {
+                            source: "sina",
+                            state: "available",
+                        },
+                        super::realtime::RealtimeSourceStatus {
+                            source: "wscn",
+                            state: "paused",
+                        },
+                    ];
+                    (quotes, HashMap::new(), HashMap::new(), fetch_meta, source_statuses)
                 }
                 RealtimeQuoteProvider::Tencent | RealtimeQuoteProvider::Mixed => {
-                    let (tencent_quotes, fetch_meta) = if provider == RealtimeQuoteProvider::Mixed {
-                        fetch_all_market_mixed_realtime_quote_map_for_codes(&ts_codes)?
-                    } else {
-                        fetch_all_market_tencent_realtime_quote_map_for_codes(&ts_codes)?
-                    };
+                    let (tencent_quotes, fetch_meta, source_statuses) =
+                        if provider == RealtimeQuoteProvider::Mixed {
+                            fetch_all_market_mixed_realtime_quote_map_for_codes(&ts_codes)?
+                        } else {
+                            let (quotes, fetch_meta) =
+                                fetch_all_market_tencent_realtime_quote_map_for_codes(&ts_codes)?;
+                            let statuses = vec![
+                                super::realtime::RealtimeSourceStatus {
+                                    source: "tencent",
+                                    state: "available",
+                                },
+                                super::realtime::RealtimeSourceStatus {
+                                    source: "sina",
+                                    state: "paused",
+                                },
+                                super::realtime::RealtimeSourceStatus {
+                                    source: "wscn",
+                                    state: "paused",
+                                },
+                            ];
+                            (quotes, fetch_meta, statuses)
+                        };
                     let mut volume_ratio_map = HashMap::with_capacity(tencent_quotes.len());
                     let mut avg_price_map = HashMap::with_capacity(tencent_quotes.len());
                     let mut quotes = HashMap::with_capacity(tencent_quotes.len());
@@ -2061,7 +2093,13 @@ pub fn get_all_market_monitor_snapshot(
                         }
                         quotes.insert(ts_code, quote.into_sina_quote());
                     }
-                    (quotes, volume_ratio_map, avg_price_map, fetch_meta)
+                    (
+                        quotes,
+                        volume_ratio_map,
+                        avg_price_map,
+                        fetch_meta,
+                        source_statuses,
+                    )
                 }
             })
         })();
@@ -2071,7 +2109,8 @@ pub fn get_all_market_monitor_snapshot(
             indices.join().expect("index quote worker panicked"),
         )
     });
-    let (quotes, mut volume_ratio_map, avg_price_map, fetch_meta) = quotes_result?;
+    let (quotes, mut volume_ratio_map, avg_price_map, fetch_meta, realtime_source_statuses) =
+        quotes_result?;
     if let Ok(mut guard) = LATEST_MONITOR_QUOTES
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -2197,6 +2236,7 @@ pub fn get_all_market_monitor_snapshot(
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.has_tasks),
             volume_ratio_source_statuses,
+            realtime_source_statuses,
             timings,
         });
     }
@@ -2960,6 +3000,7 @@ pub fn get_all_market_monitor_snapshot(
             .as_ref()
             .is_some_and(|snapshot| snapshot.has_tasks),
         volume_ratio_source_statuses,
+        realtime_source_statuses,
         timings,
     })
 }

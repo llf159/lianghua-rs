@@ -516,6 +516,180 @@ pub fn fetch_tencent_quotes_parallel(
     Ok(grouped_quotes.into_iter().flatten().collect())
 }
 
+pub fn ts_code_to_wscn_code(ts_code: &str) -> Result<String, String> {
+    let (code, exchange) = ts_code
+        .trim()
+        .split_once('.')
+        .ok_or_else(|| format!("股票代码格式错误: {ts_code}"))?;
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("股票代码部分不是6位数字: {ts_code}"));
+    }
+    match exchange.to_ascii_uppercase().as_str() {
+        "SH" => Ok(format!("{code}.SS")),
+        "SZ" => Ok(format!("{code}.SZ")),
+        _ => Err(format!("华尔街见闻实时行情仅支持沪深市场: {ts_code}")),
+    }
+}
+
+fn wscn_code_to_ts_code(prod_code: &str) -> Option<String> {
+    let (code, market) = prod_code.trim().split_once('.')?;
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match market.to_ascii_uppercase().as_str() {
+        "SS" => Some(format!("{code}.SH")),
+        "SZ" => Some(format!("{code}.SZ")),
+        _ => None,
+    }
+}
+
+pub fn parse_wscn_quote_json(raw: &str) -> Result<Vec<TencentQuote>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("解析华尔街见闻实时行情 JSON 失败: {e}"))?;
+    if root.get("code").and_then(serde_json::Value::as_i64) != Some(20000) {
+        return Err(format!("华尔街见闻实时行情业务错误: {}", root["code"]));
+    }
+    let fields = root["data"]["fields"]
+        .as_array()
+        .ok_or("华尔街见闻实时行情缺少 fields")?;
+    let idx = |name: &str| fields.iter().position(|v| v.as_str() == Some(name));
+    let name_idx = idx("prod_name");
+    let price_idx = idx("last_px").ok_or("华尔街见闻实时行情缺少 last_px")?;
+    let open_idx = idx("open_px");
+    let high_idx = idx("high_px");
+    let low_idx = idx("low_px");
+    let pre_close_idx = idx("preclose_px");
+    let pct_idx = idx("px_change_rate");
+    let vol_idx = idx("turnover_volume");
+    let amt_idx = idx("turnover_value");
+    let time_idx = idx("update_time").ok_or("华尔街见闻实时行情缺少 update_time")?;
+
+    let snapshot = root["data"]["snapshot"]
+        .as_object()
+        .ok_or("华尔街见闻实时行情缺少 snapshot")?;
+    let tz = chrono::FixedOffset::east_opt(8 * 3600).expect("valid China offset");
+    let mut quotes = Vec::with_capacity(snapshot.len());
+
+    for (prod_code, entry) in snapshot {
+        let Some(ts_code) = wscn_code_to_ts_code(prod_code) else {
+            continue;
+        };
+        let Some(arr) = entry.as_array() else {
+            continue;
+        };
+        let Some(price) = parse_json_f64(arr.get(price_idx)).filter(|v| *v >= 0.0) else {
+            continue;
+        };
+        let Some(ts_sec) = arr
+            .get(time_idx)
+            .and_then(serde_json::Value::as_i64)
+            .filter(|v| *v > 1_000_000)
+        else {
+            continue;
+        };
+        let Some(dt) = chrono::DateTime::from_timestamp(ts_sec, 0) else {
+            continue;
+        };
+        let local = dt.with_timezone(&tz);
+        let date = local.format("%Y%m%d").to_string();
+        let time = local.format("%H:%M:%S").to_string();
+
+        let name = name_idx
+            .and_then(|i| arr.get(i))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let open = open_idx
+            .and_then(|i| parse_json_f64(arr.get(i)))
+            .unwrap_or(0.0);
+        let high = high_idx
+            .and_then(|i| parse_json_f64(arr.get(i)))
+            .unwrap_or(0.0);
+        let low = low_idx
+            .and_then(|i| parse_json_f64(arr.get(i)))
+            .unwrap_or(0.0);
+        let pre_close = pre_close_idx
+            .and_then(|i| parse_json_f64(arr.get(i)))
+            .unwrap_or(0.0);
+        let vol_shares = vol_idx
+            .and_then(|i| parse_json_f64(arr.get(i)))
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(0.0);
+        let amount = amt_idx
+            .and_then(|i| parse_json_f64(arr.get(i)))
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(0.0);
+        let vol = vol_shares / 100.0;
+        let avg_price = (vol_shares > 0.0 && amount > 0.0)
+            .then(|| amount / vol_shares)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let change_pct = pct_idx
+            .and_then(|i| parse_json_f64(arr.get(i)))
+            .or_else(|| {
+                (pre_close > 0.0 && price > 0.0)
+                    .then(|| (price - pre_close) / pre_close * 100.0)
+            });
+
+        quotes.push(TencentQuote {
+            date,
+            time,
+            ts_code,
+            name,
+            open,
+            high,
+            low,
+            pre_close,
+            price,
+            vol,
+            amount,
+            change_pct,
+            volume_ratio: None,
+            avg_price,
+        });
+    }
+
+    Ok(quotes)
+}
+
+pub fn fetch_wscn_quotes(
+    http: &reqwest::blocking::Client,
+    ts_codes: &[String],
+    batch_size: usize,
+) -> Result<Vec<TencentQuote>, String> {
+    if batch_size == 0 {
+        return Err("batch_size不能为0".to_string());
+    }
+    let mut prod_codes = Vec::with_capacity(ts_codes.len());
+    for ts_code in ts_codes {
+        prod_codes.push(ts_code_to_wscn_code(ts_code)?);
+    }
+    let mut quotes = Vec::with_capacity(ts_codes.len());
+    for chunk in prod_codes.chunks(batch_size) {
+        let joined = chunk.join(",");
+        let raw = http
+            .get("https://api-ddc-wscn.awtmt.com/market/real")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            )
+            .query(&[
+                ("prod_code", joined.as_str()),
+                (
+                    "fields",
+                    "prod_name,last_px,open_px,high_px,low_px,preclose_px,px_change_rate,turnover_volume,turnover_value,update_time",
+                ),
+            ])
+            .send()
+            .map_err(|e| format!("请求华尔街见闻实时行情失败: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("华尔街见闻实时行情返回HTTP错误: {e}"))?
+            .text()
+            .map_err(|e| format!("读取华尔街见闻实时行情响应失败: {e}"))?;
+        quotes.extend(parse_wscn_quote_json(&raw)?);
+    }
+    Ok(quotes)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TencentDailyKlineBar {
     pub trade_date: String,
@@ -938,5 +1112,28 @@ mod tests {
         ] {
             assert!(parse_tencent_quote_text(malformed).is_err(), "{malformed}");
         }
+    }
+
+    #[test]
+    fn parse_wscn_quote_json_normalizes_sh_sz_and_skips_bj() {
+        let raw = r#"{
+            "code": 20000,
+            "data": {
+                "fields": ["prod_name", "last_px", "open_px", "high_px", "low_px", "preclose_px", "px_change_rate", "turnover_volume", "turnover_value", "update_time"],
+                "snapshot": {
+                    "600519.SS": ["贵州茅台", 1528.0, 1531.03, 1548.58, 1519.0, 1531.49, -0.23, 2772700, 4248801400.0, 1798441200],
+                    "430047.BJ": ["诺思兰德", 14.1, 14.2, 14.36, 13.91, 14.02, 0.57, 405741, 5753104.01, 1671174298]
+                }
+            }
+        }"#;
+        let quotes = parse_wscn_quote_json(raw).unwrap();
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].ts_code, "600519.SH");
+        assert_eq!(quotes[0].date, "20261228");
+        assert_eq!(quotes[0].time, "15:00:00");
+        assert!((quotes[0].vol - 27727.0).abs() < 1e-6);
+        assert!((quotes[0].avg_price.unwrap() - 4248801400.0 / 2772700.0).abs() < 1e-6);
+        assert_eq!(quotes[0].volume_ratio, None);
+        assert!(ts_code_to_wscn_code("430047.BJ").is_err());
     }
 }

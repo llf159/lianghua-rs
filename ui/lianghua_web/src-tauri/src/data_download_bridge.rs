@@ -135,6 +135,15 @@ pub struct SourceTaskRequest {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DataDownloadSourceStatusPayload {
+    source: String,
+    state: String,
+    succeeded: usize,
+    errors: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DataDownloadEventPayload {
     download_id: String,
     phase: String,
@@ -145,6 +154,23 @@ struct DataDownloadEventPayload {
     total: u64,
     current_label: Option<String>,
     message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_statuses: Vec<DataDownloadSourceStatusPayload>,
+}
+
+fn current_source_statuses_for_action(action: &str) -> Vec<DataDownloadSourceStatusPayload> {
+    if action != "download-five-day-intraday" {
+        return Vec::new();
+    }
+    lianghua_app_data::download::latest_five_day_source_statuses()
+        .into_iter()
+        .map(|item| DataDownloadSourceStatusPayload {
+            source: item.source.to_string(),
+            state: item.state.to_string(),
+            succeeded: item.succeeded,
+            errors: item.errors,
+        })
+        .collect()
 }
 
 fn emit_data_download_event(app: &tauri::AppHandle, payload: DataDownloadEventPayload) {
@@ -173,6 +199,7 @@ fn emit_core_download_progress(
             total: progress.total as u64,
             current_label: progress.current_label,
             message: progress.message,
+            source_statuses: current_source_statuses_for_action(action),
         },
     );
 }
@@ -230,6 +257,7 @@ where
                     total: 0,
                     current_label: None,
                     message: format!("{action_label} {started_suffix}"),
+                    source_statuses: Vec::new(),
                 },
             );
 
@@ -257,6 +285,7 @@ where
             match &result {
                 Ok(run_result) => {
                     let (count, message) = format_done(&action_label, run_result);
+                    let source_statuses = current_source_statuses_for_action(&action);
                     emit_data_download_event(
                         &app,
                         DataDownloadEventPayload {
@@ -269,23 +298,28 @@ where
                             total: count,
                             current_label: None,
                             message,
+                            source_statuses,
                         },
                     );
                 }
-                Err(error) => emit_data_download_event(
-                    &app,
-                    DataDownloadEventPayload {
-                        download_id,
-                        phase: "failed".to_string(),
-                        action,
-                        action_label: action_label.clone(),
-                        elapsed_ms: started_at.elapsed().as_millis() as u64,
-                        finished: 0,
-                        total: 0,
-                        current_label: None,
-                        message: format!("{action_label} 失败: {error}"),
-                    },
-                ),
+                Err(error) => {
+                    let source_statuses = current_source_statuses_for_action(&action);
+                    emit_data_download_event(
+                        &app,
+                        DataDownloadEventPayload {
+                            download_id,
+                            phase: "failed".to_string(),
+                            action,
+                            action_label: action_label.clone(),
+                            elapsed_ms: started_at.elapsed().as_millis() as u64,
+                            finished: 0,
+                            total: 0,
+                            current_label: None,
+                            message: format!("{action_label} 失败: {error}"),
+                            source_statuses,
+                        },
+                    );
+                }
             }
 
             result
@@ -833,6 +867,7 @@ pub async fn repair_database_issues(
                             total: result.summary.success_count,
                             current_label: None,
                             message: "所选修复任务已提交，随后重新检查剩余问题。".to_string(),
+                            source_statuses: Vec::new(),
                         },
                     );
                     Ok(result)
@@ -850,6 +885,7 @@ pub async fn repair_database_issues(
                             total: 0,
                             current_label: None,
                             message: error.clone(),
+                            source_statuses: Vec::new(),
                         },
                     );
                     Err(error)

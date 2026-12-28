@@ -16,15 +16,22 @@ use crate::{
     crawler::{
         SinaQuote, TencentQuote, fetch_sina_quotes, fetch_sina_quotes_async,
         fetch_sina_quotes_parallel, fetch_tencent_quotes, fetch_tencent_quotes_async,
-        fetch_tencent_quotes_parallel,
+        fetch_tencent_quotes_parallel, fetch_wscn_quotes,
     },
     data::load_stock_list,
 };
 
 pub const REALTIME_BATCH_CAP: usize = 50;
 pub const TENCENT_REALTIME_BATCH_CAP: usize = 60;
+pub const WSCN_REALTIME_BATCH_CAP: usize = 100;
 const REALTIME_CONNECT_TIMEOUT_SECS: u64 = 6;
 const REALTIME_REQUEST_TIMEOUT_SECS: u64 = 12;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RealtimeSourceStatus {
+    pub source: &'static str,
+    pub state: &'static str,
+}
 
 fn shared_realtime_http_client() -> Result<&'static Client, String> {
     static HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -466,91 +473,177 @@ fn sina_monitor_quote(quote: SinaQuote) -> TencentQuote {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixedRealtimeSource {
+    Tencent = 0,
+    Sina = 1,
+    Wscn = 2,
+}
+
+impl MixedRealtimeSource {
+    const ALL: [Self; 3] = [Self::Tencent, Self::Sina, Self::Wscn];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Tencent => "tencent",
+            Self::Sina => "sina",
+            Self::Wscn => "wscn",
+        }
+    }
+
+    fn supports(self, ts_code: &str) -> bool {
+        match self {
+            Self::Tencent | Self::Sina => true,
+            Self::Wscn => ts_code.ends_with(".SH") || ts_code.ends_with(".SZ"),
+        }
+    }
+}
+
 fn fetch_monitor_batch(
     http: &Client,
     codes: &[String],
-    tencent: bool,
+    source: MixedRealtimeSource,
 ) -> Result<Vec<TencentQuote>, String> {
-    if tencent {
-        fetch_tencent_quotes(http, codes, TENCENT_REALTIME_BATCH_CAP)
-    } else {
-        fetch_sina_quotes(http, codes, REALTIME_BATCH_CAP)
-            .map(|quotes| quotes.into_iter().map(sina_monitor_quote).collect())
+    match source {
+        MixedRealtimeSource::Tencent => fetch_tencent_quotes(http, codes, TENCENT_REALTIME_BATCH_CAP),
+        MixedRealtimeSource::Sina => fetch_sina_quotes(http, codes, REALTIME_BATCH_CAP)
+            .map(|quotes| quotes.into_iter().map(sina_monitor_quote).collect()),
+        MixedRealtimeSource::Wscn => fetch_wscn_quotes(http, codes, WSCN_REALTIME_BATCH_CAP),
     }
 }
 
 pub fn fetch_all_market_mixed_realtime_quote_map_for_codes(
     ts_codes: &[String],
-) -> Result<(HashMap<String, TencentQuote>, RealtimeFetchMeta), String> {
+) -> Result<(HashMap<String, TencentQuote>, RealtimeFetchMeta, Vec<RealtimeSourceStatus>), String> {
     static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
     let pool = POOL
         .get_or_init(|| {
             rayon::ThreadPoolBuilder::new()
-                .num_threads(16)
+                .num_threads(18)
                 .thread_name(|index| format!("monitor-quote-{index}"))
                 .build()
-                .map_err(|error| format!("创建双源行情线程池失败: {error}"))
+                .map_err(|error| format!("创建多源行情线程池失败: {error}"))
         })
         .as_ref()
         .map_err(Clone::clone)?;
     let http = shared_realtime_http_client()?;
-    let failed_sources = [AtomicBool::new(false), AtomicBool::new(false)];
+
+    // 沪深支持三源分流（腾讯/新浪/华尔街见闻），北交所仅走腾讯/新浪，避免华尔街见闻旧数据。
+    let mut sh_sz_codes = Vec::with_capacity(ts_codes.len());
+    let mut bj_codes = Vec::new();
+    for code in ts_codes {
+        if MixedRealtimeSource::Wscn.supports(code) {
+            sh_sz_codes.push(code.clone());
+        } else {
+            bj_codes.push(code.clone());
+        }
+    }
+
+    let mut chunks: Vec<(Vec<String>, bool)> = Vec::new();
+    for chunk in sh_sz_codes.chunks(REALTIME_BATCH_CAP) {
+        chunks.push((chunk.to_vec(), true));
+    }
+    for chunk in bj_codes.chunks(REALTIME_BATCH_CAP) {
+        chunks.push((chunk.to_vec(), false));
+    }
+
+    let failed_sources = [
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    ];
+    let succeeded_sources = [
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    ];
+
     let results = pool.install(|| {
-        ts_codes
-            .par_chunks(REALTIME_BATCH_CAP)
+        chunks
+            .par_iter()
             .enumerate()
-            .map(|(index, codes)| {
-                if failed_sources
-                    .iter()
-                    .all(|failed| failed.load(Ordering::Relaxed))
-                {
-                    return Err("两个行情源本轮均请求失败，保留上一轮行情".into());
-                }
-                let mut tencent = index % 2 == 0;
-                if failed_sources[usize::from(tencent)].load(Ordering::Relaxed) {
-                    tencent = !tencent;
-                }
-                let (mut quotes, primary_failed) = match fetch_monitor_batch(http, codes, tencent) {
-                    Ok(quotes) => (quotes, false),
-                    Err(_) => {
-                        failed_sources[usize::from(tencent)].store(true, Ordering::Relaxed);
-                        (Vec::new(), true)
-                    }
+            .map(|(index, (codes, allow_wscn))| {
+                let candidates: &[MixedRealtimeSource] = if *allow_wscn {
+                    &MixedRealtimeSource::ALL
+                } else {
+                    &[MixedRealtimeSource::Tencent, MixedRealtimeSource::Sina]
                 };
-                let received: HashSet<_> =
-                    quotes.iter().map(|quote| quote.ts_code.as_str()).collect();
-                let missing = codes
+                if candidates
                     .iter()
-                    .filter(|code| !received.contains(code.as_str()))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if !missing.is_empty()
-                    && !failed_sources[usize::from(!tencent)].load(Ordering::Relaxed)
+                    .all(|src| failed_sources[*src as usize].load(Ordering::Relaxed))
                 {
-                    match fetch_monitor_batch(http, &missing, !tencent) {
-                        Ok(fallback) => quotes.extend(fallback),
-                        Err(error) if primary_failed => {
-                            return Err(format!("双源行情请求均失败: {error}"));
+                    return Err("所有可用行情源本轮均请求失败，保留上一轮行情".into());
+                }
+
+                let start = index % candidates.len();
+                let mut quotes = Vec::with_capacity(codes.len());
+                let mut remaining = codes.clone();
+                let mut last_error: Option<String> = None;
+
+                for offset in 0..candidates.len() {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let source = candidates[(start + offset) % candidates.len()];
+                    let src_idx = source as usize;
+                    if failed_sources[src_idx].load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    match fetch_monitor_batch(http, &remaining, source) {
+                        Ok(batch_quotes) => {
+                            if !batch_quotes.is_empty() {
+                                succeeded_sources[src_idx].store(true, Ordering::Relaxed);
+                            }
+                            let received: HashSet<String> = batch_quotes
+                                .iter()
+                                .map(|quote| quote.ts_code.clone())
+                                .collect();
+                            quotes.extend(batch_quotes);
+                            remaining.retain(|code| !received.contains(code));
                         }
-                        Err(_) => {
-                            failed_sources[usize::from(!tencent)].store(true, Ordering::Relaxed);
+                        Err(error) => {
+                            failed_sources[src_idx].store(true, Ordering::Relaxed);
+                            last_error = Some(error);
                         }
                     }
                 }
-                if primary_failed && quotes.is_empty() {
-                    return Err("两个行情源本轮均请求失败，保留上一轮行情".into());
+
+                if quotes.is_empty() && !codes.is_empty() {
+                    return Err(last_error.map_or_else(
+                        || "所有可用行情源本轮均请求失败，保留上一轮行情".into(),
+                        |error| format!("多源行情请求均失败: {error}"),
+                    ));
                 }
                 Ok(quotes)
             })
             .collect::<Result<Vec<_>, String>>()
     })?;
+
+    let source_statuses = MixedRealtimeSource::ALL
+        .iter()
+        .map(|source| {
+            let idx = *source as usize;
+            let state = if failed_sources[idx].load(Ordering::Relaxed) {
+                "retrying"
+            } else if succeeded_sources[idx].load(Ordering::Relaxed) {
+                "available"
+            } else {
+                "waiting"
+            };
+            RealtimeSourceStatus {
+                source: source.key(),
+                state,
+            }
+        })
+        .collect::<Vec<_>>();
+
     let (quote_map, _) =
         build_tencent_realtime_quote_map_result(ts_codes, results.into_iter().flatten().collect());
     if !ts_codes.is_empty() && quote_map.is_empty() {
-        return Err("双源行情返回空数据，保留上一轮行情".into());
+        return Err("多源行情返回空数据，保留上一轮行情".into());
     }
     let fetch_meta = build_tencent_realtime_fetch_meta(ts_codes, &quote_map);
-    Ok((quote_map, fetch_meta))
+    Ok((quote_map, fetch_meta, source_statuses))
 }
 
 pub async fn fetch_realtime_quote_map_async(

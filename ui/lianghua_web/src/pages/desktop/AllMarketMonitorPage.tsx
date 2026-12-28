@@ -12,6 +12,7 @@ import {
   getAllMarketMonitorSnapshot,
   setAllMarketVolumeRatioPaused,
   type StockLookupRow,
+  type RealtimeSourceStatus,
   type VolumeRatioSourceStatus,
   type AllMarketIndexRow,
   type AllMarketMonitorRow,
@@ -880,6 +881,9 @@ export default function AllMarketMonitorPage() {
   const [volumeRatioSources, setVolumeRatioSources] = useState<
     VolumeRatioSourceStatus[]
   >([]);
+  const [realtimeSources, setRealtimeSources] = useState<
+    RealtimeSourceStatus[]
+  >([]);
   const [volumeRatioEnabled, setVolumeRatioEnabled] = useState(false);
   const [marketStatus, setMarketStatus] = useState("");
   const refreshTimingRef = useRef<{
@@ -1417,6 +1421,7 @@ export default function AllMarketMonitorPage() {
       const sourceStatuses = result.volume_ratio_source_statuses ?? [];
       // 暂停补齐的本地故障不停止行情轮询，也不清空原榜单。
       setVolumeRatioSources(sourceStatuses);
+      setRealtimeSources(result.realtime_source_statuses ?? []);
       if (
         volumeRatioFetchEnabled &&
         (result.volume_ratio_has_tasks === false ||
@@ -2855,6 +2860,43 @@ export default function AllMarketMonitorPage() {
               {watchlistSelected ? (
                 <span>自选 {watchlistCodes.length}只</span>
               ) : null}
+              <div
+                className="all-market-volume-ratio-sources"
+                role="status"
+                aria-label="实时行情数据源状态"
+              >
+                {(
+                  [
+                    ["tencent", "腾讯"],
+                    ["sina", "新浪"],
+                    ["wscn", "见闻"],
+                  ] as const
+                ).map(([source, label]) => {
+                  const state =
+                    realtimeSources.find((item) => item.source === source)
+                      ?.state ?? (enabled ? "waiting" : "paused");
+                  const text: Record<RealtimeSourceStatus["state"], string> = {
+                    paused: "已暂停",
+                    available: "正常",
+                    retrying: "待重试",
+                    waiting: "等待中",
+                  };
+                  return (
+                    <span
+                      key={source}
+                      className={`all-market-volume-source is-${state}`}
+                      title={
+                        source === "wscn"
+                          ? "华尔街见闻实时快照（仅参与沪深分流）"
+                          : undefined
+                      }
+                    >
+                      <span>{label}</span>
+                      <strong>{text[state]}</strong>
+                    </span>
+                  );
+                })}
+              </div>
             </div>
           </div>
 

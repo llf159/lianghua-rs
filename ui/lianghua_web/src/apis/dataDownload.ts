@@ -259,6 +259,13 @@ export type DataDownloadRunResult = {
   status: DataDownloadStatus
 }
 
+export type DataDownloadSourceStatus = {
+  source: string
+  state: 'waiting' | 'available' | 'cooling_down' | 'retrying' | 'paused' | string
+  succeeded: number
+  errors: number
+}
+
 export type DataDownloadProgress = {
   downloadId: string
   phase: 'started' | 'running' | 'completed' | 'failed' | string
@@ -269,6 +276,7 @@ export type DataDownloadProgress = {
   total: number
   currentLabel: string | null
   message: string
+  sourceStatuses?: DataDownloadSourceStatus[]
 }
 
 export type IndicatorManageItem = {
