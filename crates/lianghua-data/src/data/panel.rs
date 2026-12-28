@@ -265,10 +265,18 @@ fn load_group_labels(
     Ok(groups)
 }
 
+fn panel_signature_definitions(definitions: &[IndData]) -> Vec<&IndData> {
+    definitions
+        .iter()
+        .filter(|d| d.scope != IndicatorScope::FiveDay)
+        .collect()
+}
+
 pub fn config_signature(_source: &str, definitions: &[IndData]) -> Result<String, String> {
-    // Signature covers indicator definitions and calculation version only;
-    // industry/concept group labels are tracked separately with delisted retention.
-    serde_json::to_string(&("panel-v2", definitions)).map_err(|e| e.to_string())
+    // Signature covers stock/market/cross-section indicator definitions and calculation version only;
+    // scope = "five_day" indicators live in five_day_intraday.db and do not affect panel values.
+    serde_json::to_string(&("panel-v2", panel_signature_definitions(definitions)))
+        .map_err(|e| e.to_string())
 }
 
 pub fn parse_signature_definitions(saved: &str) -> Option<Vec<IndData>> {
@@ -294,7 +302,8 @@ pub fn signature_matches(saved: &str, expected: &str) -> bool {
         return true;
     }
     if let Some(old_defs) = parse_signature_definitions(saved)
-        && let Ok(unpacked) = serde_json::to_string(&("panel-v2", old_defs))
+        && let Ok(unpacked) =
+            serde_json::to_string(&("panel-v2", panel_signature_definitions(&old_defs)))
     {
         return unpacked == expected;
     }
@@ -903,7 +912,8 @@ fn refresh_inner(
             && tag == "panel-v2-groups-v1"
         {
             (
-                serde_json::to_string(&("panel-v2", old_defs)).map_err(|e| e.to_string())?,
+                serde_json::to_string(&("panel-v2", panel_signature_definitions(&old_defs)))
+                    .map_err(|e| e.to_string())?,
                 legacy_groups,
             )
         } else {
@@ -914,7 +924,12 @@ fn refresh_inner(
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default();
-            (old_signature.clone(), parsed_groups)
+            let normalized = parse_signature_definitions(&old_signature)
+                .and_then(|defs| {
+                    serde_json::to_string(&("panel-v2", panel_signature_definitions(&defs))).ok()
+                })
+                .unwrap_or_else(|| old_signature.clone());
+            (normalized, parsed_groups)
         };
     let mut stmt = conn
         .prepare("SELECT trade_date FROM indicator_panel_sessions")
@@ -1284,7 +1299,7 @@ fn refresh_inner(
             [&start],
         )
         .map_err(|e| e.to_string())?;
-        if old_signature != signature {
+        if old_def_signature != signature {
             conn.execute("DELETE FROM indicator_panel_values", [])
                 .map_err(|e| e.to_string())?;
         }

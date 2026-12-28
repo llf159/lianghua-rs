@@ -274,7 +274,7 @@ fn local_root(app_data: &Path, source: &Path, config: &WebDavConfig) -> Result<P
         )
         .as_bytes(),
     );
-    let path = app_data.join("cloud-sync-v2").join(key);
+    let path = app_data.join("cloud-sync-v21").join(key);
     fs::create_dir_all(path.join("objects")).map_err(|e| e.to_string())?;
     Ok(path)
 }

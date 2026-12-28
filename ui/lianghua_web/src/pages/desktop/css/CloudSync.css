@@ -1,15 +1,14 @@
 .cloud-panel {
-  margin-bottom: 18px;
+  margin: 0;
 }
 
 .cloud-panel-management {
   position: relative;
-  overflow: hidden;
-  padding: 0;
-  border-color: #dbe3ee;
-  border-radius: 14px;
-  background: #fff;
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.04);
+}
+
+.cloud-sync-head {
+  align-items: center;
+  padding-right: 48px;
 }
 
 .cloud-config-fields {
@@ -42,18 +41,16 @@
 .cloud-sync-sections {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  padding: 12px 15px 15px;
-  border-top: 1px solid #edf1f5;
-  background: #fbfcfd;
+  gap: 10px;
+  margin-top: 14px;
 }
 
 .cloud-section-card {
   display: grid;
   gap: 10px;
   align-content: space-between;
-  padding: 13px 14px;
-  border: 1px solid #dfe7ef;
+  padding: 12px;
+  border: 1px solid #e6edf5;
   border-radius: 10px;
   background: #fff;
 }
@@ -68,10 +65,10 @@
 }
 
 .cloud-section-head p {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   color: #64748b;
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.45;
 }
 
 .cloud-section-meta {
@@ -85,18 +82,10 @@
   gap: 8px;
 }
 
-.cloud-section-actions button {
-  min-height: 36px;
-  padding: 6px 12px;
-  border-radius: 8px;
-  font-size: 12px;
-  box-shadow: none;
-}
-
 .cloud-section-results-top {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px 16px;
 }
@@ -113,9 +102,9 @@
   justify-content: space-between;
   gap: 12px;
   padding: 10px 12px;
-  border: 1px solid #e6edf4;
-  border-radius: 8px;
-  background: #f8fafc;
+  border: 1px solid #e6edf5;
+  border-radius: 10px;
+  background: #fafcff;
 }
 
 .cloud-result-subitem-main {
@@ -135,10 +124,6 @@
 
 .cloud-result-subitem > button {
   flex: 0 0 auto;
-  min-height: 34px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  font-size: 12px;
 }
 
 @media (max-width: 780px) {
@@ -279,10 +264,10 @@
 }
 
 .cloud-conflicts {
-  margin: 12px 15px 0;
+  margin: 12px 0 0;
   padding: 10px 12px;
   border: 1px solid #f5d98b;
-  border-radius: 8px;
+  border-radius: 10px;
   background: #fff5df;
   color: #82580e;
 }
@@ -292,16 +277,15 @@
 }
 
 .cloud-conflicts button {
-  min-height: 42px;
   margin-top: 8px;
 }
 
 .cloud-panel .cloud-notice,
 .cloud-panel .cloud-error {
-  margin: 12px 15px 0;
-  padding: 9px 11px;
+  margin: 12px 0 0;
+  padding: 9px 12px;
   border: 1px solid #d7eddf;
-  border-radius: 8px;
+  border-radius: 10px;
   background: #f0fdf4;
   font-size: 13px;
 }
@@ -331,9 +315,9 @@
 }
 
 .cloud-estimate {
-  margin: 12px 15px 0;
+  margin: 12px 0 0;
   padding: 14px;
-  border: 1px solid #e4eaf1;
+  border: 1px solid #e6edf5;
   border-radius: 10px;
   background: #fff;
   color: #526171;

@@ -12,7 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MANIFEST_PATH: &str = "manifest_v2.json.gz";
+const MANIFEST_PATH: &str = "manifest_v21.json.gz";
+const BOOTSTRAP_DIR: &str = ".bootstrap_v21/";
+const BOOTSTRAP_PROBE: &str = ".bootstrap_v21/probe";
 
 pub(super) struct Dav {
     client: Client,
@@ -126,7 +128,8 @@ impl Dav {
 
     pub fn read_manifest(&mut self) -> Result<(), String> {
         let response = self.request(Method::GET, MANIFEST_PATH, None, None)?;
-        if response.status() == StatusCode::NOT_FOUND {
+        // 坚果云在同步子文件夹尚不存在时，GET 子路径可能返回 409 Conflict 而非 404。
+        if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
             self.manifest = Manifest::default();
             self.etag = None;
             return Ok(());
@@ -170,7 +173,7 @@ impl Dav {
             // 坚果云忽略 PUT 的 If-None-Match，首次初始化用排他 MKCOL。
             let response = self.request(
                 Method::from_bytes(b"MKCOL").unwrap(),
-                ".bootstrap_v2/",
+                BOOTSTRAP_DIR,
                 Some(b""),
                 None,
             )?;
@@ -180,13 +183,13 @@ impl Dav {
             } else if response.status() == StatusCode::METHOD_NOT_ALLOWED {
                 self.read_manifest()?;
                 if self.etag.is_none() {
-                    return Err("云端首次初始化正在进行，请稍后重试；若先前初始化意外退出且其他设备均已停止，可在坚果云删除同步文件夹内的 .bootstrap_v2 子文件夹后重试".into());
+                    return Err("云端首次初始化正在进行，请稍后重试；若先前初始化意外退出且其他设备均已停止，可在坚果云删除同步文件夹内的 .bootstrap_v21 子文件夹后重试".into());
                 }
             } else {
                 return Err(Self::error(response.status()));
             }
             if self.etag.is_none() {
-                let path = ".bootstrap_v2/probe";
+                let path = BOOTSTRAP_PROBE;
                 let result = (|| {
                     let response = self.request(Method::PUT, path, Some(b"probe"), None)?;
                     if !response.status().is_success() {
@@ -304,7 +307,7 @@ impl Dav {
 
     fn release_bootstrap(&mut self) -> Result<(), String> {
         if self.bootstrapping {
-            let response = self.request(Method::DELETE, ".bootstrap_v2/", None, None)?;
+            let response = self.request(Method::DELETE, BOOTSTRAP_DIR, None, None)?;
             if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
                 return Err(Self::error(response.status()));
             }

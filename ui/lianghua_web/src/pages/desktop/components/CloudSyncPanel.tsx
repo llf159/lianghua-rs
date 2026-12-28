@@ -177,21 +177,16 @@ export default function CloudSyncPanel({
 
   return (
     <section className="settings-card cloud-panel cloud-panel-management">
-      <div className="cloud-sync-toolbar">
-        <div className="cloud-sync-heading">
-          <h3>坚果云 WebDAV 同步</h3>
-          <p>
-            按资产、设置与计算结果分区独立同步；自选名单在「自选观察」独立同步，行情库、筹码库与下载凭据不上传。
-          </p>
-        </div>
-        <div className="cloud-sync-actions">
+      <div className="settings-head cloud-sync-head">
+        <h2 className="settings-title">云端同步</h2>
+        <div className="settings-actions">
           <button
             className="settings-secondary-btn"
             type="button"
             disabled={busy || disabled}
             onClick={() => void runTool("list")}
           >
-            {busyAction === "list" ? "刷新中…" : "刷新云端状态"}
+            {busyAction === "list" ? "刷新中…" : "刷新状态"}
           </button>
           <button
             className="settings-secondary-btn"
@@ -213,9 +208,7 @@ export default function CloudSyncPanel({
               <strong>资产同步</strong>
               {renderSlotBadge("strategies")}
             </div>
-            <p>
-              三个策略与历史备份：机会策略（score_rule.toml）、筹码策略（chip_change_rule.toml）、市场指标（ind.toml / market_panel.toml）。
-            </p>
+            <p>机会策略 · 筹码策略 · 市场指标</p>
           </div>
           {renderSlotMeta("strategies")}
           <div className="cloud-section-actions">
@@ -241,7 +234,7 @@ export default function CloudSyncPanel({
               disabled={busy || disabled}
               onClick={() => setReviewSlot("strategies")}
             >
-              差异对比 / 合并
+              差异对比
             </button>
           </div>
         </article>
@@ -254,9 +247,7 @@ export default function CloudSyncPanel({
               <strong>设置同步</strong>
               {renderSlotBadge("settings")}
             </div>
-            <p>
-              通用偏好、图表布局、实时监控参数、选股模板（聚合为 4 个 JSON）与详情图指标（chart_indicators.toml）；日常板块与页面筛选不参与同步。
-            </p>
+            <p>通用偏好 · 图表布局 · 实时监控 · 选股模板</p>
           </div>
           {renderSlotMeta("settings")}
           <div className="cloud-section-actions">
@@ -282,7 +273,7 @@ export default function CloudSyncPanel({
               disabled={busy || disabled}
               onClick={() => setReviewSlot("settings")}
             >
-              差异对比 / 合并
+              差异对比
             </button>
           </div>
         </article>
@@ -291,17 +282,12 @@ export default function CloudSyncPanel({
           className={`cloud-section-card cloud-section-card-wide${conflicts.includes("triggers") || conflicts.includes("similarity") ? " has-conflict" : ""}`}
         >
           <div className="cloud-section-results-top">
-            <div className="cloud-section-head">
-              <div className="cloud-item-title">
-                <strong>结果同步</strong>
-                {conflicts.includes("triggers") ||
-                conflicts.includes("similarity") ? (
-                  <span className="is-conflict">待确认</span>
-                ) : null}
-              </div>
-              <p>
-                策略触发结果（同策略最多 5 日）与走势相似排名（最新 1 日）数据库快照；本地最新交易日晚于云端时直接发布。
-              </p>
+            <div className="cloud-item-title">
+              <strong>结果同步</strong>
+              {conflicts.includes("triggers") ||
+              conflicts.includes("similarity") ? (
+                <span className="is-conflict">待确认</span>
+              ) : null}
             </div>
             <div className="cloud-section-actions">
               <button

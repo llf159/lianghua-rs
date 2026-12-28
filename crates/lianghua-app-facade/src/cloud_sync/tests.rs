@@ -73,8 +73,12 @@ impl MockDav {
                             }
                             "GET" => {
                                 let f = files.lock().unwrap();
+                                let d = dirs.lock().unwrap();
                                 if let Some((data, tag)) = f.get(&path) {
                                     ("200 OK", Some(tag.clone()), data.clone())
+                                } else if !d.contains("/dav/lianghua-v2/") {
+                                    // 模拟坚果云在同步根目录尚未创建时返回 409 Conflict
+                                    ("409 Conflict", None, Vec::new())
                                 } else {
                                     ("404 Not Found", None, Vec::new())
                                 }
