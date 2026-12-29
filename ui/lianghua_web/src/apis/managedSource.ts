@@ -11,33 +11,6 @@ import {
 
 export const DEFAULT_MANAGED_SOURCE_DIR = 'source'
 
-export type VolumeRatioCacheStatus = {
-  path: string
-  exists: boolean
-  size_bytes: number
-  stock_count: number
-  trade_dates: string[]
-}
-
-export type FiveDayIntradayCacheStatus = {
-  path: string
-  exists: boolean
-  size_bytes: number
-  stock_count: number
-  bar_count: number
-  min_trade_date: string | null
-  max_trade_date: string | null
-  last_synced_at: string | null
-}
-
-export async function manageVolumeRatioCache(clear = false) {
-  return invoke<VolumeRatioCacheStatus>('manage_volume_ratio_cache', { clear })
-}
-
-export async function manageFiveDayIntradayCache(clear = false) {
-  return invoke<FiveDayIntradayCacheStatus>('manage_five_day_intraday_cache', { clear })
-}
-
 export const MANAGED_SOURCE_FILES = [
   {
     id: 'source-db',
@@ -148,6 +121,26 @@ export const MANAGED_SOURCE_FILES = [
     targetRelativePathSuffix: 'cyq_chen.db',
     extensions: ['db'],
     scanPathHints: ['cyq', 'chen', 'chip'],
+  },
+  {
+    id: 'minute-intraday-db',
+    label: '分钟行情库',
+    description: '分钟行情与五日分时指标库。',
+    fileName: 'minute_intraday.db',
+    expectedSourcePath: 'source/minute_intraday.db',
+    targetRelativePathSuffix: 'minute_intraday.db',
+    extensions: ['db'],
+    scanPathHints: ['minute', 'intraday'],
+  },
+  {
+    id: 'volume-ratio-db',
+    label: '量比基准库',
+    description: '日内量比分时基准与开盘五分钟高点缓存。',
+    fileName: 'intraday_volume_ratio.sqlite3',
+    expectedSourcePath: 'source/intraday_volume_ratio.sqlite3',
+    targetRelativePathSuffix: 'intraday_volume_ratio.sqlite3',
+    extensions: ['sqlite3'],
+    scanPathHints: ['volume', 'ratio'],
   },
   {
     id: 'manipulation-behavior-db',
@@ -828,6 +821,12 @@ export async function removeManagedSourceFile(
   const targetRelativePath = getTargetRelativePath(targetFile, sourceDir)
   if (await exists(await resolveAbsoluteTargetPath(targetRelativePath))) {
     await remove(await resolveAbsoluteTargetPath(targetRelativePath))
+  }
+  for (const suffix of ['-wal', '-shm', '.wal']) {
+    const sidecar = await resolveAbsoluteTargetPath(`${targetRelativePath}${suffix}`)
+    if (await exists(sidecar)) {
+      await remove(sidecar)
+    }
   }
 
   return inspectManagedSourceStatus(sourceDir)
