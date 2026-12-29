@@ -98,13 +98,30 @@ impl SimilaritySnapshot {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RuleMetricHints {
+    progress_hint: Option<String>,
+    intraday_watch_hint: Option<String>,
+    similarity_score_hint: Option<String>,
+    five_day_score_hint: Option<String>,
+    composite_hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AllMarketStrategyTrigger {
     pub rule_id: String,
     pub rule_name: String,
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub watch_hint: Option<String>,
+    pub progress_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intraday_watch_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity_score_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub five_day_score_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composite_hint: Option<String>,
     pub trade_date: String,
     pub days_ago: usize,
     pub progress: Option<f64>,
@@ -505,7 +522,7 @@ fn load_rank_context(
     conn: &Connection,
     lookback_days: usize,
     rule_tags_map: &HashMap<String, Vec<String>>,
-    rule_watch_hints: &HashMap<String, String>,
+    rule_hints_map: &HashMap<String, RuleMetricHints>,
     quote_trade_date: Option<&str>,
 ) -> Result<RankCacheEntry, String> {
     let lookback_days = lookback_days.clamp(1, 20);
@@ -607,7 +624,7 @@ fn load_rank_context(
                     .filter(|v| v.is_finite());
 
                 let tags = rule_tags_map.get(&rule_id).cloned().unwrap_or_default();
-                let watch_hint = rule_watch_hints.get(&rule_id).cloned();
+                let hints = rule_hints_map.get(&rule_id).cloned().unwrap_or_default();
                 let entry = ranks.entry(ts_code).or_default();
                 if let Some(existing) = entry
                     .strategy_triggers
@@ -625,7 +642,11 @@ fn load_rank_context(
                     if prefer_new {
                         existing.rule_name = rule_name;
                         existing.tags = tags;
-                        existing.watch_hint = watch_hint;
+                        existing.progress_hint = hints.progress_hint;
+                        existing.intraday_watch_hint = hints.intraday_watch_hint;
+                        existing.similarity_score_hint = hints.similarity_score_hint;
+                        existing.five_day_score_hint = hints.five_day_score_hint;
+                        existing.composite_hint = hints.composite_hint;
                         existing.trade_date = trade_date;
                         existing.days_ago = days_ago;
                         existing.progress = progress;
@@ -635,7 +656,11 @@ fn load_rank_context(
                         rule_id,
                         rule_name,
                         tags,
-                        watch_hint,
+                        progress_hint: hints.progress_hint,
+                        intraday_watch_hint: hints.intraday_watch_hint,
+                        similarity_score_hint: hints.similarity_score_hint,
+                        five_day_score_hint: hints.five_day_score_hint,
+                        composite_hint: hints.composite_hint,
                         trade_date,
                         days_ago,
                         progress,
@@ -2264,18 +2289,23 @@ pub fn get_all_market_monitor_snapshot(
                 return Ok(entry.clone());
             }
             let mut rule_tags_map = HashMap::new();
-            let mut rule_watch_hints = HashMap::new();
+            let mut rule_hints_map = HashMap::new();
+            let clean_hint = |opt: Option<&str>| {
+                opt.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            };
             if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
                 for r in cfg.rule {
                     let rid = r.effective_id().to_string();
-                    if let Some(hint) = r
-                        .watch_hint
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        rule_watch_hints.insert(rid.clone(), hint.to_string());
-                    }
+                    let hints = RuleMetricHints {
+                        progress_hint: clean_hint(r.progress_hint.as_deref()),
+                        intraday_watch_hint: clean_hint(r.intraday_watch_hint.as_deref()),
+                        similarity_score_hint: clean_hint(r.similarity_score_hint.as_deref()),
+                        five_day_score_hint: clean_hint(r.five_day_score_hint.as_deref()),
+                        composite_hint: clean_hint(r.composite_hint.as_deref()),
+                    };
+                    rule_hints_map.insert(rid.clone(), hints);
                     rule_tags_map.insert(rid, r.tags);
                 }
             }
@@ -2283,7 +2313,7 @@ pub fn get_all_market_monitor_snapshot(
                 &open_result_conn(source_path)?,
                 lookback_days,
                 &rule_tags_map,
-                &rule_watch_hints,
+                &rule_hints_map,
                 quote_trade_date,
             )?;
             entry.source_stamp = rank_source_stamp.clone();
@@ -3302,7 +3332,11 @@ mod tests {
                     rule_id: "r1".to_string(),
                     rule_name: "新高无量".to_string(),
                     tags: vec!["主升".to_string()],
-                    watch_hint: None,
+                    progress_hint: None,
+                    intraday_watch_hint: None,
+                    similarity_score_hint: None,
+                    five_day_score_hint: None,
+                    composite_hint: None,
                     trade_date: "20240603".to_string(),
                     days_ago: 0,
                     progress: Some(82.0),

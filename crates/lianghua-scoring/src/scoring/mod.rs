@@ -232,11 +232,15 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect::<BTreeMap<_, _>>(),
+            progress_hint: None,
             intraday_watch: None,
+            intraday_watch_hint: None,
             similarity_score: None,
+            similarity_score_hint: None,
             five_day_score: None,
+            five_day_score_hint: None,
             composite_weights: None,
-            watch_hint: None,
+            composite_hint: None,
         }
     }
 

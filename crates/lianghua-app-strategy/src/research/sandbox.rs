@@ -384,11 +384,15 @@ pub fn run_opportunity_research(
             explain: String::new(),
             when: req.when_expr.clone(),
             fields: req.fields.clone(),
+            progress_hint: None,
             intraday_watch: None,
+            intraday_watch_hint: None,
             similarity_score: None,
+            similarity_score_hint: None,
             five_day_score: None,
+            five_day_score_hint: None,
             composite_weights: None,
-            watch_hint: None,
+            composite_hint: None,
         };
         let cached = cache_rules(vec![draft_rule])?;
         let rule = &cached[0];

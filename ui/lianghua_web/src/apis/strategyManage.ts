@@ -9,11 +9,15 @@ export type StrategyManageRuleItem = {
   explain: string;
   when: string;
   fields: Record<string, string>;
+  progressHint?: string | null;
   intradayWatch?: string | null;
+  intradayWatchHint?: string | null;
   similarityScore?: string | null;
+  similarityScoreHint?: string | null;
   fiveDayScore?: string | null;
+  fiveDayScoreHint?: string | null;
   compositeWeights?: [number, number, number, number] | null;
-  watchHint?: string | null;
+  compositeHint?: string | null;
 };
 
 export type StrategyManageRuleDraft = {
@@ -24,11 +28,15 @@ export type StrategyManageRuleDraft = {
   explain: string;
   when: string;
   fields: Record<string, string>;
+  progressHint?: string | null;
   intradayWatch?: string | null;
+  intradayWatchHint?: string | null;
   similarityScore?: string | null;
+  similarityScoreHint?: string | null;
   fiveDayScore?: string | null;
+  fiveDayScoreHint?: string | null;
   compositeWeights?: [number, number, number, number] | null;
-  watchHint?: string | null;
+  compositeHint?: string | null;
 };
 
 export type StrategyManagePageData = {

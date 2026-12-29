@@ -22,11 +22,15 @@ pub struct StrategyManageRuleItem {
     pub explain: String,
     pub when: String,
     pub fields: BTreeMap<String, String>,
+    pub progress_hint: Option<String>,
     pub intraday_watch: Option<String>,
+    pub intraday_watch_hint: Option<String>,
     pub similarity_score: Option<String>,
+    pub similarity_score_hint: Option<String>,
     pub five_day_score: Option<String>,
+    pub five_day_score_hint: Option<String>,
     pub composite_weights: Option<[f64; 4]>,
-    pub watch_hint: Option<String>,
+    pub composite_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,15 +49,23 @@ pub struct StrategyManageRuleDraft {
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
+    pub progress_hint: Option<String>,
+    #[serde(default)]
     pub intraday_watch: Option<String>,
+    #[serde(default)]
+    pub intraday_watch_hint: Option<String>,
     #[serde(default)]
     pub similarity_score: Option<String>,
     #[serde(default)]
+    pub similarity_score_hint: Option<String>,
+    #[serde(default)]
     pub five_day_score: Option<String>,
+    #[serde(default)]
+    pub five_day_score_hint: Option<String>,
     #[serde(default, deserialize_with = "crate::data::deserialize_composite_weights")]
     pub composite_weights: Option<[f64; 4]>,
     #[serde(default)]
-    pub watch_hint: Option<String>,
+    pub composite_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,11 +116,15 @@ fn build_page_data(cfg: &ScoreConfig, raw_toml: String) -> StrategyManagePageDat
             explain: r.explain.clone(),
             when: r.when.clone(),
             fields: r.fields.clone(),
+            progress_hint: r.progress_hint.clone(),
             intraday_watch: r.intraday_watch.clone(),
+            intraday_watch_hint: r.intraday_watch_hint.clone(),
             similarity_score: r.similarity_score.clone(),
+            similarity_score_hint: r.similarity_score_hint.clone(),
             five_day_score: r.five_day_score.clone(),
+            five_day_score_hint: r.five_day_score_hint.clone(),
             composite_weights: r.composite_weights,
-            watch_hint: r.watch_hint.clone(),
+            composite_hint: r.composite_hint.clone(),
         })
         .collect();
     StrategyManagePageData { rules, raw_toml }
@@ -138,22 +154,10 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
             }
         })
         .collect();
-    let intraday_watch = draft
-        .intraday_watch
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let similarity_score = draft
-        .similarity_score
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let five_day_score = draft
-        .five_day_score
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let watch_hint = draft
-        .watch_hint
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let trim_opt = |opt: Option<String>| {
+        opt.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
     ScoreRule {
         id,
         name: draft.name.trim().to_string(),
@@ -162,11 +166,15 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         explain: draft.explain.trim().to_string(),
         when: draft.when.trim().to_string(),
         fields,
-        intraday_watch,
-        similarity_score,
-        five_day_score,
+        progress_hint: trim_opt(draft.progress_hint),
+        intraday_watch: trim_opt(draft.intraday_watch),
+        intraday_watch_hint: trim_opt(draft.intraday_watch_hint),
+        similarity_score: trim_opt(draft.similarity_score),
+        similarity_score_hint: trim_opt(draft.similarity_score_hint),
+        five_day_score: trim_opt(draft.five_day_score),
+        five_day_score_hint: trim_opt(draft.five_day_score_hint),
         composite_weights: draft.composite_weights,
-        watch_hint,
+        composite_hint: trim_opt(draft.composite_hint),
     }
 }
 

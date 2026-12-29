@@ -511,6 +511,15 @@ impl DataReader {
         })
     }
 
+    pub fn ensure_panel_ready(&self, end_date: &str) -> Result<(), String> {
+        panel::ensure_ready_for_fields(
+            &self.conn,
+            &self.source_dir,
+            &self.runtime_panel_fields,
+            end_date,
+        )
+    }
+
     pub fn preload_market_cache(&mut self, start_date: &str, end_date: &str) -> Result<(), String> {
         let preload_index = !self.runtime_index_cols.is_empty();
         let preload_panel = !self.runtime_panel_fields.is_empty() && self.runtime_panel_all_market;
@@ -1866,11 +1875,19 @@ pub struct ScoreRule {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub fields: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intraday_watch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intraday_watch_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity_score: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_score_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub five_day_score: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_day_score_hint: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1878,7 +1895,7 @@ pub struct ScoreRule {
     )]
     pub composite_weights: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub watch_hint: Option<String>,
+    pub composite_hint: Option<String>,
 }
 
 impl ScoreRule {
@@ -1971,10 +1988,15 @@ pub fn strip_score_rule_non_calc_fields(text: &str) -> String {
         }
 
         let matched_non_calc_val = [
+            "progress_hint",
             "intraday_watch",
+            "intraday_watch_hint",
             "similarity_score",
+            "similarity_score_hint",
             "five_day_score",
+            "five_day_score_hint",
             "composite_weights",
+            "composite_hint",
             "watch_hint",
             "explain",
             "tags",

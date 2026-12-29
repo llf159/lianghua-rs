@@ -33,14 +33,18 @@ function emptyDraft(): {
   explain: string;
   when: string;
   fieldRows: FieldRow[];
+  progressHint: string;
   intradayWatch: string;
+  intradayWatchHint: string;
   similarityScore: string;
+  similarityScoreHint: string;
   fiveDayScore: string;
+  fiveDayScoreHint: string;
   compositeWeightProgress: string;
   compositeWeightWatch: string;
   compositeWeightSim: string;
   compositeWeightFiveDay: string;
-  watchHint: string;
+  compositeHint: string;
 } {
   return {
     id: "",
@@ -50,14 +54,18 @@ function emptyDraft(): {
     explain: "",
     when: "",
     fieldRows: [],
+    progressHint: "",
     intradayWatch: "",
+    intradayWatchHint: "",
     similarityScore: "",
+    similarityScoreHint: "",
     fiveDayScore: "",
+    fiveDayScoreHint: "",
     compositeWeightProgress: "",
     compositeWeightWatch: "",
     compositeWeightSim: "",
     compositeWeightFiveDay: "",
-    watchHint: "",
+    compositeHint: "",
   };
 }
 
@@ -177,8 +185,11 @@ export default function StrategyRulesManagePage() {
         expr,
       })),
       intradayWatch: rule.intradayWatch ?? "",
+      intradayWatchHint: rule.intradayWatchHint ?? "",
       similarityScore: rule.similarityScore ?? "",
+      similarityScoreHint: rule.similarityScoreHint ?? "",
       fiveDayScore: rule.fiveDayScore ?? "",
+      fiveDayScoreHint: rule.fiveDayScoreHint ?? "",
       compositeWeightProgress: rule.compositeWeights
         ? String(rule.compositeWeights[0])
         : "",
@@ -191,7 +202,8 @@ export default function StrategyRulesManagePage() {
       compositeWeightFiveDay: rule.compositeWeights
         ? String(rule.compositeWeights[3] ?? 0)
         : "",
-      watchHint: rule.watchHint ?? "",
+      progressHint: rule.progressHint ?? "",
+      compositeHint: rule.compositeHint ?? "",
     });
     setMessage(null);
     setError(null);
@@ -212,8 +224,11 @@ export default function StrategyRulesManagePage() {
         expr,
       })),
       intradayWatch: rule.intradayWatch ?? "",
+      intradayWatchHint: rule.intradayWatchHint ?? "",
       similarityScore: rule.similarityScore ?? "",
+      similarityScoreHint: rule.similarityScoreHint ?? "",
       fiveDayScore: rule.fiveDayScore ?? "",
+      fiveDayScoreHint: rule.fiveDayScoreHint ?? "",
       compositeWeightProgress: rule.compositeWeights
         ? String(rule.compositeWeights[0])
         : "",
@@ -226,7 +241,8 @@ export default function StrategyRulesManagePage() {
       compositeWeightFiveDay: rule.compositeWeights
         ? String(rule.compositeWeights[3] ?? 0)
         : "",
-      watchHint: rule.watchHint ?? "",
+      progressHint: rule.progressHint ?? "",
+      compositeHint: rule.compositeHint ?? "",
     });
     setMessage(`已复制「${rule.name}」到编辑器，请修改名称后保存。`);
     setError(null);
@@ -276,11 +292,15 @@ export default function StrategyRulesManagePage() {
       explain: form.explain.trim(),
       when: form.when.trim(),
       fields,
+      progressHint: form.progressHint.trim() || null,
       intradayWatch: form.intradayWatch.trim() || null,
+      intradayWatchHint: form.intradayWatchHint.trim() || null,
       similarityScore: form.similarityScore.trim() || null,
+      similarityScoreHint: form.similarityScoreHint.trim() || null,
       fiveDayScore: form.fiveDayScore.trim() || null,
+      fiveDayScoreHint: form.fiveDayScoreHint.trim() || null,
       compositeWeights,
-      watchHint: form.watchHint.trim() || null,
+      compositeHint: form.compositeHint.trim() || null,
     };
   };
 
@@ -839,6 +859,17 @@ export default function StrategyRulesManagePage() {
                       ))}
                     </div>
                   )}
+                  <div className="rules-manage-field" style={{ marginTop: 8 }}>
+                    <label>推进分参考建议（progress_hint，可选）</label>
+                    <input
+                      className="rules-manage-input"
+                      placeholder="例如：≥30 优≥40（显示在实时监控策略列，不触发历史重算）"
+                      value={form.progressHint}
+                      onChange={(e) =>
+                        setForm({ ...form, progressHint: e.target.value })
+                      }
+                    />
+                  </div>
                 </section>
                 <section className="rules-manage-editor-section">
                   <div className="rules-manage-editor-section-head">
@@ -852,6 +883,15 @@ export default function StrategyRulesManagePage() {
                     value={form.intradayWatch}
                     onChange={(e) =>
                       setForm({ ...form, intradayWatch: e.target.value })
+                    }
+                  />
+                  <input
+                    className="rules-manage-input"
+                    style={{ marginTop: 6 }}
+                    placeholder="盘中观察建议（intraday_watch_hint，例如：45~60）"
+                    value={form.intradayWatchHint}
+                    onChange={(e) =>
+                      setForm({ ...form, intradayWatchHint: e.target.value })
                     }
                   />
                 </section>
@@ -869,6 +909,15 @@ export default function StrategyRulesManagePage() {
                       setForm({ ...form, similarityScore: e.target.value })
                     }
                   />
+                  <input
+                    className="rules-manage-input"
+                    style={{ marginTop: 6 }}
+                    placeholder="相似分建议（similarity_score_hint，可选，例如：≥50）"
+                    value={form.similarityScoreHint}
+                    onChange={(e) =>
+                      setForm({ ...form, similarityScoreHint: e.target.value })
+                    }
+                  />
                 </section>
                 <section className="rules-manage-editor-section">
                   <div className="rules-manage-editor-section-head">
@@ -882,6 +931,15 @@ export default function StrategyRulesManagePage() {
                     value={form.fiveDayScore}
                     onChange={(e) =>
                       setForm({ ...form, fiveDayScore: e.target.value })
+                    }
+                  />
+                  <input
+                    className="rules-manage-input"
+                    style={{ marginTop: 6 }}
+                    placeholder="五日排雷建议（five_day_score_hint，例如：≥30；低于门槛自动标红提醒）"
+                    value={form.fiveDayScoreHint}
+                    onChange={(e) =>
+                      setForm({ ...form, fiveDayScoreHint: e.target.value })
                     }
                   />
                 </section>
@@ -935,6 +993,15 @@ export default function StrategyRulesManagePage() {
                       }
                     />
                   </div>
+                  <input
+                    className="rules-manage-input"
+                    style={{ marginTop: 6 }}
+                    placeholder="综合分建议（composite_hint，例如：≥40）"
+                    value={form.compositeHint}
+                    onChange={(e) =>
+                      setForm({ ...form, compositeHint: e.target.value })
+                    }
+                  />
                 </section>
               </div>
             </div>

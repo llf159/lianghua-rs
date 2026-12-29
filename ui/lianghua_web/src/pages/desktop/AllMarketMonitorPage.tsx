@@ -316,7 +316,7 @@ function formatCompositeScoreTitle(row: DisplayRow) {
     Array.isArray(best.composite_weights) && best.composite_weights.length === 4
       ? ` · 权重 ${best.composite_weights.join(":")}`
       : "";
-  return `综合 ${row.composite_score.toFixed(1)} · ${best.rule_name}（${fmtDim("推进", best.progress)} · ${fmtDim("观察", best.intraday_watch)} · ${fmtDim("相似", best.similarity_score)}${wText}）`;
+  return `综合 ${row.composite_score.toFixed(1)} · ${best.rule_name}（${fmtDim("推进", best.progress)} · ${fmtDim("观察", best.intraday_watch)} · ${fmtDim("相似", best.similarity_score)} · ${fmtDim("五日", best.five_day_score)}${wText}）`;
 }
 
 function withDefaultText(value: string, fallback: number) {
@@ -552,9 +552,9 @@ function getStrategyTriggerDisplay(row: AllMarketMonitorRow) {
   if (Array.isArray(top.tags) && top.tags.length > 0) {
     subParts.push(top.tags.join("/"));
   }
-  const watchHint = top.watch_hint?.trim();
-  if (watchHint) {
-    subParts.push(watchHint);
+  const progressHint = top.progress_hint?.trim();
+  if (progressHint) {
+    subParts.push(`推进${progressHint}`);
   }
   if (isFiniteNumber(top.days_ago) && top.days_ago > 0) {
     subParts.push(`前${top.days_ago}日`);
@@ -566,6 +566,66 @@ function getStrategyTriggerDisplay(row: AllMarketMonitorRow) {
     primary,
     secondary: subParts.join(" · "),
   };
+}
+
+function getMetricTriggerHint(
+  row: AllMarketMonitorRow,
+  scoreKey: "composite_score" | "intraday_watch" | "similarity_score" | "five_day_score",
+  hintKey: "composite_hint" | "intraday_watch_hint" | "similarity_score_hint" | "five_day_score_hint",
+): string | null {
+  const triggers = getStrategyTriggers(row);
+  if (triggers.length === 0) return null;
+  let best = triggers.find((t) => isFiniteNumber(t[scoreKey])) ?? null;
+  for (const t of triggers) {
+    const tv = t[scoreKey];
+    const bv = best?.[scoreKey];
+    if (isFiniteNumber(tv) && (!isFiniteNumber(bv) || tv > bv)) {
+      best = t;
+    }
+  }
+  const candidate = best ?? getTopStrategyTrigger(row);
+  const raw = candidate?.[hintKey]?.trim();
+  return raw ? raw : null;
+}
+
+function evaluateHintTone(
+  value: number | null | undefined,
+  hint: string | null,
+): "pass" | "warn" | "neutral" {
+  if (!isFiniteNumber(value) || !hint) return "neutral";
+  const rangeMatch = hint.match(/(-?\d+(?:\.\d+)?)\s*[~～-]\s*(-?\d+(?:\.\d+)?)/);
+  if (rangeMatch) {
+    const lo = Number(rangeMatch[1]);
+    const hi = Number(rangeMatch[2]);
+    if (Number.isFinite(lo) && Number.isFinite(hi)) {
+      if (value >= lo && value <= hi) return "pass";
+      if (value < lo) return "warn";
+      return "neutral";
+    }
+  }
+  const geMatch = hint.match(/(?:≥|>=)\s*(-?\d+(?:\.\d+)?)/);
+  if (geMatch) {
+    const minVal = Number(geMatch[1]);
+    if (Number.isFinite(minVal)) {
+      return value >= minVal ? "pass" : "warn";
+    }
+  }
+  return "neutral";
+}
+
+function renderMetricCellContent(
+  value: number | null | undefined,
+  hint: string | null,
+) {
+  const mainText = isFiniteNumber(value) ? formatNumber(value, 1) : "--";
+  if (!hint) return mainText;
+  const tone = evaluateHintTone(value, hint);
+  return (
+    <div className="all-market-metric-cell">
+      <span className="all-market-metric-value">{mainText}</span>
+      <span className={`all-market-metric-hint is-${tone}`}>{hint}</span>
+    </div>
+  );
 }
 
 function formatStrategyTriggerLabel(row: AllMarketMonitorRow) {
@@ -2462,16 +2522,17 @@ export default function AllMarketMonitorPage() {
               </td>
               {!compactMode ? (
                 <>
-                  {showCompositeScoreColumn ? (
-                    <td
-                      className="all-market-composite-col all-market-basic-col"
-                      title={compositeTitle}
-                    >
-                      {isFiniteNumber(row.composite_score)
-                        ? formatNumber(row.composite_score, 1)
-                        : "--"}
-                    </td>
-                  ) : null}
+                  {showCompositeScoreColumn ? (() => {
+                    const compHint = getMetricTriggerHint(row, "composite_score", "composite_hint");
+                    return (
+                      <td
+                        className="all-market-composite-col all-market-basic-col"
+                        title={compositeTitle}
+                      >
+                        {renderMetricCellContent(row.composite_score, compHint)}
+                      </td>
+                    );
+                  })() : null}
                   {normalVisibleColumnSet.has("strategy_trigger") ? (
                     <td className="all-market-strategy-col all-market-basic-col">
                       {triggerDisplay ? (
@@ -2495,34 +2556,36 @@ export default function AllMarketMonitorPage() {
                       )}
                     </td>
                   ) : null}
-                  {normalVisibleColumnSet.has("intraday_watch") ? (
-                    <td
-                      className="all-market-intraday-watch-col all-market-basic-col"
-                      title={
-                        isFiniteNumber(row.max_intraday_watch)
-                          ? triggerTitle || "策略盘中观察得分"
-                          : "当前触发策略未配置 intraday_watch"
-                      }
-                    >
-                      {isFiniteNumber(row.max_intraday_watch)
-                        ? formatNumber(row.max_intraday_watch, 1)
-                        : "--"}
-                    </td>
-                  ) : null}
-                  {normalVisibleColumnSet.has("similarity_score") ? (
-                    <td
-                      className="all-market-intraday-watch-col all-market-basic-col"
-                      title={
-                        isFiniteNumber(row.max_similarity_score)
-                          ? triggerTitle || "策略绑定的相似层得分"
-                          : "当前触发策略未配置 similarity_score 或缺少相似数据"
-                      }
-                    >
-                      {isFiniteNumber(row.max_similarity_score)
-                        ? formatNumber(row.max_similarity_score, 1)
-                        : "--"}
-                    </td>
-                  ) : null}
+                  {normalVisibleColumnSet.has("intraday_watch") ? (() => {
+                    const watchColHint = getMetricTriggerHint(row, "intraday_watch", "intraday_watch_hint");
+                    return (
+                      <td
+                        className="all-market-intraday-watch-col all-market-basic-col"
+                        title={
+                          isFiniteNumber(row.max_intraday_watch)
+                            ? triggerTitle || "策略盘中观察得分"
+                            : "当前触发策略未配置 intraday_watch"
+                        }
+                      >
+                        {renderMetricCellContent(row.max_intraday_watch, watchColHint)}
+                      </td>
+                    );
+                  })() : null}
+                  {normalVisibleColumnSet.has("similarity_score") ? (() => {
+                    const simColHint = getMetricTriggerHint(row, "similarity_score", "similarity_score_hint");
+                    return (
+                      <td
+                        className="all-market-intraday-watch-col all-market-basic-col"
+                        title={
+                          isFiniteNumber(row.max_similarity_score)
+                            ? triggerTitle || "策略绑定的相似层得分"
+                            : "当前触发策略未配置 similarity_score 或缺少相似数据"
+                        }
+                      >
+                        {renderMetricCellContent(row.max_similarity_score, simColHint)}
+                      </td>
+                    );
+                  })() : null}
                   {normalVisibleColumnSet.has("similarity_rank") ? (
                     <td
                       className={
@@ -2550,18 +2613,22 @@ export default function AllMarketMonitorPage() {
                       {formatNumber(row.similarity_defense_rank, 0)}
                     </td>
                   ) : null}
-                  {normalVisibleColumnSet.has("five_day_score") ? (
-                    <td
-                      className={
-                        row.max_five_day_score != null && row.max_five_day_score < 45
-                          ? "all-market-rank-cell all-market-basic-col is-down"
-                          : "all-market-rank-cell all-market-basic-col"
-                      }
-                      title="策略五日排雷分（由各规则 five_day_score 表达式计算）"
-                    >
-                      {formatNumber(row.max_five_day_score, 1)}
-                    </td>
-                  ) : null}
+                  {normalVisibleColumnSet.has("five_day_score") ? (() => {
+                    const f5ColHint = getMetricTriggerHint(row, "five_day_score", "five_day_score_hint");
+                    const f5Warn = evaluateHintTone(row.max_five_day_score, f5ColHint) === "warn";
+                    return (
+                      <td
+                        className={
+                          f5Warn
+                            ? "all-market-rank-cell all-market-basic-col is-down"
+                            : "all-market-rank-cell all-market-basic-col"
+                        }
+                        title="策略五日排雷分（由各规则 five_day_score 表达式计算，下方为该策略参考门槛）"
+                      >
+                        {renderMetricCellContent(row.max_five_day_score, f5ColHint)}
+                      </td>
+                    );
+                  })() : null}
                   {normalVisibleColumnSet.has("return_5d_pct") ? (
                     <td
                       className={`all-market-basic-col ${getPercentClassName(

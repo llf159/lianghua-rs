@@ -12,7 +12,7 @@ use crate::expr::{
     },
 };
 use duckdb::{
-    Connection,
+    Connection, OptionalExt,
     arrow::{
         array::{Array, ArrayRef, Float64Array, StringArray, builder::StringBuilder},
         record_batch::RecordBatch,
@@ -391,6 +391,62 @@ fn cached_config_signature(source: &str) -> Result<std::sync::Arc<String>, Strin
         guard.insert(source.to_string(), (ind_toml, sig.clone()));
     }
     Ok(sig)
+}
+
+pub fn ensure_ready_for_fields(
+    conn: &Connection,
+    source: &str,
+    fields: &[String],
+    end_date: &str,
+) -> Result<(), String> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let sample = fields
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let suffix = if fields.len() > 5 {
+        format!(" 等 {} 项", fields.len())
+    } else {
+        String::new()
+    };
+    if !has_values(conn)? {
+        return Err(format!(
+            "策略引用了跨股票/市场指标（{sample}{suffix}），但行情库尚未生成跨股票指标面板，请先计算/刷新指标后再运行。"
+        ));
+    }
+    let expected = cached_config_signature(source)?;
+    let state: Option<(String, Option<String>)> = super::read_with_retry("校验跨股票指标签名", || {
+        conn.query_row(
+            "SELECT signature, dirty_from FROM indicator_panel_state WHERE id=1 AND version=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("读取跨股票指标状态失败:{e}"))
+    })?;
+    let Some((saved_sig, dirty_from)) = state else {
+        return Err(format!(
+            "策略引用了跨股票/市场指标（{sample}{suffix}），但 indicator_panel_state 缺少有效状态记录，请先重算指标后再运行。"
+        ));
+    };
+    if saved_sig != *expected {
+        return Err(format!(
+            "策略引用了跨股票/市场指标（{sample}{suffix}），但当前 ind.toml 与行情库 indicator_panel_state 签名不一致（继续运行会导致这些指标静默全空），请先刷新/重算指标后再运行。"
+        ));
+    }
+    if let Some(dirty) = dirty_from
+        && !dirty.is_empty()
+        && (end_date.is_empty() || dirty.as_str() <= end_date)
+    {
+        return Err(format!(
+            "策略引用了跨股票/市场指标（{sample}{suffix}），但指标面板自 {dirty} 起处于待刷新状态（本次计算截至 {end_date}），请先刷新指标后再运行。"
+        ));
+    }
+    Ok(())
 }
 
 pub fn load_values(
@@ -2077,6 +2133,64 @@ prec=12
         )
         .unwrap();
         assert!(refresh_new_dates_with_progress(&conn, source, None).is_err());
+
+        drop(conn);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn ensure_ready_for_fields_blocks_mismatch_and_dirty() {
+        let path = std::env::temp_dir().join(format!(
+            "lh_panel_ready_check_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        let source = path.to_str().unwrap();
+        std::fs::write(
+            path.join("ind.toml"),
+            "version=1\n[[ind]]\nname='MKT_A'\nscope='market'\nexpr='CS_MEAN(PCT_CHG)'\nprec=4\n",
+        )
+        .unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let req = vec!["MKT_A".to_string()];
+
+        // Empty panel fields always pass
+        assert!(ensure_ready_for_fields(&conn, source, &[], "20240105").is_ok());
+        // Missing indicator_panel_values table blocks
+        assert!(ensure_ready_for_fields(&conn, source, &req, "20240105").is_err());
+
+        conn.execute_batch(
+            "CREATE TABLE indicator_panel_values(name VARCHAR, ts_code VARCHAR, trade_date VARCHAR, value DOUBLE);
+             CREATE TABLE indicator_panel_state(id INTEGER, version INTEGER, signature VARCHAR, dirty_from VARCHAR);",
+        )
+        .unwrap();
+        let expected_sig = config_signature(source, &definitions(source).unwrap()).unwrap();
+        conn.execute(
+            "INSERT INTO indicator_panel_state VALUES (1, 1, ?, NULL)",
+            [&expected_sig],
+        )
+        .unwrap();
+        assert!(ensure_ready_for_fields(&conn, source, &req, "20240105").is_ok());
+
+        // Dirty from <= end_date blocks, dirty_from > end_date passes
+        conn.execute(
+            "UPDATE indicator_panel_state SET dirty_from='20240104' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        assert!(ensure_ready_for_fields(&conn, source, &req, "20240105").is_err());
+        assert!(ensure_ready_for_fields(&conn, source, &req, "20240103").is_ok());
+
+        // Signature mismatch blocks
+        conn.execute(
+            "UPDATE indicator_panel_state SET signature='stale', dirty_from=NULL WHERE id=1",
+            [],
+        )
+        .unwrap();
+        assert!(ensure_ready_for_fields(&conn, source, &req, "20240105").is_err());
 
         drop(conn);
         std::fs::remove_dir_all(path).unwrap();

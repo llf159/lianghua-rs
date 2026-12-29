@@ -288,6 +288,7 @@ pub fn scoring_all_to_db(
     let mut required_runtime_keys = collect_scoring_runtime_keys(&rules_cache);
     required_runtime_keys.retain(|k| !used_five_day_keys.contains(k));
     let mut dr = DataReader::new_with_runtime_keys(source_dir, &required_runtime_keys)?;
+    dr.ensure_panel_ready(end_date)?;
     let tc_list = DataReader::list_ts_code(&dr, adj_type, start_date, end_date)?;
     let computed_trade_dates = dr.list_trade_dates(adj_type, start_date, end_date)?;
     let prepare_ms = prepare_started.elapsed().as_millis() as u64;
@@ -492,11 +493,15 @@ mod tests {
             explain: String::new(),
             when: "FREE_MV > 10 AND ZHANG > 0 AND TOTAL_MV_YI > 50".into(),
             fields: BTreeMap::from([("vol".to_string(), "V".to_string())]),
+            progress_hint: None,
             intraday_watch: None,
+            intraday_watch_hint: None,
             similarity_score: None,
+            similarity_score_hint: None,
             five_day_score: None,
+            five_day_score_hint: None,
             composite_weights: None,
-            watch_hint: None,
+            composite_hint: None,
         }])
         .unwrap();
 

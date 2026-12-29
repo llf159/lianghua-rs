@@ -2368,7 +2368,10 @@ progress = "50.0"
         let after_non_calc_only = r#"
 [[rule]]
 name = "新高无量"
-watch_hint = "缩量不追高"
+progress_hint = "≥30 优≥40"
+intraday_watch_hint = "45~60"
+five_day_score_hint = "≥30"
+composite_hint = "≥40"
 tags = ["趋势波段", "稳健"]
 explain = "新说明"
 when = "H >= HHV(H, 15)"
@@ -2383,7 +2386,7 @@ progress = "50.0"
         let after_when_change = r#"
 [[rule]]
 name = "新高无量"
-watch_hint = "缩量不追高"
+progress_hint = "≥30"
 when = "H >= HHV(H, 20)"
 intraday_watch = "35.0"
 [rule.fields]
