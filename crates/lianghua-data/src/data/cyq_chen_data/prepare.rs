@@ -57,6 +57,8 @@ pub(super) struct CyqChenBatchBuilder {
     snapshot_main_known_total: Float64Builder,
     snapshot_main_cost_gap: Float64Builder,
     snapshot_upper_cost_burden: Float64Builder,
+    snapshot_upper_main_burden: Float64Builder,
+    snapshot_upper_retail_burden: Float64Builder,
 }
 impl CyqChenBatchBuilder {
     pub(super) fn new(
@@ -118,6 +120,8 @@ impl CyqChenBatchBuilder {
             snapshot_main_known_total: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_main_cost_gap: Float64Builder::with_capacity(snapshot_capacity),
             snapshot_upper_cost_burden: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_upper_main_burden: Float64Builder::with_capacity(snapshot_capacity),
+            snapshot_upper_retail_burden: Float64Builder::with_capacity(snapshot_capacity),
         }
     }
     pub(super) fn append_snapshot(
@@ -197,6 +201,10 @@ impl CyqChenBatchBuilder {
             .append_option(snapshot.main_cost_gap);
         self.snapshot_upper_cost_burden
             .append_option(snapshot.upper_cost_burden);
+        self.snapshot_upper_main_burden
+            .append_option(snapshot.upper_main_burden);
+        self.snapshot_upper_retail_burden
+            .append_option(snapshot.upper_retail_burden);
         Ok(())
     }
     pub(super) fn finish_stock(
@@ -270,6 +278,8 @@ impl CyqChenBatchBuilder {
                 Field::new("main_known_total", DataType::Float64, true),
                 Field::new("main_cost_gap", DataType::Float64, true),
                 Field::new("upper_cost_burden", DataType::Float64, true),
+                Field::new("upper_main_burden", DataType::Float64, true),
+                Field::new("upper_retail_burden", DataType::Float64, true),
             ]);
             Some(
                 RecordBatch::try_new(
@@ -317,6 +327,8 @@ impl CyqChenBatchBuilder {
                         Arc::new(self.snapshot_main_known_total.finish()) as ArrayRef,
                         Arc::new(self.snapshot_main_cost_gap.finish()) as ArrayRef,
                         Arc::new(self.snapshot_upper_cost_burden.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_upper_main_burden.finish()) as ArrayRef,
+                        Arc::new(self.snapshot_upper_retail_burden.finish()) as ArrayRef,
                     ],
                 )
                 .map_err(|e| format!("创建cyq_chen_snapshot批次失败:{e}"))?,

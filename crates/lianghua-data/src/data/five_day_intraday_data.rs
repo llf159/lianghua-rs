@@ -450,26 +450,32 @@ pub fn recompute_minute_indicators_for_updates(
             .transaction()
             .map_err(|error| format!("开启分钟指标增量写入事务失败: {error}"))?;
         {
-            let mut upsert_ind = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO minute_intraday_ind \
-                     (ts_code, trade_date, name, value, updated_at) VALUES (?, ?, ?, ?, ?)",
-                )
-                .map_err(|error| format!("预编译写入分钟指标失败: {error}"))?;
+            let mut del_ind = tx
+                .prepare("DELETE FROM minute_intraday_ind WHERE ts_code = ? AND trade_date = ?")
+                .map_err(|error| format!("预编译删除旧分钟指标失败: {error}"))?;
+            for (ts_code, td, _) in &computed {
+                del_ind
+                    .execute(params![ts_code.as_str(), td.as_str()])
+                    .map_err(|error| format!("删除旧分钟指标失败 {ts_code} {td}: {error}"))?;
+            }
+        }
+        {
+            let mut app = tx
+                .appender("minute_intraday_ind")
+                .map_err(|error| format!("创建分钟指标 Appender 失败: {error}"))?;
             for (ts_code, td, vals) in computed {
                 touched_stocks.insert(ts_code.clone());
                 for (name, val) in vals {
-                    upsert_ind
-                        .execute(params![
-                            ts_code.as_str(),
-                            td.as_str(),
-                            name.as_str(),
-                            val,
-                            updated_at.as_str(),
-                        ])
-                        .map_err(|error| {
-                            format!("写入分钟指标失败 {ts_code} {td} {name}: {error}")
-                        })?;
+                    app.append_row(params![
+                        ts_code.as_str(),
+                        td.as_str(),
+                        name.as_str(),
+                        val,
+                        updated_at.as_str(),
+                    ])
+                    .map_err(|error| {
+                        format!("写入分钟指标失败 {ts_code} {td} {name}: {error}")
+                    })?;
                     total_ind_rows += 1;
                 }
             }
@@ -649,25 +655,21 @@ pub fn recompute_five_day_indicators_from_db(source_dir: &str) -> Result<(usize,
             .transaction()
             .map_err(|error| format!("开启分钟指标重算事务失败: {error}"))?;
         {
-            let mut upsert_ind = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO minute_intraday_ind \
-                     (ts_code, trade_date, name, value, updated_at) VALUES (?, ?, ?, ?, ?)",
-                )
-                .map_err(|error| format!("预编译写入分钟指标失败: {error}"))?;
+            let mut app = tx
+                .appender("minute_intraday_ind")
+                .map_err(|error| format!("创建分钟指标 Appender 失败: {error}"))?;
             for (ts_code, td, vals) in computed {
                 for (name, val) in vals {
-                    upsert_ind
-                        .execute(params![
-                            ts_code.as_str(),
-                            td.as_str(),
-                            name.as_str(),
-                            val,
-                            updated_at.as_str(),
-                        ])
-                        .map_err(|error| {
-                            format!("重算写入分钟指标失败 {ts_code} {td} {name}: {error}")
-                        })?;
+                    app.append_row(params![
+                        ts_code.as_str(),
+                        td.as_str(),
+                        name.as_str(),
+                        val,
+                        updated_at.as_str(),
+                    ])
+                    .map_err(|error| {
+                        format!("重算写入分钟指标失败 {ts_code} {td} {name}: {error}")
+                    })?;
                     ind_rows += 1;
                 }
             }
@@ -751,5 +753,28 @@ pub fn query_five_day_intraday_db_summary(
             exists: true,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "manual rebuild minute_intraday_ind in LIANGHUA_SOURCE_DIR"]
+    fn rebuild_minute_ind_from_env() {
+        let source_dir = std::env::var("LIANGHUA_SOURCE_DIR")
+            .expect("请设置环境变量 LIANGHUA_SOURCE_DIR");
+        let t0 = std::time::Instant::now();
+        let (stocks, ind_rows) =
+            recompute_five_day_indicators_from_db(&source_dir).expect("重算分钟指标失败");
+        let summary = query_five_day_intraday_db_summary(&source_dir).expect("读取摘要失败");
+        println!(
+            "REBUILD_DONE in {:.2}s: stocks={} ind_rows={} summary={:?}",
+            t0.elapsed().as_secs_f64(),
+            stocks,
+            ind_rows,
+            summary
+        );
     }
 }

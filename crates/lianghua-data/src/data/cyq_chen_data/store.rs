@@ -128,6 +128,8 @@ pub fn init_cyq_chen_db(db_path: &Path) -> Result<(), String> {
             ("main_known_total", "DOUBLE"),
             ("main_cost_gap", "DOUBLE"),
             ("upper_cost_burden", "DOUBLE"),
+            ("upper_main_burden", "DOUBLE"),
+            ("upper_retail_burden", "DOUBLE"),
         ] {
             if !existing_columns.contains(column_name) {
                 conn.execute(

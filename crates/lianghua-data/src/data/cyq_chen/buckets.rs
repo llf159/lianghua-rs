@@ -337,6 +337,8 @@ pub(super) fn build_snapshot_with_bins(
     let mut main_profit_chips = 0.0;
     let mut main_weighted_cost = 0.0;
     let mut upper_burden = 0.0;
+    let mut upper_main_burden_sum = 0.0;
+    let mut upper_retail_burden_sum = 0.0;
     let mut best_peak_chip = f64::NEG_INFINITY;
     let mut chip_peak_price = 0.0;
     let mut has_peak = false;
@@ -370,6 +372,8 @@ pub(super) fn build_snapshot_with_bins(
             main_profit_chips += known_main;
         } else if close_valid && price <= bar.close * 1.30 + EPS {
             upper_burden += total_chip;
+            upper_main_burden_sum += known_main;
+            upper_retail_burden_sum += (total_chip - known_main).max(0.0);
         }
         if !has_peak
             || total_chip > best_peak_chip + EPS
@@ -429,6 +433,16 @@ pub(super) fn build_snapshot_with_bins(
     } else {
         None
     };
+    let upper_main_burden = if close_valid {
+        Some(finite_value(upper_main_burden_sum)?)
+    } else {
+        None
+    };
+    let upper_retail_burden = if close_valid {
+        Some(finite_value(upper_retail_burden_sum)?)
+    } else {
+        None
+    };
     let (percent_70, percent_90) = build_percent_range_pair(buckets, total_chips);
 
     Ok(ChenChipSnapshot {
@@ -456,6 +470,8 @@ pub(super) fn build_snapshot_with_bins(
         main_known_total,
         main_cost_gap,
         upper_cost_burden,
+        upper_main_burden,
+        upper_retail_burden,
         chip_peak_price: finite_value(chip_peak_price)?,
         percent_70,
         percent_90,

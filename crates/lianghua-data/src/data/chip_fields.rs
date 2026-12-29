@@ -6,7 +6,7 @@ use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::{AccessMode, Config, Connection, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
 
-pub const CYQ_CHEN_RUNTIME_FIELDS: [(&str, &str); 36] = [
+pub const CYQ_CHEN_RUNTIME_FIELDS: [(&str, &str); 38] = [
     ("CYQ_MIN", "min_price"),
     ("CYQ_MAX", "max_price"),
     ("CYQ_MT", "main_total"),
@@ -14,6 +14,8 @@ pub const CYQ_CHEN_RUNTIME_FIELDS: [(&str, &str); 36] = [
     ("CYQ_Q", "main_known_total"),
     ("CYQ_G", "main_cost_gap"),
     ("CYQ_U", "upper_cost_burden"),
+    ("CYQ_UM", "upper_main_burden"),
+    ("CYQ_UR", "upper_retail_burden"),
     ("CYQ_TPR", "total_profit_ratio"),
     ("CYQ_TTR", "total_trapped_ratio"),
     ("CYQ_TRAP_COEF", "trap_coef"),
