@@ -670,6 +670,19 @@ pub fn fetch_five_day_intraday_from_source_with_days(
     trade_dates: Option<&[String]>,
     fetch_days: usize,
 ) -> Result<FiveDayIntradayData, String> {
+    fetch_five_day_intraday_from_source_inner(http, source, ts_code, trade_dates, fetch_days, &|| {
+        false
+    })
+}
+
+fn fetch_five_day_intraday_from_source_inner(
+    http: &Client,
+    source: FiveDayIntradaySource,
+    ts_code: &str,
+    trade_dates: Option<&[String]>,
+    fetch_days: usize,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<FiveDayIntradayData, String> {
     let fetch_days = fetch_days.max(1);
     let provider = source.label();
     match source {
@@ -794,6 +807,9 @@ pub fn fetch_five_day_intraday_from_source_with_days(
             let mut by_date: BTreeMap<String, (Option<f64>, Vec<FiveDayMinuteBar>)> =
                 BTreeMap::new();
             for date in dates.iter().rev().take(fetch_days) {
+                if should_stop() {
+                    return Err("任务已停止".to_string());
+                }
                 let day = fetch_tonghuashun_intraday(http, ts_code, Some(date.as_str()))?;
                 let pre_close = day
                     .summary
@@ -904,16 +920,24 @@ pub fn fetch_five_day_intraday_batch<F>(
 where
     F: Fn(Result<FiveDayIntradayData, (String, String)>) + Send + Sync,
 {
-    fetch_five_day_intraday_batch_with_status(ts_codes, config, |res, _statuses| on_result(res))
+    fetch_five_day_intraday_batch_with_status(
+        ts_codes,
+        config,
+        || false,
+        |res, _statuses| on_result(res),
+    )
 }
 
-/// 与 [`fetch_five_day_intraday_batch`] 相同，但在每次回调时额外提供各数据源实时状态快照。
-pub fn fetch_five_day_intraday_batch_with_status<F>(
+/// 与 [`fetch_five_day_intraday_batch`] 相同，但在每次回调时额外提供各数据源实时状态快照，
+/// 并支持通过 `should_stop` 提前中止尚未开始的请求与冷却等待。
+pub fn fetch_five_day_intraday_batch_with_status<S, F>(
     ts_codes: &[String],
     config: &FiveDayBatchConfig,
+    should_stop: S,
     on_result: F,
 ) -> FiveDayBatchSummary
 where
+    S: Fn() -> bool + Send + Sync,
     F: Fn(Result<FiveDayIntradayData, (String, String)>, Vec<FiveDaySourceStatus>) + Send + Sync,
 {
     let sources: Vec<FiveDayIntradaySource> = if config.sources.is_empty() {
@@ -996,6 +1020,7 @@ where
         }),
         Condvar::new(),
     ));
+    let should_stop = Arc::new(should_stop);
     let on_result = Arc::new(on_result);
     let workers_per_source = config.workers_per_source.max(1);
 
@@ -1005,6 +1030,7 @@ where
             let bit = 1u8 << src_idx;
             for _ in 0..workers_per_source {
                 let shared = Arc::clone(&shared);
+                let should_stop = Arc::clone(&should_stop);
                 let on_result = Arc::clone(&on_result);
                 let trade_dates = config.trade_dates.clone();
                 let min_interval = config.min_interval;
@@ -1012,7 +1038,11 @@ where
                 let timeout = config.timeout;
 
                 scope.spawn(move || {
-                    let http = match Client::builder().timeout(timeout).build() {
+                    let http = match Client::builder()
+                        .connect_timeout(Duration::from_secs(5).min(timeout))
+                        .timeout(timeout)
+                        .build()
+                    {
                         Ok(c) => c,
                         Err(_) => return,
                     };
@@ -1024,6 +1054,10 @@ where
                                 Err(_) => return,
                             };
                             loop {
+                                if should_stop() {
+                                    cvar.notify_all();
+                                    return;
+                                }
                                 if state.queue.is_empty() && state.in_flight == 0 {
                                     cvar.notify_all();
                                     return;
@@ -1035,7 +1069,9 @@ where
                                     .max()
                                     .unwrap_or(now);
                                 if ready_at > now {
-                                    let wait = ready_at.saturating_duration_since(now);
+                                    let wait = ready_at
+                                        .saturating_duration_since(now)
+                                        .min(Duration::from_millis(100));
                                     state = match cvar.wait_timeout(state, wait) {
                                         Ok((s, _)) => s,
                                         Err(_) => return,
@@ -1060,12 +1096,13 @@ where
                             }
                         };
 
-                        let res = fetch_five_day_intraday_from_source_with_days(
+                        let res = fetch_five_day_intraday_from_source_inner(
                             &http,
                             source,
                             &task.ts_code,
                             trade_dates.as_deref(),
                             task.fetch_days,
+                            should_stop.as_ref(),
                         );
 
                         let (lock, cvar) = &*shared;
@@ -1080,6 +1117,10 @@ where
                             };
                             let now = Instant::now();
                             state.in_flight -= 1;
+                            if should_stop() {
+                                cvar.notify_all();
+                                return;
+                            }
                             match res {
                                 Ok(data) => {
                                     state.last_ok[src_idx] = Some(true);
@@ -1262,6 +1303,23 @@ mod tests {
         assert_eq!(data.days[0].bars[0].price, 12.09);
         assert_eq!(data.days[0].bars[0].vol_shares, 1_644_900.0);
         assert_eq!(data.days[0].bars[0].amount, Some(19_865_830.0));
+    }
+
+    #[test]
+    fn batch_exits_immediately_when_should_stop_is_true() {
+        let codes = vec!["600519.SH".to_string(), "000001.SZ".to_string()];
+        let called = std::sync::atomic::AtomicUsize::new(0);
+        let summary = fetch_five_day_intraday_batch_with_status(
+            &codes,
+            &FiveDayBatchConfig::default(),
+            || true,
+            |_res, _statuses| {
+                called.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+        assert_eq!(summary.succeeded, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(called.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -10,7 +10,7 @@ rust-version = "1.90"
 
 [lib]
 name = "app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }

@@ -141,6 +141,7 @@ pub fn download_five_day_intraday(
     config: &FiveDayIntradayDownloadConfig,
     progress_cb: Option<&DownloadProgressCallback<'_>>,
 ) -> Result<FiveDayIntradayDownloadSummary, String> {
+    lianghua_model::task::checkpoint()?;
     let stock_rows = load_stock_list(config.source_dir.as_str())?;
     let mut ts_codes: Vec<String> = stock_rows
         .into_iter()
@@ -247,8 +248,20 @@ pub fn download_five_day_intraday(
     let saved_bars = AtomicUsize::new(0);
     let processed = AtomicUsize::new(0);
 
-    let batch_summary =
-        fetch_five_day_intraday_batch_with_status(&ts_codes, &batch_config, |res, statuses| {
+    let controls = lianghua_model::task::current_controls();
+    let should_stop = {
+        let controls = controls.clone();
+        move || controls.iter().any(|c| c.check().is_err())
+    };
+
+    let batch_summary = fetch_five_day_intraday_batch_with_status(
+        &ts_codes,
+        &batch_config,
+        should_stop,
+        |res, statuses| {
+            if controls.iter().any(|c| c.check().is_err()) {
+                return;
+            }
             update_five_day_source_statuses(statuses);
             let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
             let current_code = match res {
@@ -310,7 +323,10 @@ pub fn download_five_day_intraday(
                     format!("分钟行情同步中（{mode_label}）：{done}/{total}，已写入 {bars_now} 条分钟记录"),
                 );
             }
-        });
+        },
+    );
+
+    lianghua_model::task::checkpoint()?;
 
     emit_progress(
         progress_cb,

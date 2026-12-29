@@ -391,6 +391,7 @@ pub fn recompute_minute_indicators_for_updates(
     let mut total_ind_rows = 0usize;
 
     for chunk in codes.chunks(STOCK_RECOMPUTE_CHUNK_SIZE) {
+        lianghua_model::task::checkpoint()?;
         // 读取每个股票所需的历史窗口（为避免日期跨月/假期计算误差，直接按该股票已入库日期过滤或整股读取；
         // 当 min_updated 较新时可简单回退 30 个自然日覆盖至少 5 个交易日 + 级联窗口）。
         let min_updated = chunk
@@ -621,6 +622,7 @@ pub fn recompute_five_day_indicators_from_db(source_dir: &str) -> Result<(usize,
     let mut ind_rows = 0usize;
 
     for chunk in all_codes.chunks(STOCK_RECOMPUTE_CHUNK_SIZE) {
+        lianghua_model::task::checkpoint()?;
         let days_by_stock = load_stock_chunk_days(&conn, chunk, None)?;
         let computed: Vec<(String, String, Vec<(String, f64)>)> = chunk
             .par_iter()
