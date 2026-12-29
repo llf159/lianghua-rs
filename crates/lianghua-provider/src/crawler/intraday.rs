@@ -301,6 +301,7 @@ pub(super) fn format_intraday_request_error(
         let detail = format!("{:?}", error.without_url()).to_ascii_lowercase();
         if detail.contains("unexpectedeof")
             || detail.contains("close_notify")
+            || detail.contains("connection closed")
             || detail.contains("connection reset")
             || detail.contains("broken pipe")
             || detail.contains("incomplete message")

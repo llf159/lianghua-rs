@@ -600,6 +600,71 @@ fn set_all_market_volume_ratio_paused(paused: bool) -> Result<(), String> {
     market::volume_ratio::set_fetch_paused(paused)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct FiveDayIntradayCacheStatus {
+    path: String,
+    exists: bool,
+    size_bytes: u64,
+    stock_count: u64,
+    bar_count: u64,
+    min_trade_date: Option<String>,
+    max_trade_date: Option<String>,
+    last_synced_at: Option<String>,
+}
+
+#[tauri::command]
+async fn manage_five_day_intraday_cache(
+    app: tauri::AppHandle,
+    clear: bool,
+) -> Result<FiveDayIntradayCacheStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cloud_guard = lianghua_app_facade::cloud_sync::SOURCE_ACCESS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let source = crate::warehouse::warehouse_root(&app)?.join("source");
+        let source_path = source.to_str().ok_or("数据仓库路径不是有效 UTF-8")?;
+        let db_path = source.join("minute_intraday.db");
+        if clear {
+            for base in ["minute_intraday.db", "five_day_intraday.db"] {
+                for suffix in ["", ".wal", ".tmp"] {
+                    let target = source.join(format!("{base}{suffix}"));
+                    if target.exists() {
+                        std::fs::remove_file(&target)
+                            .map_err(|e| format!("删除 {} 失败: {e}", target.display()))?;
+                    }
+                }
+            }
+        }
+        let summary =
+            lianghua_data::data::five_day_intraday_data::query_five_day_intraday_db_summary(
+                source_path,
+            )?;
+        let size_bytes = ["", ".wal"]
+            .iter()
+            .filter_map(|suffix| {
+                let p = if suffix.is_empty() {
+                    db_path.clone()
+                } else {
+                    source.join(format!("minute_intraday.db{suffix}"))
+                };
+                std::fs::metadata(p).ok().map(|m| m.len())
+            })
+            .sum();
+        Ok(FiveDayIntradayCacheStatus {
+            path: db_path.to_string_lossy().to_string(),
+            exists: summary.exists,
+            size_bytes,
+            stock_count: summary.stock_count,
+            bar_count: summary.bar_count,
+            min_trade_date: summary.min_trade_date,
+            max_trade_date: summary.max_trade_date,
+            last_synced_at: summary.last_synced_at,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn manage_volume_ratio_cache(
     app: tauri::AppHandle,
@@ -2305,6 +2370,7 @@ pub fn run() {
             get_all_market_monitor_snapshot,
             set_all_market_volume_ratio_paused,
             manage_volume_ratio_cache,
+            manage_five_day_intraday_cache,
             data_source_session::open_data_source_login,
             data_source_session::use_data_source_session,
             data_source_session::stop_data_source_session,

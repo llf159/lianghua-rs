@@ -2388,7 +2388,7 @@ const RankingComputePage = forwardRef<RankingComputePageHandle, RankingComputePa
         <div className="ranking-compute-summary">
           <div className="ranking-compute-summary-item">
             <span>五日分时指标维护</span>
-            <strong>ind.toml (five_day) + five_day_intraday.db</strong>
+            <strong>ind.toml (five_day) + minute_intraday.db</strong>
             <small>
               基于本地已下载的五日分钟明细，离线全量重算并覆盖所有五日分时指标（同时清理已删除指标的残留数据），无需联网，不影响主行情库和市场面板指标。
             </small>

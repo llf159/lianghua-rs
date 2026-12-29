@@ -86,7 +86,7 @@ export default function IndicatorDbComparePanel({
     } else if (!hasDiff) {
       summary =
         scopeGroup === 'five_day'
-          ? `五日分时指标与 five_day_intraday.db 完全一致（共 ${synced} 项）`
+          ? `五日分时指标与 minute_intraday.db 完全一致（共 ${synced} 项）`
           : `ind.toml 与主行情库完全一致（共 ${synced} 项）`
     } else {
       const parts: string[] = []
@@ -121,7 +121,7 @@ export default function IndicatorDbComparePanel({
 
   const panelTitle =
     scopeGroup === 'five_day'
-      ? '五日分时指标与 five_day_intraday.db 对比'
+      ? '五日分时指标与 minute_intraday.db 对比'
       : scopeGroup === 'main'
         ? 'ind.toml 与主行情库结构对比'
         : 'ind.toml 与数据库结构对比'
@@ -208,7 +208,7 @@ export default function IndicatorDbComparePanel({
         <div className="ind-cmp-struct-grid">
           <div className="ind-cmp-struct-card">
             <div className="ind-cmp-struct-title">
-              <span>五日分时指标表 · five_day_intraday_ind</span>
+              <span>五日分时指标表 · minute_intraday_ind</span>
               <span className={!scopedStats.hasDiff ? 'ind-cmp-pill is-ok' : 'ind-cmp-pill is-warn'}>
                 {!scopedStats.hasDiff ? '已对齐' : '待同步'}
               </span>

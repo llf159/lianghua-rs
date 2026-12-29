@@ -11,8 +11,10 @@ import {
   importManagedSourceZip,
   inspectManagedSourceStatus,
   isDirectoryImportSupported,
+  manageFiveDayIntradayCache,
   manageVolumeRatioCache,
   removeManagedSourceFile,
+  type FiveDayIntradayCacheStatus,
   type ManagedSourceImportProgress,
   type ManagedSourceImportProgressCallback,
   type ManagedSourceDirectoryImportResult,
@@ -34,6 +36,7 @@ type BusyAction =
   | 'importing-cache'
   | 'clearing'
   | 'clearing-volume-ratio'
+  | 'clearing-five-day-intraday'
   | `deleting-file:${ManagedSourceFileId}`
   | `exporting-file:${ManagedSourceFileId}`
   | `file:${ManagedSourceFileId}`
@@ -133,6 +136,9 @@ export default function DataImportPage() {
   const [volumeRatioCache, setVolumeRatioCache] = useState<VolumeRatioCacheStatus | null>(null)
   const [volumeRatioCacheError, setVolumeRatioCacheError] = useState('')
   const [confirmClearVolumeRatio, setConfirmClearVolumeRatio] = useState(false)
+  const [fiveDayCache, setFiveDayCache] = useState<FiveDayIntradayCacheStatus | null>(null)
+  const [fiveDayCacheError, setFiveDayCacheError] = useState('')
+  const [confirmClearFiveDay, setConfirmClearFiveDay] = useState(false)
   const activeImportSessionRef = useRef<number | null>(null)
   const nextImportSessionRef = useRef(0)
   const busyActionRef = useRef<BusyAction>('loading')
@@ -147,6 +153,13 @@ export default function DataImportPage() {
         } catch (cacheError) {
           setVolumeRatioCache(null)
           setVolumeRatioCacheError(String(cacheError))
+        }
+        try {
+          setFiveDayCache(await manageFiveDayIntradayCache())
+          setFiveDayCacheError('')
+        } catch (cacheError) {
+          setFiveDayCache(null)
+          setFiveDayCacheError(String(cacheError))
         }
         return nextStatus
       }),
@@ -443,6 +456,17 @@ export default function DataImportPage() {
     setNotice('量比缓存已清空，后台拉取已停止。更新原始数据后，可到实时监控页重新开启量比拉取。')
   }
 
+  async function onClearFiveDayCache() {
+    const nextStatus = await runAction('clearing-five-day-intraday', '清空五日分钟库失败', () =>
+      manageFiveDayIntradayCache(true),
+    )
+    if (!nextStatus) return
+    setFiveDayCache(nextStatus)
+    setFiveDayCacheError('')
+    setConfirmClearFiveDay(false)
+    setNotice('五日分钟库已清空，可在盘后到数据下载页重新同步五日分钟数据。')
+  }
+
   return (
     <div className="settings-page">
       <CloudSyncPanel disabled={busyAction !== 'idle'} onBusyChange={setCloudBusy} onSynced={() => void onRefresh()} />
@@ -555,6 +579,46 @@ export default function DataImportPage() {
           </div>
         </div>
         {volumeRatioCacheError ? <div className="settings-error">读取量比数据失败：{volumeRatioCacheError}</div> : null}
+
+        <div className="settings-section-head" style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid #e2e8f0' }}>
+          <div>
+            <h3 className="settings-subtitle-head">五日分钟库</h3>
+            <p className="settings-section-note">全市场持续累积 1 分钟完整 OHLC 行情与分时指标（minute_intraday.db），盘后增量同步。</p>
+          </div>
+          <button
+            className="settings-danger-btn"
+            type="button"
+            onClick={() => setConfirmClearFiveDay(true)}
+            disabled={isBusy || (!fiveDayCache?.exists && !fiveDayCacheError)}
+          >
+            {busyAction === 'clearing-five-day-intraday' ? '清空中...' : '清空五日分钟库'}
+          </button>
+        </div>
+        <div className="settings-summary-grid">
+          <div className="settings-summary-item">
+            <span>数据区间</span>
+            <strong>
+              {fiveDayCache?.exists && fiveDayCache.min_trade_date && fiveDayCache.max_trade_date
+                ? `${fiveDayCache.min_trade_date} ~ ${fiveDayCache.max_trade_date}`
+                : '暂无数据'}
+            </strong>
+          </div>
+          <div className="settings-summary-item">
+            <span>已缓存股票 / 分钟数</span>
+            <strong>
+              {fiveDayCache ? `${fiveDayCache.stock_count} 只 · ${fiveDayCache.bar_count.toLocaleString()} 条` : '--'}
+            </strong>
+          </div>
+          <div className="settings-summary-item">
+            <span>占用空间</span>
+            <strong>{formatBytes(fiveDayCache?.size_bytes ?? null)}</strong>
+          </div>
+          <div className="settings-summary-item settings-summary-item-wide">
+            <span>数据库路径</span>
+            <strong className="settings-path-value">{fiveDayCache?.path ?? '--'}</strong>
+          </div>
+        </div>
+        {fiveDayCacheError ? <div className="settings-error">读取五日分钟库失败：{fiveDayCacheError}</div> : null}
       </section>
 
       <section className="settings-card">
@@ -646,6 +710,17 @@ export default function DataImportPage() {
         busy={isBusy}
         onConfirm={() => void onClearVolumeRatioCache()}
         onCancel={() => setConfirmClearVolumeRatio(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmClearFiveDay}
+        title="清空五日分钟库？"
+        message="将删除 minute_intraday.db 及其分钟明细与已计算的分时指标。之后可在盘后重新下载同步。"
+        confirmText="清空"
+        danger
+        busy={isBusy}
+        onConfirm={() => void onClearFiveDayCache()}
+        onCancel={() => setConfirmClearFiveDay(false)}
       />
     </div>
   )

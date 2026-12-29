@@ -2928,7 +2928,7 @@ export default function AllMarketMonitorPage() {
                 <span>自选 {watchlistCodes.length}只</span>
               ) : null}
               <div
-                className="all-market-volume-ratio-sources"
+                className="all-market-realtime-sources"
                 role="status"
                 aria-label="实时行情数据源状态"
               >

@@ -2505,6 +2505,17 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
   gap: 4px 8px;
 }
+.all-market-realtime-sources {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.all-market-realtime-sources .all-market-volume-source {
+  padding: 2px 7px;
+  gap: 5px;
+  white-space: nowrap;
+}
 .all-market-volume-source {
   display: flex;
   align-items: center;

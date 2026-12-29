@@ -18,6 +18,7 @@
 
 ## 工程维护
 
+- [Linux 与 Android 构建工作流](docs/build-workflow.md)
 - [项目工程约束](AGENTS.md)
 - [组件取舍目录](crates/README.md)
 - [前端工程取舍](ui/lianghua_web/AGENTS.md)

@@ -274,7 +274,7 @@ fn panel_signature_definitions(definitions: &[IndData]) -> Vec<&IndData> {
 
 pub fn config_signature(_source: &str, definitions: &[IndData]) -> Result<String, String> {
     // Signature covers stock/market/cross-section indicator definitions and calculation version only;
-    // scope = "five_day" indicators live in five_day_intraday.db and do not affect panel values.
+    // scope = "five_day" indicators live in minute_intraday.db and do not affect panel values.
     serde_json::to_string(&("panel-v2", panel_signature_definitions(definitions)))
         .map_err(|e| e.to_string())
 }

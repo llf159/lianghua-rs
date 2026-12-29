@@ -1690,9 +1690,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       <section className="data-download-card">
         <section className="data-download-panel">
           <div className="data-download-panel-head">
-            <h3>五日分钟走势下载</h3>
+            <h3>分钟行情同步</h3>
             <p>
-              免 Token 多源并发拉取全市场最近 5 个交易日 1 分钟走势（东财、腾讯、新浪、华尔街见闻分流，可选同花顺兜底），独立写入 five_day_intraday.db，适合盘后同步。
+              免 Token 多源并发拉取全市场完整 1 分钟 OHLC 行情（华尔街见闻、新浪、东财 1m K 线分流，断档自动按缺口天数回补，可选同花顺兜底），持续增量累积至 minute_intraday.db 并滑窗维护分时指标；仅限交易日 15:05 收盘后或休市日同步。
             </p>
           </div>
 

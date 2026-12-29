@@ -87,7 +87,7 @@ pub struct FiveDayIntradayData {
 
 #[derive(Debug, Clone)]
 pub struct FiveDayBatchConfig {
-    /// 参与分流并发的数据源列表，默认 `[Eastmoney, Tencent, Sina]`
+    /// 参与分流并发的数据源列表，默认全 OHLC 源 `[Wscn, Sina, Eastmoney]`
     pub sources: Vec<FiveDayIntradaySource>,
     /// 每个数据源启动的工作线程数
     pub workers_per_source: usize,
@@ -97,7 +97,11 @@ pub struct FiveDayBatchConfig {
     pub cooldown_on_throttle: Duration,
     /// 请求超时时间
     pub timeout: Duration,
-    /// 仅启用 `Tonghuashun` 源时需要传入最近 5 个交易日（`YYYYMMDD`）
+    /// 本轮目标拉取的最近交易日数（日更传 1，短断 2..=5，长断可放大到 40）
+    pub fetch_days: usize,
+    /// 按单只股票覆盖拉取天数（用于精准补齐局部失败或落后标的，未命中时回退 `fetch_days`）
+    pub per_stock_fetch_days: Option<HashMap<String, usize>>,
+    /// 仅启用 `Tonghuashun` 源时需要传入最近交易日列表（`YYYYMMDD`）
     pub trade_dates: Option<Vec<String>>,
 }
 
@@ -105,15 +109,16 @@ impl Default for FiveDayBatchConfig {
     fn default() -> Self {
         Self {
             sources: vec![
-                FiveDayIntradaySource::Eastmoney,
-                FiveDayIntradaySource::Tencent,
-                FiveDayIntradaySource::Sina,
                 FiveDayIntradaySource::Wscn,
+                FiveDayIntradaySource::Sina,
+                FiveDayIntradaySource::Eastmoney,
             ],
             workers_per_source: 4,
             min_interval: Duration::from_millis(60),
             cooldown_on_throttle: Duration::from_secs(20),
             timeout: Duration::from_secs(10),
+            fetch_days: 5,
+            per_stock_fetch_days: None,
             trade_dates: None,
         }
     }
@@ -163,10 +168,51 @@ fn eastmoney_secid(ts_code: &str) -> Result<String, String> {
     }
 }
 
-fn keep_latest_five_days(
+/// 将 `0930` 竞价点并入 `0931` 第一根连续交易分钟线，统一所有数据源的日内 240 分钟口径。
+fn merge_0930_into_0931(bars: &mut Vec<FiveDayMinuteBar>) {
+    let Some(pos30) = bars.iter().position(|b| b.minute == "0930") else {
+        return;
+    };
+    let b30 = bars.remove(pos30);
+    if let Some(b31) = bars.iter_mut().find(|b| b.minute == "0931") {
+        let open30 = b30.open.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b30.price);
+        let high30 = b30.high.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b30.price);
+        let low30 = b30.low.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b30.price);
+        let high31 = b31.high.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b31.price);
+        let low31 = b31.low.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b31.price);
+
+        b31.open = Some(open30);
+        b31.high = Some(high30.max(high31).max(b30.price).max(b31.price));
+        b31.low = Some(low30.min(low31).min(b30.price).min(b31.price));
+        b31.vol_shares += b30.vol_shares;
+        b31.amount = match (b30.amount, b31.amount) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    } else {
+        let mut promoted = b30;
+        promoted.minute = "0931".to_string();
+        if promoted.open.is_none() {
+            promoted.open = Some(promoted.price);
+        }
+        if promoted.high.is_none() {
+            promoted.high = Some(promoted.price);
+        }
+        if promoted.low.is_none() {
+            promoted.low = Some(promoted.price);
+        }
+        bars.insert(pos30, promoted);
+    }
+}
+
+fn keep_latest_days(
     mut by_date: BTreeMap<String, (Option<f64>, Vec<FiveDayMinuteBar>)>,
+    max_days: usize,
 ) -> Vec<FiveDayIntradayDay> {
-    while by_date.len() > 5 {
+    let limit = max_days.max(1);
+    while by_date.len() > limit {
         if let Some(oldest) = by_date.keys().next().cloned() {
             by_date.remove(&oldest);
         }
@@ -176,6 +222,7 @@ fn keep_latest_five_days(
         .filter(|(_, (_, bars))| !bars.is_empty())
         .map(|(trade_date, (pre_close, mut bars))| {
             bars.sort_by(|a, b| a.minute.cmp(&b.minute));
+            merge_0930_into_0931(&mut bars);
             FiveDayIntradayDay {
                 trade_date,
                 pre_close,
@@ -183,6 +230,88 @@ fn keep_latest_five_days(
             }
         })
         .collect()
+}
+
+fn keep_latest_five_days(
+    by_date: BTreeMap<String, (Option<f64>, Vec<FiveDayMinuteBar>)>,
+) -> Vec<FiveDayIntradayDay> {
+    keep_latest_days(by_date, 5)
+}
+
+pub fn parse_eastmoney_kline_1m(
+    raw: &str,
+    ts_code: &str,
+    max_days: usize,
+) -> Result<FiveDayIntradayData, String> {
+    let root: Value =
+        serde_json::from_str(raw).map_err(|e| format!("解析东方财富 1m K线 JSON 失败: {e}"))?;
+    let data = root
+        .get("data")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| format!("东方财富 1m K线缺少 data: {ts_code}"))?;
+    let klines = data
+        .get("klines")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("东方财富 1m K线缺少 klines: {ts_code}"))?;
+    let latest_pre_close = data
+        .get("preKPrice")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    let mut by_date: BTreeMap<String, (Option<f64>, Vec<FiveDayMinuteBar>)> = BTreeMap::new();
+    for item in klines {
+        let Some(line) = item.as_str() else {
+            continue;
+        };
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let Some((date_part, time_part)) = parts[0].split_once(' ') else {
+            continue;
+        };
+        let trade_date = date_part.replace('-', "");
+        let minute = time_part.replace(':', "");
+        if trade_date.len() != 8 || intraday_trading_minutes(&minute).is_none() {
+            continue;
+        }
+        let open = parts[1].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        let price = parse_non_negative_f64(parts[2], "close", line)?;
+        if price <= 0.0 {
+            continue;
+        }
+        let high = parts[3].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        let low = parts[4].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        let vol_hands = parse_non_negative_f64(parts[5], "volume", line)?;
+        let amount = parts[6].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        by_date
+            .entry(trade_date)
+            .or_insert_with(|| (None, Vec::with_capacity(242)))
+            .1
+            .push(FiveDayMinuteBar {
+                minute,
+                price,
+                open,
+                high,
+                low,
+                vol_shares: vol_hands * 100.0,
+                amount,
+                avg_price: None,
+            });
+    }
+
+    let mut days = keep_latest_days(by_date, max_days);
+    if days.is_empty() {
+        return Err(format!("东方财富 1m K线序列为空: {ts_code}"));
+    }
+    if let Some(last) = days.last_mut() {
+        last.pre_close = latest_pre_close;
+    }
+    Ok(FiveDayIntradayData {
+        source: FiveDayIntradaySource::Eastmoney,
+        ts_code: ts_code.to_string(),
+        days,
+    })
 }
 
 pub fn parse_eastmoney_five_day(raw: &str, ts_code: &str) -> Result<FiveDayIntradayData, String> {
@@ -351,6 +480,14 @@ pub fn parse_tencent_five_day(raw: &str, ts_code: &str) -> Result<FiveDayIntrada
 }
 
 pub fn parse_sina_five_day(raw: &str, ts_code: &str) -> Result<FiveDayIntradayData, String> {
+    parse_sina_five_day_with_days(raw, ts_code, 5)
+}
+
+pub fn parse_sina_five_day_with_days(
+    raw: &str,
+    ts_code: &str,
+    max_days: usize,
+) -> Result<FiveDayIntradayData, String> {
     let start = raw
         .find('[')
         .ok_or_else(|| format!("新浪五日分钟响应缺少数组起点: {ts_code}"))?;
@@ -405,7 +542,7 @@ pub fn parse_sina_five_day(raw: &str, ts_code: &str) -> Result<FiveDayIntradayDa
             });
     }
 
-    let days = keep_latest_five_days(by_date);
+    let days = keep_latest_days(by_date, max_days);
     if days.is_empty() {
         return Err(format!("新浪五日分钟序列为空: {ts_code}"));
     }
@@ -432,6 +569,14 @@ fn wscn_prod_code(ts_code: &str) -> Result<String, String> {
 }
 
 pub fn parse_wscn_five_day(raw: &str, ts_code: &str) -> Result<FiveDayIntradayData, String> {
+    parse_wscn_five_day_with_days(raw, ts_code, 5)
+}
+
+pub fn parse_wscn_five_day_with_days(
+    raw: &str,
+    ts_code: &str,
+    max_days: usize,
+) -> Result<FiveDayIntradayData, String> {
     let prod_code = wscn_prod_code(ts_code)?;
     let root: Value =
         serde_json::from_str(raw).map_err(|e| format!("解析华尔街见闻五日分钟 JSON 失败: {e}"))?;
@@ -498,7 +643,7 @@ pub fn parse_wscn_five_day(raw: &str, ts_code: &str) -> Result<FiveDayIntradayDa
             });
     }
 
-    let days = keep_latest_five_days(by_date);
+    let days = keep_latest_days(by_date, max_days);
     if days.is_empty() {
         return Err(format!("华尔街见闻五日分钟序列为空: {ts_code}"));
     }
@@ -515,29 +660,64 @@ pub fn fetch_five_day_intraday_from_source(
     ts_code: &str,
     trade_dates: Option<&[String]>,
 ) -> Result<FiveDayIntradayData, String> {
+    fetch_five_day_intraday_from_source_with_days(http, source, ts_code, trade_dates, 5)
+}
+
+pub fn fetch_five_day_intraday_from_source_with_days(
+    http: &Client,
+    source: FiveDayIntradaySource,
+    ts_code: &str,
+    trade_dates: Option<&[String]>,
+    fetch_days: usize,
+) -> Result<FiveDayIntradayData, String> {
+    let fetch_days = fetch_days.max(1);
     let provider = source.label();
     match source {
         FiveDayIntradaySource::Eastmoney => {
             let secid = eastmoney_secid(ts_code)?;
-            let raw = http
-                .get("https://push2his.eastmoney.com/api/qt/stock/trends2/get")
-                .header(header::USER_AGENT, "Mozilla/5.0")
-                .header(header::REFERER, "https://quote.eastmoney.com/")
-                .query(&[
-                    ("fields1", "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"),
-                    ("fields2", "f51,f52,f53,f54,f55,f56,f57,f58"),
-                    ("ndays", "5"),
-                    ("iscr", "0"),
-                    ("iscca", "0"),
-                    ("secid", secid.as_str()),
-                ])
-                .send()
-                .map_err(|e| format_intraday_request_error(provider, ts_code, e))?
-                .error_for_status()
-                .map_err(|e| format_intraday_http_error(provider, ts_code, e))?
-                .text()
-                .map_err(|e| format_intraday_request_error(provider, ts_code, e))?;
-            parse_eastmoney_five_day(&raw, ts_code)
+            if fetch_days <= 1 {
+                let raw = http
+                    .get("https://push2his.eastmoney.com/api/qt/stock/kline/get")
+                    .header(header::USER_AGENT, "Mozilla/5.0")
+                    .header(header::REFERER, "https://quote.eastmoney.com/")
+                    .query(&[
+                        ("fields1", "f1,f2,f3,f4,f5,f6"),
+                        ("fields2", "f51,f52,f53,f54,f55,f56,f57"),
+                        ("klt", "1"),
+                        ("fqt", "0"),
+                        ("secid", secid.as_str()),
+                        ("beg", "0"),
+                        ("end", "20500101"),
+                        ("lmt", "500"),
+                    ])
+                    .send()
+                    .map_err(|e| format_intraday_request_error(provider, ts_code, e))?
+                    .error_for_status()
+                    .map_err(|e| format_intraday_http_error(provider, ts_code, e))?
+                    .text()
+                    .map_err(|e| format_intraday_request_error(provider, ts_code, e))?;
+                parse_eastmoney_kline_1m(&raw, ts_code, 1)
+            } else {
+                let raw = http
+                    .get("https://push2his.eastmoney.com/api/qt/stock/trends2/get")
+                    .header(header::USER_AGENT, "Mozilla/5.0")
+                    .header(header::REFERER, "https://quote.eastmoney.com/")
+                    .query(&[
+                        ("fields1", "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"),
+                        ("fields2", "f51,f52,f53,f54,f55,f56,f57,f58"),
+                        ("ndays", "5"),
+                        ("iscr", "0"),
+                        ("iscca", "0"),
+                        ("secid", secid.as_str()),
+                    ])
+                    .send()
+                    .map_err(|e| format_intraday_request_error(provider, ts_code, e))?
+                    .error_for_status()
+                    .map_err(|e| format_intraday_http_error(provider, ts_code, e))?
+                    .text()
+                    .map_err(|e| format_intraday_request_error(provider, ts_code, e))?;
+                parse_eastmoney_five_day(&raw, ts_code)
+            }
         }
         FiveDayIntradaySource::Tencent => {
             let symbol = ts_code_to_tencent_code(ts_code)?;
@@ -555,6 +735,10 @@ pub fn fetch_five_day_intraday_from_source(
         }
         FiveDayIntradaySource::Sina => {
             let symbol = ts_code_to_tencent_code(ts_code)?;
+            // 额外多拉 120 根余量，确保最老一个目标交易日从 09:31 起完整不截断。
+            let datalen = (fetch_days.saturating_mul(240).saturating_add(120))
+                .clamp(260, 1023)
+                .to_string();
             let raw = http
                 .get("https://quotes.sina.cn/cn/api/jsonp_v2.php/x/CN_MarketDataService.getKLineData")
                 .header(header::USER_AGENT, "Mozilla/5.0")
@@ -563,7 +747,7 @@ pub fn fetch_five_day_intraday_from_source(
                     ("symbol", symbol.as_str()),
                     ("scale", "1"),
                     ("ma", "no"),
-                    ("datalen", "1250"),
+                    ("datalen", datalen.as_str()),
                 ])
                 .send()
                 .map_err(|e| format_intraday_request_error(provider, ts_code, e))?
@@ -571,10 +755,14 @@ pub fn fetch_five_day_intraday_from_source(
                 .map_err(|e| format_intraday_http_error(provider, ts_code, e))?
                 .text()
                 .map_err(|e| format_intraday_request_error(provider, ts_code, e))?;
-            parse_sina_five_day(&raw, ts_code)
+            parse_sina_five_day_with_days(&raw, ts_code, fetch_days)
         }
         FiveDayIntradaySource::Wscn => {
             let prod_code = wscn_prod_code(ts_code)?;
+            // 额外多拉 120 根余量，确保最老一个目标交易日完整不截断。
+            let tick_count = (fetch_days.saturating_mul(240).saturating_add(120))
+                .clamp(260, 10_000)
+                .to_string();
             let raw = http
                 .get("https://api-ddc-wscn.awtmt.com/market/kline")
                 .header(
@@ -583,7 +771,7 @@ pub fn fetch_five_day_intraday_from_source(
                 )
                 .query(&[
                     ("prod_code", prod_code.as_str()),
-                    ("tick_count", "1250"),
+                    ("tick_count", tick_count.as_str()),
                     ("period_type", "60"),
                     ("adjust_price_type", "none"),
                     (
@@ -597,7 +785,7 @@ pub fn fetch_five_day_intraday_from_source(
                 .map_err(|e| format_intraday_http_error(provider, ts_code, e))?
                 .text()
                 .map_err(|e| format_intraday_request_error(provider, ts_code, e))?;
-            parse_wscn_five_day(&raw, ts_code)
+            parse_wscn_five_day_with_days(&raw, ts_code, fetch_days)
         }
         FiveDayIntradaySource::Tonghuashun => {
             let dates = trade_dates
@@ -605,7 +793,7 @@ pub fn fetch_five_day_intraday_from_source(
                 .ok_or("同花顺五日分时需要提供最近交易日列表 trade_dates")?;
             let mut by_date: BTreeMap<String, (Option<f64>, Vec<FiveDayMinuteBar>)> =
                 BTreeMap::new();
-            for date in dates.iter().rev().take(5) {
+            for date in dates.iter().rev().take(fetch_days) {
                 let day = fetch_tonghuashun_intraday(http, ts_code, Some(date.as_str()))?;
                 let pre_close = day
                     .summary
@@ -628,9 +816,9 @@ pub fn fetch_five_day_intraday_from_source(
                     .collect();
                 by_date.insert(day.trade_date, (pre_close, bars));
             }
-            let days = keep_latest_five_days(by_date);
+            let days = keep_latest_days(by_date, fetch_days);
             if days.is_empty() {
-                return Err(format!("同花顺五日分时序列为空: {ts_code}"));
+                return Err(format!("同花顺分时序列为空: {ts_code}"));
             }
             Ok(FiveDayIntradayData {
                 source: FiveDayIntradaySource::Tonghuashun,
@@ -642,16 +830,27 @@ pub fn fetch_five_day_intraday_from_source(
 }
 
 fn is_throttle_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
     err.contains("HTTP 429")
         || err.contains("HTTP 403")
         || err.contains("HTTP 5")
+        || err.contains("HTTP状态=429")
+        || err.contains("HTTP状态=403")
+        || err.contains("HTTP状态=5")
         || err.contains("status 429")
         || err.contains("status 403")
         || err.contains("status 5")
+        || err.contains("连接被对端中断")
+        || lower.contains("connection closed")
+        || lower.contains("connection reset")
+        || lower.contains("incomplete message")
+        || lower.contains("unexpectedeof")
+        || lower.contains("broken pipe")
 }
 
 struct BatchTask {
     ts_code: String,
+    fetch_days: usize,
     remaining_mask: u8,
 }
 
@@ -660,6 +859,7 @@ struct BatchState {
     next_start: Vec<Instant>,
     cooldown_until: Vec<Option<Instant>>,
     last_ok: Vec<Option<bool>>,
+    consecutive_errors: Vec<usize>,
     in_flight: usize,
     summary: FiveDayBatchSummary,
 }
@@ -735,11 +935,31 @@ where
     let mut queue = VecDeque::with_capacity(ts_codes.len());
     let mut unsupported_failed = 0usize;
     for code in ts_codes {
+        let task_fetch_days = config
+            .per_stock_fetch_days
+            .as_ref()
+            .and_then(|m| m.get(code).copied())
+            .unwrap_or(config.fetch_days)
+            .max(1);
+        let has_long_source = sources.iter().any(|s| {
+            matches!(
+                s,
+                FiveDayIntradaySource::Wscn | FiveDayIntradaySource::Tonghuashun
+            ) && s.supports(code)
+        });
         let mut mask = 0u8;
         for (idx, source) in sources.iter().enumerate() {
-            if source.supports(code) {
-                mask |= 1u8 << idx;
+            if !source.supports(code) {
+                continue;
             }
+            // 超 4 日缺口且存在长历史源（如 Wscn/同花顺）时，避开 1023 根上限的新浪与 5 日上限的东财，防止截断漏日。
+            if has_long_source
+                && ((task_fetch_days > 4 && matches!(source, FiveDayIntradaySource::Sina))
+                    || (task_fetch_days > 5 && matches!(source, FiveDayIntradaySource::Eastmoney)))
+            {
+                continue;
+            }
+            mask |= 1u8 << idx;
         }
         if mask == 0 {
             unsupported_failed += 1;
@@ -753,6 +973,7 @@ where
         } else {
             queue.push_back(BatchTask {
                 ts_code: code.clone(),
+                fetch_days: task_fetch_days,
                 remaining_mask: mask,
             });
         }
@@ -765,6 +986,7 @@ where
             next_start: vec![now; source_count],
             cooldown_until: vec![None; source_count],
             last_ok: vec![None; source_count],
+            consecutive_errors: vec![0; source_count],
             in_flight: 0,
             summary: FiveDayBatchSummary {
                 total: ts_codes.len(),
@@ -838,11 +1060,12 @@ where
                             }
                         };
 
-                        let res = fetch_five_day_intraday_from_source(
+                        let res = fetch_five_day_intraday_from_source_with_days(
                             &http,
                             source,
                             &task.ts_code,
                             trade_dates.as_deref(),
+                            task.fetch_days,
                         );
 
                         let (lock, cvar) = &*shared;
@@ -860,6 +1083,7 @@ where
                             match res {
                                 Ok(data) => {
                                     state.last_ok[src_idx] = Some(true);
+                                    state.consecutive_errors[src_idx] = 0;
                                     state.summary.succeeded += 1;
                                     *state.summary.succeeded_by_source.entry(source).or_insert(0) +=
                                         1;
@@ -869,14 +1093,22 @@ where
                                 }
                                 Err(err) => {
                                     state.last_ok[src_idx] = Some(false);
+                                    state.consecutive_errors[src_idx] =
+                                        state.consecutive_errors[src_idx].saturating_add(1);
                                     *state.summary.errors_by_source.entry(source).or_insert(0) += 1;
-                                    if is_throttle_error(&err) {
-                                        state.cooldown_until[src_idx] = Some(now + cooldown);
+                                    let streak = state.consecutive_errors[src_idx];
+                                    if is_throttle_error(&err) || streak >= 3 {
+                                        let shift = streak.saturating_sub(1).min(4) as u32;
+                                        let backoff = cooldown
+                                            .saturating_mul(1u32 << shift)
+                                            .min(Duration::from_secs(300));
+                                        state.cooldown_until[src_idx] = Some(now + backoff);
                                     }
                                     let next_mask = task.remaining_mask & !bit;
                                     if next_mask != 0 {
                                         state.queue.push_back(BatchTask {
                                             ts_code: task.ts_code,
+                                            fetch_days: task.fetch_days,
                                             remaining_mask: next_mask,
                                         });
                                     } else {
@@ -924,8 +1156,9 @@ mod tests {
         assert_eq!(data.source, FiveDayIntradaySource::Eastmoney);
         assert_eq!(data.days.len(), 2);
         assert_eq!(data.days[0].trade_date, "20261222");
+        assert_eq!(data.days[0].bars[0].minute, "0931");
         assert_eq!(data.days[0].bars[0].vol_shares, 9200.0);
-        assert_eq!(data.days[0].bars[0].open, None);
+        assert_eq!(data.days[0].bars[0].open, Some(1500.0));
         assert_eq!(data.days[1].trade_date, "20261228");
         assert_eq!(data.days[1].pre_close, Some(1531.49));
         assert_eq!(data.days[1].bars[0].price, 1526.41);
@@ -954,10 +1187,14 @@ mod tests {
         let data = parse_tencent_five_day(&raw, "000001.SZ").unwrap();
         assert_eq!(data.days.len(), 1);
         assert_eq!(data.days[0].pre_close, Some(12.06));
-        assert_eq!(data.days[0].bars.len(), 2);
-        assert_eq!(data.days[0].bars[0].vol_shares, 10000.0);
-        assert_eq!(data.days[0].bars[1].vol_shares, 6000.0);
-        assert_eq!(data.days[0].bars[1].amount, Some(72300.0));
+        assert_eq!(data.days[0].bars.len(), 1);
+        assert_eq!(data.days[0].bars[0].minute, "0931");
+        assert_eq!(data.days[0].bars[0].open, Some(12.04));
+        assert_eq!(data.days[0].bars[0].price, 12.05);
+        assert_eq!(data.days[0].bars[0].high, Some(12.05));
+        assert_eq!(data.days[0].bars[0].low, Some(12.04));
+        assert_eq!(data.days[0].bars[0].vol_shares, 16000.0);
+        assert_eq!(data.days[0].bars[0].amount, Some(192700.0));
     }
 
     #[test]
@@ -1001,6 +1238,30 @@ mod tests {
         assert_eq!(data.days[0].bars[0].price, 1526.41);
         assert_eq!(data.days[0].bars[0].vol_shares, 20600.0);
         assert!(!FiveDayIntradaySource::Wscn.supports("920000.BJ"));
+    }
+
+    #[test]
+    fn parses_eastmoney_kline_1m_with_ohlc() {
+        let raw = serde_json::json!({
+            "data": {
+                "preKPrice": 12.08,
+                "klines": [
+                    "2026-12-29 09:31,12.07,12.09,12.10,12.05,16449,19865830.00",
+                    "2026-12-29 09:32,12.09,12.10,12.11,12.09,11254,13616517.00"
+                ]
+            }
+        })
+        .to_string();
+        let data = parse_eastmoney_kline_1m(&raw, "000001.SZ", 1).unwrap();
+        assert_eq!(data.days.len(), 1);
+        assert_eq!(data.days[0].trade_date, "20261229");
+        assert_eq!(data.days[0].pre_close, Some(12.08));
+        assert_eq!(data.days[0].bars[0].open, Some(12.07));
+        assert_eq!(data.days[0].bars[0].high, Some(12.10));
+        assert_eq!(data.days[0].bars[0].low, Some(12.05));
+        assert_eq!(data.days[0].bars[0].price, 12.09);
+        assert_eq!(data.days[0].bars[0].vol_shares, 1_644_900.0);
+        assert_eq!(data.days[0].bars[0].amount, Some(19_865_830.0));
     }
 
     #[test]

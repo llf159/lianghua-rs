@@ -215,6 +215,7 @@ struct Cache {
     request_interval_ms: [u64; VOLUME_RATIO_SOURCES.len()],
     recovery_at: [Option<Instant>; VOLUME_RATIO_SOURCES.len()],
     source_successes: [u8; VOLUME_RATIO_SOURCES.len()],
+    consecutive_disconnects: [u8; VOLUME_RATIO_SOURCES.len()],
     // 统计实际在途请求，暂停或切换仓库时也须等待旧请求返回后释放。
     in_flight: [u8; VOLUME_RATIO_SOURCES.len()],
 }
@@ -498,12 +499,31 @@ impl Cache {
         if status.is_some_and(|status| {
             matches!(status, 401 | 403 | 429) || (500..=599).contains(&status)
         }) {
+            self.consecutive_disconnects[source] = 0;
             self.throttle_source(source, now);
+            return;
         }
-        // 超时、断连与读取失败只重试该股；没有 HTTP 状态不能推断全源限流。
+        let lower = error.to_ascii_lowercase();
+        let is_disconnect = error.contains("连接被对端中断")
+            || lower.contains("connection closed")
+            || lower.contains("connection reset")
+            || lower.contains("incomplete message")
+            || lower.contains("unexpectedeof")
+            || lower.contains("broken pipe");
+        if is_disconnect {
+            self.consecutive_disconnects[source] =
+                self.consecutive_disconnects[source].saturating_add(1);
+            // 连续 2 次对端主动掐断连接视作限流/风控拦截，进入独立冷却与退避。
+            if self.consecutive_disconnects[source] >= 2 {
+                self.throttle_source(source, now);
+            }
+        } else {
+            self.consecutive_disconnects[source] = 0;
+        }
     }
 
     fn handle_fetch_success(&mut self, source: usize, started: Instant, now: Instant) {
+        self.consecutive_disconnects[source] = 0;
         // 限流前已在途的响应不能作为冷却后恢复的依据。
         if self.cooldown_until[source].is_some_and(|until| started < until) {
             return;

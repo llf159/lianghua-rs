@@ -10,8 +10,11 @@ use lianghua_provider::crawler::five_day_intraday::FiveDayIntradayData;
 use super::{IndData, IndicatorScope, IndsData, RowData, five_day_intraday_db_path, open_db_readonly};
 
 /// `scope = "five_day"` 分时指标在分钟序列求值上下文中的可用输入字段。
-pub const FIVE_DAY_BAR_INPUT_FIELDS: [&str; 14] = [
+pub const FIVE_DAY_BAR_INPUT_FIELDS: [&str; 17] = [
     "P",
+    "O",
+    "H",
+    "L",
     "V",
     "AMT",
     "AVG",
@@ -42,6 +45,9 @@ pub fn eval_five_day_indicators(
 
     let cap = item.days.len() * 241;
     let mut p_vec: Vec<Option<f64>> = Vec::with_capacity(cap);
+    let mut o_vec: Vec<Option<f64>> = Vec::with_capacity(cap);
+    let mut h_vec: Vec<Option<f64>> = Vec::with_capacity(cap);
+    let mut l_vec: Vec<Option<f64>> = Vec::with_capacity(cap);
     let mut v_vec: Vec<Option<f64>> = Vec::with_capacity(cap);
     let mut amt_vec: Vec<Option<f64>> = Vec::with_capacity(cap);
     let mut avg_vec: Vec<Option<f64>> = Vec::with_capacity(cap);
@@ -74,11 +80,19 @@ pub fn eval_five_day_indicators(
         let day_c = valid_bars.last().map(|b| b.price);
         let day_h = valid_bars
             .iter()
-            .map(|b| b.price)
+            .map(|b| {
+                b.high
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(b.price)
+            })
             .fold(f64::NEG_INFINITY, f64::max);
         let day_l = valid_bars
             .iter()
-            .map(|b| b.price)
+            .map(|b| {
+                b.low
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(b.price)
+            })
             .fold(f64::INFINITY, f64::min);
         let pre_c = day.pre_close.filter(|v| v.is_finite() && *v > 0.0);
         let is_d0 = if day_idx == last_day_idx { 1.0 } else { 0.0 };
@@ -109,7 +123,14 @@ pub fn eval_five_day_indicators(
             prev_px = Some(b.price);
             let hhmm = b.minute.parse::<f64>().ok();
 
+            let bar_o = b.open.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b.price);
+            let bar_h = b.high.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b.price);
+            let bar_l = b.low.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b.price);
+
             p_vec.push(Some(b.price));
+            o_vec.push(Some(bar_o));
+            h_vec.push(Some(bar_h));
+            l_vec.push(Some(bar_l));
             v_vec.push(Some(v));
             amt_vec.push(Some(amt));
             avg_vec.push(avg);
@@ -132,6 +153,9 @@ pub fn eval_five_day_indicators(
 
     let mut rt = Runtime::default();
     rt.vars.insert("P".into(), Value::NumSeries(p_vec));
+    rt.vars.insert("O".into(), Value::NumSeries(o_vec));
+    rt.vars.insert("H".into(), Value::NumSeries(h_vec));
+    rt.vars.insert("L".into(), Value::NumSeries(l_vec));
     rt.vars.insert("V".into(), Value::NumSeries(v_vec));
     rt.vars.insert("AMT".into(), Value::NumSeries(amt_vec));
     rt.vars.insert("AVG".into(), Value::NumSeries(avg_vec));
@@ -246,7 +270,7 @@ impl FiveDayFieldInjector {
             if db_path.exists() {
                 open_db_readonly(&db_path)
                     .ok()
-                    .filter(|c| table_exists(c, "five_day_intraday_ind"))
+                    .filter(|c| table_exists(c, "minute_intraday_ind"))
             } else {
                 None
             }
@@ -314,7 +338,7 @@ impl FiveDayFieldInjector {
         let mut dyn_by_key: HashMap<(String, String, String), f64> = HashMap::new();
         let ind_sql = format!(
             "SELECT ts_code, trade_date, name, value \
-             FROM five_day_intraday_ind WHERE ts_code IN ({placeholders})"
+             FROM minute_intraday_ind WHERE ts_code IN ({placeholders})"
         );
         if let Ok(mut stmt) = conn.prepare(&ind_sql)
             && let Ok(mut rows) = stmt.query(params_from_iter(ts_codes.iter().copied()))

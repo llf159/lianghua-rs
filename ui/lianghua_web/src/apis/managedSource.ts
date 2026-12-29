@@ -19,8 +19,23 @@ export type VolumeRatioCacheStatus = {
   trade_dates: string[]
 }
 
+export type FiveDayIntradayCacheStatus = {
+  path: string
+  exists: boolean
+  size_bytes: number
+  stock_count: number
+  bar_count: number
+  min_trade_date: string | null
+  max_trade_date: string | null
+  last_synced_at: string | null
+}
+
 export async function manageVolumeRatioCache(clear = false) {
   return invoke<VolumeRatioCacheStatus>('manage_volume_ratio_cache', { clear })
+}
+
+export async function manageFiveDayIntradayCache(clear = false) {
+  return invoke<FiveDayIntradayCacheStatus>('manage_five_day_intraday_cache', { clear })
 }
 
 export const MANAGED_SOURCE_FILES = [

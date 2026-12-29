@@ -105,8 +105,12 @@ pub fn dragon_tiger_db_path(source_dir: &str) -> PathBuf {
     Path::new(source_dir).join("dragon_tiger.db")
 }
 
+pub fn minute_intraday_db_path(source_dir: &str) -> PathBuf {
+    Path::new(source_dir).join("minute_intraday.db")
+}
+
 pub fn five_day_intraday_db_path(source_dir: &str) -> PathBuf {
-    Path::new(source_dir).join("five_day_intraday.db")
+    minute_intraday_db_path(source_dir)
 }
 
 pub fn result_db_path(source_dir: &str) -> PathBuf {

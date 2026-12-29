@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 
-use chrono::{Local, Timelike};
+use chrono::{Datelike, FixedOffset, Local, NaiveDateTime, Timelike, Utc, Weekday};
 use duckdb::{Connection, params};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1259,7 +1259,7 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
     )?;
     let five_day_summary = query_five_day_intraday_db_summary(trimmed)?;
     let five_day_intraday_db = FiveDayIntradayDbStatus {
-        file_name: "five_day_intraday.db".to_string(),
+        file_name: "minute_intraday.db".to_string(),
         exists: five_day_summary.exists,
         stock_count: five_day_summary.stock_count,
         bar_count: five_day_summary.bar_count,
@@ -1459,6 +1459,37 @@ pub fn prepare_dragon_tiger_download_run(
     })
 }
 
+fn guard_five_day_intraday_market_hours(
+    source_path: &str,
+    now_beijing: NaiveDateTime,
+) -> Result<(), String> {
+    let today_ymd = now_beijing.format("%Y%m%d").to_string();
+    let is_trading_day = match load_trade_date_list(source_path) {
+        Ok(dates) if !dates.is_empty() => {
+            let max_cal_date = dates.iter().map(String::as_str).max().unwrap_or("");
+            if max_cal_date >= today_ymd.as_str() {
+                dates.iter().any(|d| d == &today_ymd)
+            } else {
+                !matches!(now_beijing.weekday(), Weekday::Sat | Weekday::Sun)
+            }
+        }
+        _ => !matches!(now_beijing.weekday(), Weekday::Sat | Weekday::Sun),
+    };
+    if !is_trading_day {
+        return Ok(());
+    }
+    let secs = now_beijing.time().num_seconds_from_midnight();
+    let market_open = 9 * 3600 + 15 * 60;
+    let market_close_settled = 15 * 3600 + 5 * 60;
+    if (market_open..market_close_settled).contains(&secs) {
+        return Err(
+            "当前处于交易时段（09:15–15:05），盘中拉取会导致当日分时残缺且东财/腾讯仅含 4 个完整收盘日，请在 15:05 收盘后再同步五日分钟数据。"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn prepare_five_day_intraday_download_run(
     input: FiveDayIntradayDownloadRunInput,
 ) -> Result<PreparedFiveDayIntradayDownloadRun, String> {
@@ -1466,6 +1497,10 @@ pub fn prepare_five_day_intraday_download_run(
     if source_path.is_empty() {
         return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
     }
+    let now_beijing = Utc::now()
+        .with_timezone(&FixedOffset::east_opt(8 * 3600).expect("valid UTC+8"))
+        .naive_local();
+    guard_five_day_intraday_market_hours(&source_path, now_beijing)?;
     let status = get_data_download_status(&source_path)?;
     if !status.stock_list.exists || status.stock_list.row_count == 0 {
         return Err("股票列表不存在或为空，请先完成主行情基础数据下载。".to_string());
@@ -2898,7 +2933,7 @@ fn build_indicator_db_compare(
                     "indicator_panel_values (ts_code=股票代码)".to_string()
                 }
                 IndicatorScope::FiveDay => {
-                    "five_day_intraday.db (five_day_intraday_ind)".to_string()
+                    "minute_intraday.db (minute_intraday_ind)".to_string()
                 }
             };
             compare.items.push(IndicatorDbDiffItem {
@@ -3046,13 +3081,13 @@ fn build_indicator_db_compare(
         compare.panel_signature_matches = Some(false);
     }
 
-    // 2.5 一次性读取 five_day_intraday.db 已落库的五日指标名称集合
+    // 2.5 一次性读取 minute_intraday.db 已落库的五日指标名称集合
     let five_day_db_path = crate::data::five_day_intraday_db_path(source_path);
     let mut db_five_day_names: HashMap<String, String> = HashMap::new();
     if five_day_db_path.exists() {
         if let Ok(f5_conn) = crate::data::open_db_readonly(&five_day_db_path) {
             if let Ok(mut stmt) =
-                f5_conn.prepare("SELECT DISTINCT name FROM five_day_intraday_ind ORDER BY name")
+                f5_conn.prepare("SELECT DISTINCT name FROM minute_intraday_ind ORDER BY name")
             {
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
@@ -3115,18 +3150,18 @@ fn build_indicator_db_compare(
                     scope: IndicatorScope::FiveDay,
                     in_toml: true,
                     in_db,
-                    db_storage: "five_day_intraday.db (five_day_intraday_ind)".to_string(),
+                    db_storage: "minute_intraday.db (minute_intraday_ind)".to_string(),
                     status: if in_db {
                         "synced".to_string()
                     } else {
                         "missing_in_db".to_string()
                     },
                     detail: if in_db {
-                        "five_day_intraday_ind 存在对应分时指标".to_string()
+                        "minute_intraday_ind 存在对应分时指标".to_string()
                     } else if !five_day_db_path.exists() {
-                        "five_day_intraday.db 尚未下载，请先执行「五日分钟走势下载」".to_string()
+                        "minute_intraday.db 尚未下载，请先执行「分钟行情同步」".to_string()
                     } else {
-                        "five_day_intraday.db 尚未落库该分时指标，可执行「重算五日分时指标」"
+                        "minute_intraday.db 尚未落库该分时指标，可执行「重算五日分时指标」"
                             .to_string()
                     },
                 });
@@ -3267,7 +3302,7 @@ fn build_indicator_db_compare(
             scope: IndicatorScope::FiveDay,
             in_toml: false,
             in_db: true,
-            db_storage: "five_day_intraday.db (five_day_intraday_ind)".to_string(),
+            db_storage: "minute_intraday.db (minute_intraday_ind)".to_string(),
             status: "extra_in_db".to_string(),
             detail: "ind.toml 中已无此五日分时指标，库中为残留数据，可重算清理".to_string(),
         });
