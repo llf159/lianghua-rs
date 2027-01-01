@@ -1,3 +1,4 @@
+pub mod cb;
 pub mod company;
 pub mod dragon_tiger;
 pub mod five_day_intraday;
@@ -15,8 +16,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub use lianghua_model::{
-    AdjFactorRow, AdjType, BarFreq, BarRow, DailyBasicRow, DailyBasicSnapshotRow, MoneyflowRow,
-    ProBarRow, StockBasicRow, StockListRow, TopInstRow, TopListRow, TradeCalRow,
+    AdjFactorRow, AdjType, BarFreq, BarRow, CbBasicRow, CbDailyRow, DailyBasicRow,
+    DailyBasicSnapshotRow, MoneyflowRow, ProBarRow, StockBasicRow, StockListRow, TopInstRow,
+    TopListRow, TradeCalRow,
 };
 
 use crate::data::download_data::{write_stock_list_csv, write_trade_calendar_csv};
@@ -43,6 +45,16 @@ struct DailyParams<'a> {
 struct TradeDateParams<'a> {
     trade_date: &'a str,
 }
+
+#[derive(Serialize)]
+struct CbBasicParams<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exchange: Option<&'a str>,
+}
+
+const CB_BASIC_FIELDS: &str = "ts_code,bond_full_name,bond_short_name,cb_type,cb_code,stk_code,stk_short_name,maturity,par,issue_price,issue_size,remain_size,value_date,maturity_date,rate_type,coupon_rate,add_rate,pay_per_year,list_date,delist_date,exchange,conv_start_date,conv_end_date,conv_stop_date,first_conv_price,conv_price,rate_clause,put_clause,call_clause,conv_clause,reset_clause,rating_comp,issue_rating,newest_rating,maturity_call_price";
+
+const CB_DAILY_FIELDS: &str = "ts_code,trade_date,pre_close,open,high,low,close,change,pct_chg,vol,amount,cb_value,bond_value,cb_over_rate,bond_over_rate";
 
 #[derive(Serialize)]
 struct StockBasicParams<'a> {
@@ -290,7 +302,7 @@ impl TushareClient {
     pub fn fetch_all_stock_basic_rows(&self) -> Result<Vec<StockBasicRow>, String> {
         let mut by_ts_code: HashMap<String, StockBasicRow> = HashMap::new();
 
-        for list_status in ["L", "P"] {
+        for list_status in ["D", "P", "L"] {
             let table = self.fetch_stock_basic_table("", list_status)?;
             let rows = parse_stock_basic_rows(&table)?;
 
@@ -328,7 +340,10 @@ impl TushareClient {
         trade_date: &str,
     ) -> Result<StockListFetchResult, String> {
         let basic_rows = self.fetch_all_stock_basic_rows()?;
-        let basic_row_count = basic_rows.len();
+        let basic_row_count = basic_rows
+            .iter()
+            .filter(|row| !row.list_status.eq_ignore_ascii_case("D"))
+            .count();
         let snap_table = self.fetch_daily_basic_snapshot_table(trade_date)?;
         let snap_rows = parse_daily_basic_snapshot_rows(&snap_table)?;
         let snapshot_row_count = snap_rows.len();
@@ -560,6 +575,9 @@ impl TushareClient {
     ) -> Result<Vec<ProBarRow>, String> {
         let bar_table = self.fetch_base_bar_table(ts_code, start_date, end_date, freq)?;
         let bar_rows = parse_bar_rows(&bar_table)?;
+        if bar_rows.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut rows = if with_factors && freq == BarFreq::Daily {
             let basic_table = self.fetch_single_daily_basic_all(ts_code, start_date, end_date)?;
@@ -815,6 +833,44 @@ impl TushareClient {
         )?;
         parse_top_inst_rows(&table)
     }
+
+    pub fn fetch_cb_basic(&self) -> Result<Vec<CbBasicRow>, String> {
+        let table = self.post_table(
+            "cb_basic",
+            &CbBasicParams { exchange: None },
+            CB_BASIC_FIELDS,
+        )?;
+        let rows = parse_cb_basic_rows(&table)?;
+        if rows.len() < 2000 {
+            return Ok(rows);
+        }
+        // 单次触及 2000 条上限时按交易所分批拉取并去重
+        let mut merged = HashMap::with_capacity(rows.len() + 500);
+        for exchange in ["SSE", "SZSE", "BSE"] {
+            let sub_table = self.post_table(
+                "cb_basic",
+                &CbBasicParams {
+                    exchange: Some(exchange),
+                },
+                CB_BASIC_FIELDS,
+            )?;
+            for row in parse_cb_basic_rows(&sub_table)? {
+                merged.insert(row.ts_code.clone(), row);
+            }
+        }
+        let mut out: Vec<CbBasicRow> = merged.into_values().collect();
+        out.sort_by(|a, b| a.ts_code.cmp(&b.ts_code));
+        Ok(out)
+    }
+
+    pub fn fetch_cb_daily_by_trade_date(
+        &self,
+        trade_date: &str,
+    ) -> Result<Vec<CbDailyRow>, String> {
+        let params = TradeDateParams { trade_date };
+        let table = self.post_table("cb_daily", &params, CB_DAILY_FIELDS)?;
+        parse_cb_daily_rows(&table)
+    }
 }
 
 impl TushareTable {
@@ -861,12 +917,176 @@ impl TushareTable {
         if value.is_null() {
             return Ok(None);
         }
+        if let Some(v) = value.as_f64() {
+            return Ok(Some(v));
+        }
+        if let Some(s) = value.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(v) = trimmed.parse::<f64>() {
+                return Ok(Some(v));
+            }
+        }
 
-        value
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| format!("{field_name} 不是数字或null"))
+        Err(format!("{field_name} 不是数字或null"))
     }
+}
+
+pub fn parse_cb_basic_rows(table: &TushareTable) -> Result<Vec<CbBasicRow>, String> {
+    let idx = |name: &str| table.field_index(name);
+    let ts_code_idx = idx("ts_code")?;
+    let bond_full_name_idx = idx("bond_full_name")?;
+    let bond_short_name_idx = idx("bond_short_name")?;
+    let cb_type_idx = idx("cb_type")?;
+    let cb_code_idx = idx("cb_code")?;
+    let stk_code_idx = idx("stk_code")?;
+    let stk_short_name_idx = idx("stk_short_name")?;
+    let maturity_idx = idx("maturity")?;
+    let par_idx = idx("par")?;
+    let issue_price_idx = idx("issue_price")?;
+    let issue_size_idx = idx("issue_size")?;
+    let remain_size_idx = idx("remain_size")?;
+    let value_date_idx = idx("value_date")?;
+    let maturity_date_idx = idx("maturity_date")?;
+    let rate_type_idx = idx("rate_type")?;
+    let coupon_rate_idx = idx("coupon_rate")?;
+    let add_rate_idx = idx("add_rate")?;
+    let pay_per_year_idx = idx("pay_per_year")?;
+    let list_date_idx = idx("list_date")?;
+    let delist_date_idx = idx("delist_date")?;
+    let exchange_idx = idx("exchange")?;
+    let conv_start_date_idx = idx("conv_start_date")?;
+    let conv_end_date_idx = idx("conv_end_date")?;
+    let conv_stop_date_idx = idx("conv_stop_date")?;
+    let first_conv_price_idx = idx("first_conv_price")?;
+    let conv_price_idx = idx("conv_price")?;
+    let rate_clause_idx = idx("rate_clause")?;
+    let put_clause_idx = idx("put_clause")?;
+    let call_clause_idx = idx("call_clause")?;
+    let conv_clause_idx = idx("conv_clause")?;
+    let reset_clause_idx = idx("reset_clause")?;
+    let rating_comp_idx = idx("rating_comp")?;
+    let issue_rating_idx = idx("issue_rating")?;
+    let newest_rating_idx = idx("newest_rating")?;
+    let maturity_call_price_idx = idx("maturity_call_price")?;
+
+    let mut rows = Vec::with_capacity(table.items.len());
+    for item in &table.items {
+        rows.push(CbBasicRow {
+            ts_code: TushareTable::value_as_string(&item[ts_code_idx], "ts_code")?,
+            bond_full_name: TushareTable::value_as_string(
+                &item[bond_full_name_idx],
+                "bond_full_name",
+            )?,
+            bond_short_name: TushareTable::value_as_string(
+                &item[bond_short_name_idx],
+                "bond_short_name",
+            )?,
+            cb_type: TushareTable::value_as_string(&item[cb_type_idx], "cb_type")?,
+            cb_code: TushareTable::value_as_string(&item[cb_code_idx], "cb_code")?,
+            stk_code: TushareTable::value_as_string(&item[stk_code_idx], "stk_code")?,
+            stk_short_name: TushareTable::value_as_string(
+                &item[stk_short_name_idx],
+                "stk_short_name",
+            )?,
+            maturity: TushareTable::value_as_opt_f64(&item[maturity_idx], "maturity")?,
+            par: TushareTable::value_as_opt_f64(&item[par_idx], "par")?,
+            issue_price: TushareTable::value_as_opt_f64(&item[issue_price_idx], "issue_price")?,
+            issue_size: TushareTable::value_as_opt_f64(&item[issue_size_idx], "issue_size")?,
+            remain_size: TushareTable::value_as_opt_f64(&item[remain_size_idx], "remain_size")?,
+            value_date: TushareTable::value_as_string(&item[value_date_idx], "value_date")?,
+            maturity_date: TushareTable::value_as_string(
+                &item[maturity_date_idx],
+                "maturity_date",
+            )?,
+            rate_type: TushareTable::value_as_string(&item[rate_type_idx], "rate_type")?,
+            coupon_rate: TushareTable::value_as_opt_f64(&item[coupon_rate_idx], "coupon_rate")?,
+            add_rate: TushareTable::value_as_opt_f64(&item[add_rate_idx], "add_rate")?,
+            pay_per_year: TushareTable::value_as_opt_f64(&item[pay_per_year_idx], "pay_per_year")?,
+            list_date: TushareTable::value_as_string(&item[list_date_idx], "list_date")?,
+            delist_date: TushareTable::value_as_string(&item[delist_date_idx], "delist_date")?,
+            exchange: TushareTable::value_as_string(&item[exchange_idx], "exchange")?,
+            conv_start_date: TushareTable::value_as_string(
+                &item[conv_start_date_idx],
+                "conv_start_date",
+            )?,
+            conv_end_date: TushareTable::value_as_string(
+                &item[conv_end_date_idx],
+                "conv_end_date",
+            )?,
+            conv_stop_date: TushareTable::value_as_string(
+                &item[conv_stop_date_idx],
+                "conv_stop_date",
+            )?,
+            first_conv_price: TushareTable::value_as_opt_f64(
+                &item[first_conv_price_idx],
+                "first_conv_price",
+            )?,
+            conv_price: TushareTable::value_as_opt_f64(&item[conv_price_idx], "conv_price")?,
+            rate_clause: TushareTable::value_as_string(&item[rate_clause_idx], "rate_clause")?,
+            put_clause: TushareTable::value_as_string(&item[put_clause_idx], "put_clause")?,
+            call_clause: TushareTable::value_as_string(&item[call_clause_idx], "call_clause")?,
+            conv_clause: TushareTable::value_as_string(&item[conv_clause_idx], "conv_clause")?,
+            reset_clause: TushareTable::value_as_string(&item[reset_clause_idx], "reset_clause")?,
+            rating_comp: TushareTable::value_as_string(&item[rating_comp_idx], "rating_comp")?,
+            issue_rating: TushareTable::value_as_string(&item[issue_rating_idx], "issue_rating")?,
+            newest_rating: TushareTable::value_as_string(
+                &item[newest_rating_idx],
+                "newest_rating",
+            )?,
+            maturity_call_price: TushareTable::value_as_opt_f64(
+                &item[maturity_call_price_idx],
+                "maturity_call_price",
+            )?,
+        });
+    }
+    Ok(rows)
+}
+
+pub fn parse_cb_daily_rows(table: &TushareTable) -> Result<Vec<CbDailyRow>, String> {
+    let idx = |name: &str| table.field_index(name);
+    let ts_code_idx = idx("ts_code")?;
+    let trade_date_idx = idx("trade_date")?;
+    let pre_close_idx = idx("pre_close")?;
+    let open_idx = idx("open")?;
+    let high_idx = idx("high")?;
+    let low_idx = idx("low")?;
+    let close_idx = idx("close")?;
+    let change_idx = idx("change")?;
+    let pct_chg_idx = idx("pct_chg")?;
+    let vol_idx = idx("vol")?;
+    let amount_idx = idx("amount")?;
+    let cb_value_idx = idx("cb_value")?;
+    let bond_value_idx = idx("bond_value")?;
+    let cb_over_rate_idx = idx("cb_over_rate")?;
+    let bond_over_rate_idx = idx("bond_over_rate")?;
+
+    let mut rows = Vec::with_capacity(table.items.len());
+    for item in &table.items {
+        rows.push(CbDailyRow {
+            ts_code: TushareTable::value_as_string(&item[ts_code_idx], "ts_code")?,
+            trade_date: TushareTable::value_as_string(&item[trade_date_idx], "trade_date")?,
+            pre_close: TushareTable::value_as_opt_f64(&item[pre_close_idx], "pre_close")?,
+            open: TushareTable::value_as_opt_f64(&item[open_idx], "open")?,
+            high: TushareTable::value_as_opt_f64(&item[high_idx], "high")?,
+            low: TushareTable::value_as_opt_f64(&item[low_idx], "low")?,
+            close: TushareTable::value_as_opt_f64(&item[close_idx], "close")?,
+            change: TushareTable::value_as_opt_f64(&item[change_idx], "change")?,
+            pct_chg: TushareTable::value_as_opt_f64(&item[pct_chg_idx], "pct_chg")?,
+            vol: TushareTable::value_as_opt_f64(&item[vol_idx], "vol")?,
+            amount: TushareTable::value_as_opt_f64(&item[amount_idx], "amount")?,
+            cb_value: TushareTable::value_as_opt_f64(&item[cb_value_idx], "cb_value")?,
+            bond_value: TushareTable::value_as_opt_f64(&item[bond_value_idx], "bond_value")?,
+            cb_over_rate: TushareTable::value_as_opt_f64(&item[cb_over_rate_idx], "cb_over_rate")?,
+            bond_over_rate: TushareTable::value_as_opt_f64(
+                &item[bond_over_rate_idx],
+                "bond_over_rate",
+            )?,
+        });
+    }
+    Ok(rows)
 }
 
 pub fn parse_bar_rows(table: &TushareTable) -> Result<Vec<BarRow>, String> {

@@ -7,9 +7,9 @@ use lianghua_app_data::download::{
     prepare_concept_most_related_repair_run as core_prepare_concept_most_related_repair_run,
     prepare_data_download_run as core_prepare_data_download_run,
     prepare_dragon_tiger_download_run as core_prepare_dragon_tiger_download_run,
+    prepare_five_day_indicators_rebuild_run as core_prepare_five_day_indicators_rebuild_run,
     prepare_five_day_intraday_download_run as core_prepare_five_day_intraday_download_run,
     prepare_missing_stock_repair_run as core_prepare_missing_stock_repair_run,
-    prepare_five_day_indicators_rebuild_run as core_prepare_five_day_indicators_rebuild_run,
     prepare_panel_indicators_rebuild_run as core_prepare_panel_indicators_rebuild_run,
     prepare_shareholder_count_download_run as core_prepare_shareholder_count_download_run,
     prepare_stock_data_indicator_columns_delete_run as core_prepare_stock_data_indicator_columns_delete_run,
@@ -19,9 +19,9 @@ use lianghua_app_data::download::{
     run_prepared_concept_most_related_repair as core_run_prepared_concept_most_related_repair,
     run_prepared_data_download as core_run_prepared_data_download,
     run_prepared_dragon_tiger_download as core_run_prepared_dragon_tiger_download,
+    run_prepared_five_day_indicators_rebuild as core_run_prepared_five_day_indicators_rebuild,
     run_prepared_five_day_intraday_download as core_run_prepared_five_day_intraday_download,
     run_prepared_missing_stock_repair as core_run_prepared_missing_stock_repair,
-    run_prepared_five_day_indicators_rebuild as core_run_prepared_five_day_indicators_rebuild,
     run_prepared_panel_indicators_rebuild as core_run_prepared_panel_indicators_rebuild,
     run_prepared_stock_data_indicator_columns_delete as core_run_prepared_stock_data_indicator_columns_delete,
     run_prepared_stock_data_indicator_columns_rebuild as core_run_prepared_stock_data_indicator_columns_rebuild,
@@ -31,10 +31,10 @@ use lianghua_app_data::download::{
     ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
     DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
     DragonTigerDownloadRunInput as CoreDragonTigerDownloadRunInput,
+    FiveDayIndicatorsRebuildRunInput as CoreFiveDayIndicatorsRebuildRunInput,
     FiveDayIntradayDownloadRunInput as CoreFiveDayIntradayDownloadRunInput,
     IndicatorManageDraft as CoreIndicatorManageDraft, IndicatorManagePageData,
     MissingStockRepairRunInput as CoreMissingStockRepairRunInput,
-    FiveDayIndicatorsRebuildRunInput as CoreFiveDayIndicatorsRebuildRunInput,
     PanelIndicatorsRebuildRunInput as CorePanelIndicatorsRebuildRunInput,
     PreparedCompanyDownloadRun as CorePreparedCompanyDownloadRun,
     StockDataIndicatorColumnsDeleteRunInput as CoreStockDataIndicatorColumnsDeleteRunInput,
@@ -436,10 +436,9 @@ pub async fn run_five_day_indicators_rebuild(
         "main",
         "已启动，正在基于本地五日分钟库离线重算五日分时指标。",
         move || {
-            let p =
-                core_prepare_five_day_indicators_rebuild_run(CoreFiveDayIndicatorsRebuildRunInput {
-                    source_path,
-                })?;
+            let p = core_prepare_five_day_indicators_rebuild_run(
+                CoreFiveDayIndicatorsRebuildRunInput { source_path },
+            )?;
             Ok((p.action.clone(), p.action_label.clone(), p))
         },
         |p, cb| core_run_prepared_five_day_indicators_rebuild(p, Some(cb)),
@@ -562,13 +561,12 @@ pub async fn run_five_day_intraday_download(
         "five_day_intraday",
         "已启动，正在准备多源并发下载五日分钟走势。",
         move || {
-            let p = core_prepare_five_day_intraday_download_run(
-                CoreFiveDayIntradayDownloadRunInput {
+            let p =
+                core_prepare_five_day_intraday_download_run(CoreFiveDayIntradayDownloadRunInput {
                     source_path,
                     workers_per_source: request.workers_per_source,
                     include_tonghuashun: request.include_tonghuashun,
-                },
-            )?;
+                })?;
             Ok((p.action.clone(), p.action_label.clone(), p))
         },
         |p, cb| core_run_prepared_five_day_intraday_download(p, Some(cb)),

@@ -7,7 +7,9 @@ use lianghua_core::expr::{
 };
 use lianghua_provider::crawler::five_day_intraday::FiveDayIntradayData;
 
-use super::{IndData, IndicatorScope, IndsData, RowData, five_day_intraday_db_path, open_db_readonly};
+use super::{
+    IndData, IndicatorScope, IndsData, RowData, five_day_intraday_db_path, open_db_readonly,
+};
 
 /// `scope = "five_day"` 分时指标在分钟序列求值上下文中的可用输入字段。
 pub const FIVE_DAY_BAR_INPUT_FIELDS: [&str; 17] = [
@@ -123,9 +125,18 @@ pub fn eval_five_day_indicators(
             prev_px = Some(b.price);
             let hhmm = b.minute.parse::<f64>().ok();
 
-            let bar_o = b.open.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b.price);
-            let bar_h = b.high.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b.price);
-            let bar_l = b.low.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b.price);
+            let bar_o = b
+                .open
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(b.price);
+            let bar_h = b
+                .high
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(b.price);
+            let bar_l = b
+                .low
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(b.price);
 
             p_vec.push(Some(b.price));
             o_vec.push(Some(bar_o));
@@ -161,9 +172,11 @@ pub fn eval_five_day_indicators(
     rt.vars.insert("AVG".into(), Value::NumSeries(avg_vec));
     rt.vars.insert("RET".into(), Value::NumSeries(ret_vec));
     rt.vars.insert("HHMM".into(), Value::NumSeries(hhmm_vec));
-    rt.vars.insert("DAY_IDX".into(), Value::NumSeries(day_idx_vec));
+    rt.vars
+        .insert("DAY_IDX".into(), Value::NumSeries(day_idx_vec));
     rt.vars.insert("IS_D0".into(), Value::NumSeries(is_d0_vec));
-    rt.vars.insert("IS_DAY_END".into(), Value::NumSeries(is_day_end_vec));
+    rt.vars
+        .insert("IS_DAY_END".into(), Value::NumSeries(is_day_end_vec));
     rt.vars.insert("PRE_C".into(), Value::NumSeries(pre_c_vec));
     rt.vars.insert("DAY_O".into(), Value::NumSeries(day_o_vec));
     rt.vars.insert("DAY_H".into(), Value::NumSeries(day_h_vec));

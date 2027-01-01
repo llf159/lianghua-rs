@@ -405,8 +405,9 @@ impl Cache {
             .unwrap_or(now)
             .saturating_duration_since(now);
         if wait.is_zero() {
-            self.next_request_at[source] =
-                Some(now + Duration::from_millis(self.request_interval_ms[source].max(min_interval)));
+            self.next_request_at[source] = Some(
+                now + Duration::from_millis(self.request_interval_ms[source].max(min_interval)),
+            );
             self.in_flight[source] += 1;
         }
         Some(wait)
@@ -536,7 +537,8 @@ impl Cache {
         if self.source_successes[source] >= 8
             && self.recovery_at[source].is_some_and(|at| now >= at)
         {
-            self.request_interval_ms[source] = (self.request_interval_ms[source] / 2).max(min_interval);
+            self.request_interval_ms[source] =
+                (self.request_interval_ms[source] / 2).max(min_interval);
             self.source_successes[source] = 0;
             self.recovery_at[source] = Some(now + Duration::from_secs(20));
         }

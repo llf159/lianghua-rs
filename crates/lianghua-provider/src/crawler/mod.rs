@@ -626,8 +626,7 @@ pub fn parse_wscn_quote_json(raw: &str) -> Result<Vec<TencentQuote>, String> {
         let change_pct = pct_idx
             .and_then(|i| parse_json_f64(arr.get(i)))
             .or_else(|| {
-                (pre_close > 0.0 && price > 0.0)
-                    .then(|| (price - pre_close) / pre_close * 100.0)
+                (pre_close > 0.0 && price > 0.0).then(|| (price - pre_close) / pre_close * 100.0)
             });
 
         quotes.push(TencentQuote {

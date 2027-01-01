@@ -32,8 +32,8 @@ use crate::data::{
     },
     dragon_tiger_db_path,
     five_day_intraday_data::query_five_day_intraday_db_summary,
-    ind_toml_path, load_stock_list, load_ths_concepts_list,
-    load_trade_date_list, source_db_path, stock_list_path, ths_concepts_path, trade_calendar_path,
+    ind_toml_path, load_stock_list, load_ths_concepts_list, load_trade_date_list, source_db_path,
+    stock_list_path, ths_concepts_path, trade_calendar_path,
 };
 
 use lianghua_app_shared::normalize_trade_date;
@@ -2932,9 +2932,7 @@ fn build_indicator_db_compare(
                 IndicatorScope::CrossSection => {
                     "indicator_panel_values (ts_code=股票代码)".to_string()
                 }
-                IndicatorScope::FiveDay => {
-                    "minute_intraday.db (minute_intraday_ind)".to_string()
-                }
+                IndicatorScope::FiveDay => "minute_intraday.db (minute_intraday_ind)".to_string(),
             };
             compare.items.push(IndicatorDbDiffItem {
                 name: def.name.clone(),
@@ -3016,9 +3014,12 @@ fn build_indicator_db_compare(
 
     let mut saved_defs_map: HashMap<String, crate::data::IndData> = HashMap::new();
     let mut db_panel_map: HashMap<String, (String, bool, bool)> = HashMap::new();
-    let has_panel_defs = defs
-        .iter()
-        .any(|d| matches!(d.scope, IndicatorScope::Market | IndicatorScope::CrossSection));
+    let has_panel_defs = defs.iter().any(|d| {
+        matches!(
+            d.scope,
+            IndicatorScope::Market | IndicatorScope::CrossSection
+        )
+    });
 
     if panel_table_exists {
         if let Ok((version, saved_sig, dirty_from)) = conn.query_row(

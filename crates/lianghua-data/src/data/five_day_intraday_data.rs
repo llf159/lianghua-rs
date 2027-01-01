@@ -358,10 +358,7 @@ fn load_stock_chunk_days(
         let days: Vec<FiveDayIntradayDay> = day_map
             .into_iter()
             .map(|(td, bars)| {
-                let pre_close = pre_close_map
-                    .get(&(ts_code.clone(), td))
-                    .copied()
-                    .flatten();
+                let pre_close = pre_close_map.get(&(ts_code.clone(), td)).copied().flatten();
                 FiveDayIntradayDay {
                     trade_date: format_trade_date_i32(td),
                     pre_close,
@@ -474,9 +471,7 @@ pub fn recompute_minute_indicators_for_updates(
                         val,
                         updated_at.as_str(),
                     ])
-                    .map_err(|error| {
-                        format!("写入分钟指标失败 {ts_code} {td} {name}: {error}")
-                    })?;
+                    .map_err(|error| format!("写入分钟指标失败 {ts_code} {td} {name}: {error}"))?;
                     total_ind_rows += 1;
                 }
             }
@@ -739,8 +734,16 @@ pub fn query_five_day_intraday_db_summary(
     {
         let stock_count: i64 = row.get(0).unwrap_or(0);
         let bar_count: i64 = row.get(1).unwrap_or(0);
-        let min_trade_date = row.get::<_, Option<i32>>(2).ok().flatten().map(format_trade_date_i32);
-        let max_trade_date = row.get::<_, Option<i32>>(3).ok().flatten().map(format_trade_date_i32);
+        let min_trade_date = row
+            .get::<_, Option<i32>>(2)
+            .ok()
+            .flatten()
+            .map(format_trade_date_i32);
+        let max_trade_date = row
+            .get::<_, Option<i32>>(3)
+            .ok()
+            .flatten()
+            .map(format_trade_date_i32);
         let last_synced_at: Option<String> = row.get(4).ok();
         Ok(FiveDayIntradayDbSummary {
             exists: true,
@@ -765,8 +768,8 @@ mod tests {
     #[test]
     #[ignore = "manual rebuild minute_intraday_ind in LIANGHUA_SOURCE_DIR"]
     fn rebuild_minute_ind_from_env() {
-        let source_dir = std::env::var("LIANGHUA_SOURCE_DIR")
-            .expect("请设置环境变量 LIANGHUA_SOURCE_DIR");
+        let source_dir =
+            std::env::var("LIANGHUA_SOURCE_DIR").expect("请设置环境变量 LIANGHUA_SOURCE_DIR");
         let t0 = std::time::Instant::now();
         let (stocks, ind_rows) =
             recompute_five_day_indicators_from_db(&source_dir).expect("重算分钟指标失败");

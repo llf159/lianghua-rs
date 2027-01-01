@@ -18,9 +18,8 @@ use crate::{
     data::{
         five_day_fields::load_five_day_indicator_defs,
         five_day_intraday_data::{
-            checkpoint_five_day_intraday, open_five_day_intraday_db,
-            query_stock_max_trade_dates, recompute_minute_indicators_for_updates,
-            upsert_minute_intraday_batch,
+            checkpoint_five_day_intraday, open_five_day_intraday_db, query_stock_max_trade_dates,
+            recompute_minute_indicators_for_updates, upsert_minute_intraday_batch,
         },
         load_stock_list, load_trade_date_list,
     },
@@ -145,6 +144,7 @@ pub fn download_five_day_intraday(
     let stock_rows = load_stock_list(config.source_dir.as_str())?;
     let mut ts_codes: Vec<String> = stock_rows
         .into_iter()
+        .filter(|row| !crate::data::stock_list_row_is_delisted(row))
         .filter_map(|row| row.into_iter().next())
         .map(|code| code.trim().to_string())
         .filter(|code| !code.is_empty())
@@ -163,8 +163,16 @@ pub fn download_five_day_intraday(
     let trade_dates = load_trade_date_list(config.source_dir.as_str()).ok();
     let per_stock_fetch_days =
         infer_per_stock_fetch_days(&ts_codes, &stock_max_dates, trade_dates.as_deref());
-    let max_fetch_days = per_stock_fetch_days.values().copied().max().unwrap_or(INITIAL_SEED_DAYS);
-    let min_fetch_days = per_stock_fetch_days.values().copied().min().unwrap_or(INITIAL_SEED_DAYS);
+    let max_fetch_days = per_stock_fetch_days
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(INITIAL_SEED_DAYS);
+    let min_fetch_days = per_stock_fetch_days
+        .values()
+        .copied()
+        .min()
+        .unwrap_or(INITIAL_SEED_DAYS);
 
     // 统一优先使用完整 1m OHLC 数据源；存在长断档或显式启用时附加同花顺兜底。
     let mut sources = if max_fetch_days <= 1 {
@@ -320,7 +328,9 @@ pub fn download_five_day_intraday(
                     done,
                     total,
                     Some(current_code),
-                    format!("分钟行情同步中（{mode_label}）：{done}/{total}，已写入 {bars_now} 条分钟记录"),
+                    format!(
+                        "分钟行情同步中（{mode_label}）：{done}/{total}，已写入 {bars_now} 条分钟记录"
+                    ),
                 );
             }
         },
@@ -408,8 +418,8 @@ mod tests {
     #[test]
     #[ignore = "manual sync into LIANGHUA_SOURCE_DIR"]
     fn sync_minute_intraday_from_env() {
-        let source_dir = std::env::var("LIANGHUA_SOURCE_DIR")
-            .expect("请设置环境变量 LIANGHUA_SOURCE_DIR");
+        let source_dir =
+            std::env::var("LIANGHUA_SOURCE_DIR").expect("请设置环境变量 LIANGHUA_SOURCE_DIR");
         let cfg = FiveDayIntradayDownloadConfig {
             source_dir,
             workers_per_source: 6,
@@ -433,7 +443,10 @@ mod tests {
             summary.succeeded_by_source
         );
         if !summary.failed_items.is_empty() {
-            println!("sample_failures={:?}", &summary.failed_items[..summary.failed_items.len().min(10)]);
+            println!(
+                "sample_failures={:?}",
+                &summary.failed_items[..summary.failed_items.len().min(10)]
+            );
         }
     }
 }

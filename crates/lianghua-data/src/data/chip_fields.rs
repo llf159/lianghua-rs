@@ -301,14 +301,6 @@ impl CyqChenFieldInjector {
                     "CYQ_RULE_SOLD" => format!(
                         "TRY_CAST(snap.main_sold + snap.retail_sold - snap.fallback_sold AS DOUBLE) AS \"{db_col}\""
                     ),
-                    "CYQ_MPR" => format!(
-                        "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), {}) AS \"{db_col}\"",
-                        cyq_chen_main_profit_ratio_expr()
-                    ),
-                    "CYQ_MTR" => format!(
-                        "COALESCE(TRY_CAST(snap.\"{db_col}\" AS DOUBLE), CASE WHEN snap.main_total > 1e-10 THEN 1.0 - ({}) ELSE 0.0 END) AS \"{db_col}\"",
-                        cyq_chen_main_profit_ratio_expr()
-                    ),
                     _ => format!("TRY_CAST(snap.\"{db_col}\" AS DOUBLE) AS \"{db_col}\""),
                 });
             }
@@ -577,23 +569,6 @@ impl CyqChenFieldInjector {
     }
 }
 
-fn cyq_chen_main_profit_ratio_expr() -> &'static str {
-    r#"
-    CASE
-      WHEN snap.main_total > 1e-10 THEN
-        COALESCE((
-          SELECT SUM(bin.main_chip)
-          FROM cyq_chen_bin AS bin
-          WHERE bin.ts_code = snap.ts_code
-            AND bin.trade_date = snap.trade_date
-            AND bin.adj_type = snap.adj_type
-            AND bin.price <= snap.close + 1e-10
-        ), 0.0) / snap.main_total
-      ELSE 0.0
-    END
-    "#
-}
-
 pub fn inject_empty_optional_cyq_chen_fields(
     row_data: &mut RowData,
     used_keys: &HashSet<String>,
@@ -689,8 +664,7 @@ pub fn preview_optional_cyq_chen_injection_warnings(
             let missing = fields
                 .iter()
                 .filter(|(runtime_key, db_col)| {
-                    !matches!(*runtime_key, "CYQ_MPR" | "CYQ_MTR")
-                        && !cyq_chen_field_available(runtime_key, db_col, &columns)
+                    !cyq_chen_field_available(runtime_key, db_col, &columns)
                 })
                 .map(|(runtime_key, _)| *runtime_key)
                 .collect::<Vec<_>>();

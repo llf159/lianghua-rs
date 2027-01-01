@@ -105,6 +105,64 @@ pub struct TopInstRow {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CbBasicRow {
+    pub ts_code: String,
+    pub bond_full_name: String,
+    pub bond_short_name: String,
+    pub cb_type: String,
+    pub cb_code: String,
+    pub stk_code: String,
+    pub stk_short_name: String,
+    pub maturity: Option<f64>,
+    pub par: Option<f64>,
+    pub issue_price: Option<f64>,
+    pub issue_size: Option<f64>,
+    pub remain_size: Option<f64>,
+    pub value_date: String,
+    pub maturity_date: String,
+    pub rate_type: String,
+    pub coupon_rate: Option<f64>,
+    pub add_rate: Option<f64>,
+    pub pay_per_year: Option<f64>,
+    pub list_date: String,
+    pub delist_date: String,
+    pub exchange: String,
+    pub conv_start_date: String,
+    pub conv_end_date: String,
+    pub conv_stop_date: String,
+    pub first_conv_price: Option<f64>,
+    pub conv_price: Option<f64>,
+    pub rate_clause: String,
+    pub put_clause: String,
+    pub call_clause: String,
+    pub conv_clause: String,
+    pub reset_clause: String,
+    pub rating_comp: String,
+    pub issue_rating: String,
+    pub newest_rating: String,
+    pub maturity_call_price: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CbDailyRow {
+    pub ts_code: String,
+    pub trade_date: String,
+    pub pre_close: Option<f64>,
+    pub open: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub close: Option<f64>,
+    pub change: Option<f64>,
+    pub pct_chg: Option<f64>,
+    pub vol: Option<f64>,
+    pub amount: Option<f64>,
+    pub cb_value: Option<f64>,
+    pub bond_value: Option<f64>,
+    pub cb_over_rate: Option<f64>,
+    pub bond_over_rate: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StockBasicRow {
     pub ts_code: String,

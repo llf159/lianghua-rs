@@ -10,9 +10,11 @@ use lianghua_core::expr::{
 
 use super::{
     RUNTIME_INDEX_COLS, STOCK_DATA_KEY_COLUMN_DEFS, STOCK_DATA_RUNTIME_FIELDS,
-    chip_fields::CYQ_CHEN_RUNTIME_FIELDS, download_state,
+    chip_fields::CYQ_CHEN_RUNTIME_FIELDS,
+    download_state,
     five_day_fields::{FIVE_DAY_BAR_INPUT_FIELDS, load_five_day_indicator_defs},
-    fundamental_fields::FUNDAMENTAL_RUNTIME_FIELDS, panel, read_with_retry, source_db_path,
+    fundamental_fields::FUNDAMENTAL_RUNTIME_FIELDS,
+    panel, read_with_retry, source_db_path,
 };
 
 const INDEX_PREFIXES: &[&str] = &["I", "ISZ", "I300", "I500", "ICY", "I50", "I1000"];

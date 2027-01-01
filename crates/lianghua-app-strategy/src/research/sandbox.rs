@@ -26,8 +26,8 @@ use crate::{
             CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
             collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
             collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-            fundamental_runtime_key_names, inject_stock_extra_fields,
-            load_st_list, load_total_share_map,
+            fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
+            load_total_share_map,
         },
     },
     research::{
@@ -431,7 +431,8 @@ pub fn run_opportunity_research(
                 let cyq_injector = CyqChenFieldInjector::new(&source_path, &used_cyq_keys);
                 let fundamental_injector =
                     FundamentalFieldInjector::new(&source_path, &used_fundamental_keys);
-                let five_day_injector = FiveDayFieldInjector::new(&source_path, &used_five_day_keys);
+                let five_day_injector =
+                    FiveDayFieldInjector::new(&source_path, &used_five_day_keys);
                 let mut rows_map = reader.load_batch(&group, "qfq", "20100101", max_date)?;
                 let mut stock_rows: Vec<(String, RowData)> = Vec::with_capacity(group.len());
                 for ts in &group {

@@ -175,11 +175,26 @@ fn merge_0930_into_0931(bars: &mut Vec<FiveDayMinuteBar>) {
     };
     let b30 = bars.remove(pos30);
     if let Some(b31) = bars.iter_mut().find(|b| b.minute == "0931") {
-        let open30 = b30.open.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b30.price);
-        let high30 = b30.high.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b30.price);
-        let low30 = b30.low.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b30.price);
-        let high31 = b31.high.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b31.price);
-        let low31 = b31.low.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(b31.price);
+        let open30 = b30
+            .open
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(b30.price);
+        let high30 = b30
+            .high
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(b30.price);
+        let low30 = b30
+            .low
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(b30.price);
+        let high31 = b31
+            .high
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(b31.price);
+        let low31 = b31
+            .low
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(b31.price);
 
         b31.open = Some(open30);
         b31.high = Some(high30.max(high31).max(b30.price).max(b31.price));
@@ -275,15 +290,27 @@ pub fn parse_eastmoney_kline_1m(
         if trade_date.len() != 8 || intraday_trading_minutes(&minute).is_none() {
             continue;
         }
-        let open = parts[1].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        let open = parts[1]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
         let price = parse_non_negative_f64(parts[2], "close", line)?;
         if price <= 0.0 {
             continue;
         }
-        let high = parts[3].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
-        let low = parts[4].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        let high = parts[3]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let low = parts[4]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
         let vol_hands = parse_non_negative_f64(parts[5], "volume", line)?;
-        let amount = parts[6].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        let amount = parts[6]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0);
         by_date
             .entry(trade_date)
             .or_insert_with(|| (None, Vec::with_capacity(242)))
@@ -347,15 +374,27 @@ pub fn parse_eastmoney_five_day(raw: &str, ts_code: &str) -> Result<FiveDayIntra
         if trade_date.len() != 8 || intraday_trading_minutes(&minute).is_none() {
             continue;
         }
-        let open = parts[1].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        let open = parts[1]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
         let price = parse_non_negative_f64(parts[2], "close", line)?;
         if price <= 0.0 {
             continue;
         }
-        let high = parts[3].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
-        let low = parts[4].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        let high = parts[3]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let low = parts[4]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
         let vol_hands = parse_non_negative_f64(parts[5], "volume", line)?;
-        let amount = parts[6].parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        let amount = parts[6]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0);
         let avg_price = parts
             .get(7)
             .and_then(|s| s.parse::<f64>().ok())
@@ -604,7 +643,10 @@ pub fn parse_wscn_five_day_with_days(
         let Some(arr) = line.as_array() else {
             continue;
         };
-        let Some(ts_sec) = arr.get(tick_idx).and_then(Value::as_i64).filter(|v| *v > 1_000_000)
+        let Some(ts_sec) = arr
+            .get(tick_idx)
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 1_000_000)
         else {
             continue;
         };
@@ -670,9 +712,14 @@ pub fn fetch_five_day_intraday_from_source_with_days(
     trade_dates: Option<&[String]>,
     fetch_days: usize,
 ) -> Result<FiveDayIntradayData, String> {
-    fetch_five_day_intraday_from_source_inner(http, source, ts_code, trade_dates, fetch_days, &|| {
-        false
-    })
+    fetch_five_day_intraday_from_source_inner(
+        http,
+        source,
+        ts_code,
+        trade_dates,
+        fetch_days,
+        &|| false,
+    )
 }
 
 fn fetch_five_day_intraday_from_source_inner(
@@ -881,7 +928,11 @@ struct BatchState {
 }
 
 impl BatchState {
-    fn snapshot_source_statuses(&self, sources: &[FiveDayIntradaySource], now: Instant) -> Vec<FiveDaySourceStatus> {
+    fn snapshot_source_statuses(
+        &self,
+        sources: &[FiveDayIntradaySource],
+        now: Instant,
+    ) -> Vec<FiveDaySourceStatus> {
         sources
             .iter()
             .enumerate()
@@ -1126,10 +1177,12 @@ where
                                     state.last_ok[src_idx] = Some(true);
                                     state.consecutive_errors[src_idx] = 0;
                                     state.summary.succeeded += 1;
-                                    *state.summary.succeeded_by_source.entry(source).or_insert(0) +=
-                                        1;
-                                    let statuses =
-                                        state.snapshot_source_statuses(sources_ref, now);
+                                    *state
+                                        .summary
+                                        .succeeded_by_source
+                                        .entry(source)
+                                        .or_insert(0) += 1;
+                                    let statuses = state.snapshot_source_statuses(sources_ref, now);
                                     deliver = Some((Ok(data), statuses));
                                 }
                                 Err(err) => {
@@ -1172,9 +1225,7 @@ where
     });
 
     let (lock, _) = &*shared;
-    lock.lock()
-        .map(|s| s.summary.clone())
-        .unwrap_or_default()
+    lock.lock().map(|s| s.summary.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]

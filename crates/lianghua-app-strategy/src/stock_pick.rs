@@ -10,8 +10,8 @@ use crate::{
         SimilarityRankFieldInjector, calc_query_need_rows, calc_query_start_date,
         collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
         collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-        fundamental_runtime_key_names, inject_stock_extra_fields,
-        load_st_list, load_total_share_map, rt_max_len,
+        fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
+        load_total_share_map, rt_max_len,
     },
     data::{
         DataReader, RuntimeKeyCollectOptions, ScoreRule, collect_runtime_keys_from_expr_programs,
@@ -440,8 +440,7 @@ pub fn run_expression_stock_pick(
     let mut required_runtime_keys = collect_expression_stock_pick_runtime_keys(&stmts);
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&[&stmts]);
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&[&stmts]);
-    let used_five_day_keys =
-        collect_used_five_day_runtime_keys_with_source(source_path, &[&stmts]);
+    let used_five_day_keys = collect_used_five_day_runtime_keys_with_source(source_path, &[&stmts]);
     required_runtime_keys.retain(|k| !used_five_day_keys.contains(k));
     let needs_rank_score = expr_program_uses_runtime_key(&stmts, "RANK")
         || expr_program_uses_runtime_key(&stmts, "SCORE");

@@ -129,7 +129,10 @@ impl Dav {
     pub fn read_manifest(&mut self) -> Result<(), String> {
         let response = self.request(Method::GET, MANIFEST_PATH, None, None)?;
         // 坚果云在同步子文件夹尚不存在时，GET 子路径可能返回 409 Conflict 而非 404。
-        if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT
+        ) {
             self.manifest = Manifest::default();
             self.etag = None;
             return Ok(());

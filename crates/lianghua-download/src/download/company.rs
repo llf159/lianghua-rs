@@ -304,8 +304,10 @@ pub fn download_company(
     if start > end {
         return Err("开始日期不能晚于结束日期".into());
     }
+    let first = start.format("%Y%m%d").to_string();
     let stocks = load_stock_list(&config.source_dir)?
         .into_iter()
+        .filter(|row| !crate::data::stock_list_row_is_delisted(row))
         .filter_map(|r| r.first().filter(|s| !s.is_empty()).cloned())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -338,7 +340,6 @@ pub fn download_company(
             .iter()
             .filter(|dataset| dataset.4 == config.database)
             .collect::<Vec<_>>();
-        let first = start.format("%Y%m%d").to_string();
         let last_report = report_end.format("%Y%m%d").to_string();
         let mut disabled_apis = HashSet::new();
         let mut finished = 0;

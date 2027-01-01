@@ -62,7 +62,10 @@ pub struct StrategyManageRuleDraft {
     pub five_day_score: Option<String>,
     #[serde(default)]
     pub five_day_score_hint: Option<String>,
-    #[serde(default, deserialize_with = "crate::data::deserialize_composite_weights")]
+    #[serde(
+        default,
+        deserialize_with = "crate::data::deserialize_composite_weights"
+    )]
     pub composite_weights: Option<[f64; 4]>,
     #[serde(default)]
     pub composite_hint: Option<String>,
@@ -154,10 +157,8 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
             }
         })
         .collect();
-    let trim_opt = |opt: Option<String>| {
-        opt.map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
+    let trim_opt =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     ScoreRule {
         id,
         name: draft.name.trim().to_string(),

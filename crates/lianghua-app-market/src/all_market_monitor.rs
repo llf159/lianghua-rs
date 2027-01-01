@@ -18,8 +18,9 @@ use crate::{
     crawler::{SinaQuote, default_realtime_index_ts_codes},
     data::tools::{
         CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
-        SimilarityRankFieldInjector, calc_zhang_pct, collect_used_five_day_runtime_keys_with_source,
-        collect_used_fundamental_runtime_keys, inject_stock_extra_fields, rt_max_len,
+        SimilarityRankFieldInjector, calc_zhang_pct,
+        collect_used_five_day_runtime_keys_with_source, collect_used_fundamental_runtime_keys,
+        inject_stock_extra_fields, rt_max_len,
     },
     data::{
         DataReader, RowData, SIMILARITY_RUNTIME_FIELDS, five_day_intraday_db_path, ind_toml_path,
@@ -1957,6 +1958,9 @@ pub fn get_all_market_monitor_snapshot(
                 ),
             };
             for cols in load_stock_list(source_path)? {
+                if lianghua_data::data::stock_list_row_is_delisted(&cols) {
+                    continue;
+                }
                 let Some(ts_code) = cols.first().map(|value| value.trim()) else {
                     continue;
                 };
@@ -2081,7 +2085,13 @@ pub fn get_all_market_monitor_snapshot(
                             state: "paused",
                         },
                     ];
-                    (quotes, HashMap::new(), HashMap::new(), fetch_meta, source_statuses)
+                    (
+                        quotes,
+                        HashMap::new(),
+                        HashMap::new(),
+                        fetch_meta,
+                        source_statuses,
+                    )
                 }
                 RealtimeQuoteProvider::Tencent | RealtimeQuoteProvider::Mixed => {
                     let (tencent_quotes, fetch_meta, source_statuses) =
@@ -2669,10 +2679,9 @@ pub fn get_all_market_monitor_snapshot(
                 else {
                     continue;
                 };
-                trigger.five_day_score =
-                    eval_other_sort_value(&mut runtime, compiled, series_len)
-                        .ok()
-                        .flatten();
+                trigger.five_day_score = eval_other_sort_value(&mut runtime, compiled, series_len)
+                    .ok()
+                    .flatten();
             }
         });
     }

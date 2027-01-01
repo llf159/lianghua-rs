@@ -126,7 +126,10 @@ pub fn validate_definitions_with_source(
                     ));
                 }
                 if def.scope == IndicatorScope::Stock
-                    && matches!(*scope, IndicatorScope::Market | IndicatorScope::CrossSection)
+                    && matches!(
+                        *scope,
+                        IndicatorScope::Market | IndicatorScope::CrossSection
+                    )
                 {
                     return Err(format!(
                         "指标{}依赖跨股票指标{key}，请将范围改为横截面",
@@ -150,7 +153,10 @@ pub fn validate_definitions_with_source(
         validator
             .validate_program(&program)
             .map_err(|error| format!("指标{}：{error}", def.name))?;
-        if matches!(def.scope, IndicatorScope::Market | IndicatorScope::CrossSection) {
+        if matches!(
+            def.scope,
+            IndicatorScope::Market | IndicatorScope::CrossSection
+        ) {
             let scale = super::panel_scale::program_scale(&program, &scales);
             if scale != Some([0.; 8]) {
                 return Err(format!(
@@ -219,10 +225,12 @@ fn load_group_labels(
     definitions: &[IndData],
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
     let mut inputs = HashSet::new();
-    for def in definitions
-        .iter()
-        .filter(|def| matches!(def.scope, IndicatorScope::Market | IndicatorScope::CrossSection))
-    {
+    for def in definitions.iter().filter(|def| {
+        matches!(
+            def.scope,
+            IndicatorScope::Market | IndicatorScope::CrossSection
+        )
+    }) {
         inputs.extend(expression_input_identifiers(
             &parse_expression_program(&def.expr).map_err(|e| e.msg)?,
         ));
@@ -313,7 +321,12 @@ pub fn signature_matches(saved: &str, expected: &str) -> bool {
 pub fn configured_fields(source: &str) -> Result<Vec<(String, IndicatorScope)>, String> {
     let mut fields = definitions(source)?
         .into_iter()
-        .filter(|d| matches!(d.scope, IndicatorScope::Market | IndicatorScope::CrossSection))
+        .filter(|d| {
+            matches!(
+                d.scope,
+                IndicatorScope::Market | IndicatorScope::CrossSection
+            )
+        })
         .map(|d| (d.name, d.scope))
         .collect::<Vec<_>>();
     // Chip responses use the same market session; PREV aliases retain explicit lag semantics.
@@ -419,15 +432,16 @@ pub fn ensure_ready_for_fields(
         ));
     }
     let expected = cached_config_signature(source)?;
-    let state: Option<(String, Option<String>)> = super::read_with_retry("校验跨股票指标签名", || {
-        conn.query_row(
-            "SELECT signature, dirty_from FROM indicator_panel_state WHERE id=1 AND version=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| format!("读取跨股票指标状态失败:{e}"))
-    })?;
+    let state: Option<(String, Option<String>)> =
+        super::read_with_retry("校验跨股票指标签名", || {
+            conn.query_row(
+                "SELECT signature, dirty_from FROM indicator_panel_state WHERE id=1 AND version=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("读取跨股票指标状态失败:{e}"))
+        })?;
     let Some((saved_sig, dirty_from)) = state else {
         return Err(format!(
             "策略引用了跨股票/市场指标（{sample}{suffix}），但 indicator_panel_state 缺少有效状态记录，请先重算指标后再运行。"
@@ -886,7 +900,12 @@ fn refresh_inner(
     let defs = definitions(source)?;
     let panel_defs = defs
         .iter()
-        .filter(|d| matches!(d.scope, IndicatorScope::Market | IndicatorScope::CrossSection))
+        .filter(|d| {
+            matches!(
+                d.scope,
+                IndicatorScope::Market | IndicatorScope::CrossSection
+            )
+        })
         .collect::<Vec<_>>();
     if panel_defs.is_empty() && !has_values(conn)? {
         return Ok(0);

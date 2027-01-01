@@ -24,12 +24,12 @@ use crate::scoring::{
     CachedRule, evaluate_cached_rule_triggers,
     rule_cache::cache_rule_build,
     tools::{
-        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
-        calc_query_need_rows, calc_query_start_date, collect_used_cyq_chen_runtime_keys,
+        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector, calc_query_need_rows,
+        calc_query_start_date, collect_used_cyq_chen_runtime_keys,
         collect_used_five_day_runtime_keys_with_source, collect_used_fundamental_runtime_keys,
-        cyq_chen_runtime_key_names, fundamental_runtime_key_names,
-        inject_stock_extra_fields, load_st_list, load_total_share_map,
-        preview_optional_cyq_chen_injection_warnings, warmup_rows_estimate,
+        cyq_chen_runtime_key_names, fundamental_runtime_key_names, inject_stock_extra_fields,
+        load_st_list, load_total_share_map, preview_optional_cyq_chen_injection_warnings,
+        warmup_rows_estimate,
     },
 };
 
@@ -276,8 +276,7 @@ pub fn scoring_all_to_db(
         .collect::<Vec<_>>();
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&programs);
-    let used_five_day_keys =
-        collect_used_five_day_runtime_keys_with_source(source_dir, &programs);
+    let used_five_day_keys = collect_used_five_day_runtime_keys_with_source(source_dir, &programs);
     let warnings = preview_optional_cyq_chen_injection_warnings(
         source_dir,
         start_date,

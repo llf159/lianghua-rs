@@ -245,6 +245,9 @@ fn build_tencent_realtime_quote_map_result(
 fn load_all_market_ts_codes(source_path: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for row in load_stock_list(source_path)? {
+        if lianghua_data::data::stock_list_row_is_delisted(&row) {
+            continue;
+        }
         let Some(ts_code) = row.first().map(|value| value.trim()) else {
             continue;
         };
@@ -505,7 +508,9 @@ fn fetch_monitor_batch(
     source: MixedRealtimeSource,
 ) -> Result<Vec<TencentQuote>, String> {
     match source {
-        MixedRealtimeSource::Tencent => fetch_tencent_quotes(http, codes, TENCENT_REALTIME_BATCH_CAP),
+        MixedRealtimeSource::Tencent => {
+            fetch_tencent_quotes(http, codes, TENCENT_REALTIME_BATCH_CAP)
+        }
         MixedRealtimeSource::Sina => fetch_sina_quotes(http, codes, REALTIME_BATCH_CAP)
             .map(|quotes| quotes.into_iter().map(sina_monitor_quote).collect()),
         MixedRealtimeSource::Wscn => fetch_wscn_quotes(http, codes, WSCN_REALTIME_BATCH_CAP),
@@ -514,7 +519,14 @@ fn fetch_monitor_batch(
 
 pub fn fetch_all_market_mixed_realtime_quote_map_for_codes(
     ts_codes: &[String],
-) -> Result<(HashMap<String, TencentQuote>, RealtimeFetchMeta, Vec<RealtimeSourceStatus>), String> {
+) -> Result<
+    (
+        HashMap<String, TencentQuote>,
+        RealtimeFetchMeta,
+        Vec<RealtimeSourceStatus>,
+    ),
+    String,
+> {
     static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
     let pool = POOL
         .get_or_init(|| {

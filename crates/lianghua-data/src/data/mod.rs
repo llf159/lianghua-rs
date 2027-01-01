@@ -1,4 +1,5 @@
 pub mod bulk_write;
+pub mod cb_data;
 pub mod chip_fields;
 pub mod company_data;
 pub mod concept_performance_data;
@@ -105,6 +106,10 @@ pub fn dragon_tiger_db_path(source_dir: &str) -> PathBuf {
     Path::new(source_dir).join("dragon_tiger.db")
 }
 
+pub fn cb_db_path(source_dir: &str) -> PathBuf {
+    Path::new(source_dir).join("cb_data.db")
+}
+
 pub fn minute_intraday_db_path(source_dir: &str) -> PathBuf {
     Path::new(source_dir).join("minute_intraday.db")
 }
@@ -187,6 +192,19 @@ pub fn load_stock_list(source_dir: &str) -> Result<Vec<Vec<String>>, String> {
     }
 
     Ok(rows)
+}
+
+pub fn stock_list_row_is_delisted(row: &[String]) -> bool {
+    row.get(17)
+        .map(|value| value.trim().eq_ignore_ascii_case("D"))
+        .unwrap_or(false)
+}
+
+pub fn stock_list_row_delist_date(row: &[String]) -> Option<&str> {
+    row.get(18).and_then(|value| {
+        let trimmed = value.trim();
+        (trimmed.len() == 8 && trimmed.chars().all(|ch| ch.is_ascii_digit())).then_some(trimmed)
+    })
 }
 
 pub fn load_trade_date_list(source_dir: &str) -> Result<Vec<String>, String> {
@@ -2275,24 +2293,26 @@ impl IndsData {
             if name.starts_with("__CS_INTERNAL_") {
                 return Err("指标名不能使用内部前缀__CS_INTERNAL_".into());
             }
-            if matches!(ind.scope, IndicatorScope::Market | IndicatorScope::CrossSection)
-                && (STOCK_DATA_RUNTIME_FIELDS.iter().any(|field| {
-                    field.runtime_key == name || field.db_column.eq_ignore_ascii_case(name)
-                }) || RUNTIME_INDEX_COLS.iter().any(|(_, key)| *key == name)
-                    || SIMILARITY_RUNTIME_FIELDS.contains(&name)
-                    || matches!(
-                        name,
-                        "SESSION"
-                            | "LISTED_DAYS"
-                            | "TOTAL_MV_YI"
-                            | "TOR_R"
-                            | "RANK"
-                            | "SCORE"
-                            | "ZHANG"
-                            | "BOARD_ID"
-                            | "INDUSTRY_ID"
-                            | "CONCEPT_ID"
-                    ))
+            if matches!(
+                ind.scope,
+                IndicatorScope::Market | IndicatorScope::CrossSection
+            ) && (STOCK_DATA_RUNTIME_FIELDS.iter().any(|field| {
+                field.runtime_key == name || field.db_column.eq_ignore_ascii_case(name)
+            }) || RUNTIME_INDEX_COLS.iter().any(|(_, key)| *key == name)
+                || SIMILARITY_RUNTIME_FIELDS.contains(&name)
+                || matches!(
+                    name,
+                    "SESSION"
+                        | "LISTED_DAYS"
+                        | "TOTAL_MV_YI"
+                        | "TOR_R"
+                        | "RANK"
+                        | "SCORE"
+                        | "ZHANG"
+                        | "BOARD_ID"
+                        | "INDUSTRY_ID"
+                        | "CONCEPT_ID"
+                ))
             {
                 return Err(format!("跨股票指标{name}不能覆盖基础输入字段"));
             }

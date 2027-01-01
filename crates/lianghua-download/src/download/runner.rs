@@ -411,6 +411,9 @@ fn build_missing_ths_concept_items(
     let mut missing_items = Vec::new();
 
     for cols in stock_list {
+        if crate::data::stock_list_row_is_delisted(&cols) {
+            continue;
+        }
         let Some(ts_code) = cols.first().map(|value| value.trim()) else {
             continue;
         };
@@ -1070,10 +1073,16 @@ fn build_download_task_with_list_dates(
     adj_type: AdjType,
     with_factors: bool,
     list_dates: &HashMap<String, String>,
+    delist_dates: &HashMap<String, String>,
 ) -> Vec<DownloadTask> {
     let mut tasks = Vec::with_capacity(ts_codes.len());
 
     for ts_code in ts_codes {
+        if let Some(delist_date) = delist_dates.get(ts_code)
+            && delist_date.as_str() < start_date
+        {
+            continue;
+        }
         let adjusted_start = list_dates
             .get(ts_code)
             .filter(|list_date| list_date.as_str() > start_date)
@@ -1105,33 +1114,33 @@ fn build_download_task_from_stock_list_dates(
     adj_type: AdjType,
     with_factors: bool,
 ) -> Result<Vec<DownloadTask>, String> {
-    let list_dates = (|source_dir: &str| -> Result<HashMap<String, String>, String> {
-        let rows = load_stock_list(source_dir)?;
-        let mut out = HashMap::with_capacity(rows.len());
+    let (list_dates, delist_dates) =
+        (|source_dir: &str| -> Result<(HashMap<String, String>, HashMap<String, String>), String> {
+            let rows = load_stock_list(source_dir)?;
+            let mut list_out = HashMap::with_capacity(rows.len());
+            let mut delist_out = HashMap::new();
 
-        for row in rows {
-            let Some(ts_code) = row.first().map(|value| value.trim()) else {
-                continue;
-            };
-            let Some(list_date) = row.get(5).and_then(|value| {
-                (|raw: &str| -> Option<String> {
-                    let trimmed = raw.trim();
-                    if trimmed.len() == 8 && trimmed.chars().all(|ch| ch.is_ascii_digit()) {
-                        return Some(trimmed.to_string());
-                    }
-
-                    None
-                })(value)
-            }) else {
-                continue;
-            };
-            if !ts_code.is_empty() {
-                out.insert(ts_code.to_string(), list_date);
+            for row in rows {
+                let Some(ts_code) = row.first().map(|value| value.trim()) else {
+                    continue;
+                };
+                if ts_code.is_empty() {
+                    continue;
+                }
+                if let Some(list_date) = row.get(5).and_then(|value| {
+                    let trimmed = value.trim();
+                    (trimmed.len() == 8 && trimmed.chars().all(|ch| ch.is_ascii_digit()))
+                        .then_some(trimmed.to_string())
+                }) {
+                    list_out.insert(ts_code.to_string(), list_date);
+                }
+                if let Some(delist_date) = crate::data::stock_list_row_delist_date(&row) {
+                    delist_out.insert(ts_code.to_string(), delist_date.to_string());
+                }
             }
-        }
 
-        Ok(out)
-    })(source_dir)?;
+            Ok((list_out, delist_out))
+        })(source_dir)?;
     Ok(build_download_task_with_list_dates(
         ts_codes,
         start_date,
@@ -1139,6 +1148,7 @@ fn build_download_task_from_stock_list_dates(
         adj_type,
         with_factors,
         &list_dates,
+        &delist_dates,
     ))
 }
 
@@ -1499,6 +1509,32 @@ fn download_selected_stocks_with_context(
     let bulk = crate::data::bulk_write::BulkWriteSettings::apply(conn)?;
     let result = (|| {
         let mut total = DownloadSummary::default();
+        let delisted_codes = load_stock_list(source_dir)?
+            .into_iter()
+            .filter(|row| crate::data::stock_list_row_is_delisted(row))
+            .filter_map(|row| row.first().map(|code| code.trim().to_string()))
+            .filter(|code| !code.is_empty())
+            .collect::<HashSet<_>>();
+        let sync_empty_delisted = |items: &[PreparedStockDownload]| -> Result<(), String> {
+            if adj_type != AdjType::Qfq || delisted_codes.is_empty() {
+                return Ok(());
+            }
+            let empty_entries = items
+                .iter()
+                .filter(|item| item.rows.is_empty() && delisted_codes.contains(&item.ts_code))
+                .map(|item| (item.ts_code.as_str(), item.start_date.as_str()))
+                .collect::<Vec<_>>();
+            let non_empty_codes = items
+                .iter()
+                .filter(|item| !item.rows.is_empty() && delisted_codes.contains(&item.ts_code))
+                .map(|item| item.ts_code.as_str())
+                .collect::<Vec<_>>();
+            crate::data::download_state::sync_confirmed_empty_delisted_stocks(
+                conn,
+                &empty_entries,
+                &non_empty_codes,
+            )
+        };
         let mut tasks = build_download_task_from_stock_list_dates(
             source_dir,
             ts_codes,
@@ -1560,6 +1596,7 @@ fn download_selected_stocks_with_context(
                 ),
             );
             write_prepared_stock_batch(conn, &prepared_batch.prepared_items, false)?;
+            sync_empty_delisted(&prepared_batch.prepared_items)?;
             committed_tasks += batch_summary.success_count;
             merge_summary(&mut total, batch_summary);
             emit_progress(
@@ -1669,6 +1706,7 @@ fn download_selected_stocks_with_context(
                 ),
             );
             write_prepared_stock_batch(conn, &retry_batch.prepared_items, false)?;
+            sync_empty_delisted(&retry_batch.prepared_items)?;
             committed_tasks += retry_summary.success_count;
             emit_progress(
                 progress_cb,
@@ -3489,13 +3527,21 @@ prec=6
     fn stock_download_tasks_clamp_to_list_date_and_skip_unlisted() {
         let ts_codes = vec![
             "000001.SZ".to_string(),
+            "000003.SZ".to_string(),
+            "000004.SZ".to_string(),
             "301999.SZ".to_string(),
             "302000.SZ".to_string(),
         ];
         let list_dates = HashMap::from([
             ("000001.SZ".to_string(), "19910403".to_string()),
+            ("000003.SZ".to_string(), "19910703".to_string()),
+            ("000004.SZ".to_string(), "19910114".to_string()),
             ("301999.SZ".to_string(), "20250115".to_string()),
             ("302000.SZ".to_string(), "20250201".to_string()),
+        ]);
+        let delist_dates = HashMap::from([
+            ("000003.SZ".to_string(), "20020614".to_string()),
+            ("000004.SZ".to_string(), "20240801".to_string()),
         ]);
 
         let tasks = build_download_task_with_list_dates(
@@ -3505,13 +3551,16 @@ prec=6
             AdjType::Qfq,
             true,
             &list_dates,
+            &delist_dates,
         );
 
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 3);
         assert_eq!(tasks[0].ts_code, "000001.SZ");
         assert_eq!(tasks[0].start_date, "20240101");
-        assert_eq!(tasks[1].ts_code, "301999.SZ");
-        assert_eq!(tasks[1].start_date, "20250115");
+        assert_eq!(tasks[1].ts_code, "000004.SZ");
+        assert_eq!(tasks[1].start_date, "20240101");
+        assert_eq!(tasks[2].ts_code, "301999.SZ");
+        assert_eq!(tasks[2].start_date, "20250115");
     }
 
     #[test]
@@ -3520,6 +3569,7 @@ prec=6
         conn.execute_batch("CREATE TABLE stock_data(ts_code VARCHAR, adj_type VARCHAR, trade_date VARCHAR); CREATE TABLE pending_stock_repair(ts_code VARCHAR, start_date VARCHAR, end_date VARCHAR); INSERT INTO pending_stock_repair VALUES ('920726.BJ','20100101','20261030')").unwrap();
         let codes = vec!["920726.BJ".to_string()];
         let dates = HashMap::from([("920726.BJ".to_string(), "20210527".to_string())]);
+        let delist_dates = HashMap::new();
         let mut tasks = build_download_task_with_list_dates(
             &codes,
             "20100101",
@@ -3527,6 +3577,7 @@ prec=6
             AdjType::Qfq,
             true,
             &dates,
+            &delist_dates,
         );
         apply_pending_stock_repairs(&conn, &mut tasks).unwrap();
         assert_eq!(tasks[0].start_date, "20100101");
@@ -3541,6 +3592,7 @@ prec=6
             AdjType::Qfq,
             true,
             &dates,
+            &delist_dates,
         );
         apply_pending_stock_repairs(&conn, &mut tasks).unwrap();
         assert_eq!(tasks[0].fetch_start_date, None);

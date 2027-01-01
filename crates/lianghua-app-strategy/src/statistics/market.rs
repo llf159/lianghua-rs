@@ -237,11 +237,13 @@ pub(in crate::statistics) fn build_industry_maps_from_rows(
         }
 
         let industries = split_board_tags(industry_raw);
-        for industry in &industries {
-            industry_stocks
-                .entry(industry.clone())
-                .or_default()
-                .insert(ts_code.clone());
+        if !crate::data::stock_list_row_is_delisted(&cols) {
+            for industry in &industries {
+                industry_stocks
+                    .entry(industry.clone())
+                    .or_default()
+                    .insert(ts_code.clone());
+            }
         }
         if !industries.is_empty() {
             ts_industry_map.insert(ts_code, industries);

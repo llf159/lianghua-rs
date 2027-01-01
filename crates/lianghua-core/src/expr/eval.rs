@@ -1192,9 +1192,7 @@ impl Runtime {
             ExpressionFunction::AllSum => samples.iter().sum::<f64>(),
             ExpressionFunction::AllMean => samples.iter().sum::<f64>() / samples.len() as f64,
             ExpressionFunction::AllMin => samples.iter().copied().fold(f64::INFINITY, f64::min),
-            ExpressionFunction::AllMax => {
-                samples.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-            }
+            ExpressionFunction::AllMax => samples.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             ExpressionFunction::AllMedian => {
                 samples.sort_by(|a, b| a.total_cmp(b));
                 let n = samples.len();

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use duckdb::Connection;
 
@@ -56,26 +56,51 @@ pub fn load_missing_stock_codes(
         return Ok(Vec::new());
     }
     let mut stmt = conn
-        .prepare("SELECT ts_code, MAX(trade_date) FROM stock_data WHERE adj_type = 'qfq' GROUP BY ts_code")
+        .prepare("SELECT ts_code, MIN(trade_date), MAX(trade_date) FROM stock_data WHERE adj_type = 'qfq' GROUP BY ts_code")
         .map_err(|e| format!("准备行情覆盖检查失败: {e}"))?;
     let existing = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(|e| format!("查询行情覆盖失败: {e}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("读取行情覆盖失败: {e}"))?;
-    let latest_date = existing.iter().map(|(_, date)| date.as_str()).max();
+    let earliest_date = existing.iter().map(|(_, min_date, _)| min_date.as_str()).min();
+    let latest_date = existing.iter().map(|(_, _, max_date)| max_date.as_str()).max();
+    let confirmed_empty_delisted = load_confirmed_empty_delisted_stocks(conn)?;
     let codes = existing
         .iter()
-        .map(|(code, _)| code.as_str())
+        .map(|(code, _, _)| code.as_str())
         .collect::<HashSet<_>>();
     let mut missing = load_stock_list(source_dir)?
         .into_iter()
         .filter(|row| {
-            row.get(5).is_none_or(|date| {
+            let listed_ok = row.get(5).is_none_or(|date| {
                 date.trim().is_empty() || latest_date.is_none_or(|latest| date.as_str() <= latest)
-            })
+            });
+            if !listed_ok {
+                return false;
+            }
+            if super::stock_list_row_is_delisted(row) {
+                let ts_code = row.first().map(|code| code.trim()).unwrap_or_default();
+                if let (Some(confirmed_start), Some(earliest)) =
+                    (confirmed_empty_delisted.get(ts_code), earliest_date)
+                    && confirmed_start.as_str() <= earliest
+                {
+                    return false;
+                }
+                return match super::stock_list_row_delist_date(row) {
+                    Some(delist_date) => {
+                        earliest_date.is_none_or(|earliest| delist_date >= earliest)
+                    }
+                    None => false,
+                };
+            }
+            true
         })
         .filter_map(|row| row.first().map(|code| code.trim().to_string()))
         .filter(|code| !code.is_empty() && !codes.contains(code.as_str()))
@@ -83,6 +108,72 @@ pub fn load_missing_stock_codes(
     missing.sort();
     missing.dedup();
     Ok(missing)
+}
+
+pub fn load_confirmed_empty_delisted_stocks(
+    conn: &Connection,
+) -> Result<HashMap<String, String>, String> {
+    super::read_with_retry("读取已确认无行情退市股清单", || -> Result<_, String> {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'confirmed_empty_delisted_stock')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("检查已确认无行情退市股表失败: {e}"))?;
+        if !exists {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = conn
+            .prepare("SELECT ts_code, start_date FROM confirmed_empty_delisted_stock")
+            .map_err(|e| format!("准备读取已确认无行情退市股失败: {e}"))?;
+        stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("查询已确认无行情退市股失败: {e}"))?
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|e| format!("读取已确认无行情退市股失败: {e}"))
+    })
+}
+
+pub fn sync_confirmed_empty_delisted_stocks(
+    conn: &Connection,
+    empty_entries: &[(&str, &str)],
+    non_empty_codes: &[&str],
+) -> Result<(), String> {
+    if empty_entries.is_empty() && non_empty_codes.is_empty() {
+        return Ok(());
+    }
+    if !empty_entries.is_empty() {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS confirmed_empty_delisted_stock(ts_code VARCHAR PRIMARY KEY, start_date VARCHAR NOT NULL)",
+        )
+        .map_err(|e| format!("创建已确认无行情退市股记录表失败: {e}"))?;
+        for (ts_code, start_date) in empty_entries {
+            conn.execute(
+                "INSERT INTO confirmed_empty_delisted_stock(ts_code, start_date) VALUES (?, ?) ON CONFLICT(ts_code) DO UPDATE SET start_date = LEAST(confirmed_empty_delisted_stock.start_date, excluded.start_date)",
+                duckdb::params![ts_code, start_date],
+            )
+            .map_err(|e| format!("记录已确认无行情退市股失败: {e}"))?;
+        }
+    }
+    if !non_empty_codes.is_empty() {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'confirmed_empty_delisted_stock')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("检查已确认无行情退市股表失败: {e}"))?;
+        if exists {
+            for ts_code in non_empty_codes {
+                conn.execute(
+                    "DELETE FROM confirmed_empty_delisted_stock WHERE ts_code = ?",
+                    [ts_code],
+                )
+                .map_err(|e| format!("清除已确认无行情退市股记录失败: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn open_source_db_readonly(source_dir: &str) -> Result<Connection, String> {
@@ -279,18 +370,36 @@ mod tests {
         let source = source_dir.to_str().unwrap();
         std::fs::write(
             stock_list_path(source),
-            "ts_code,symbol,name,area,industry,list_date\n000001.SZ,1,A,,,20200101\n000002.SZ,2,B,,,20200101\n000003.SZ,3,C,,,20260107\n",
+            concat!(
+                "ts_code,symbol,name,area,industry,list_date,trade_date,total_share,float_share,total_mv,circ_mv,fullname,enname,cnspell,market,exchange,curr_type,list_status,delist_date,is_hs,act_name,act_ent_type\n",
+                "000001.SZ,1,A,,,20200101,,,,,,,,,,,,L,,,,\n",
+                "000002.SZ,2,B,,,20200101,,,,,,,,,,,,L,,,,\n",
+                "000003.SZ,3,C,,,20260107,,,,,,,,,,,,L,,,,\n",
+                "000004.SZ,4,OldD,,,20000101,,,,,,,,,,,,D,20250101,,,\n",
+                "000005.SZ,5,InRangeD,,,20000101,,,,,,,,,,,,D,20260105,,,\n",
+                "000006.SZ,6,SuspendedD,,,20000101,,,,,,,,,,,,D,20260105,,,\n",
+            ),
         )
         .unwrap();
         let conn = Connection::open(source_db_path(source)).unwrap();
         conn.execute_batch(
             "CREATE TABLE stock_data(ts_code VARCHAR, trade_date VARCHAR, adj_type VARCHAR, open DOUBLE DEFAULT 10, high DOUBLE DEFAULT 10, low DOUBLE DEFAULT 10, close DOUBLE DEFAULT 10, pre_close DOUBLE DEFAULT 10, vol DOUBLE DEFAULT 10, amount DOUBLE DEFAULT 100, change DOUBLE DEFAULT 0, pct_chg DOUBLE DEFAULT 0);
-             INSERT INTO stock_data(ts_code,trade_date,adj_type) VALUES ('000001.SZ', '20260106', 'qfq')",
+             INSERT INTO stock_data(ts_code,trade_date,adj_type) VALUES ('000001.SZ', '20260102', 'qfq'), ('000001.SZ', '20260106', 'qfq')",
+        )
+        .unwrap();
+        sync_confirmed_empty_delisted_stocks(&conn, &[("000006.SZ", "20260101")], &[]).unwrap();
+        assert_eq!(
+            load_missing_stock_codes(source, &conn).unwrap(),
+            vec!["000002.SZ", "000005.SZ"]
+        );
+        // Earlier DB history invalidates narrower confirmed-empty range.
+        conn.execute_batch(
+            "INSERT INTO stock_data(ts_code,trade_date,adj_type) VALUES ('000001.SZ', '20251201', 'qfq')",
         )
         .unwrap();
         assert_eq!(
             load_missing_stock_codes(source, &conn).unwrap(),
-            vec!["000002.SZ"]
+            vec!["000002.SZ", "000005.SZ", "000006.SZ"]
         );
         drop(conn);
         std::fs::remove_dir_all(source_dir).unwrap();
