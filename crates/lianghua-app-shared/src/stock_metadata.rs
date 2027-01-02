@@ -9,8 +9,9 @@ use std::{
 use duckdb::params_from_iter;
 
 use crate::data::{
-    load_stock_list, load_ths_concepts_list, load_ths_concepts_named_map, source_db_path,
-    stock_list_path,
+    load_stock_list, load_ths_concepts_list, load_ths_concepts_named_map, multi_concepts_path,
+    sector_fields::{load_active_concept_source, load_multi_concept_maps},
+    source_db_path, stock_list_path, ths_concepts_path,
 };
 
 const DEFAULT_ADJ_TYPE: &str = "qfq";
@@ -108,8 +109,8 @@ fn build_stock_list_text_map(
     Ok(out)
 }
 
-fn stock_list_stamp(source_dir: &str) -> String {
-    fs::metadata(stock_list_path(source_dir))
+fn file_stamp(path: std::path::PathBuf) -> String {
+    fs::metadata(path)
         .ok()
         .map(|metadata| {
             let modified = metadata
@@ -121,6 +122,17 @@ fn stock_list_stamp(source_dir: &str) -> String {
             format!("{}:{modified}", metadata.len())
         })
         .unwrap_or_else(|| "missing".to_string())
+}
+
+fn stock_list_stamp(source_dir: &str) -> String {
+    file_stamp(stock_list_path(source_dir))
+}
+
+pub fn concept_source_stamp(source_dir: &str) -> String {
+    let active_source = load_active_concept_source(source_dir);
+    let multi = file_stamp(multi_concepts_path(source_dir));
+    let ths = file_stamp(ths_concepts_path(source_dir));
+    format!("{active_source}|{multi}|{ths}")
 }
 
 fn build_stock_list_mv_map(
@@ -183,7 +195,16 @@ pub fn filter_mv(
 }
 
 pub fn build_concepts_map(source_dir: &str) -> Result<HashMap<String, String>, String> {
-    cached_string_map(format!("{source_dir}\0concepts"), || {
+    let stamp = concept_source_stamp(source_dir);
+    cached_string_map(format!("{source_dir}\0concepts\0{stamp}"), || {
+        let active_source = load_active_concept_source(source_dir);
+        let (all_map, _) = load_multi_concept_maps(source_dir, &active_source);
+        if !all_map.is_empty() {
+            return Ok(all_map
+                .into_iter()
+                .map(|(ts_code, items)| (ts_code, items.join(";")))
+                .collect());
+        }
         let concepts_list = load_ths_concepts_list(source_dir)?;
         let mut out = HashMap::new();
         for cols in concepts_list {
@@ -197,7 +218,16 @@ pub fn build_concepts_map(source_dir: &str) -> Result<HashMap<String, String>, S
 }
 
 pub fn build_most_related_concept_map(source_dir: &str) -> Result<HashMap<String, String>, String> {
-    cached_string_map(format!("{source_dir}\0most_related_concept"), || {
+    let stamp = concept_source_stamp(source_dir);
+    cached_string_map(format!("{source_dir}\0most_related_concept\0{stamp}"), || {
+        let active_source = load_active_concept_source(source_dir);
+        let (_, core_map) = load_multi_concept_maps(source_dir, &active_source);
+        if !core_map.is_empty() {
+            return Ok(core_map
+                .into_iter()
+                .map(|(ts_code, items)| (ts_code, items.join(";")))
+                .collect());
+        }
         load_ths_concepts_named_map(source_dir, &["most_related_concept"])
     })
 }

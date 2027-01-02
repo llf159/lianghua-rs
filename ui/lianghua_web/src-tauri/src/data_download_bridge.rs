@@ -804,6 +804,33 @@ pub async fn run_ths_concept_download(
 }
 
 #[tauri::command]
+pub async fn run_multi_source_concept_sync(
+    source_path: String,
+    source: String,
+) -> Result<lianghua_download::download::multi_concept::SingleSourceConceptSyncSummary, String> {
+    let parsed_source =
+        lianghua_download::download::multi_concept::ConceptSource::parse(&source)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        lianghua_download::download::multi_concept::sync_single_source_concepts(
+            &source_path,
+            parsed_source,
+        )
+    })
+    .await
+    .map_err(|e| format!("概念同步任务执行失败: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_active_concept_source(source_path: String) -> String {
+    lianghua_data::data::sector_fields::load_active_concept_source(&source_path)
+}
+
+#[tauri::command]
+pub fn set_active_concept_source(source_path: String, source: String) -> Result<String, String> {
+    lianghua_data::data::sector_fields::save_active_concept_source(&source_path, &source)
+}
+
+#[tauri::command]
 pub async fn check_databases(
     source_path: String,
 ) -> Result<lianghua_app_data::integrity::DatabaseCheckReport, String> {

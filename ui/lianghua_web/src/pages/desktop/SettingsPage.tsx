@@ -15,6 +15,11 @@ import {
 } from '../../apis/managedSource'
 import { open } from '@tauri-apps/plugin-dialog'
 import { getStockPickOptions } from '../../apis/stockPick'
+import {
+  getActiveConceptSource,
+  setActiveConceptSource,
+  type ConceptSourceKey,
+} from '../../apis/dataDownload'
 import { filterConceptItems, useConceptExclusions } from '../../shared/conceptExclusions'
 import ChartIndicatorSettingsModal from './components/ChartIndicatorSettingsModal'
 import StrategySyntaxGuideModal from './components/StrategySyntaxGuideModal'
@@ -88,8 +93,15 @@ type SettingsModalType =
   | 'detail-cyq-model'
   | 'details-nav-long-press'
   | 'realtime-provider'
+  | 'concept-source'
   | 'warehouse-root'
   | null
+
+function getConceptSourceLabel(value: ConceptSourceKey) {
+  if (value === 'cls') return '财联社'
+  if (value === 'eastmoney') return '东方财富'
+  return '同花顺'
+}
 
 function getDetailCyqModelLabel(value: DetailCyqModel) {
   return value === 'chen' ? '新筹码' : '旧筹码'
@@ -150,7 +162,10 @@ export default function SettingsPage() {
   const isChartIndicatorSettingOpen = activeModal === 'chart-indicator'
   const isDetailCyqModelSettingOpen = activeModal === 'detail-cyq-model'
   const isDetailsNavLongPressSettingOpen = activeModal === 'details-nav-long-press'
+  const [activeConceptSource, setActiveConceptSourceState] = useState<ConceptSourceKey>('cls')
+  const [conceptSourceError, setConceptSourceError] = useState('')
   const isRealtimeProviderSettingOpen = activeModal === 'realtime-provider'
+  const isConceptSourceSettingOpen = activeModal === 'concept-source'
   const isWarehouseRootSettingOpen = activeModal === 'warehouse-root'
 
   useEffect(() => {
@@ -184,6 +199,13 @@ export default function SettingsPage() {
       setError('')
       try {
         const resolvedSourcePath = await ensureManagedSourcePath()
+        void getActiveConceptSource(resolvedSourcePath)
+          .then((src) => {
+            if (!cancelled) {
+              setActiveConceptSourceState(src)
+            }
+          })
+          .catch(() => {})
         const [options, chartIndicatorPayload] = await Promise.all([
           getStockPickOptions(resolvedSourcePath),
           getChartIndicatorSettings(resolvedSourcePath).catch((chartError) => {
@@ -356,6 +378,22 @@ export default function SettingsPage() {
   function openRealtimeProviderSetting() {
     setRealtimeQuoteProvider(readStoredRealtimeQuoteProvider())
     setActiveModal('realtime-provider')
+  }
+
+  function openConceptSourceSetting() {
+    setConceptSourceError('')
+    setActiveModal('concept-source')
+  }
+
+  async function onSelectConceptSource(nextSource: ConceptSourceKey) {
+    setConceptSourceError('')
+    try {
+      const resolvedSourcePath = await ensureManagedSourcePath()
+      const saved = await setActiveConceptSource(resolvedSourcePath, nextSource)
+      setActiveConceptSourceState(saved)
+    } catch (err) {
+      setConceptSourceError(err instanceof Error ? err.message : String(err))
+    }
   }
 
   const onChartIndicatorSettingsLoaded = useCallback((nextPayload: ChartIndicatorSettingsPayload) => {
@@ -555,6 +593,14 @@ export default function SettingsPage() {
               <span>控制实时监控及详情日 K 刷新使用的股票行情源；指数表现会自动使用另一个行情源。</span>
             </div>
             <span className="settings-list-item-value">{getRealtimeQuoteProviderLabel(realtimeQuoteProvider)}</span>
+          </button>
+
+          <button className="settings-list-item" type="button" onClick={openConceptSourceSetting}>
+            <div className="settings-list-item-main">
+              <strong>默认概念数据源</strong>
+              <span>控制模型表达式（SEC_CON_RK20 / SEC_CORE_CON_RK20 / SEC_IS_CORE_CON / SEC_REL_CON20）与概念表现库使用的概念来源。</span>
+            </div>
+            <span className="settings-list-item-value">{getConceptSourceLabel(activeConceptSource)}</span>
           </button>
 
           <button className="settings-list-item" type="button" onClick={openDefaultBoardFilterSetting}>
@@ -976,6 +1022,55 @@ export default function SettingsPage() {
               >
                 腾讯
               </button>
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {isConceptSourceSettingOpen ? (
+        <div
+          className="settings-modal-backdrop"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              closeActiveModal()
+            }
+          }}
+        >
+          <section className="settings-modal settings-modal-narrow" role="dialog" aria-modal="true" aria-label="默认概念数据源设置">
+            <div className="settings-modal-head">
+              <div>
+                <h3 className="settings-subtitle-head">默认概念数据源</h3>
+                <p className="settings-section-note">
+                  默认使用财联社（含核心概念 core_concept 标记），同花顺与东方财富可随时切换备用。配置写入数据目录 concept_source.toml，重算概念表现库与策略评分时自动生效。
+                </p>
+              </div>
+              <div className="settings-actions">
+                <button className="settings-primary-btn" type="button" onClick={closeActiveModal}>
+                  完成
+                </button>
+              </div>
+            </div>
+
+            {conceptSourceError ? <div className="settings-error">{conceptSourceError}</div> : null}
+
+            <div className="settings-actions settings-actions-left">
+              {(
+                [
+                  ['cls', '财联社（推荐）'],
+                  ['ths', '同花顺'],
+                  ['eastmoney', '东方财富'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  className={activeConceptSource === key ? 'settings-secondary-btn is-active' : 'settings-secondary-btn'}
+                  type="button"
+                  onClick={() => void onSelectConceptSource(key)}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </section>
         </div>

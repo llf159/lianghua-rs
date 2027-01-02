@@ -14,6 +14,10 @@ pub const RT_REBOUND_FROM_LOW_PCT: &str = "RT_RL";
 pub const RT_MARKET_AVG_PCT: &str = "RT_MKT_AVG";
 pub const RT_MARKET_MEDIAN_PCT: &str = "RT_MKT_MED";
 pub const RT_TRADING_MINUTES: &str = "RT_MINS";
+pub const RT_SEC_CONCEPT_CHANGE_PCT: &str = "RT_SEC_CON_CHG";
+pub const RT_SEC_CONCEPT_RANK: &str = "RT_SEC_CON_RK";
+pub const RT_SEC_INDUSTRY_CHANGE_PCT: &str = "RT_SEC_IND_CHG";
+pub const RT_SEC_INDUSTRY_RANK: &str = "RT_SEC_IND_RK";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExpressionFieldDefinition {
@@ -82,6 +86,26 @@ pub const INTRADAY_REALTIME_FIELDS: &[ExpressionFieldDefinition] = &[
         name: RT_TRADING_MINUTES,
         description: "当前已连续交易分钟数（0～240，不含午休：09:30=0、10:00=30、11:30/午休=120、14:00=180、14:50=230、15:00及盘后=240；开盘前及历史日为空），用于盘中观察分按上午/下午分时段切换。",
         example: "RT_MINS <= 90",
+    },
+    ExpressionFieldDefinition {
+        name: RT_SEC_CONCEPT_CHANGE_PCT,
+        description: "该股所属全部有效概念（按当前概念源并剔除伪概念）当日盘中等权涨幅的均值（%），多概念取均值防膨胀，反映概念盘中实时强度。",
+        example: "RT_SEC_CON_CHG >= 1.5",
+    },
+    ExpressionFieldDefinition {
+        name: RT_SEC_CONCEPT_RANK,
+        description: "该股所属全部有效概念在当日盘中全市场有效概念涨幅榜中的百分位排名均值（0～100，越大越强）。",
+        example: "RT_SEC_CON_RK >= 70",
+    },
+    ExpressionFieldDefinition {
+        name: RT_SEC_INDUSTRY_CHANGE_PCT,
+        description: "该股所属行业当日盘中等权平均涨幅（%），反映行业盘中实时强度。",
+        example: "RT_SEC_IND_CHG >= 1.0",
+    },
+    ExpressionFieldDefinition {
+        name: RT_SEC_INDUSTRY_RANK,
+        description: "该股所属行业在当日盘中全市场行业涨幅榜中的百分位排名（0～100，越大越强）。",
+        example: "RT_SEC_IND_RK >= 70",
     },
 ];
 
@@ -165,6 +189,10 @@ mod tests {
             "RT_MKT_AVG",
             "RT_MKT_MED",
             "RT_MINS",
+            "RT_SEC_CON_CHG",
+            "RT_SEC_CON_RK",
+            "RT_SEC_IND_CHG",
+            "RT_SEC_IND_RK",
         ] {
             assert!(
                 field_names.contains(core_field),

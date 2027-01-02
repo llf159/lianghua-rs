@@ -3,6 +3,7 @@ pub mod company;
 pub mod dragon_tiger;
 pub mod five_day_intraday;
 pub mod ind_calc;
+pub mod multi_concept;
 pub mod runner;
 pub mod simulate;
 

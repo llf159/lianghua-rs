@@ -22,6 +22,7 @@ pub mod resource;
 pub mod runtime;
 pub use read_retry::read_with_retry;
 pub mod scoring_store;
+pub mod sector_fields;
 pub mod similarity_data;
 pub mod tools;
 pub use similarity_data::{
@@ -144,6 +145,10 @@ pub fn cyq_chen_db_path(source_dir: &str) -> PathBuf {
 
 pub fn ths_concepts_path(source_dir: &str) -> PathBuf {
     Path::new(source_dir).join("stock_concepts.csv")
+}
+
+pub fn multi_concepts_path(source_dir: &str) -> PathBuf {
+    Path::new(source_dir).join("stock_concepts_multi.csv")
 }
 
 pub fn stock_list_path(source_dir: &str) -> PathBuf {
@@ -1865,17 +1870,18 @@ fn default_enabled() -> bool {
     true
 }
 
-pub fn deserialize_composite_weights<'de, D>(deserializer: D) -> Result<Option<[f64; 4]>, D::Error>
+pub fn deserialize_composite_weights<'de, D>(deserializer: D) -> Result<Option<[f64; 5]>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let opt = Option::<Vec<f64>>::deserialize(deserializer)?;
     match opt {
         None => Ok(None),
-        Some(v) if v.len() == 3 => Ok(Some([v[0], v[1], v[2], 0.0])),
-        Some(v) if v.len() == 4 => Ok(Some([v[0], v[1], v[2], v[3]])),
+        Some(v) if v.len() == 3 => Ok(Some([v[0], v[1], v[2], 0.0, 0.0])),
+        Some(v) if v.len() == 4 => Ok(Some([v[0], v[1], v[2], v[3], 0.0])),
+        Some(v) if v.len() == 5 => Ok(Some([v[0], v[1], v[2], v[3], v[4]])),
         Some(v) => Err(serde::de::Error::custom(format!(
-            "composite_weights 须为 3 或 4 个数字，当前长度={}",
+            "composite_weights 须为 3、4 或 5 个数字，当前长度={}",
             v.len()
         ))),
     }
@@ -1910,12 +1916,16 @@ pub struct ScoreRule {
     pub five_day_score: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub five_day_score_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sector_score: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sector_score_hint: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_composite_weights"
     )]
-    pub composite_weights: Option<[f64; 4]>,
+    pub composite_weights: Option<[f64; 5]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composite_hint: Option<String>,
 }
@@ -2017,6 +2027,8 @@ pub fn strip_score_rule_non_calc_fields(text: &str) -> String {
             "similarity_score_hint",
             "five_day_score",
             "five_day_score_hint",
+            "sector_score",
+            "sector_score_hint",
             "composite_weights",
             "composite_hint",
             "watch_hint",
@@ -2196,16 +2208,30 @@ impl ScoreConfig {
                 lianghua_core::tracking::TrackExpression::compile(five_day_expr, &HashSet::new())
                     .map_err(|error| format!("第{n}条规则({name}) five_day_score：{error}"))?;
             }
-            if let Some([w_progress, w_watch, w_sim, w_five_day]) = r.composite_weights {
+            if let Some(sector_expr) = r
+                .sector_score
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                validator
+                    .validate_expression(sector_expr)
+                    .map_err(|error| format!("第{n}条规则({name}) sector_score：{error}"))?;
+                lianghua_core::tracking::TrackExpression::compile(sector_expr, &HashSet::new())
+                    .map_err(|error| format!("第{n}条规则({name}) sector_score：{error}"))?;
+            }
+            if let Some([w_progress, w_watch, w_sim, w_five_day, w_sector]) = r.composite_weights {
                 if !w_progress.is_finite()
                     || !w_watch.is_finite()
                     || !w_sim.is_finite()
                     || !w_five_day.is_finite()
+                    || !w_sector.is_finite()
                     || w_progress < 0.0
                     || w_watch < 0.0
                     || w_sim < 0.0
                     || w_five_day < 0.0
-                    || (w_progress + w_watch + w_sim + w_five_day) <= 0.0
+                    || w_sector < 0.0
+                    || (w_progress + w_watch + w_sim + w_five_day + w_sector) <= 0.0
                 {
                     return Err(format!(
                         "第{n}条规则({name}) composite_weights 须为非负有限数字且总和大于0"

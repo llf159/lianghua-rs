@@ -364,8 +364,36 @@ export async function runThsConceptDownload(request: ThsConceptDownloadRequest) 
   return invoke<DataDownloadRunResult>('run_ths_concept_download', { request })
 }
 
+export type ConceptSourceKey = 'ths' | 'cls' | 'eastmoney'
+
+export interface SingleSourceConceptSyncSummary {
+  source: string
+  output_path: string
+  plates_total: number
+  plates_failed: number
+  stock_list_total: number
+  non_empty_rows: number
+  skipped_empty_count: number
+  total_csv_rows: number
+}
+
 export async function runConceptMostRelatedRepair(request: ConceptMostRelatedRepairRequest) {
   return invoke<DataDownloadRunResult>('run_concept_most_related_repair', { request })
+}
+
+export async function runMultiSourceConceptSync(sourcePath: string, source: ConceptSourceKey) {
+  return invoke<SingleSourceConceptSyncSummary>('run_multi_source_concept_sync', {
+    sourcePath,
+    source,
+  })
+}
+
+export async function getActiveConceptSource(sourcePath: string) {
+  return invoke<ConceptSourceKey>('get_active_concept_source', { sourcePath })
+}
+
+export async function setActiveConceptSource(sourcePath: string, source: ConceptSourceKey) {
+  return invoke<ConceptSourceKey>('set_active_concept_source', { sourcePath, source })
 }
 
 export async function runStockDataIndicatorColumnsDelete(

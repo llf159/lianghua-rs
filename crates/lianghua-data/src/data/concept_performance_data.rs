@@ -23,12 +23,16 @@ pub struct GdNmBXRow {
     pub performance_type: String,
     pub concept: String,
     pub performance_pct: f64,
+    pub main_net_wan: f64,
+    pub amt_wan: f64,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 struct GdNmJxQr {
     jxqr_vhfu_he: f64,
     qrvs_he: f64,
+    main_net_wan_he: f64,
+    amt_wan_he: f64,
 }
 
 pub fn init_concept_performance_db(db_path: &Path) -> Result<(), String> {
@@ -47,12 +51,26 @@ pub fn init_concept_performance_db(db_path: &Path) -> Result<(), String> {
             performance_type VARCHAR,
             concept VARCHAR,
             performance_pct DOUBLE,
+            main_net_wan DOUBLE,
+            amt_wan DOUBLE,
             PRIMARY KEY (trade_date, performance_type, concept)
         )
         "#,
         [],
     )
     .map_err(|e| format!("创建concept_performance失败:{e}"))?;
+
+    // 兼容已有老库，平滑补齐 L2 主力资金与成交额汇总列
+    conn.execute(
+        "ALTER TABLE concept_performance ADD COLUMN IF NOT EXISTS main_net_wan DOUBLE",
+        [],
+    )
+    .map_err(|e| format!("升级concept_performance.main_net_wan列失败:{e}"))?;
+    conn.execute(
+        "ALTER TABLE concept_performance ADD COLUMN IF NOT EXISTS amt_wan DOUBLE",
+        [],
+    )
+    .map_err(|e| format!("升级concept_performance.amt_wan列失败:{e}"))?;
 
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_concept_perf_type_name_date ON concept_performance(performance_type, concept, trade_date)",
@@ -217,7 +235,9 @@ pub fn rebuild_concept_performance_range(
                     &row.trade_date,
                     &row.performance_type,
                     &row.concept,
-                    row.performance_pct
+                    row.performance_pct,
+                    row.main_net_wan,
+                    row.amt_wan
                 ])
                 .map_err(|e| {
                     format!(
@@ -243,7 +263,12 @@ pub fn compute_concept_performance_range(
     start_date: &str,
     end_date: &str,
 ) -> Result<Vec<GdNmBXRow>, String> {
-    let concept_map =
+    let active_source = crate::data::sector_fields::load_active_concept_source(source_dir);
+    let (multi_all_map, _) =
+        crate::data::sector_fields::load_multi_concept_maps(source_dir, &active_source);
+    let concept_map = if !multi_all_map.is_empty() {
+        multi_all_map
+    } else {
         (|source_dir: &str| -> Result<Option<HashMap<String, Vec<String>>>, String> {
             let rows = match load_ths_concepts_list(source_dir) {
                 Ok(rows) => rows,
@@ -277,7 +302,8 @@ pub fn compute_concept_performance_range(
 
             Ok(Some(gdnm_map))
         })(source_dir)?
-        .unwrap_or_default();
+        .unwrap_or_default()
+    };
     let industry_map = (|source_dir: &str| -> Result<HashMap<String, Vec<String>>, String> {
         let rows = load_stock_list(source_dir)?;
         let mut industry_map = HashMap::with_capacity(rows.len());
@@ -378,7 +404,10 @@ fn calc_gdnm_bx_rows(
                 ts_code,
                 trade_date,
                 TRY_CAST(pct_chg AS DOUBLE) AS pct_chg,
-                {market_cap_sql} AS market_cap
+                {market_cap_sql} AS market_cap,
+                TRY_CAST(amount AS DOUBLE) / 10.0 AS amt_wan,
+                (TRY_CAST(b_lg_a AS DOUBLE) - TRY_CAST(s_lg_a AS DOUBLE)
+                 + TRY_CAST(b_elg_a AS DOUBLE) - TRY_CAST(s_elg_a AS DOUBLE)) AS main_net_wan
             FROM stock_data
             WHERE adj_type = ?
               AND trade_date >= ?
@@ -411,6 +440,12 @@ fn calc_gdnm_bx_rows(
         let Some(uivi) = market_cap.filter(|v| v.is_finite() && *v > 0.0) else {
             continue;
         };
+        let amt_wan_opt: Option<f64> = row.get(4).ok().flatten();
+        let main_net_opt: Option<f64> = row.get(5).ok().flatten();
+        let l2_valid = match (amt_wan_opt, main_net_opt) {
+            (Some(a), Some(m)) if a.is_finite() && m.is_finite() && a > 0.0 => Some((m, a)),
+            _ => None,
+        };
         date_has_valid_data.insert(trade_date.clone(), true);
         let Some(gdnm_list) = gdnm_map.get(&ts_code) else {
             continue;
@@ -422,6 +457,10 @@ fn calc_gdnm_bx_rows(
                 .or_default();
             juhe.jxqr_vhfu_he += vhfu * uivi;
             juhe.qrvs_he += uivi;
+            if let Some((m_wan, a_wan)) = l2_valid {
+                juhe.main_net_wan_he += m_wan;
+                juhe.amt_wan_he += a_wan;
+            }
         }
     }
 
@@ -461,6 +500,8 @@ fn calc_gdnm_bx_rows(
             performance_type: performance_type.to_string(),
             concept,
             performance_pct,
+            main_net_wan: (juhe.main_net_wan_he * 100.0).round() / 100.0,
+            amt_wan: (juhe.amt_wan_he * 100.0).round() / 100.0,
         });
     }
 

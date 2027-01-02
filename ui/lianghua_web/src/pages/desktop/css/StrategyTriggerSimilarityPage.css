@@ -218,7 +218,16 @@
   background: #fff;
   color: var(--theme-orange-700);
   padding: 6px 10px;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+@media (max-width: 640px) {
+  .trigger-sim-stale-banner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
 }
 
 .trigger-sim-metric-grid {

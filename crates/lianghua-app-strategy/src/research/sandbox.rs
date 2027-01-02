@@ -24,10 +24,12 @@ use crate::{
         source_db_path,
         tools::{
             CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
-            collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
-            collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
+            SectorFieldInjector, collect_used_cyq_chen_runtime_keys,
+            collect_used_five_day_runtime_keys_with_source, collect_used_fundamental_runtime_keys,
+            collect_used_sector_runtime_keys, cyq_chen_runtime_key_names,
             fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
-            load_total_share_map,
+            load_total_share_map, sector_keys_need_close, sector_keys_need_stock_mf5,
+            sector_runtime_key_names,
         },
     },
     research::{
@@ -172,12 +174,15 @@ fn collect_rule_runtime_keys(rule: &CachedRule) -> HashSet<String> {
     let programs = rule.expression_programs();
     let cyq_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
+    let sector_keys = sector_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&programs);
+    let used_sector = collect_used_sector_runtime_keys(&programs);
     let injected_keys = ["ZHANG", "TOTAL_MV_YI"]
         .iter()
         .copied()
         .chain(cyq_keys)
         .chain(fundamental_keys)
+        .chain(sector_keys)
         .collect::<Vec<_>>();
     let mut keys = collect_runtime_keys_from_expr_programs(
         &programs,
@@ -187,8 +192,13 @@ fn collect_rule_runtime_keys(rule: &CachedRule) -> HashSet<String> {
             aliases: &[],
         },
     );
-    if used_fundamental.contains("FREE_MV") {
+    if used_fundamental.contains("FREE_MV") || sector_keys_need_close(&used_sector) {
         keys.insert("C".to_string());
+    }
+    if sector_keys_need_stock_mf5(&used_sector) {
+        for dep in ["AMOUNT", "B_LG_A", "S_LG_A", "B_ELG_A", "S_ELG_A"] {
+            keys.insert(dep.to_string());
+        }
     }
     keys
 }
@@ -391,6 +401,8 @@ pub fn run_opportunity_research(
             similarity_score_hint: None,
             five_day_score: None,
             five_day_score_hint: None,
+            sector_score: None,
+            sector_score_hint: None,
             composite_weights: None,
             composite_hint: None,
         };
@@ -402,6 +414,7 @@ pub fn run_opportunity_research(
         let used_cyq_keys = collect_used_cyq_chen_runtime_keys(&rule.expression_programs());
         let used_fundamental_keys =
             collect_used_fundamental_runtime_keys(&rule.expression_programs());
+        let used_sector_keys = collect_used_sector_runtime_keys(&rule.expression_programs());
         let used_five_day_keys = collect_used_five_day_runtime_keys_with_source(
             &req.source_path,
             &rule.expression_programs(),
@@ -431,6 +444,7 @@ pub fn run_opportunity_research(
                 let cyq_injector = CyqChenFieldInjector::new(&source_path, &used_cyq_keys);
                 let fundamental_injector =
                     FundamentalFieldInjector::new(&source_path, &used_fundamental_keys);
+                let sector_injector = SectorFieldInjector::new(&source_path, &used_sector_keys);
                 let five_day_injector =
                     FiveDayFieldInjector::new(&source_path, &used_five_day_keys);
                 let mut rows_map = reader.load_batch(&group, "qfq", "20100101", max_date)?;
@@ -444,6 +458,7 @@ pub fn run_opportunity_research(
                 }
                 let _ = cyq_injector.inject_batch(&mut stock_rows);
                 let _ = fundamental_injector.inject_batch(&mut stock_rows);
+                let _ = sector_injector.inject_batch(&mut stock_rows);
                 let _ = five_day_injector.inject_batch(&mut stock_rows);
 
                 let mut local_hits = Vec::new();

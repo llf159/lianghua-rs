@@ -298,13 +298,15 @@
 }
 
 .download-compute-refresh-btn {
-  padding: 0 14px;
+  min-height: 36px;
+  padding: 6px 14px;
   border: 1px solid #cbd5e1;
   border-radius: 10px;
   color: #334155;
   background: #fff;
   font-size: 12px;
   font-weight: 700;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -419,6 +421,8 @@
   color: #64748b;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .download-compute-collapsible[open] > summary {
@@ -448,12 +452,21 @@
 
   .download-compute-tabs {
     width: 100%;
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .download-compute-tabs::-webkit-scrollbar {
+    display: none;
   }
 
   .download-compute-tab {
-    padding: 8px 8px;
+    flex: 1 0 auto;
+    padding: 8px 10px;
     text-align: center;
+    white-space: nowrap;
+    font-size: 12px;
   }
 }

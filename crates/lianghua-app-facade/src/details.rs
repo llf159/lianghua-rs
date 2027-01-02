@@ -747,6 +747,8 @@ fn inject_chart_indicator_extra_runtime_fields(
         .inject(row_data, ts_code);
     crate::data::fundamental_fields::FundamentalFieldInjector::new(source_path, input_fields)
         .inject(row_data, ts_code)?;
+    crate::data::sector_fields::SectorFieldInjector::new(source_path, input_fields)
+        .inject(row_data, ts_code)?;
     crate::data::five_day_fields::FiveDayFieldInjector::new(source_path, input_fields)
         .inject(row_data, ts_code)?;
     crate::data::panel::inject_fields(

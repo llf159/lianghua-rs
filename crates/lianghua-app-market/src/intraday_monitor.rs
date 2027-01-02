@@ -7,7 +7,9 @@ use crate::{
         RowData, RuntimeKeyCollectOptions, collect_runtime_keys_from_expr_programs,
         tools::{
             collect_used_cyq_chen_runtime_keys, collect_used_fundamental_runtime_keys,
-            cyq_chen_runtime_key_names, fundamental_runtime_key_names,
+            collect_used_sector_runtime_keys, cyq_chen_runtime_key_names,
+            fundamental_runtime_key_names, sector_keys_need_close, sector_keys_need_stock_mf5,
+            sector_runtime_key_names,
         },
     },
     expr::{
@@ -68,7 +70,9 @@ pub(crate) enum CompiledIntradayMonitorTemplate {
 pub(crate) fn collect_intraday_template_runtime_keys(programs: &[&Stmts]) -> HashSet<String> {
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
+    let sector_keys = sector_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(programs);
+    let used_sector = collect_used_sector_runtime_keys(programs);
     let injected_keys = (["RANK", "SCORE", "ZHANG", "TOTAL_MV_YI"])
         .iter()
         .copied()
@@ -76,6 +80,7 @@ pub(crate) fn collect_intraday_template_runtime_keys(programs: &[&Stmts]) -> Has
         .chain(INTRADAY_REALTIME_FIELDS.iter().map(|field| field.name))
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
+        .chain(sector_keys)
         .collect::<Vec<_>>();
 
     let mut keys = collect_runtime_keys_from_expr_programs(
@@ -86,8 +91,13 @@ pub(crate) fn collect_intraday_template_runtime_keys(programs: &[&Stmts]) -> Has
             aliases: &([]),
         },
     );
-    if used_fundamental.contains("FREE_MV") {
+    if used_fundamental.contains("FREE_MV") || sector_keys_need_close(&used_sector) {
         keys.insert("C".to_string());
+    }
+    if sector_keys_need_stock_mf5(&used_sector) {
+        for dep in ["AMOUNT", "B_LG_A", "S_LG_A", "B_ELG_A", "S_ELG_A"] {
+            keys.insert(dep.to_string());
+        }
     }
     keys
 }
@@ -229,7 +239,7 @@ mod tests {
     fn template_validation_supports_current_realtime_and_injected_fields() {
         validate_intraday_monitor_template_expression(
             None,
-            "S_RANK <= 100 AND RT_OP >= 1 AND RT_FH <= 1 AND RT_RL >= 1 AND RT_VR > RT_VR5H AND RT_VVOL > REF(V, 1) AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_MKT_AVG <= -0.5 AND RT_MKT_MED <= -0.5 AND RT_MINS <= 90 AND CYQ_TPR >= 0"
+            "S_RANK <= 100 AND RT_OP >= 1 AND RT_FH <= 1 AND RT_RL >= 1 AND RT_VR > RT_VR5H AND RT_VVOL > REF(V, 1) AND RT_VAMT > 0 AND RT_VVR < 1.8 AND RT_MKT_AVG <= -0.5 AND RT_MKT_MED <= -0.5 AND RT_MINS <= 90 AND RT_SEC_CON_CHG >= 0 AND RT_SEC_CON_RK >= 50 AND RT_SEC_IND_CHG >= 0 AND RT_SEC_IND_RK >= 50 AND CYQ_TPR >= 0"
                 .to_string(),
         )
         .expect("current realtime and injected fields should validate");

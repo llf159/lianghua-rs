@@ -10,6 +10,8 @@ import {
   getDataDownloadStatus,
   listenDataDownloadProgress,
   runConceptMostRelatedRepair,
+  runMultiSourceConceptSync,
+  type ConceptSourceKey,
   runDataDownload,
   runDragonTigerDownload,
   runFiveDayIntradayDownload,
@@ -1346,6 +1348,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
     )
   }
 
+  const [selectedConceptSource, setSelectedConceptSource] = useState<ConceptSourceKey>('cls')
+  const [multiConceptSyncing, setMultiConceptSyncing] = useState(false)
+
   async function onRunConceptMostRelatedRepair() {
     if (!sourcePath) {
       setFeedbackSection('concept')
@@ -1360,6 +1365,37 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
         sourcePath,
       }),
     )
+  }
+
+  async function onRunMultiSourceConceptSync(source: ConceptSourceKey) {
+    if (!sourcePath) {
+      setFeedbackSection('concept')
+      setError('当前数据目录为空，请先到数据管理页确认目录。')
+      return
+    }
+    const labelMap: Record<ConceptSourceKey, string> = {
+      ths: '同花顺',
+      cls: '财联社',
+      eastmoney: '东方财富',
+    }
+    setFeedbackSection('concept')
+    setError('')
+    setNotice('')
+    setMultiConceptSyncing(true)
+    try {
+      const summary = await runMultiSourceConceptSync(sourcePath, source)
+      const platePart =
+        summary.plates_total > 0
+          ? `，板块 ${summary.plates_total} 个（失败 ${summary.plates_failed} 个）`
+          : ''
+      setNotice(
+        `${labelMap[source]}概念同步完成（写入 stock_concepts_multi.csv）：有效 ${summary.non_empty_rows} 只、跳过空白 ${summary.skipped_empty_count} 只（基准股票 ${summary.stock_list_total} 只）${platePart}，CSV 当前共 ${summary.total_csv_rows} 行。`,
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setMultiConceptSyncing(false)
+    }
   }
 
   return (
@@ -1777,7 +1813,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       />
 
       <details className="download-compute-collapsible">
-        <summary>扩展数据下载（基本面 · 股东人数 · 龙虎榜 · 同花顺概念）</summary>
+        <summary>扩展数据下载（基本面 · 股东人数 · 龙虎榜 · 概念数据）</summary>
         <div className="download-compute-collapsible-body">
       <section className="data-download-card">
         <section className="data-download-panel">
@@ -1977,8 +2013,33 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
 
       <section className="data-download-card">
         <section className="data-download-panel">
-          <div className="data-download-panel-head">
+          <div className="data-download-panel-head data-download-panel-head-row">
             <h3>概念数据下载</h3>
+            <div className="data-download-source-tabs" role="tablist" aria-label="概念数据源切换">
+              {(
+                [
+                  ['ths', '同花顺'],
+                  ['cls', '财联社'],
+                  ['eastmoney', '东方财富'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedConceptSource === key}
+                  className={
+                    selectedConceptSource === key
+                      ? 'data-download-source-tab is-active'
+                      : 'data-download-source-tab'
+                  }
+                  onClick={() => setSelectedConceptSource(key)}
+                  disabled={isBusy || multiConceptSyncing}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {!mergedMode ? (
@@ -2004,7 +2065,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
             </div>
           ) : null}
 
-          <div className="data-download-inline-grid">
+          {selectedConceptSource === 'ths' ? (
+            <>
+              <div className="data-download-inline-grid">
                 <label className="data-download-check data-download-check-compact">
                   <input
                     type="checkbox"
@@ -2014,7 +2077,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
                   <span>并发模式</span>
                 </label>
 
-            <label className="data-download-field data-download-field-compact">
+                <label className="data-download-field data-download-field-compact">
                   <span>并发线程数</span>
                   <input
                     type="number"
@@ -2025,63 +2088,106 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
                   />
                 </label>
 
-            <label className="data-download-check data-download-check-compact">
-              <input
-                type="checkbox"
-                checked={thsConceptRetryEnabled}
-                onChange={(event) => setThsConceptRetryEnabled(event.target.checked)}
-              />
-              <span>失败后重试</span>
-            </label>
+                <label className="data-download-check data-download-check-compact">
+                  <input
+                    type="checkbox"
+                    checked={thsConceptRetryEnabled}
+                    onChange={(event) => setThsConceptRetryEnabled(event.target.checked)}
+                  />
+                  <span>失败后重试</span>
+                </label>
 
-            <label className="data-download-field data-download-field-compact">
-              <span>重试次数</span>
-              <input
-                type="number"
-                min="0"
-                value={thsConceptRetryTimes}
-                onChange={(event) => setThsConceptRetryTimes(event.target.value)}
-                disabled={!thsConceptRetryEnabled}
-              />
-            </label>
+                <label className="data-download-field data-download-field-compact">
+                  <span>重试次数</span>
+                  <input
+                    type="number"
+                    min="0"
+                    value={thsConceptRetryTimes}
+                    onChange={(event) => setThsConceptRetryTimes(event.target.value)}
+                    disabled={!thsConceptRetryEnabled}
+                  />
+                </label>
 
-            <label className="data-download-field data-download-field-compact">
-              <span>重试间隔(秒)</span>
-              <input
-                type="number"
-                min="0"
-                value={thsConceptRetryIntervalSecs}
-                onChange={(event) => setThsConceptRetryIntervalSecs(event.target.value)}
-                disabled={!thsConceptRetryEnabled}
-              />
-            </label>
+                <label className="data-download-field data-download-field-compact">
+                  <span>重试间隔(秒)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    value={thsConceptRetryIntervalSecs}
+                    onChange={(event) => setThsConceptRetryIntervalSecs(event.target.value)}
+                    disabled={!thsConceptRetryEnabled}
+                  />
+                </label>
 
-            <div className="data-download-panel-tip">
-              {thsConceptConcurrentEnabled
-                ? `当前使用并发抓取，线程数 ${Math.max(1, Number(thsConceptWorkerThreads) || 1)}。任一线程失败后会停止整轮，并按整轮重试逻辑处理。`
-                : '当前使用串行抓取。失败后如果开启重试，会从上次断点继续。'}
-            </div>
-          </div>
+                <div className="data-download-panel-tip">
+                  {thsConceptConcurrentEnabled
+                    ? `当前使用并发抓取，线程数 ${Math.max(1, Number(thsConceptWorkerThreads) || 1)}。任一线程失败后会停止整轮，并按整轮重试逻辑处理。`
+                    : '当前使用串行抓取。失败后如果开启重试，会从上次断点继续。'}
+                </div>
+              </div>
 
-          <div className="data-download-panel-actions">
-            <button
-              className="data-download-secondary-btn"
-              type="button"
-              onClick={() => void onRunThsConceptDownload()}
-              disabled={isBusy || !sourcePath}
-            >
-              {showConceptProgress ? '概念下载中...' : isBusy ? '任务执行中...' : '开始概念下载'}
-            </button>
+              <div className="data-download-panel-actions">
+                <button
+                  className="data-download-primary-btn"
+                  type="button"
+                  onClick={() => void onRunThsConceptDownload()}
+                  disabled={isBusy || multiConceptSyncing || !sourcePath}
+                >
+                  {showConceptProgress ? '概念下载中...' : isBusy ? '任务执行中...' : '开始同花顺概念下载'}
+                </button>
 
-            <button
-              className="data-download-secondary-btn"
-              type="button"
-              onClick={() => void onRunConceptMostRelatedRepair()}
-              disabled={isBusy || !sourcePath}
-            >
-              {showConceptProgress ? '补算中...' : isBusy ? '任务执行中...' : '最相关概念补算'}
-            </button>
-          </div>
+                <button
+                  className="data-download-secondary-btn"
+                  type="button"
+                  onClick={() => void onRunConceptMostRelatedRepair()}
+                  disabled={isBusy || multiConceptSyncing || !sourcePath}
+                >
+                  {showConceptProgress ? '补算中...' : isBusy ? '任务执行中...' : '最相关概念补算'}
+                </button>
+
+                <button
+                  className="data-download-secondary-btn"
+                  type="button"
+                  onClick={() => void onRunMultiSourceConceptSync('ths')}
+                  disabled={isBusy || multiConceptSyncing || !sourcePath}
+                >
+                  {multiConceptSyncing ? '同步中...' : '对齐写入多源CSV（同花顺）'}
+                </button>
+              </div>
+            </>
+          ) : selectedConceptSource === 'cls' ? (
+            <>
+              <div className="data-download-panel-tip">
+                财联社题材源含 core_concept 核心股标记，按 stock_list.csv 对齐（沪深覆盖 99.8%+），失败板块自动两轮补抓并跳过空白，仅更新 stock_concepts_multi.csv 的 cls 行。
+              </div>
+              <div className="data-download-panel-actions">
+                <button
+                  className="data-download-primary-btn"
+                  type="button"
+                  onClick={() => void onRunMultiSourceConceptSync('cls')}
+                  disabled={isBusy || multiConceptSyncing || !sourcePath}
+                >
+                  {multiConceptSyncing ? '财联社同步中...' : '开始财联社概念同步'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="data-download-panel-tip">
+                东方财富 BK 概念板块源，按 stock_list.csv 对齐，失败板块自动两轮补抓，空白概念自动跳过，仅更新 stock_concepts_multi.csv 中 source=eastmoney 的行（保留其他来源数据）。
+              </div>
+              <div className="data-download-panel-actions">
+                <button
+                  className="data-download-primary-btn"
+                  type="button"
+                  onClick={() => void onRunMultiSourceConceptSync('eastmoney')}
+                  disabled={isBusy || multiConceptSyncing || !sourcePath}
+                >
+                  {multiConceptSyncing ? '东方财富同步中...' : '开始东方财富概念同步'}
+                </button>
+              </div>
+            </>
+          )}
 
           {showConceptProgress ? (
             <DataTaskProgress

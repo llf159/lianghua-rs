@@ -29,7 +29,9 @@ pub struct StrategyManageRuleItem {
     pub similarity_score_hint: Option<String>,
     pub five_day_score: Option<String>,
     pub five_day_score_hint: Option<String>,
-    pub composite_weights: Option<[f64; 4]>,
+    pub sector_score: Option<String>,
+    pub sector_score_hint: Option<String>,
+    pub composite_weights: Option<[f64; 5]>,
     pub composite_hint: Option<String>,
 }
 
@@ -62,11 +64,15 @@ pub struct StrategyManageRuleDraft {
     pub five_day_score: Option<String>,
     #[serde(default)]
     pub five_day_score_hint: Option<String>,
+    #[serde(default)]
+    pub sector_score: Option<String>,
+    #[serde(default)]
+    pub sector_score_hint: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::data::deserialize_composite_weights"
     )]
-    pub composite_weights: Option<[f64; 4]>,
+    pub composite_weights: Option<[f64; 5]>,
     #[serde(default)]
     pub composite_hint: Option<String>,
 }
@@ -126,6 +132,8 @@ fn build_page_data(cfg: &ScoreConfig, raw_toml: String) -> StrategyManagePageDat
             similarity_score_hint: r.similarity_score_hint.clone(),
             five_day_score: r.five_day_score.clone(),
             five_day_score_hint: r.five_day_score_hint.clone(),
+            sector_score: r.sector_score.clone(),
+            sector_score_hint: r.sector_score_hint.clone(),
             composite_weights: r.composite_weights,
             composite_hint: r.composite_hint.clone(),
         })
@@ -174,6 +182,8 @@ fn normalize_draft(draft: StrategyManageRuleDraft) -> ScoreRule {
         similarity_score_hint: trim_opt(draft.similarity_score_hint),
         five_day_score: trim_opt(draft.five_day_score),
         five_day_score_hint: trim_opt(draft.five_day_score_hint),
+        sector_score: trim_opt(draft.sector_score),
+        sector_score_hint: trim_opt(draft.sector_score_hint),
         composite_weights: draft.composite_weights,
         composite_hint: trim_opt(draft.composite_hint),
     }

@@ -239,6 +239,8 @@ mod tests {
             similarity_score_hint: None,
             five_day_score: None,
             five_day_score_hint: None,
+            sector_score: None,
+            sector_score_hint: None,
             composite_weights: None,
             composite_hint: None,
         }

@@ -17,10 +17,10 @@ use serde::Serialize;
 use crate::{
     crawler::{SinaQuote, default_realtime_index_ts_codes},
     data::tools::{
-        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
+        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector, SectorFieldInjector,
         SimilarityRankFieldInjector, calc_zhang_pct,
         collect_used_five_day_runtime_keys_with_source, collect_used_fundamental_runtime_keys,
-        inject_stock_extra_fields, rt_max_len,
+        collect_used_sector_runtime_keys, inject_stock_extra_fields, rt_max_len,
     },
     data::{
         DataReader, RowData, SIMILARITY_RUNTIME_FIELDS, five_day_intraday_db_path, ind_toml_path,
@@ -50,10 +50,13 @@ use crate::{
 };
 use lianghua_app_expression::{
     RT_AVERAGE_PRICE, RT_FALL_FROM_HIGH_PCT, RT_MARKET_AVG_PCT, RT_MARKET_MEDIAN_PCT,
-    RT_OPEN_CHANGE_PCT, RT_OPENING_VOLUME_RATIO_HIGH, RT_REBOUND_FROM_LOW_PCT, RT_TRADING_MINUTES,
-    RT_VIRTUAL_AMOUNT, RT_VIRTUAL_VOLUME, RT_VIRTUAL_VOLUME_RATIO, RT_VOLUME_RATIO,
+    RT_OPEN_CHANGE_PCT, RT_OPENING_VOLUME_RATIO_HIGH, RT_REBOUND_FROM_LOW_PCT,
+    RT_SEC_CONCEPT_CHANGE_PCT, RT_SEC_CONCEPT_RANK, RT_SEC_INDUSTRY_CHANGE_PCT,
+    RT_SEC_INDUSTRY_RANK, RT_TRADING_MINUTES, RT_VIRTUAL_AMOUNT, RT_VIRTUAL_VOLUME,
+    RT_VIRTUAL_VOLUME_RATIO, RT_VOLUME_RATIO,
 };
-use lianghua_app_shared::build_concepts_map;
+use lianghua_app_shared::{build_concepts_map, concept_source_stamp};
+use lianghua_data::data::sector_fields::is_pseudo_concept;
 
 #[derive(Debug, Clone)]
 struct StockMeta {
@@ -105,6 +108,7 @@ struct RuleMetricHints {
     intraday_watch_hint: Option<String>,
     similarity_score_hint: Option<String>,
     five_day_score_hint: Option<String>,
+    sector_score_hint: Option<String>,
     composite_hint: Option<String>,
 }
 
@@ -122,6 +126,8 @@ pub struct AllMarketStrategyTrigger {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub five_day_score_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub sector_score_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub composite_hint: Option<String>,
     pub trade_date: String,
     pub days_ago: usize,
@@ -129,9 +135,10 @@ pub struct AllMarketStrategyTrigger {
     pub intraday_watch: Option<f64>,
     pub similarity_score: Option<f64>,
     pub five_day_score: Option<f64>,
+    pub sector_score: Option<f64>,
     pub composite_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub composite_weights: Option<[f64; 4]>,
+    pub composite_weights: Option<[f64; 5]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,6 +175,7 @@ pub struct AllMarketMonitorRow {
     pub max_intraday_watch: Option<f64>,
     pub max_similarity_score: Option<f64>,
     pub max_five_day_score: Option<f64>,
+    pub max_sector_score: Option<f64>,
     pub composite_score: Option<f64>,
     pub similarity_rank: Option<i64>,
     pub similarity_defense_rank: Option<i64>,
@@ -321,7 +329,8 @@ struct ScoreRuleLayerCacheEntry {
     watch_templates: Arc<Vec<IntradayMonitorTemplate>>,
     similarity_templates: Arc<Vec<IntradayMonitorTemplate>>,
     five_day_templates: Arc<Vec<IntradayMonitorTemplate>>,
-    composite_weights: Arc<HashMap<String, [f64; 4]>>,
+    sector_templates: Arc<Vec<IntradayMonitorTemplate>>,
+    composite_weights: Arc<HashMap<String, [f64; 5]>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -339,6 +348,10 @@ struct UsedTemplateFields {
     rt_market_avg_pct: bool,
     rt_market_median_pct: bool,
     rt_trading_minutes: bool,
+    rt_sec_concept_change_pct: bool,
+    rt_sec_concept_rank: bool,
+    rt_sec_industry_change_pct: bool,
+    rt_sec_industry_rank: bool,
     similarity_fields_mask: u8,
     zhang: bool,
     board_id: bool,
@@ -381,6 +394,10 @@ impl UsedTemplateFields {
         out.rt_market_avg_pct = has(RT_MARKET_AVG_PCT);
         out.rt_market_median_pct = has(RT_MARKET_MEDIAN_PCT);
         out.rt_trading_minutes = has(RT_TRADING_MINUTES);
+        out.rt_sec_concept_change_pct = has(RT_SEC_CONCEPT_CHANGE_PCT);
+        out.rt_sec_concept_rank = has(RT_SEC_CONCEPT_RANK);
+        out.rt_sec_industry_change_pct = has(RT_SEC_INDUSTRY_CHANGE_PCT);
+        out.rt_sec_industry_rank = has(RT_SEC_INDUSTRY_RANK);
         for (idx, key) in SIMILARITY_RUNTIME_FIELDS.iter().enumerate() {
             if has(key) {
                 out.similarity_fields_mask |= 1u8 << idx;
@@ -647,6 +664,7 @@ fn load_rank_context(
                         existing.intraday_watch_hint = hints.intraday_watch_hint;
                         existing.similarity_score_hint = hints.similarity_score_hint;
                         existing.five_day_score_hint = hints.five_day_score_hint;
+                        existing.sector_score_hint = hints.sector_score_hint;
                         existing.composite_hint = hints.composite_hint;
                         existing.trade_date = trade_date;
                         existing.days_ago = days_ago;
@@ -661,6 +679,7 @@ fn load_rank_context(
                         intraday_watch_hint: hints.intraday_watch_hint,
                         similarity_score_hint: hints.similarity_score_hint,
                         five_day_score_hint: hints.five_day_score_hint,
+                        sector_score_hint: hints.sector_score_hint,
                         composite_hint: hints.composite_hint,
                         trade_date,
                         days_ago,
@@ -668,6 +687,7 @@ fn load_rank_context(
                         intraday_watch: None,
                         similarity_score: None,
                         five_day_score: None,
+                        sector_score: None,
                         composite_score: None,
                         composite_weights: None,
                     });
@@ -943,6 +963,7 @@ fn cached_score_rule_layers(source_path: &str) -> Arc<ScoreRuleLayerCacheEntry> 
     let mut watch_templates = Vec::new();
     let mut similarity_templates = Vec::new();
     let mut five_day_templates = Vec::new();
+    let mut sector_templates = Vec::new();
     let mut composite_weights = HashMap::new();
     if let Ok(cfg) = crate::data::ScoreConfig::load(source_path) {
         for r in cfg.rule.into_iter().filter(|r| r.enabled) {
@@ -983,7 +1004,19 @@ fn cached_score_rule_layers(source_path: &str) -> Arc<ScoreRuleLayerCacheEntry> 
                     expression: expr.to_string(),
                 });
             }
-            composite_weights.insert(id, r.composite_weights.unwrap_or([1.0, 1.0, 1.0, 0.0]));
+            if let Some(expr) = r
+                .sector_score
+                .as_deref()
+                .map(str::trim)
+                .filter(|expr| !expr.is_empty())
+            {
+                sector_templates.push(IntradayMonitorTemplate {
+                    id: id.clone(),
+                    name: r.name.clone(),
+                    expression: expr.to_string(),
+                });
+            }
+            composite_weights.insert(id, r.composite_weights.unwrap_or([1.0, 1.0, 1.0, 0.0, 0.0]));
         }
     }
     let entry = Arc::new(ScoreRuleLayerCacheEntry {
@@ -991,6 +1024,7 @@ fn cached_score_rule_layers(source_path: &str) -> Arc<ScoreRuleLayerCacheEntry> 
         watch_templates: Arc::new(watch_templates),
         similarity_templates: Arc::new(similarity_templates),
         five_day_templates: Arc::new(five_day_templates),
+        sector_templates: Arc::new(sector_templates),
         composite_weights: Arc::new(composite_weights),
     });
     if let Ok(mut guard) = cache.lock() {
@@ -1004,7 +1038,8 @@ fn compute_trigger_composite_score(
     intraday_watch: Option<f64>,
     similarity_score: Option<f64>,
     five_day_score: Option<f64>,
-    weights: [f64; 4],
+    sector_score: Option<f64>,
+    weights: [f64; 5],
 ) -> Option<f64> {
     let mut weighted_sum = 0.0_f64;
     let mut active_weight = 0.0_f64;
@@ -1013,6 +1048,7 @@ fn compute_trigger_composite_score(
         (intraday_watch, weights[1]),
         (similarity_score, weights[2]),
         (five_day_score, weights[3]),
+        (sector_score, weights[4]),
     ] {
         if weight.is_finite()
             && weight > 0.0
@@ -1138,6 +1174,7 @@ fn cached_template_runtime(
     let mut required_runtime_keys = collect_intraday_template_runtime_keys(&ready_programs);
     let cyq_chen_runtime_keys = collect_intraday_template_cyq_chen_keys(&ready_programs);
     let fundamental_runtime_keys = collect_used_fundamental_runtime_keys(&ready_programs);
+    let sector_runtime_keys = collect_used_sector_runtime_keys(&ready_programs);
     let five_day_runtime_keys =
         collect_used_five_day_runtime_keys_with_source(source_path, &ready_programs);
     required_runtime_keys.retain(|k| !five_day_runtime_keys.contains(k));
@@ -1187,6 +1224,7 @@ fn cached_template_runtime(
         || uses_similarity_rank
         || !cyq_chen_runtime_keys.is_empty()
         || !fundamental_runtime_keys.is_empty()
+        || !sector_runtime_keys.is_empty()
         || !five_day_runtime_keys.is_empty();
     let need_rows = template_warmup_need.max(indicator_warmup_need) + 1;
     let ts_codes = stocks
@@ -1282,6 +1320,7 @@ fn cached_template_runtime(
     let cyq_injector = CyqChenFieldInjector::new(source_path, &cyq_chen_runtime_keys);
     let fundamental_injector =
         FundamentalFieldInjector::new(source_path, &fundamental_runtime_keys);
+    let sector_injector = SectorFieldInjector::new(source_path, &sector_runtime_keys);
     let five_day_injector = FiveDayFieldInjector::new(source_path, &five_day_runtime_keys);
     let similarity_rank_injector =
         SimilarityRankFieldInjector::new(source_path, uses_similarity_rank);
@@ -1311,6 +1350,10 @@ fn cached_template_runtime(
         for (ts_code, row_data) in &mut prepared_rows {
             let _ = fundamental_injector.inject(row_data, ts_code);
         }
+    }
+
+    if !sector_runtime_keys.is_empty() {
+        let _ = sector_injector.inject_batch(&mut prepared_rows);
     }
 
     if !five_day_runtime_keys.is_empty() {
@@ -1420,6 +1463,118 @@ fn build_historical_runtime(
     (runtime, series_len)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RealtimeSectorStats {
+    con_chg: Option<f64>,
+    con_rk: Option<f64>,
+    ind_chg: Option<f64>,
+    ind_rk: Option<f64>,
+}
+
+fn compute_realtime_sector_stats(
+    rows: &[AllMarketMonitorRow],
+) -> HashMap<String, RealtimeSectorStats> {
+    fn build_ranked_map(
+        agg: HashMap<String, (f64, usize)>,
+        min_count: usize,
+    ) -> HashMap<String, (f64, f64)> {
+        let mut items: Vec<(String, f64)> = agg
+            .into_iter()
+            .filter_map(|(name, (sum, cnt))| {
+                (cnt >= min_count).then(|| (name, sum / cnt as f64))
+            })
+            .collect();
+        items.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let n = items.len();
+        let mut out = HashMap::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && (items[j].1 - items[i].1).abs() <= 1e-12 {
+                j += 1;
+            }
+            let rk = if n <= 1 {
+                50.0
+            } else {
+                ((i + j - 1) as f64 * 0.5) / ((n - 1) as f64) * 100.0
+            };
+            for (name, avg) in &items[i..j] {
+                out.insert(name.clone(), (*avg, rk));
+            }
+            i = j;
+        }
+        out
+    }
+
+    let mut ind_agg: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut con_agg: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut row_concepts: Vec<(&str, Vec<&str>)> = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let mut seen = HashSet::new();
+        let mut concepts = Vec::new();
+        for raw in row.concept.split([',', '，', ';', '；']) {
+            let name = raw.trim();
+            if !name.is_empty() && !is_pseudo_concept(name) && seen.insert(name) {
+                concepts.push(name);
+            }
+        }
+        if let Some(chg) = row.realtime_change_pct.filter(|v| v.is_finite()) {
+            let ind = row.industry.trim();
+            if !ind.is_empty() {
+                let entry = ind_agg.entry(ind.to_string()).or_insert((0.0, 0));
+                entry.0 += chg;
+                entry.1 += 1;
+            }
+            for &name in &concepts {
+                let entry = con_agg.entry(name.to_string()).or_insert((0.0, 0));
+                entry.0 += chg;
+                entry.1 += 1;
+            }
+        }
+        row_concepts.push((row.ts_code.as_str(), concepts));
+    }
+
+    let ind_ranked = build_ranked_map(ind_agg, 1);
+    let con_ranked = build_ranked_map(con_agg, 2);
+
+    let mut out = HashMap::with_capacity(rows.len());
+    for (row, (_, concepts)) in rows.iter().zip(row_concepts) {
+        let (ind_chg, ind_rk) = ind_ranked
+            .get(row.industry.trim())
+            .map(|&(chg, rk)| (Some(chg), Some(rk)))
+            .unwrap_or((None, None));
+        let mut con_chg_sum = 0.0;
+        let mut con_rk_sum = 0.0;
+        let mut con_cnt = 0usize;
+        for name in concepts {
+            if let Some(&(chg, rk)) = con_ranked.get(name) {
+                con_chg_sum += chg;
+                con_rk_sum += rk;
+                con_cnt += 1;
+            }
+        }
+        let (con_chg, con_rk) = if con_cnt > 0 {
+            (
+                Some(con_chg_sum / con_cnt as f64),
+                Some(con_rk_sum / con_cnt as f64),
+            )
+        } else {
+            (None, None)
+        };
+        out.insert(
+            row.ts_code.clone(),
+            RealtimeSectorStats {
+                con_chg,
+                con_rk,
+                ind_chg,
+                ind_rk,
+            },
+        );
+    }
+    out
+}
+
 fn populate_template_runtime(
     runtime: &mut Runtime,
     entry: &AllMarketTemplateRuntimeCacheEntry,
@@ -1427,6 +1582,7 @@ fn populate_template_runtime(
     quote: &SinaQuote,
     average_volume: Option<f64>,
     market_stats: (Option<f64>, Option<f64>),
+    sector_stats: Option<RealtimeSectorStats>,
 ) -> Result<usize, String> {
     let trade_date = if let Some(value) = row
         .realtime_trade_date
@@ -1639,6 +1795,38 @@ fn populate_template_runtime(
             runtime,
             RT_TRADING_MINUTES,
             calc_realtime_trading_minutes(&quote.time),
+            series_len,
+        );
+    }
+    if used.rt_sec_concept_change_pct {
+        insert_latest_rt_field(
+            runtime,
+            RT_SEC_CONCEPT_CHANGE_PCT,
+            sector_stats.and_then(|s| s.con_chg),
+            series_len,
+        );
+    }
+    if used.rt_sec_concept_rank {
+        insert_latest_rt_field(
+            runtime,
+            RT_SEC_CONCEPT_RANK,
+            sector_stats.and_then(|s| s.con_rk),
+            series_len,
+        );
+    }
+    if used.rt_sec_industry_change_pct {
+        insert_latest_rt_field(
+            runtime,
+            RT_SEC_INDUSTRY_CHANGE_PCT,
+            sector_stats.and_then(|s| s.ind_chg),
+            series_len,
+        );
+    }
+    if used.rt_sec_industry_rank {
+        insert_latest_rt_field(
+            runtime,
+            RT_SEC_INDUSTRY_RANK,
+            sector_stats.and_then(|s| s.ind_rk),
             series_len,
         );
     }
@@ -1860,6 +2048,7 @@ fn build_rows(
                 max_intraday_watch: None,
                 max_similarity_score: None,
                 max_five_day_score: None,
+                max_sector_score: None,
                 composite_score: None,
                 similarity_rank: rank.and_then(|item| item.similarity_rank),
                 similarity_defense_rank: rank.and_then(|item| item.similarity_defense_rank),
@@ -1939,10 +2128,11 @@ pub fn get_all_market_monitor_snapshot(
     let mut stage_started = started;
     let mut timings = AllMarketMonitorTimings::default();
     let mut meta = (|source_path: &str| -> Result<Arc<SourceMetaCacheEntry>, String> {
+        let meta_cache_key = format!("{source_path}\0{}", concept_source_stamp(source_path));
         if let Some(entry) = source_meta_cache()
             .lock()
             .map_err(|_| "股票基础信息缓存锁已损坏".to_string())?
-            .get(source_path)
+            .get(&meta_cache_key)
             .cloned()
         {
             return Ok(entry);
@@ -1991,10 +2181,12 @@ pub fn get_all_market_monitor_snapshot(
         })(source_path)?;
         let entry = Arc::new(entry);
         if entry.warning.is_none() {
-            source_meta_cache()
+            let mut cache = source_meta_cache()
                 .lock()
-                .map_err(|_| "股票基础信息缓存锁已损坏".to_string())?
-                .insert(source_path.to_string(), entry.clone());
+                .map_err(|_| "股票基础信息缓存锁已损坏".to_string())?;
+            let prefix = format!("{source_path}\0");
+            cache.retain(|k, _| !k.starts_with(&prefix));
+            cache.insert(meta_cache_key, entry.clone());
         }
         Ok(entry)
     })(source_path)?;
@@ -2313,6 +2505,7 @@ pub fn get_all_market_monitor_snapshot(
                         intraday_watch_hint: clean_hint(r.intraday_watch_hint.as_deref()),
                         similarity_score_hint: clean_hint(r.similarity_score_hint.as_deref()),
                         five_day_score_hint: clean_hint(r.five_day_score_hint.as_deref()),
+                        sector_score_hint: clean_hint(r.sector_score_hint.as_deref()),
                         composite_hint: clean_hint(r.composite_hint.as_deref()),
                     };
                     rule_hints_map.insert(rid.clone(), hints);
@@ -2410,6 +2603,7 @@ pub fn get_all_market_monitor_snapshot(
             (Some(avg), Some(med))
         }
     };
+    let sector_stats_map = compute_realtime_sector_stats(&rows);
     let has_any_triggers = rows.iter().any(|row| !row.strategy_triggers.is_empty());
     let rule_layers = if has_any_triggers {
         Some(cached_score_rule_layers(source_path))
@@ -2459,9 +2653,15 @@ pub fn get_all_market_monitor_snapshot(
                     .get(&row.ts_code)
                     .and_then(|baseline| baseline.average_volume);
                 runtime.vars.clear();
-                let Ok(series_len) =
-                    populate_template_runtime(runtime, &entry, row, quote, avg_vol, market_stats)
-                else {
+                let Ok(series_len) = populate_template_runtime(
+                    runtime,
+                    &entry,
+                    row,
+                    quote,
+                    avg_vol,
+                    market_stats,
+                    sector_stats_map.get(&row.ts_code).copied(),
+                ) else {
                     return;
                 };
                 for trigger in &mut row.strategy_triggers {
@@ -2530,6 +2730,7 @@ pub fn get_all_market_monitor_snapshot(
         let mut sim_runtime_keys = collect_intraday_template_runtime_keys(&ready_sim_programs);
         let sim_cyq_keys = collect_intraday_template_cyq_chen_keys(&ready_sim_programs);
         let sim_fund_keys = collect_used_fundamental_runtime_keys(&ready_sim_programs);
+        let sim_sector_keys = collect_used_sector_runtime_keys(&ready_sim_programs);
         let sim_five_day_keys =
             collect_used_five_day_runtime_keys_with_source(source_path, &ready_sim_programs);
         sim_runtime_keys.retain(|k| !sim_five_day_keys.contains(k));
@@ -2537,6 +2738,7 @@ pub fn get_all_market_monitor_snapshot(
             || !sim_runtime_keys.is_empty()
             || !sim_cyq_keys.is_empty()
             || !sim_fund_keys.is_empty()
+            || !sim_sector_keys.is_empty()
             || !sim_five_day_keys.is_empty();
 
         if needs_history_for_sim {
@@ -2685,6 +2887,42 @@ pub fn get_all_market_monitor_snapshot(
             }
         });
     }
+    if let Some(layers) = &rule_layers
+        && !layers.sector_templates.is_empty()
+        && !triggered_stocks.is_empty()
+        && let Ok(entry) = cached_template_runtime(
+            source_path,
+            &triggered_stocks,
+            &layers.sector_templates,
+            TemplateRuntimeDataMode::History,
+        )
+    {
+        rows.par_iter_mut().for_each(|row| {
+            let has_sector_trigger = row.strategy_triggers.iter().any(|trigger| {
+                matches!(
+                    entry.compiled_templates.get(&trigger.rule_id),
+                    Some(CompiledIntradayMonitorTemplate::Ready(_))
+                )
+            });
+            if !has_sector_trigger {
+                return;
+            }
+            let Some(base) = entry.base_stocks.get(&row.ts_code) else {
+                return;
+            };
+            let (mut runtime, series_len) = build_historical_runtime(&entry, base);
+            for trigger in &mut row.strategy_triggers {
+                let Some(CompiledIntradayMonitorTemplate::Ready(compiled)) =
+                    entry.compiled_templates.get(&trigger.rule_id)
+                else {
+                    continue;
+                };
+                trigger.sector_score = eval_other_sort_value(&mut runtime, compiled, series_len)
+                    .ok()
+                    .flatten();
+            }
+        });
+    }
     if let Some(layers) = &rule_layers {
         for row in &mut rows {
             if row.strategy_triggers.is_empty() {
@@ -2695,13 +2933,14 @@ pub fn get_all_market_monitor_snapshot(
                     .composite_weights
                     .get(&trigger.rule_id)
                     .copied()
-                    .unwrap_or([1.0, 1.0, 1.0, 0.0]);
+                    .unwrap_or([1.0, 1.0, 1.0, 0.0, 0.0]);
                 trigger.composite_weights = Some(weights);
                 trigger.composite_score = compute_trigger_composite_score(
                     trigger.progress,
                     trigger.intraday_watch,
                     trigger.similarity_score,
                     trigger.five_day_score,
+                    trigger.sector_score,
                     weights,
                 );
             }
@@ -2714,6 +2953,11 @@ pub fn get_all_market_monitor_snapshot(
                 .strategy_triggers
                 .iter()
                 .filter_map(|trigger| trigger.five_day_score)
+                .reduce(f64::max);
+            row.max_sector_score = row
+                .strategy_triggers
+                .iter()
+                .filter_map(|trigger| trigger.sector_score)
                 .reduce(f64::max);
             row.composite_score = row
                 .strategy_triggers
@@ -2782,6 +3026,7 @@ pub fn get_all_market_monitor_snapshot(
                         quote,
                         avg_vol,
                         market_stats,
+                        sector_stats_map.get(&row.ts_code).copied(),
                     ) {
                         Ok(len) => len,
                         Err(error) => return Some(vec![format!("{}: {}", row.ts_code, error)]),
@@ -2985,6 +3230,7 @@ pub fn get_all_market_monitor_snapshot(
                     quote,
                     avg_vol,
                     market_stats,
+                    sector_stats_map.get(&row.ts_code).copied(),
                 ) {
                     Ok(len) => len,
                     Err(error) => return Some(Err(format!("{}: {}", row.ts_code, error))),
@@ -3345,6 +3591,7 @@ mod tests {
                     intraday_watch_hint: None,
                     similarity_score_hint: None,
                     five_day_score_hint: None,
+                    sector_score_hint: None,
                     composite_hint: None,
                     trade_date: "20240603".to_string(),
                     days_ago: 0,
@@ -3352,6 +3599,7 @@ mod tests {
                     intraday_watch: None,
                     similarity_score: None,
                     five_day_score: None,
+                    sector_score: None,
                     composite_score: None,
                     composite_weights: None,
                 }],
@@ -3473,6 +3721,7 @@ mod tests {
                 &quotes["000001.SZ"],
                 None,
                 (None, None),
+                None,
             )
             .unwrap();
             assert_eq!(series_len, 2);
@@ -3554,6 +3803,12 @@ mod tests {
                 &quote,
                 ma5,
                 (Some(-0.8), Some(-0.6)),
+                Some(RealtimeSectorStats {
+                    con_chg: Some(2.4),
+                    con_rk: Some(82.5),
+                    ind_chg: Some(1.1),
+                    ind_rk: Some(64.0),
+                }),
             )
             .unwrap();
             assert_eq!(series_len, 2);
@@ -3567,6 +3822,10 @@ mod tests {
             assert_eq!(get_last(RT_MARKET_AVG_PCT), Some(-0.8));
             assert_eq!(get_last(RT_MARKET_MEDIAN_PCT), Some(-0.6));
             assert_eq!(get_last(RT_TRADING_MINUTES), expected_mins);
+            assert_eq!(get_last(RT_SEC_CONCEPT_CHANGE_PCT), Some(2.4));
+            assert_eq!(get_last(RT_SEC_CONCEPT_RANK), Some(82.5));
+            assert_eq!(get_last(RT_SEC_INDUSTRY_CHANGE_PCT), Some(1.1));
+            assert_eq!(get_last(RT_SEC_INDUSTRY_RANK), Some(64.0));
             let actual_vvol = get_last(RT_VIRTUAL_VOLUME);
             let actual_vamt = get_last(RT_VIRTUAL_AMOUNT);
             let actual_vvr = get_last(RT_VIRTUAL_VOLUME_RATIO);
@@ -3746,6 +4005,7 @@ mod tests {
             &quote,
             Some(1050.0),
             (Some(1.5), Some(1.2)),
+            None,
         )
         .unwrap();
         let CompiledIntradayMonitorTemplate::Ready(compiled) =
@@ -3861,6 +4121,7 @@ mod tests {
             &quote,
             Some(300.0),
             (Some(0.0), Some(0.0)),
+            None,
         )
         .unwrap();
         let CompiledIntradayMonitorTemplate::Ready(compiled) =
@@ -3896,23 +4157,26 @@ mod tests {
             Some(50.0),
             Some(80.0),
             Some(40.0),
-            [2.0, 2.0, 1.0, 0.0],
+            Some(30.0),
+            [2.0, 2.0, 1.0, 0.0, 0.0],
         );
         assert!((full.unwrap() - 60.0).abs() < 1e-9);
-        let with_f5 = compute_trigger_composite_score(
+        let with_f5_and_sec = compute_trigger_composite_score(
             Some(60.0),
             Some(50.0),
             Some(80.0),
             Some(40.0),
-            [2.0, 2.0, 1.0, 1.0],
+            Some(50.0),
+            [2.0, 2.0, 1.0, 1.0, 1.0],
         );
-        assert!((with_f5.unwrap() - 340.0 / 6.0).abs() < 1e-9);
+        assert!((with_f5_and_sec.unwrap() - 390.0 / 7.0).abs() < 1e-9);
         let pre_open = compute_trigger_composite_score(
             Some(60.0),
             None,
             Some(90.0),
             None,
-            [2.0, 2.0, 1.0, 1.0],
+            None,
+            [2.0, 2.0, 1.0, 1.0, 1.0],
         );
         assert!((pre_open.unwrap() - 70.0).abs() < 1e-9);
         let no_watch = compute_trigger_composite_score(
@@ -3920,12 +4184,87 @@ mod tests {
             Some(10.0),
             Some(90.0),
             None,
-            [2.0, 0.0, 1.0, 0.0],
+            None,
+            [2.0, 0.0, 1.0, 0.0, 0.0],
         );
         assert!((no_watch.unwrap() - 70.0).abs() < 1e-9);
         assert_eq!(
-            compute_trigger_composite_score(None, None, None, None, [2.0, 2.0, 1.0, 1.0]),
+            compute_trigger_composite_score(
+                None,
+                None,
+                None,
+                None,
+                None,
+                [2.0, 2.0, 1.0, 1.0, 1.0]
+            ),
             None
         );
+    }
+
+    #[test]
+    fn compute_realtime_sector_stats_filters_pseudo_and_averages_concepts() {
+        let make_row = |code: &str, ind: &str, con: &str, chg: f64| -> AllMarketMonitorRow {
+            AllMarketMonitorRow {
+                ts_code: code.to_string(),
+                name: code.to_string(),
+                board: "主板".to_string(),
+                industry: ind.to_string(),
+                concept: con.to_string(),
+                strategy_triggers: Vec::new(),
+                max_trigger_progress: None,
+                max_intraday_watch: None,
+                max_similarity_score: None,
+                max_five_day_score: None,
+                max_sector_score: None,
+                composite_score: None,
+                similarity_rank: None,
+                similarity_defense_rank: None,
+                similarity_metrics: SimilaritySnapshot::default(),
+                realtime_trade_date: None,
+                realtime_price: Some(10.0),
+                realtime_open: None,
+                realtime_high: None,
+                realtime_low: None,
+                realtime_pre_close: None,
+                realtime_avg_price: None,
+                realtime_change_pct: Some(chg),
+                realtime_change_open_pct: None,
+                realtime_vol: None,
+                realtime_amount: None,
+                realtime_vol_ratio: None,
+                realtime_vol_ratio_high: None,
+                realtime_vol_ratio_opening_high: None,
+                return_5d_pct: None,
+                other_sort_value: None,
+                template_hits: None,
+                total_mv_yi: None,
+                refreshed_at: None,
+            }
+        };
+        let rows = vec![
+            make_row("000001.SZ", "算力", "AI;融资融券", 4.0),
+            make_row("000002.SZ", "算力", "AI;芯片", 2.0),
+            make_row("000003.SZ", "半导体", "芯片;独苗概念", -2.0),
+        ];
+        // 行业: 算力=+3.0 (rk=100), 半导体=-2.0 (rk=0)
+        // 概念(min_count=2, 剔除融资融券): AI=+3.0 (rk=100), 芯片=0.0 (rk=0); 独苗概念仅1只被剔除
+        let stats = compute_realtime_sector_stats(&rows);
+        let s1 = stats["000001.SZ"];
+        assert!((s1.con_chg.unwrap() - 3.0).abs() < 1e-9);
+        assert!((s1.con_rk.unwrap() - 100.0).abs() < 1e-9);
+        assert!((s1.ind_chg.unwrap() - 3.0).abs() < 1e-9);
+        assert!((s1.ind_rk.unwrap() - 100.0).abs() < 1e-9);
+
+        // 000002.SZ 同时属于 AI(+3.0, rk=100) 与 芯片(0.0, rk=0) -> 取均值 (+1.5, rk=50)
+        let s2 = stats["000002.SZ"];
+        assert!((s2.con_chg.unwrap() - 1.5).abs() < 1e-9);
+        assert!((s2.con_rk.unwrap() - 50.0).abs() < 1e-9);
+
+        // 000003.SZ 仅有效概念 芯片(0.0, rk=0)，独苗概念被过滤
+        let s3 = stats["000003.SZ"];
+        assert!((s3.con_chg.unwrap() - 0.0).abs() < 1e-9);
+        assert!((s3.con_rk.unwrap() - 0.0).abs() < 1e-9);
+        assert!((s3.ind_chg.unwrap() - (-2.0)).abs() < 1e-9);
+        assert!((s3.ind_rk.unwrap() - 0.0).abs() < 1e-9);
     }
 }

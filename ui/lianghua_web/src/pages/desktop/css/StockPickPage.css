@@ -228,6 +228,7 @@
 
 .stock-pick-copy-toggle-btn {
   flex: 1;
+  white-space: nowrap;
   border: 0;
   background: var(--theme-orange-50);
   color: var(--theme-orange-800);
@@ -690,5 +691,20 @@
 
   .stock-pick-checkbox-field {
     grid-column: auto;
+  }
+
+  .stock-pick-result-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .stock-pick-result-tools {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .stock-pick-copy-config {
+    width: 100%;
+    grid-template-columns: 1fr;
   }
 }

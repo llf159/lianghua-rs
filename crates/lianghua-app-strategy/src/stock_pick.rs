@@ -6,12 +6,13 @@ use serde::Serialize;
 
 use crate::{
     data::tools::{
-        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector,
+        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector, SectorFieldInjector,
         SimilarityRankFieldInjector, calc_query_need_rows, calc_query_start_date,
         collect_used_cyq_chen_runtime_keys, collect_used_five_day_runtime_keys_with_source,
-        collect_used_fundamental_runtime_keys, cyq_chen_runtime_key_names,
-        fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
-        load_total_share_map, rt_max_len,
+        collect_used_fundamental_runtime_keys, collect_used_sector_runtime_keys,
+        cyq_chen_runtime_key_names, fundamental_runtime_key_names, inject_stock_extra_fields,
+        load_st_list, load_total_share_map, rt_max_len, sector_keys_need_close,
+        sector_keys_need_stock_mf5, sector_runtime_key_names,
     },
     data::{
         DataReader, RuntimeKeyCollectOptions, ScoreRule, collect_runtime_keys_from_expr_programs,
@@ -263,13 +264,16 @@ fn estimate_custom_warmup(stmts: &Stmts, scope_way: PickScopeWay) -> Result<usiz
 fn collect_expression_stock_pick_runtime_keys(stmts: &Stmts) -> HashSet<String> {
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
+    let sector_keys = sector_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&[stmts]);
+    let used_sector = collect_used_sector_runtime_keys(&[stmts]);
     let injected_keys = (["RANK", "SCORE", "ZHANG", "TOTAL_MV_YI"])
         .iter()
         .copied()
         .chain(crate::data::SIMILARITY_RUNTIME_FIELDS)
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
+        .chain(sector_keys)
         .collect::<Vec<_>>();
 
     let mut keys = collect_runtime_keys_from_expr_programs(
@@ -280,8 +284,13 @@ fn collect_expression_stock_pick_runtime_keys(stmts: &Stmts) -> HashSet<String> 
             aliases: &([]),
         },
     );
-    if used_fundamental.contains("FREE_MV") {
+    if used_fundamental.contains("FREE_MV") || sector_keys_need_close(&used_sector) {
         keys.insert("C".to_string());
+    }
+    if sector_keys_need_stock_mf5(&used_sector) {
+        for dep in ["AMOUNT", "B_LG_A", "S_LG_A", "B_ELG_A", "S_ELG_A"] {
+            keys.insert(dep.to_string());
+        }
     }
     keys
 }
@@ -440,6 +449,7 @@ pub fn run_expression_stock_pick(
     let mut required_runtime_keys = collect_expression_stock_pick_runtime_keys(&stmts);
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&[&stmts]);
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&[&stmts]);
+    let used_sector_keys = collect_used_sector_runtime_keys(&[&stmts]);
     let used_five_day_keys = collect_used_five_day_runtime_keys_with_source(source_path, &[&stmts]);
     required_runtime_keys.retain(|k| !used_five_day_keys.contains(k));
     let needs_rank_score = expr_program_uses_runtime_key(&stmts, "RANK")
@@ -487,6 +497,7 @@ pub fn run_expression_stock_pick(
         SimilarityRankFieldInjector::new(source_path, needs_similarity_rank),
         FundamentalFieldInjector::new(source_path, &used_fundamental_keys),
         FiveDayFieldInjector::new(source_path, &used_five_day_keys),
+        SectorFieldInjector::new(source_path, &used_sector_keys),
     ));
     let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
     let rows = compute_pool
@@ -502,6 +513,7 @@ pub fn run_expression_stock_pick(
                             sources.2.try_clone()?,
                             sources.3.try_clone()?,
                             sources.4.try_clone()?,
+                            sources.5.try_clone()?,
                         ))
                     },
                     |worker, ts_group| -> Result<Vec<StockPickRow>, String> {
@@ -512,6 +524,7 @@ pub fn run_expression_stock_pick(
                             similarity_rank_injector,
                             fundamental_injector,
                             five_day_injector,
+                            sector_injector,
                         ) = worker.as_ref().map_err(Clone::clone)?;
                         let mut loaded = worker_reader.load_batch_tail_rows(
                             ts_group,
@@ -529,6 +542,7 @@ pub fn run_expression_stock_pick(
                             .collect::<Vec<_>>();
                         let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
                         let _ = fundamental_injector.inject_batch(&mut stock_rows);
+                        let _ = sector_injector.inject_batch(&mut stock_rows);
                         let _ = five_day_injector.inject_batch(&mut stock_rows);
                         if needs_similarity_rank {
                             similarity_rank_injector.inject_batch(&mut stock_rows)?;

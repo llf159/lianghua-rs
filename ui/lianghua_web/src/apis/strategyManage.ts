@@ -16,7 +16,9 @@ export type StrategyManageRuleItem = {
   similarityScoreHint?: string | null;
   fiveDayScore?: string | null;
   fiveDayScoreHint?: string | null;
-  compositeWeights?: [number, number, number, number] | null;
+  sectorScore?: string | null;
+  sectorScoreHint?: string | null;
+  compositeWeights?: [number, number, number, number, number] | null;
   compositeHint?: string | null;
 };
 
@@ -35,7 +37,9 @@ export type StrategyManageRuleDraft = {
   similarityScoreHint?: string | null;
   fiveDayScore?: string | null;
   fiveDayScoreHint?: string | null;
-  compositeWeights?: [number, number, number, number] | null;
+  sectorScore?: string | null;
+  sectorScoreHint?: string | null;
+  compositeWeights?: [number, number, number, number, number] | null;
   compositeHint?: string | null;
 };
 

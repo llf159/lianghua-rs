@@ -20,6 +20,7 @@ export type AllMarketStrategyTrigger = {
   intraday_watch_hint?: string | null;
   similarity_score_hint?: string | null;
   five_day_score_hint?: string | null;
+  sector_score_hint?: string | null;
   composite_hint?: string | null;
   trade_date?: string;
   days_ago?: number;
@@ -27,8 +28,9 @@ export type AllMarketStrategyTrigger = {
   intraday_watch?: number | null;
   similarity_score?: number | null;
   five_day_score?: number | null;
+  sector_score?: number | null;
   composite_score?: number | null;
-  composite_weights?: [number, number, number, number] | null;
+  composite_weights?: [number, number, number, number, number] | null;
 };
 
 export type AllMarketMonitorRow = {
@@ -42,6 +44,7 @@ export type AllMarketMonitorRow = {
   max_intraday_watch?: number | null;
   max_similarity_score?: number | null;
   max_five_day_score?: number | null;
+  max_sector_score?: number | null;
   composite_score?: number | null;
   similarity_rank?: number | null;
   similarity_defense_rank?: number | null;

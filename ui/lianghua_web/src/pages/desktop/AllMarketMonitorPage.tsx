@@ -179,6 +179,7 @@ type SortKey =
   | "similarity_rank"
   | "similarity_defense_rank"
   | "five_day_score"
+  | "sector_score"
   | "other_sort_value"
   | "realtime_change_pct"
   | "return_5d_pct"
@@ -196,6 +197,7 @@ const NORMAL_MODE_COLUMN_OPTIONS = [
   { key: "similarity_rank", label: "相似优势" },
   { key: "similarity_defense_rank", label: "相似排雷" },
   { key: "five_day_score", label: "五日排雷" },
+  { key: "sector_score", label: "板块共振" },
   { key: "return_5d_pct", label: "五日涨幅" },
   { key: "realtime_change_pct", label: "涨幅" },
   { key: "speed_pct", label: "涨速" },
@@ -349,10 +351,10 @@ function formatCompositeScoreTitle(row: DisplayRow) {
   const fmtDim = (label: string, value: number | null | undefined) =>
     isFiniteNumber(value) ? `${label} ${value.toFixed(1)}` : `${label} --`;
   const wText =
-    Array.isArray(best.composite_weights) && best.composite_weights.length === 4
+    Array.isArray(best.composite_weights) && best.composite_weights.length >= 4
       ? ` · 权重 ${best.composite_weights.join(":")}`
       : "";
-  return `综合 ${row.composite_score.toFixed(1)} · ${best.rule_name}（${fmtDim("推进", best.progress)} · ${fmtDim("观察", best.intraday_watch)} · ${fmtDim("相似", best.similarity_score)} · ${fmtDim("五日", best.five_day_score)}${wText}）`;
+  return `综合 ${row.composite_score.toFixed(1)} · ${best.rule_name}（${fmtDim("推进", best.progress)} · ${fmtDim("观察", best.intraday_watch)} · ${fmtDim("相似", best.similarity_score)} · ${fmtDim("五日", best.five_day_score)} · ${fmtDim("共振", best.sector_score)}${wText}）`;
 }
 
 function withDefaultText(value: string, fallback: number) {
@@ -606,8 +608,8 @@ function getStrategyTriggerDisplay(row: AllMarketMonitorRow) {
 
 function getMetricTriggerHint(
   row: AllMarketMonitorRow,
-  scoreKey: "composite_score" | "intraday_watch" | "similarity_score" | "five_day_score",
-  hintKey: "composite_hint" | "intraday_watch_hint" | "similarity_score_hint" | "five_day_score_hint",
+  scoreKey: "composite_score" | "intraday_watch" | "similarity_score" | "five_day_score" | "sector_score",
+  hintKey: "composite_hint" | "intraday_watch_hint" | "similarity_score_hint" | "five_day_score_hint" | "sector_score_hint",
 ): string | null {
   const triggers = getStrategyTriggers(row);
   if (triggers.length === 0) return null;
@@ -2106,6 +2108,9 @@ export default function AllMarketMonitorPage() {
       five_day_score: {
         value: (row: DisplayRow) => row.max_five_day_score,
       },
+      sector_score: {
+        value: (row: DisplayRow) => row.max_sector_score,
+      },
       other_sort_value: { value: (row: DisplayRow) => row.other_sort_value },
       realtime_change_pct: {
         value: (row: DisplayRow) => row.realtime_change_pct,
@@ -2751,6 +2756,32 @@ export default function AllMarketMonitorPage() {
                             {renderMetricCellContent(
                               row.max_five_day_score,
                               f5ColHint,
+                            )}
+                          </td>
+                        );
+                      }
+                      case "sector_score": {
+                        const secColHint = getMetricTriggerHint(
+                          row,
+                          "sector_score",
+                          "sector_score_hint",
+                        );
+                        const secWarn =
+                          evaluateHintTone(row.max_sector_score, secColHint) ===
+                          "warn";
+                        return (
+                          <td
+                            key={colKey}
+                            className={
+                              secWarn
+                                ? "all-market-rank-cell all-market-basic-col is-down"
+                                : "all-market-rank-cell all-market-basic-col"
+                            }
+                            title="板块/概念 L2 共振分（由各规则 sector_score 表达式计算，下方为参考门槛）"
+                          >
+                            {renderMetricCellContent(
+                              row.max_sector_score,
+                              secColHint,
                             )}
                           </td>
                         );
@@ -3548,6 +3579,7 @@ export default function AllMarketMonitorPage() {
                         { key: "similarity_rank", label: "相似优势" },
                         { key: "similarity_defense_rank", label: "相似排雷" },
                         { key: "five_day_score", label: "五日排雷" },
+  { key: "sector_score", label: "板块共振" },
                         { key: "return_5d_pct", label: "5日涨幅" },
                         { key: "total_mv_yi", label: "总市值" },
                       ] as readonly MobileSortOption<SortKey>[]
@@ -3823,6 +3855,20 @@ export default function AllMarketMonitorPage() {
                               title="策略五日排雷分（由各规则 five_day_score 表达式计算）"
                             >
                               {renderSortHeader("五日排雷", "five_day_score")}
+                            </th>
+                          );
+                        case "sector_score":
+                          return (
+                            <th
+                              key={colKey}
+                              className="all-market-basic-col"
+                              aria-sort={getAriaSort(
+                                sortKey === "sector_score",
+                                sortDirection,
+                              )}
+                              title="板块/概念 L2 共振分（由各规则 sector_score 表达式计算）"
+                            >
+                              {renderSortHeader("板块共振", "sector_score")}
                             </th>
                           );
                         case "return_5d_pct":

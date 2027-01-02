@@ -14,7 +14,9 @@ use super::{
     download_state,
     five_day_fields::{FIVE_DAY_BAR_INPUT_FIELDS, load_five_day_indicator_defs},
     fundamental_fields::FUNDAMENTAL_RUNTIME_FIELDS,
-    panel, read_with_retry, source_db_path,
+    panel, read_with_retry,
+    sector_fields::SECTOR_RUNTIME_FIELDS,
+    source_db_path,
 };
 
 const INDEX_PREFIXES: &[&str] = &["I", "ISZ", "I300", "I500", "ICY", "I50", "I1000"];
@@ -32,6 +34,10 @@ const INTRADAY_REALTIME_FIELD_NAMES: &[&str] = &[
     "RT_MKT_AVG",
     "RT_MKT_MED",
     "RT_MINS",
+    "RT_SEC_CON_CHG",
+    "RT_SEC_CON_RK",
+    "RT_SEC_IND_CHG",
+    "RT_SEC_IND_RK",
 ];
 
 const CHIP_RATE_FIELDS: &[&str] = &["RATEO", "RATEH", "RATEL", "RATEC"];
@@ -51,6 +57,10 @@ const SCOPED_FIELD_HINTS: &[(&str, &str)] = &[
     ("RT_MKT_AVG", "实时监控模板"),
     ("RT_MKT_MED", "实时监控模板"),
     ("RT_MINS", "实时监控模板"),
+    ("RT_SEC_CON_CHG", "实时监控模板"),
+    ("RT_SEC_CON_RK", "实时监控模板"),
+    ("RT_SEC_IND_CHG", "实时监控模板"),
+    ("RT_SEC_IND_RK", "实时监控模板"),
     ("RANK", "表达式选股 / 实时监控 / 详情图表"),
     ("SCORE", "表达式选股 / 实时监控 / 详情图表"),
     ("S_RANK", "策略相似层 / 表达式选股 / 实时监控 / 详情图表"),
@@ -168,6 +178,9 @@ impl RegionValidationContext {
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
+                for key in SECTOR_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
             }
             ExpressionRegion::ExpressionStockPick | ExpressionRegion::ChartIndicator => {
                 allowed_fields.insert("ZHANG".to_string());
@@ -181,6 +194,9 @@ impl RegionValidationContext {
                     allowed_fields.insert((*key).to_string());
                 }
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
+                for key in SECTOR_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }
@@ -199,6 +215,9 @@ impl RegionValidationContext {
                     allowed_fields.insert((*key).to_string());
                 }
                 for key in FUNDAMENTAL_RUNTIME_FIELDS {
+                    allowed_fields.insert((*key).to_string());
+                }
+                for key in SECTOR_RUNTIME_FIELDS {
                     allowed_fields.insert((*key).to_string());
                 }
             }

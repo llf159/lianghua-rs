@@ -24,12 +24,13 @@ use crate::scoring::{
     CachedRule, evaluate_cached_rule_triggers,
     rule_cache::cache_rule_build,
     tools::{
-        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector, calc_query_need_rows,
-        calc_query_start_date, collect_used_cyq_chen_runtime_keys,
+        CyqChenFieldInjector, FiveDayFieldInjector, FundamentalFieldInjector, SectorFieldInjector,
+        calc_query_need_rows, calc_query_start_date, collect_used_cyq_chen_runtime_keys,
         collect_used_five_day_runtime_keys_with_source, collect_used_fundamental_runtime_keys,
-        cyq_chen_runtime_key_names, fundamental_runtime_key_names, inject_stock_extra_fields,
-        load_st_list, load_total_share_map, preview_optional_cyq_chen_injection_warnings,
-        warmup_rows_estimate,
+        collect_used_sector_runtime_keys, cyq_chen_runtime_key_names,
+        fundamental_runtime_key_names, inject_stock_extra_fields, load_st_list,
+        load_total_share_map, preview_optional_cyq_chen_injection_warnings,
+        sector_runtime_key_names, warmup_rows_estimate,
     },
 };
 
@@ -71,11 +72,14 @@ fn collect_scoring_runtime_keys(rules_cache: &[CachedRule]) -> HashSet<String> {
     let cyq_chen_keys = cyq_chen_runtime_key_names();
     let fundamental_keys = fundamental_runtime_key_names();
     let used_fundamental = collect_used_fundamental_runtime_keys(&programs);
+    let sector_keys = sector_runtime_key_names();
+    let used_sector = collect_used_sector_runtime_keys(&programs);
     let injected_keys = ["ZHANG", "TOTAL_MV_YI"]
         .iter()
         .copied()
         .chain(cyq_chen_keys)
         .chain(fundamental_keys)
+        .chain(sector_keys)
         .collect::<Vec<_>>();
 
     let mut keys = collect_runtime_keys_from_expr_programs(
@@ -86,8 +90,17 @@ fn collect_scoring_runtime_keys(rules_cache: &[CachedRule]) -> HashSet<String> {
             aliases: &[],
         },
     );
-    if used_fundamental.contains("FREE_MV") {
+    if used_fundamental.contains("FREE_MV")
+        || used_sector.contains("SEC_REL_IND20")
+        || used_sector.contains("SEC_REL_IND60")
+        || used_sector.contains("SEC_REL_CON20")
+    {
         keys.insert("C".to_string());
+    }
+    if used_sector.contains("SEC_REL_IND_MF5") || used_sector.contains("SEC_REL_CON_MF5") {
+        for mf_key in ["AMOUNT", "B_LG_A", "S_LG_A", "B_ELG_A", "S_ELG_A"] {
+            keys.insert(mf_key.to_string());
+        }
     }
     keys
 }
@@ -178,6 +191,7 @@ fn eval_stock_group_batch(
     cyq_chen_injector: &CyqChenFieldInjector,
     fundamental_injector: &FundamentalFieldInjector,
     five_day_injector: &FiveDayFieldInjector,
+    sector_injector: &SectorFieldInjector,
     ts_group: &[String],
     check_stop: bool,
 ) -> Result<TriggerBatch, String> {
@@ -210,6 +224,7 @@ fn eval_stock_group_batch(
     let _ = cyq_chen_injector.inject_batch(&mut stock_rows);
     let _ = fundamental_injector.inject_batch(&mut stock_rows);
     let _ = five_day_injector.inject_batch(&mut stock_rows);
+    let _ = sector_injector.inject_batch(&mut stock_rows);
 
     let mut group_batch = TriggerBatch::default();
     for (ts_code, mut row) in stock_rows {
@@ -276,6 +291,7 @@ pub fn scoring_all_to_db(
         .collect::<Vec<_>>();
     let used_cyq_chen_keys = collect_used_cyq_chen_runtime_keys(&programs);
     let used_fundamental_keys = collect_used_fundamental_runtime_keys(&programs);
+    let used_sector_keys = collect_used_sector_runtime_keys(&programs);
     let used_five_day_keys = collect_used_five_day_runtime_keys_with_source(source_dir, &programs);
     let warnings = preview_optional_cyq_chen_injection_warnings(
         source_dir,
@@ -372,6 +388,7 @@ pub fn scoring_all_to_db(
             CyqChenFieldInjector::new(source_dir, &used_cyq_chen_keys),
             FundamentalFieldInjector::new(source_dir, &used_fundamental_keys),
             FiveDayFieldInjector::new(source_dir, &used_five_day_keys),
+            SectorFieldInjector::new(source_dir, &used_sector_keys),
         ));
         let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
         let res = compute_pool.install(|| {
@@ -384,6 +401,7 @@ pub fn scoring_all_to_db(
                         sources.1.try_clone()?,
                         sources.2.try_clone()?,
                         sources.3.try_clone()?,
+                        sources.4.try_clone()?,
                     ))
                 },
                 |worker, ts_group| -> Result<(), String> {
@@ -394,6 +412,7 @@ pub fn scoring_all_to_db(
                         cyq_chen_injector,
                         fundamental_injector,
                         five_day_injector,
+                        sector_injector,
                     ) = worker.as_ref().map_err(Clone::clone)?;
                     let batch = eval_stock_group_batch(
                         worker_reader,
@@ -408,6 +427,7 @@ pub fn scoring_all_to_db(
                         cyq_chen_injector,
                         fundamental_injector,
                         five_day_injector,
+                        sector_injector,
                         ts_group,
                         true,
                     )?;
@@ -499,6 +519,8 @@ mod tests {
             similarity_score_hint: None,
             five_day_score: None,
             five_day_score_hint: None,
+            sector_score: None,
+            sector_score_hint: None,
             composite_weights: None,
             composite_hint: None,
         }])
