@@ -653,7 +653,11 @@ impl TushareClient {
             adj_type,
             with_factors,
         )?;
-        let indicators = calc_one_stock_inds(&source_dir, &rows)?;
+        let indicators = if rows.is_empty() {
+            HashMap::new()
+        } else {
+            calc_one_stock_inds(&source_dir, &rows)?
+        };
 
         println!("下载完成:{:?}", &ts_code);
         Ok(PreparedStockDownload {
@@ -674,7 +678,11 @@ impl TushareClient {
         end_date: String,
     ) -> Result<PreparedStockDownload, String> {
         let rows = self.fetch_single_index_bar(&ts_code, &start_date, &end_date)?;
-        let indicators = calc_one_stock_inds(&source_dir, &rows)?;
+        let indicators = if rows.is_empty() {
+            HashMap::new()
+        } else {
+            calc_one_stock_inds(&source_dir, &rows)?
+        };
 
         println!("指数下载完成:{:?}", &ts_code);
         Ok(PreparedStockDownload {

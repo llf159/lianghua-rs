@@ -704,6 +704,42 @@ pub fn query_stock_max_trade_dates(conn: &Connection) -> Result<HashMap<String, 
     Ok(out)
 }
 
+/// 查询 `trade_date >= min_trade_date` 窗口内存在上午盘缺失（`MIN(minute) >= 1300`）
+/// 或尾盘残缺（`MAX(minute) < 1455`）的股票，返回每只股票最早的残缺交易日。
+pub fn query_recent_incomplete_trade_dates(
+    conn: &Connection,
+    min_trade_date: &str,
+) -> Result<HashMap<String, String>, String> {
+    let Some(min_td) = parse_trade_date_i32(min_trade_date) else {
+        return Ok(HashMap::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT ts_code, MIN(trade_date) \
+             FROM ( \
+                 SELECT ts_code, trade_date, MIN(minute) AS min_m, MAX(minute) AS max_m \
+                 FROM minute_intraday_bars \
+                 WHERE trade_date >= ? \
+                 GROUP BY ts_code, trade_date \
+             ) \
+             WHERE min_m >= 1300 OR max_m < 1455 \
+             GROUP BY ts_code",
+        )
+        .map_err(|error| format!("查询最近残缺分钟日期失败: {error}"))?;
+    let mut rows = stmt
+        .query(params![min_td])
+        .map_err(|error| format!("执行最近残缺分钟日期查询失败: {error}"))?;
+    let mut out = HashMap::new();
+    while let Ok(Some(row)) = rows.next() {
+        if let (Ok(code), Ok(min_inc_td)) = (row.get::<_, String>(0), row.get::<_, i32>(1))
+            && !code.is_empty()
+        {
+            out.insert(code, format_trade_date_i32(min_inc_td));
+        }
+    }
+    Ok(out)
+}
+
 pub fn query_five_day_intraday_db_summary(
     source_dir: &str,
 ) -> Result<FiveDayIntradayDbSummary, String> {

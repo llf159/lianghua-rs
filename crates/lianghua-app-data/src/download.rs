@@ -2331,6 +2331,20 @@ pub fn run_prepared_five_day_intraday_download(
         .map(|(source, count)| format!("{} {} 只", source.label(), count))
         .collect();
     completion_details.sort();
+    if summary.skipped_stocks > 0 {
+        let target_label = summary.target_trade_date.as_deref().unwrap_or("最新交易日");
+        if summary.total_stocks == 0 {
+            completion_details.push(format!(
+                "已是最新（目标 {target_label}），跳过全部 {} 只",
+                summary.skipped_stocks
+            ));
+        } else {
+            completion_details.push(format!(
+                "已跳过最新 {} 只（目标 {target_label}）",
+                summary.skipped_stocks
+            ));
+        }
+    }
     if summary.saved_ind_rows > 0 {
         completion_details.push(format!("已计算五日指标 {} 条", summary.saved_ind_rows));
     }

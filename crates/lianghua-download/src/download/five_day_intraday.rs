@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{Local, Timelike};
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday};
 pub use lianghua_provider::crawler::five_day_intraday::FiveDaySourceStatus;
 use lianghua_provider::crawler::five_day_intraday::{
     FiveDayBatchConfig, FiveDayIntradayData, FiveDayIntradaySource,
@@ -18,7 +18,8 @@ use crate::{
     data::{
         five_day_fields::load_five_day_indicator_defs,
         five_day_intraday_data::{
-            checkpoint_five_day_intraday, open_five_day_intraday_db, query_stock_max_trade_dates,
+            checkpoint_five_day_intraday, open_five_day_intraday_db,
+            query_recent_incomplete_trade_dates, query_stock_max_trade_dates,
             recompute_minute_indicators_for_updates, upsert_minute_intraday_batch,
         },
         load_stock_list, load_trade_date_list,
@@ -28,6 +29,7 @@ use crate::{
 
 const INITIAL_SEED_DAYS: usize = 40;
 const MAX_BACKFILL_DAYS: usize = 40;
+const RECENT_INTEGRITY_CHECK_DAYS: usize = 5;
 
 static LATEST_FIVE_DAY_SOURCE_STATUSES: OnceLock<Mutex<Vec<FiveDaySourceStatus>>> = OnceLock::new();
 
@@ -72,6 +74,8 @@ impl Default for FiveDayIntradayDownloadConfig {
 #[derive(Debug, Clone, Default)]
 pub struct FiveDayIntradayDownloadSummary {
     pub total_stocks: usize,
+    pub skipped_stocks: usize,
+    pub target_trade_date: Option<String>,
     pub succeeded_stocks: usize,
     pub failed_stocks: usize,
     pub saved_bars: usize,
@@ -99,39 +103,119 @@ fn emit_progress(
     }
 }
 
-/// 按每只股票本地最新日期与交易日历分别计算缺口天数，避免单只股票偶发失败后中间漏日：
-/// - 尚未入库的标的：拉最近 5 个交易日作为初始种子；
-/// - 正常日更（缺口 <= 1 天）：仅拉最近 1 个交易日；
-/// - 断档（>= 2 天）：按各自缺口天数精准回补，最多一次 40 个交易日。
+fn resolve_five_day_target_trade_date(
+    trade_dates: Option<&[String]>,
+    now_beijing: NaiveDateTime,
+) -> String {
+    let today_ymd = now_beijing.format("%Y%m%d").to_string();
+    let secs = now_beijing.time().num_seconds_from_midnight();
+    let after_close = secs >= 15 * 3600 + 5 * 60;
+
+    if let Some(dates) = trade_dates.filter(|d| !d.is_empty()) {
+        let max_cal_date = dates.iter().map(String::as_str).max().unwrap_or("");
+        if max_cal_date >= today_ymd.as_str() {
+            let today_is_trade = dates.iter().any(|d| d == &today_ymd);
+            if today_is_trade && after_close {
+                return today_ymd;
+            }
+            if let Some(prev) = dates
+                .iter()
+                .filter(|d| d.as_str() < today_ymd.as_str())
+                .max()
+            {
+                return prev.clone();
+            }
+            return today_ymd;
+        }
+    }
+
+    let mut d = now_beijing.date();
+    let is_weekend = matches!(d.weekday(), Weekday::Sat | Weekday::Sun);
+    if !is_weekend && after_close {
+        return d.format("%Y%m%d").to_string();
+    }
+    if !is_weekend {
+        d -= chrono::Duration::days(1);
+    }
+    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        d -= chrono::Duration::days(1);
+    }
+    d.format("%Y%m%d").to_string()
+}
+
+/// 按每只股票本地已完整收盘的最新日期、最近窗口残缺日与目标交易日分别计算缺口天数：
+/// - 已覆盖目标交易日且最近窗口无残缺：跳过不拉取；
+/// - 尚未入库的标的：拉最近 `INITIAL_SEED_DAYS` 个交易日作为初始种子；
+/// - 存在尾部缺口或最近窗口内存在半天/残缺日：按需扩展拉取天数覆盖至最早缺口日，最多 `MAX_BACKFILL_DAYS`。
 fn infer_per_stock_fetch_days(
     ts_codes: &[String],
     stock_max_dates: &HashMap<String, String>,
+    recent_incomplete_dates: &HashMap<String, String>,
     trade_dates: Option<&[String]>,
+    target_trade_date: &str,
 ) -> HashMap<String, usize> {
-    let today = Local::now().format("%Y%m%d").to_string();
-    let mut out = HashMap::with_capacity(ts_codes.len());
+    let cal_covers_target = trade_dates
+        .and_then(|dates| dates.iter().map(String::as_str).max())
+        .is_some_and(|max_d| max_d >= target_trade_date);
+    let mut out = HashMap::new();
     for code in ts_codes {
-        let days = match stock_max_dates.get(code) {
+        let gap_days = match stock_max_dates.get(code) {
             None => INITIAL_SEED_DAYS,
             Some(max_date) => {
-                if let Some(dates) = trade_dates {
-                    let gap = dates
+                if max_date.as_str() >= target_trade_date {
+                    0
+                } else if cal_covers_target {
+                    let dates = trade_dates.unwrap_or(&[]);
+                    dates
                         .iter()
-                        .filter(|d| d.as_str() > max_date.as_str() && d.as_str() <= today.as_str())
-                        .count();
-                    if gap <= 1 {
-                        1
-                    } else {
-                        gap.min(MAX_BACKFILL_DAYS)
-                    }
-                } else if max_date.as_str() >= today.as_str() {
-                    1
+                        .filter(|d| {
+                            d.as_str() > max_date.as_str() && d.as_str() <= target_trade_date
+                        })
+                        .count()
+                        .min(MAX_BACKFILL_DAYS)
                 } else {
-                    INITIAL_SEED_DAYS
+                    match (
+                        NaiveDate::parse_from_str(max_date, "%Y%m%d"),
+                        NaiveDate::parse_from_str(target_trade_date, "%Y%m%d"),
+                    ) {
+                        (Ok(a), Ok(b)) => {
+                            ((b - a).num_days().max(1) as usize).min(MAX_BACKFILL_DAYS)
+                        }
+                        _ => INITIAL_SEED_DAYS,
+                    }
                 }
             }
         };
-        out.insert(code.clone(), days);
+        let repair_days = match recent_incomplete_dates.get(code) {
+            Some(inc_date) if inc_date.as_str() <= target_trade_date => {
+                if cal_covers_target {
+                    let dates = trade_dates.unwrap_or(&[]);
+                    dates
+                        .iter()
+                        .filter(|d| {
+                            d.as_str() >= inc_date.as_str() && d.as_str() <= target_trade_date
+                        })
+                        .count()
+                        .max(1)
+                        .min(MAX_BACKFILL_DAYS)
+                } else {
+                    match (
+                        NaiveDate::parse_from_str(inc_date, "%Y%m%d"),
+                        NaiveDate::parse_from_str(target_trade_date, "%Y%m%d"),
+                    ) {
+                        (Ok(a), Ok(b)) => {
+                            ((b - a).num_days().max(0) as usize + 1).min(MAX_BACKFILL_DAYS)
+                        }
+                        _ => RECENT_INTEGRITY_CHECK_DAYS,
+                    }
+                }
+            }
+            _ => 0,
+        };
+        let days = gap_days.max(repair_days).min(MAX_BACKFILL_DAYS);
+        if days > 0 {
+            out.insert(code.clone(), days);
+        }
     }
     out
 }
@@ -160,9 +244,68 @@ pub fn download_five_day_intraday(
         let guard = conn.lock().unwrap();
         query_stock_max_trade_dates(&guard).unwrap_or_default()
     };
+    let now_beijing = Utc::now()
+        .with_timezone(&FixedOffset::east_opt(8 * 3600).expect("valid UTC+8"))
+        .naive_local();
     let trade_dates = load_trade_date_list(config.source_dir.as_str()).ok();
-    let per_stock_fetch_days =
-        infer_per_stock_fetch_days(&ts_codes, &stock_max_dates, trade_dates.as_deref());
+    let target_trade_date =
+        resolve_five_day_target_trade_date(trade_dates.as_deref(), now_beijing);
+    let recent_check_start_date = trade_dates
+        .as_deref()
+        .and_then(|dates| {
+            let mut eligible: Vec<&str> = dates
+                .iter()
+                .map(String::as_str)
+                .filter(|d| *d <= target_trade_date.as_str())
+                .collect();
+            eligible.sort_unstable();
+            eligible
+                .get(eligible.len().saturating_sub(RECENT_INTEGRITY_CHECK_DAYS))
+                .map(|d| (*d).to_string())
+        })
+        .unwrap_or_else(|| {
+            NaiveDate::parse_from_str(&target_trade_date, "%Y%m%d")
+                .map(|d| (d - chrono::Duration::days(10)).format("%Y%m%d").to_string())
+                .unwrap_or_else(|_| target_trade_date.clone())
+        });
+    let recent_incomplete_dates = {
+        let guard = conn.lock().unwrap();
+        query_recent_incomplete_trade_dates(&guard, &recent_check_start_date).unwrap_or_default()
+    };
+    let total_all = ts_codes.len();
+    let per_stock_fetch_days = infer_per_stock_fetch_days(
+        &ts_codes,
+        &stock_max_dates,
+        &recent_incomplete_dates,
+        trade_dates.as_deref(),
+        target_trade_date.as_str(),
+    );
+    let pending_ts_codes: Vec<String> = ts_codes
+        .into_iter()
+        .filter(|code| per_stock_fetch_days.contains_key(code))
+        .collect();
+    let skipped_stocks = total_all.saturating_sub(pending_ts_codes.len());
+
+    if pending_ts_codes.is_empty() {
+        update_five_day_source_statuses(Vec::new());
+        emit_progress(
+            progress_cb,
+            "five_day_intraday_done",
+            total_all,
+            total_all,
+            None,
+            format!(
+                "分钟行情已是最新（目标交易日 {target_trade_date}，共 {total_all} 只股票），无需重复拉取"
+            ),
+        );
+        return Ok(FiveDayIntradayDownloadSummary {
+            total_stocks: 0,
+            skipped_stocks,
+            target_trade_date: Some(target_trade_date),
+            ..Default::default()
+        });
+    }
+
     let max_fetch_days = per_stock_fetch_days
         .values()
         .copied()
@@ -190,11 +333,10 @@ pub fn download_five_day_intraday(
     };
     let ths_dates = if config.include_tonghuashun {
         sources.push(FiveDayIntradaySource::Tonghuashun);
-        let today = Local::now().format("%Y%m%d").to_string();
         trade_dates.map(|dates| {
             dates
                 .into_iter()
-                .filter(|d| d.as_str() <= today.as_str())
+                .filter(|d| d.as_str() <= target_trade_date.as_str())
                 .collect::<Vec<_>>()
         })
     } else {
@@ -227,7 +369,7 @@ pub fn download_five_day_intraday(
     let five_day_ind_defs = load_five_day_indicator_defs(config.source_dir.as_str());
     let ind_def_count = five_day_ind_defs.len();
 
-    let total = ts_codes.len();
+    let total = pending_ts_codes.len();
     let mode_label = if max_fetch_days <= 1 {
         "日更 1 日".to_string()
     } else if min_fetch_days == max_fetch_days {
@@ -235,18 +377,24 @@ pub fn download_five_day_intraday(
     } else {
         format!("按股补齐 {min_fetch_days}~{max_fetch_days} 日")
     };
+    let skip_note = if skipped_stocks > 0 {
+        format!("，已跳过最新 {skipped_stocks} 只")
+    } else {
+        String::new()
+    };
     emit_progress(
         progress_cb,
         "download_five_day_intraday",
         0,
         total,
         None,
-        format!("开始多源并发同步分钟行情（{mode_label}，完整 OHLC），共 {total} 只股票"),
+        format!(
+            "开始多源并发同步分钟行情（{mode_label}，目标 {target_trade_date}），需同步 {total} 只股票{skip_note}"
+        ),
     );
 
-    let now_local = Local::now();
-    let today_ymd = now_local.format("%Y%m%d").to_string();
-    let secs_today = now_local.time().num_seconds_from_midnight();
+    let today_ymd = now_beijing.format("%Y%m%d").to_string();
+    let secs_today = now_beijing.time().num_seconds_from_midnight();
     let skip_incomplete_today = (9 * 3600 + 15 * 60..15 * 3600 + 5 * 60).contains(&secs_today);
 
     let buffer: Mutex<Vec<FiveDayIntradayData>> = Mutex::new(Vec::with_capacity(64));
@@ -263,7 +411,7 @@ pub fn download_five_day_intraday(
     };
 
     let batch_summary = fetch_five_day_intraday_batch_with_status(
-        &ts_codes,
+        &pending_ts_codes,
         &batch_config,
         should_stop,
         |res, statuses| {
@@ -278,6 +426,16 @@ pub fn download_five_day_intraday(
                     if skip_incomplete_today {
                         data.days.retain(|d| d.trade_date != today_ymd);
                     }
+                    // 过滤停牌占位日（单根且无成交量）以及条数边界截断出的半天数据（上午 0 根、仅下午盘）。
+                    data.days.retain(|d| {
+                        let is_suspended_placeholder =
+                            d.bars.len() == 1 && d.bars[0].vol_shares <= 0.0;
+                        let has_morning = d.bars.iter().any(|b| {
+                            let compact = b.minute.trim().replace(':', "");
+                            compact.len() >= 4 && &compact[..4] < "1300"
+                        });
+                        !is_suspended_placeholder && has_morning
+                    });
                     if data.days.is_empty() {
                         code
                     } else {
@@ -402,6 +560,8 @@ pub fn download_five_day_intraday(
 
     Ok(FiveDayIntradayDownloadSummary {
         total_stocks: total,
+        skipped_stocks,
+        target_trade_date: Some(target_trade_date),
         succeeded_stocks: batch_summary.succeeded,
         failed_stocks: batch_summary.failed,
         saved_bars: total_bars,
@@ -414,6 +574,60 @@ pub fn download_five_day_intraday(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_date_and_skip_logic() {
+        let cal = vec![
+            "20260414".to_string(),
+            "20260415".to_string(),
+            "20260416".to_string(),
+            "20260417".to_string(),
+        ];
+        // 交易日盘前 -> 上一交易日
+        let pre_open =
+            NaiveDateTime::parse_from_str("20260417 08:30:00", "%Y%m%d %H:%M:%S").unwrap();
+        assert_eq!(
+            resolve_five_day_target_trade_date(Some(&cal), pre_open),
+            "20260416"
+        );
+        // 交易日收盘后 -> 当日
+        let post_close =
+            NaiveDateTime::parse_from_str("20260417 15:10:00", "%Y%m%d %H:%M:%S").unwrap();
+        assert_eq!(
+            resolve_five_day_target_trade_date(Some(&cal), post_close),
+            "20260417"
+        );
+
+        let codes = vec![
+            "000001.SZ".to_string(),
+            "000002.SZ".to_string(),
+            "000003.SZ".to_string(),
+            "000004.SZ".to_string(),
+        ];
+        let mut max_dates = HashMap::new();
+        max_dates.insert("000001.SZ".to_string(), "20260417".to_string()); // 已最新 -> 跳过
+        max_dates.insert("000002.SZ".to_string(), "20260416".to_string()); // 缺 1 天
+        max_dates.insert("000003.SZ".to_string(), "20260414".to_string()); // 缺 3 天
+        // 000004.SZ 未入库 -> INITIAL_SEED_DAYS
+
+        let mut incomplete = HashMap::new();
+        incomplete.insert("000001.SZ".to_string(), "20260416".to_string()); // 最新已到 0417，但 0416 残缺 -> 需拉 2 天
+        let plan = infer_per_stock_fetch_days(
+            &codes,
+            &max_dates,
+            &HashMap::new(),
+            Some(&cal),
+            "20260417",
+        );
+        assert!(!plan.contains_key("000001.SZ"));
+        assert_eq!(plan.get("000002.SZ"), Some(&1));
+        assert_eq!(plan.get("000003.SZ"), Some(&3));
+        assert_eq!(plan.get("000004.SZ"), Some(&INITIAL_SEED_DAYS));
+
+        let plan_repair =
+            infer_per_stock_fetch_days(&codes, &max_dates, &incomplete, Some(&cal), "20260417");
+        assert_eq!(plan_repair.get("000001.SZ"), Some(&2));
+    }
 
     #[test]
     #[ignore = "manual sync into LIANGHUA_SOURCE_DIR"]
