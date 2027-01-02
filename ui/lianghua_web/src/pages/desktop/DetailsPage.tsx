@@ -74,6 +74,7 @@ import {
 } from "../../shared/tradeDate";
 
 import {
+  ConceptText,
   filterConceptItems,
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
@@ -243,10 +244,6 @@ function buildOverviewRows(
       value: formatFieldValue(overview?.trade_date ?? fallbackDate),
     },
     { label: "总市值(亿)", value: formatFieldValue(overview?.total_mv_yi) },
-    {
-      label: "最相似概念",
-      value: formatFieldValue(overview?.most_related_concept),
-    },
   ];
 }
 
@@ -328,11 +325,17 @@ function renderFieldGrid(rows: FieldRow[]) {
 function OverviewSummarySection({
   rows,
   conceptText,
+  conceptRaw,
+  coreConcept,
+  excludedConcepts,
   conceptCount,
   overviewCardRef,
 }: {
   rows: FieldRow[];
   conceptText: string;
+  conceptRaw: string | undefined;
+  coreConcept: string | undefined;
+  excludedConcepts: readonly string[];
   conceptCount: number;
   overviewCardRef: { current: HTMLElement | null };
 }) {
@@ -354,7 +357,11 @@ function OverviewSummarySection({
           <div className="details-concept-panel">
             {conceptCount > 0 ? (
               <div className="details-concept-text" title={conceptText}>
-                {conceptText}
+                <ConceptText
+                  concept={conceptRaw}
+                  coreConcept={coreConcept}
+                  excludedConcepts={excludedConcepts}
+                />
               </div>
             ) : (
               <div className="details-empty details-empty-soft">
@@ -2291,6 +2298,9 @@ export default function DetailsPage({
         <OverviewSummarySection
           rows={overviewRows}
           conceptText={conceptText}
+          conceptRaw={detailData?.overview?.concept}
+          coreConcept={detailData?.overview?.core_concept}
+          excludedConcepts={excludedConcepts}
           conceptCount={conceptItems.length}
           overviewCardRef={overviewCardRef}
         />

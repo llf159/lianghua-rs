@@ -245,8 +245,7 @@ pub fn sync_single_source_concepts(
                     .cloned()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| cols.get(1).map(|s| s.trim()).unwrap_or("").to_string());
-                let core = cols.get(3).map(|s| s.trim()).unwrap_or("").to_string();
-                fetched.insert(ts_code.to_string(), (name, concept, core));
+                fetched.insert(ts_code.to_string(), (name, concept, String::new()));
             }
         }
         ConceptSource::Cls => {

@@ -15,7 +15,7 @@ use crate::trigger_similarity::{
 };
 
 use duckdb::Connection;
-use lianghua_app_shared::build_concepts_map;
+use lianghua_app_shared::{build_concepts_map, build_core_concepts_map};
 use lianghua_app_shared::build_industry_map;
 use lianghua_app_shared::build_name_map;
 use lianghua_app_shared::canonical_ts_code;
@@ -195,6 +195,7 @@ pub fn get_strategy_trigger_similarity_page(
     };
     let industry_map = build_industry_map(&source_path).unwrap_or_default();
     let concept_map = build_concepts_map(&source_path).unwrap_or_default();
+    let core_concept_map = build_core_concepts_map(&source_path).unwrap_or_default();
     let mut items = Vec::new();
     let mut evaluated_anchor_count = 0;
     let mut candidate_anchor_iter = candidate_anchors.into_iter();
@@ -229,6 +230,7 @@ pub fn get_strategy_trigger_similarity_page(
                     name: name_map.get(&sample.anchor.ts_code).cloned(),
                     industry: industry_map.get(&sample.anchor.ts_code).cloned(),
                     concept: concept_map.get(&sample.anchor.ts_code).cloned(),
+                    core_concept: core_concept_map.get(&sample.anchor.ts_code).cloned(),
                     ts_code: sample.anchor.ts_code,
                     candidate_start_trade_date: sample.anchor.start_trade_date,
                     candidate_end_trade_date: sample.anchor.end_trade_date,
@@ -294,6 +296,7 @@ pub fn get_strategy_trigger_similarity_page(
             name: name_map.get(&resolved_ts_code).cloned(),
             industry: industry_map.get(&resolved_ts_code).cloned(),
             concept: concept_map.get(&resolved_ts_code).cloned(),
+            core_concept: core_concept_map.get(&resolved_ts_code).cloned(),
             ts_code: resolved_ts_code,
             start_trade_date: target_start_date,
             end_trade_date: resolved_trade_date,

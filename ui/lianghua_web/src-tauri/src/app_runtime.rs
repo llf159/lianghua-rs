@@ -2334,7 +2334,6 @@ pub fn run() {
             data_download_bridge::run_shareholder_count_download,
             data_download_bridge::run_missing_stock_repair,
             data_download_bridge::run_ths_concept_download,
-            data_download_bridge::run_concept_most_related_repair,
             data_download_bridge::run_multi_source_concept_sync,
             data_download_bridge::get_active_concept_source,
             data_download_bridge::set_active_concept_source,

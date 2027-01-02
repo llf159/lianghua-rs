@@ -19,6 +19,7 @@ import {
 import DetailsLink from '../../shared/DetailsLink'
 import type { DetailsNavigationItem } from '../../shared/detailsLinkState'
 import {
+  ConceptText,
   formatConceptText,
   useConceptExclusions,
 } from '../../shared/conceptExclusions'
@@ -861,7 +862,11 @@ export default function StrategyTriggerSimilarityPage() {
                       </td>
                       <td>{displayText(row.industry)}</td>
                       <td className="trigger-sim-concept-cell" title={conceptText}>
-                        {conceptText}
+                        <ConceptText
+                          concept={row.concept}
+                          coreConcept={row.coreConcept}
+                          excludedConcepts={excludedConcepts}
+                        />
                       </td>
                       <td>{formatNumber(row.similarityScore, 1)}</td>
                       <td>{formatNumber(row.priceVolumeSimilarity, 1)}</td>

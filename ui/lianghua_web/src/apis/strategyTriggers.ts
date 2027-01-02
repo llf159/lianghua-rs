@@ -26,6 +26,7 @@ export type StrategyTriggerViewRow = {
   totalMvYi?: number | null;
   industry?: string;
   concept: string;
+  coreConcept?: string;
   cyqQ?: number | null;
   cyqG?: number | null;
   cyqU?: number | null;

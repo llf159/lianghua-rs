@@ -164,6 +164,14 @@ const DATASET_OPTIONS: DatasetOption[] = [
     supportsTsCode: false,
   },
   {
+    id: 'stock-concepts-multi-csv',
+    label: '多源概念 CSV',
+    description: '查看 stock_concepts_multi.csv（含财联社/同花顺/东方财富及核心概念列）。',
+    requiredFileId: 'multi-concepts',
+    supportsTradeDate: false,
+    supportsTsCode: true,
+  },
+  {
     id: 'stock-concepts-csv',
     label: '同花顺概念 CSV',
     description: '查看 stock_concepts.csv。',

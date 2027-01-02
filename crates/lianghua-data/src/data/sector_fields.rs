@@ -220,6 +220,36 @@ pub fn load_multi_concept_maps(
     (all_map, core_map)
 }
 
+/// Loads `core_concept` map strictly from `stock_concepts_multi.csv` for the requested source
+/// (no fallback to legacy `stock_concepts.csv`).
+pub fn load_multi_core_concept_map(source_dir: &str, source: &str) -> HashMap<String, String> {
+    let norm = normalize_concept_source(source).unwrap_or(DEFAULT_CONCEPT_SOURCE);
+    let mut out = HashMap::new();
+    let multi_path = multi_concepts_path(source_dir);
+    if !multi_path.is_file() {
+        return out;
+    }
+    if let Ok(mut reader) = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_path(&multi_path)
+    {
+        for rec in reader.records().flatten() {
+            let row_src = rec.get(0).map(str::trim).unwrap_or("");
+            if !row_src.eq_ignore_ascii_case(norm) {
+                continue;
+            }
+            let Some(ts_code) = rec.get(1).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let core = rec.get(4).map(str::trim).unwrap_or("");
+            if !core.is_empty() {
+                out.insert(ts_code.to_string(), core.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct SectorCache {
     stock_industry: HashMap<String, String>,

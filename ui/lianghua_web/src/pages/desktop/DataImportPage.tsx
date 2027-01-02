@@ -39,7 +39,7 @@ const MANAGED_SOURCE_FILE_GROUPS = [
     id: 'base',
     label: '基础数据',
     description: '行情、证券基础信息、交易日历与概念映射。',
-    fileIds: ['source-db', 'stock-list', 'trade-calendar', 'ths-concepts'],
+    fileIds: ['source-db', 'stock-list', 'trade-calendar', 'multi-concepts', 'ths-concepts'],
   },
   {
     id: 'derived',
@@ -51,7 +51,7 @@ const MANAGED_SOURCE_FILE_GROUPS = [
     id: 'config',
     label: '配置与策略',
     description: '指标、图表及策略配置；策略内容仍在对应策略页维护。',
-    fileIds: ['indicator-config', 'chart-indicator-config', 'score-rule', 'chip-change-rule'],
+    fileIds: ['indicator-config', 'chart-indicator-config', 'concept-source-config', 'score-rule', 'chip-change-rule'],
   },
 ] as const satisfies ReadonlyArray<{
   id: string

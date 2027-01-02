@@ -236,37 +236,45 @@ fn load_group_labels(
         ));
     }
     let mut groups = BTreeMap::new();
-    for (key, path, column) in [
-        ("INDUSTRY_ID", stock_list_path(source), "industry"),
-        (
-            "CONCEPT_ID",
-            super::ths_concepts_path(source),
-            "most_related_concept",
-        ),
-    ] {
-        if !inputs.contains(key) {
-            continue;
-        }
-        let labels = groups.entry(key.to_string()).or_insert_with(BTreeMap::new);
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+    if inputs.contains("INDUSTRY_ID") {
+        let path = stock_list_path(source);
+        let labels = groups
+            .entry("INDUSTRY_ID".to_string())
+            .or_insert_with(BTreeMap::new);
+        if let Some(file) = match std::fs::File::open(&path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("读取分组资料{}失败:{error}", path.display())),
-        };
-        let mut reader = csv::Reader::from_reader(file);
-        let headers = reader.headers().map_err(|e| e.to_string())?.clone();
-        let Some(code) = headers.iter().position(|name| name.trim() == "ts_code") else {
-            continue;
-        };
-        let Some(value) = headers.iter().position(|name| name.trim() == column) else {
-            continue;
-        };
-        for row in reader.records() {
-            let row = row.map_err(|e| format!("解析分组资料{}失败:{e}", path.display()))?;
-            let code = row.get(code).unwrap_or_default().trim();
-            let label = row.get(value).unwrap_or_default().trim();
-            if !code.is_empty() && !label.is_empty() {
-                labels.insert(code.to_string(), label.to_string());
+        } {
+            let mut reader = csv::Reader::from_reader(file);
+            let headers = reader.headers().map_err(|e| e.to_string())?.clone();
+            if let (Some(code), Some(value)) = (
+                headers.iter().position(|name| name.trim() == "ts_code"),
+                headers.iter().position(|name| name.trim() == "industry"),
+            ) {
+                for row in reader.records() {
+                    let row = row.map_err(|e| format!("解析分组资料{}失败:{e}", path.display()))?;
+                    let code = row.get(code).unwrap_or_default().trim();
+                    let label = row.get(value).unwrap_or_default().trim();
+                    if !code.is_empty() && !label.is_empty() {
+                        labels.insert(code.to_string(), label.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if inputs.contains("CONCEPT_ID") {
+        let labels = groups
+            .entry("CONCEPT_ID".to_string())
+            .or_insert_with(BTreeMap::new);
+        let active_source = super::sector_fields::load_active_concept_source(source);
+        let (_, core_map) = super::sector_fields::load_multi_concept_maps(source, &active_source);
+        for (code, items) in core_map {
+            if let Some(first) = items.into_iter().next() {
+                let first = first.trim().to_string();
+                if !code.is_empty() && !first.is_empty() {
+                    labels.insert(code, first);
+                }
             }
         }
     }

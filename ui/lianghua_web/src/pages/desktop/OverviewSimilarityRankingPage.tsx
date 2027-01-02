@@ -10,6 +10,7 @@ import {
 import DetailsLink from '../../shared/DetailsLink'
 import type { DetailsNavigationItem } from '../../shared/detailsLinkState'
 import {
+  ConceptText,
   formatConceptText,
   useConceptExclusions,
 } from '../../shared/conceptExclusions'
@@ -486,7 +487,6 @@ export default function OverviewSimilarityRankingPage() {
           {isMobile ? (
             <div className="m-stock-card-list">
               {data.items.map((row) => {
-                const conceptText = formatConceptText(row.concept, excludedConcepts)
                 const recentTriggersText = (row.recentTriggers3d ?? []).join('、')
                 const successMatch = row.topMatches.find((match) => match.templateClass > 0)
                 const failureMatch = row.topMatches.find((match) => match.templateClass < 0)
@@ -591,7 +591,11 @@ export default function OverviewSimilarityRankingPage() {
                         </div>
                         <div>
                           <strong>概念：</strong>
-                          {conceptText || '--'}
+                          <ConceptText
+                            concept={row.concept}
+                            coreConcept={row.coreConcept}
+                            excludedConcepts={excludedConcepts}
+                          />
                         </div>
                       </div>
                     }
@@ -691,7 +695,11 @@ export default function OverviewSimilarityRankingPage() {
                         {renderTemplateMatch('跑输', failureMatch, 'failure')}
                       </td>
                       <td className="trigger-sim-concept-cell" title={conceptText}>
-                        {conceptText}
+                        <ConceptText
+                          concept={row.concept}
+                          coreConcept={row.coreConcept}
+                          excludedConcepts={excludedConcepts}
+                        />
                       </td>
                     </tr>
                   )

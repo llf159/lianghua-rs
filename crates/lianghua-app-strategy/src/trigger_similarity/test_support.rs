@@ -9,6 +9,7 @@ pub(in crate::trigger_similarity) fn similarity_row(
         name: None,
         industry: None,
         concept: None,
+        core_concept: None,
         candidate_start_trade_date: end_trade_date.to_string(),
         candidate_end_trade_date: end_trade_date.to_string(),
         outcome_start_trade_date: end_trade_date.to_string(),

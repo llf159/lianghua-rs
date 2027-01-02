@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::data::{
     concept_performance_db_path, cyq_chen_db_path, cyq_db_path, dragon_tiger_db_path,
-    load_stock_list, result_db_path, source_db_path, stock_list_path, ths_concepts_path,
-    trade_calendar_path,
+    load_stock_list, multi_concepts_path, result_db_path, source_db_path, stock_list_path,
+    ths_concepts_path, trade_calendar_path,
 };
 
 use super::import::{resolve_source_root, validate_target_relative_path};
@@ -729,6 +729,26 @@ pub fn preview_managed_source_dataset(
             selected_columns = columns.clone();
             all_columns = columns;
             order_by_sql = "ts_code ASC";
+        }
+        "stock-concepts-multi-csv" => {
+            let csv_path = multi_concepts_path(source_path_str);
+            if !csv_path.exists() {
+                return Err(format!(
+                    "stock_concepts_multi.csv 不存在: {}",
+                    csv_path.display()
+                ));
+            }
+            conn = Connection::open_in_memory()
+                .map_err(|error| format!("打开内存查询连接失败: {error}"))?;
+            let relation = build_csv_relation_sql(&csv_path)?;
+            let columns = load_relation_columns(&conn, &relation)?;
+            filter_ts_code_column = Some("ts_code");
+            dataset_label = "多源概念 CSV";
+            target_path = csv_path.display().to_string();
+            relation_sql = relation;
+            selected_columns = columns.clone();
+            all_columns = columns;
+            order_by_sql = "source ASC, ts_code ASC";
         }
         _ => return Err(format!("不支持的数据集: {normalized_dataset_id}")),
     }

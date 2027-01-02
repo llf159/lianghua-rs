@@ -11,7 +11,9 @@ use crate::{
         normalize_quote_trade_date,
     },
 };
-use lianghua_app_shared::{build_concepts_map, build_latest_vol_map, build_name_map};
+use lianghua_app_shared::{
+    build_concepts_map, build_core_concepts_map, build_latest_vol_map, build_name_map,
+};
 
 pub use lianghua_app_shared::{normalize_trade_date, normalize_ts_code};
 
@@ -77,6 +79,7 @@ pub struct WatchObserveRow {
     pub post_watch_return_pct: Option<f64>,
     pub tag: String,
     pub concept: String,
+    pub core_concept: String,
     pub marked_date: Option<String>,
 }
 
@@ -317,6 +320,7 @@ pub fn hydrate_watch_observe_rows(
                 post_watch_return_pct: None,
                 tag: row.tag.clone(),
                 concept: row.concept.clone(),
+                core_concept: String::new(),
                 marked_date: row.marked_date.clone(),
             })
             .collect());
@@ -324,6 +328,7 @@ pub fn hydrate_watch_observe_rows(
 
     let name_map = build_name_map(source_path).unwrap_or_default();
     let concepts_map = build_concepts_map(source_path).unwrap_or_default();
+    let core_concepts_map = build_core_concepts_map(source_path).unwrap_or_default();
     let source_conn = open_source_conn(source_path).ok();
     let ts_codes = stored_rows
         .iter()
@@ -383,6 +388,10 @@ pub fn hydrate_watch_observe_rows(
             post_watch_return_pct,
             tag: row.tag.clone(),
             concept,
+            core_concept: core_concepts_map
+                .get(&row.ts_code)
+                .cloned()
+                .unwrap_or_default(),
             marked_date: row.marked_date.clone(),
         });
     }
@@ -410,6 +419,9 @@ pub fn build_watch_observe_snapshot_data(
         .unwrap_or_default();
     let concepts_map = source_path
         .and_then(|path| build_concepts_map(path).ok())
+        .unwrap_or_default();
+    let core_concepts_map = source_path
+        .and_then(|path| build_core_concepts_map(path).ok())
         .unwrap_or_default();
     let source_conn = source_path.and_then(|path| open_source_conn(path).ok());
     let ts_codes: Vec<String> = stored_rows.iter().map(|row| row.ts_code.clone()).collect();
@@ -487,6 +499,10 @@ pub fn build_watch_observe_snapshot_data(
             post_watch_return_pct,
             tag: row.tag.clone(),
             concept,
+            core_concept: core_concepts_map
+                .get(&row.ts_code)
+                .cloned()
+                .unwrap_or_default(),
             marked_date: row.marked_date.clone(),
         });
     }

@@ -16,8 +16,7 @@ use crate::{
     },
     data::{
         DataReader, RuntimeKeyCollectOptions, ScoreRule, collect_runtime_keys_from_expr_programs,
-        expr_program_uses_runtime_key, load_ths_concepts_list, result_db_path,
-        runtime::row_into_rt,
+        expr_program_uses_runtime_key, result_db_path, runtime::row_into_rt,
     },
     expr::{
         eval::Value,
@@ -30,8 +29,8 @@ use crate::{
 };
 
 use lianghua_app_shared::{
-    build_area_map, build_concepts_map, build_industry_map, build_name_map, build_total_mv_map,
-    filter_mv,
+    build_area_map, build_concepts_map, build_core_concepts_map, build_industry_map,
+    build_name_map, build_total_mv_map, filter_mv,
 };
 
 const DEFAULT_ADJ_TYPE: &str = "qfq";
@@ -65,6 +64,7 @@ pub struct StockPickRow {
     pub name: Option<String>,
     pub board: String,
     pub concept: Option<String>,
+    pub core_concept: Option<String>,
     pub latest_trigger_trade_date: Option<String>,
     pub pick_note: String,
 }
@@ -222,9 +222,9 @@ pub fn get_stock_pick_options(source_path: &str) -> Result<StockPickOptionsData,
         }
     };
     let latest_score_trade_date = score_trade_date_options.last().cloned();
-    let mut concept_options = load_ths_concepts_list(source_path)?
-        .into_iter()
-        .filter_map(|cols| cols.get(2).cloned())
+    let mut concept_options = build_concepts_map(source_path)
+        .unwrap_or_default()
+        .into_values()
         .flat_map(|value| split_concept_items(&value))
         .collect::<HashSet<_>>()
         .into_iter()
@@ -477,6 +477,7 @@ pub fn run_expression_stock_pick(
     let st_list = load_st_list(source_path)?;
     let name_map = build_name_map(source_path).unwrap_or_default();
     let concept_map = build_concepts_map(source_path).unwrap_or_default();
+    let core_concept_map = build_core_concepts_map(source_path).unwrap_or_default();
     let total_share_map = load_total_share_map(source_path).unwrap_or_default();
     let rank_score_series_map = if needs_rank_score {
         load_rank_score_series_map(source_path, &query_start_date, &resolved_end_date)
@@ -664,6 +665,7 @@ pub fn run_expression_stock_pick(
                                 )
                                 .to_string(),
                                 concept: concept_map.get(ts_code).cloned(),
+                                core_concept: core_concept_map.get(ts_code).cloned(),
                                 latest_trigger_trade_date,
                                 pick_note: (|hit: &ScopeHit, scope_way: PickScopeWay| -> String {
                                     match (scope_way, hit) {
@@ -769,6 +771,7 @@ pub fn run_concept_stock_pick(
     let match_mode = match_mode.trim().to_ascii_uppercase();
     let name_map = build_name_map(source_path).unwrap_or_default();
     let concept_map = build_concepts_map(source_path).unwrap_or_default();
+    let core_concept_map = build_core_concepts_map(source_path).unwrap_or_default();
     let area_map = build_area_map(source_path).unwrap_or_default();
     let industry_map = build_industry_map(source_path).unwrap_or_default();
     let total_mv_map = build_total_mv_map(source_path).unwrap_or_default();
@@ -877,6 +880,7 @@ pub fn run_concept_stock_pick(
                 name: name.clone(),
                 board: board_category(&ts_code, name.as_deref()).to_string(),
                 concept: concept_text,
+                core_concept: core_concept_map.get(&ts_code).cloned(),
                 latest_trigger_trade_date: Some(resolved_trade_date.clone()),
                 pick_note: if exclude_concepts.is_empty() {
                     pick_note

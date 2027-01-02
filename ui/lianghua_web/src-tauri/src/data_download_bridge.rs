@@ -4,7 +4,6 @@ use lianghua_app_data::download::{
     get_data_download_status as core_get_data_download_status,
     get_indicator_manage_page as core_get_indicator_manage_page,
     prepare_company_fundamentals_download_run as core_prepare_company_fundamentals_download_run,
-    prepare_concept_most_related_repair_run as core_prepare_concept_most_related_repair_run,
     prepare_data_download_run as core_prepare_data_download_run,
     prepare_dragon_tiger_download_run as core_prepare_dragon_tiger_download_run,
     prepare_five_day_indicators_rebuild_run as core_prepare_five_day_indicators_rebuild_run,
@@ -16,7 +15,6 @@ use lianghua_app_data::download::{
     prepare_stock_data_indicator_columns_rebuild_run as core_prepare_stock_data_indicator_columns_rebuild_run,
     prepare_ths_concept_download_run as core_prepare_ths_concept_download_run,
     run_prepared_company_download as core_run_prepared_company_download,
-    run_prepared_concept_most_related_repair as core_run_prepared_concept_most_related_repair,
     run_prepared_data_download as core_run_prepared_data_download,
     run_prepared_dragon_tiger_download as core_run_prepared_dragon_tiger_download,
     run_prepared_five_day_indicators_rebuild as core_run_prepared_five_day_indicators_rebuild,
@@ -28,7 +26,6 @@ use lianghua_app_data::download::{
     run_prepared_ths_concept_download as core_run_prepared_ths_concept_download,
     save_indicator_manage_page as core_save_indicator_manage_page,
     CompanyDownloadRunInput as CoreCompanyDownloadRunInput,
-    ConceptMostRelatedRepairRunInput as CoreConceptMostRelatedRepairRunInput,
     DataDownloadRunInput as CoreDataDownloadRunInput, DataDownloadRunResult, DataDownloadStatus,
     DragonTigerDownloadRunInput as CoreDragonTigerDownloadRunInput,
     FiveDayIndicatorsRebuildRunInput as CoreFiveDayIndicatorsRebuildRunInput,
@@ -693,36 +690,6 @@ pub async fn run_shareholder_count_download(
         request,
         "shareholders",
         core_prepare_shareholder_count_download_run,
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn run_concept_most_related_repair(
-    app: tauri::AppHandle,
-    request: SourceTaskRequest,
-) -> Result<DataDownloadRunResult, String> {
-    let source_path = request.source_path.clone();
-    run_managed_download_task(
-        app,
-        request.download_id,
-        request.source_path,
-        request.task_group,
-        "main",
-        "已启动，正在准备补算最相关概念。",
-        move || {
-            let p = core_prepare_concept_most_related_repair_run(
-                CoreConceptMostRelatedRepairRunInput { source_path },
-            )?;
-            Ok((p.action.clone(), p.action_label.clone(), p))
-        },
-        |p, cb| core_run_prepared_concept_most_related_repair(p, Some(cb)),
-        |label, r| {
-            (
-                total_processed(r),
-                format!("{label} 已完成，更新 {} 行。", r.summary.saved_rows),
-            )
-        },
     )
     .await
 }

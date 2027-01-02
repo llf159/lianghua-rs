@@ -95,7 +95,7 @@ kind = "line"
 
 这些函数需要全市场上下文，只能出现在市场／横截面指标配置里。策略、图表和选股表达式使用补算后的指标名称，不在单股运行时重新扫描全市场。
 
-例如：`G:=CS_MEAN(PCT_CHG,LISTED_DAYS>=60,CONCEPT_ID); CS_GROUP_RANK(G,LISTED_DAYS>=60,CONCEPT_ID);` 比较各最相似概念组的平均涨幅，各组权重相同，返回该组各成员的组排名。
+例如：`G:=CS_MEAN(PCT_CHG,LISTED_DAYS>=60,CONCEPT_ID); CS_GROUP_RANK(G,LISTED_DAYS>=60,CONCEPT_ID);` 比较各核心概念组的平均涨幅，各组权重相同，返回该组各成员的组排名。
 
 ## 新增通用数学函数
 
@@ -174,13 +174,13 @@ J < 20 AND MY_MARKET > 0 AND MY_STRENGTH > 0.8
 | 字段 | 资料来源 | 含义 |
 | --- | --- | --- |
 | `INDUSTRY_ID` | `stock_list.csv` 的 `industry` 列 | 相同行业名称对应相同分组键 |
-| `CONCEPT_ID` | `stock_concepts.csv` 的 `most_related_concept` 列 | 相同最相似概念名称对应相同分组键，每股一个概念 |
+| `CONCEPT_ID` | 当前选中概念源（`concept_source.toml`）在 `stock_concepts_multi.csv` 中的首个 `core_concept` | 相同核心概念名称对应相同分组键，每股一个概念 |
 
 分类资料在计算时拼接，名称沿用源文件并清理首尾空格。分组键按本轮名称集合生成，仅用于相等分组；具体编号随资料变化可能改变。文件、列、股票归属缺失时字段为空，相关分组统计排除该股，其他整体统计照常计算。已有文件读取或解析出错时返回具体错误。
 
-例如，`CS_MEAN(PCT_CHG,LISTED_DAYS>=60,INDUSTRY_ID)` 返回行业内平均涨跌幅，`CS_MEAN(PCT_CHG,LISTED_DAYS>=60,CONCEPT_ID)` 返回最相似概念组内平均涨跌幅；这两个表达式选择横截面范围。`CS_MEAN(ISVALID(CONCEPT_ID))*100` 则是当日有行情股票中最相似概念资料的覆盖百分比，选择市场范围。
+例如，`CS_MEAN(PCT_CHG,LISTED_DAYS>=60,INDUSTRY_ID)` 返回行业内平均涨跌幅，`CS_MEAN(PCT_CHG,LISTED_DAYS>=60,CONCEPT_ID)` 返回核心概念组内平均涨跌幅；这两个表达式选择横截面范围。`CS_MEAN(ISVALID(CONCEPT_ID))*100` 则是当日有行情股票中核心概念资料的覆盖百分比，选择市场范围。
 
-分类沿用当前落盘快照回看历史。最相似概念由全部已有历史的涨跌幅相似度选出，历史统计含后来信息；该分组描述以该概念为最相似概念的股票群体，概念表现库另按概念全部成员计算。引用分类字段时，对应归属资料参与发布签名，资料变化后旧签名结果读为空，执行指标补算后重新发布。
+分类沿用当前落盘快照回看历史；该分组描述以该概念为核心概念的股票群体，概念表现库另按概念全部成员计算。引用分类字段时，对应归属资料参与发布签名，资料变化后旧签名结果读为空，执行指标补算后重新发布。
 
 市场范围最终必须得到共享序列；例如单独的 `CS_RANK(C)` 仍是逐股结果，应选择横截面。局部赋值仅在该指标内有效，跨指标使用发布名称。`LAST` 把区间末值广播到历史，市场／横截面落库禁止使用它，历史引用请用 `REF`。
 

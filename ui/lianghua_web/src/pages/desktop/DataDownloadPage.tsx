@@ -9,7 +9,6 @@ import {
   type DatabaseIssue,
   getDataDownloadStatus,
   listenDataDownloadProgress,
-  runConceptMostRelatedRepair,
   runMultiSourceConceptSync,
   type ConceptSourceKey,
   runDataDownload,
@@ -167,8 +166,6 @@ function formatPhaseLabel(phase: string | null | undefined) {
       return '修复筹码历史'
     case 'maintain_cyq_incremental':
       return '维护筹码增量'
-    case 'repair_concept_most_related':
-      return '补算最相关概念'
     case 'delete_stock_data_indicator_columns':
       return '清空指标列'
     case 'rebuild_stock_data_indicator_columns':
@@ -315,8 +312,6 @@ function getProgressWorkflow(action: string | null | undefined) {
       return ['rebuild_concept_performance'] as ProgressWorkflowStep[]
     case 'download-five-day-intraday':
       return ['download_five_day_intraday', 'checkpoint_five_day_intraday'] as ProgressWorkflowStep[]
-    case 'repair-concept-most-related':
-      return ['repair_concept_most_related'] as ProgressWorkflowStep[]
     default:
       return null
   }
@@ -959,10 +954,7 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
         onMainTaskComplete?.()
       }
 
-      if (
-        result.action === 'rebuild-concept-performance' ||
-        result.action === 'repair-concept-most-related'
-      ) {
+      if (result.action === 'rebuild-concept-performance') {
         setNotice(
           `${result.actionLabel}完成，用时 ${formatElapsedMs(result.elapsedMs)}；写入 ${result.summary.savedRows} 行${formatCompletionDetailTail(result.completionDetails)}。`,
         )
@@ -1351,22 +1343,6 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
   const [selectedConceptSource, setSelectedConceptSource] = useState<ConceptSourceKey>('cls')
   const [multiConceptSyncing, setMultiConceptSyncing] = useState(false)
 
-  async function onRunConceptMostRelatedRepair() {
-    if (!sourcePath) {
-      setFeedbackSection('concept')
-      setError('当前数据目录为空，请先到数据管理页确认目录。')
-      return
-    }
-
-    await runDataTask('concept', (downloadId, taskGroup) =>
-      runConceptMostRelatedRepair({
-        downloadId,
-        taskGroup,
-        sourcePath,
-      }),
-    )
-  }
-
   async function onRunMultiSourceConceptSync(source: ConceptSourceKey) {
     if (!sourcePath) {
       setFeedbackSection('concept')
@@ -1391,6 +1367,9 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
       setNotice(
         `${labelMap[source]}概念同步完成（写入 stock_concepts_multi.csv）：有效 ${summary.non_empty_rows} 只、跳过空白 ${summary.skipped_empty_count} 只（基准股票 ${summary.stock_list_total} 只）${platePart}，CSV 当前共 ${summary.total_csv_rows} 行。`,
       )
+      await getDataDownloadStatus(sourcePath)
+        .then(setStatus)
+        .catch(() => {})
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -2045,7 +2024,16 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
           {!mergedMode ? (
             <div className="data-download-summary">
               <div className="data-download-summary-item">
-                <span>概念文件</span>
+                <span>多源概念（当前：{status?.activeConceptSource === 'ths' ? '同花顺' : status?.activeConceptSource === 'eastmoney' ? '东方财富' : '财联社'}）</span>
+                <strong>{status?.multiConcepts?.exists ? `${status.multiConcepts.rowCount} 行` : '未同步'}</strong>
+                <small>
+                  {status?.multiConcepts
+                    ? `财联社 ${status.multiConcepts.clsCount} / 同花顺 ${status.multiConcepts.thsCount} / 东财 ${status.multiConcepts.eastmoneyCount}`
+                    : '读取中...'}
+                </small>
+              </div>
+              <div className="data-download-summary-item">
+                <span>同花顺旧文件</span>
                 <strong>{formatFileRange(status?.thsConcepts)}</strong>
                 <small>
                   {status?.thsConcepts
@@ -2134,15 +2122,6 @@ const DataDownloadPage = forwardRef<DataDownloadPageHandle, DataDownloadPageProp
                   disabled={isBusy || multiConceptSyncing || !sourcePath}
                 >
                   {showConceptProgress ? '概念下载中...' : isBusy ? '任务执行中...' : '开始同花顺概念下载'}
-                </button>
-
-                <button
-                  className="data-download-secondary-btn"
-                  type="button"
-                  onClick={() => void onRunConceptMostRelatedRepair()}
-                  disabled={isBusy || multiConceptSyncing || !sourcePath}
-                >
-                  {showConceptProgress ? '补算中...' : isBusy ? '任务执行中...' : '最相关概念补算'}
                 </button>
 
                 <button

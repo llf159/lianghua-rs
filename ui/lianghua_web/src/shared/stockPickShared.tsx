@@ -4,6 +4,7 @@ import DetailsLink from "./DetailsLink";
 import { useRouteScrollRegion } from "./routeScroll";
 import {
   formatConceptText,
+  ConceptText,
   filterConceptItems,
   useConceptExclusions,
 } from "./conceptExclusions";
@@ -388,7 +389,13 @@ export const StockPickResultTable = memo(function StockPickResultTable({
                 </td>
                 <td>{row.board}</td>
                 <td className="stock-pick-cell-concept">{row.pick_note}</td>
-                <td className="stock-pick-cell-concept">{conceptText}</td>
+                <td className="stock-pick-cell-concept" title={conceptText}>
+                  <ConceptText
+                    concept={row.concept}
+                    coreConcept={row.core_concept}
+                    excludedConcepts={excludedConcepts}
+                  />
+                </td>
               </tr>
             );
           })}

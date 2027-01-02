@@ -53,7 +53,9 @@ pub fn managed_source_file_name(file_id: &str) -> Option<&'static str> {
         "score-rule" => Some("score_rule.toml"),
         "indicator-config" => Some("ind.toml"),
         "chart-indicator-config" => Some("chart_indicators.toml"),
+        "concept-source-config" => Some("concept_source.toml"),
         "ths-concepts" => Some("stock_concepts.csv"),
+        "multi-concepts" => Some("stock_concepts_multi.csv"),
         _ => None,
     }
 }

@@ -16,6 +16,7 @@ export type StockPickRow = {
   name?: string | null
   board: string
   concept?: string | null
+  core_concept?: string | null
   latest_trigger_trade_date?: string | null
   pick_note: string
 }

@@ -504,6 +504,7 @@ mod tests {
             name: None,
             industry: None,
             concept: None,
+            core_concept: None,
             board: None,
             original_score: None,
             original_rank: None,

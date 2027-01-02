@@ -193,14 +193,34 @@ export const MANAGED_SOURCE_FILES = [
     scanPathHints: ['chart', 'indicator'],
   },
   {
+    id: 'concept-source-config',
+    label: '概念源配置',
+    description: '默认概念数据源配置（财联社 / 同花顺 / 东方财富）。',
+    fileName: 'concept_source.toml',
+    expectedSourcePath: 'source/concept_source.toml',
+    targetRelativePathSuffix: 'concept_source.toml',
+    extensions: ['toml'],
+    scanPathHints: ['concept', 'source'],
+  },
+  {
     id: 'ths-concepts',
     label: '同花顺概念',
-    description: '概念列展示使用的映射表。',
+    description: '同花顺概念原始映射表（备用与历史兼容）。',
     fileName: 'stock_concepts.csv',
     expectedSourcePath: 'source/stock_concepts.csv',
     targetRelativePathSuffix: 'stock_concepts.csv',
     extensions: ['csv'],
     scanPathHints: [] as string[],
+  },
+  {
+    id: 'multi-concepts',
+    label: '多源概念',
+    description: '财联社、同花顺、东方财富多源概念映射表（含财联社核心概念）。',
+    fileName: 'stock_concepts_multi.csv',
+    expectedSourcePath: 'source/stock_concepts_multi.csv',
+    targetRelativePathSuffix: 'stock_concepts_multi.csv',
+    extensions: ['csv'],
+    scanPathHints: ['multi', 'concept'],
   },
 ] as const
 
@@ -323,6 +343,7 @@ export type ManagedSourceDatasetId =
   | 'stock-list-csv'
   | 'trade-calendar-csv'
   | 'stock-concepts-csv'
+  | 'stock-concepts-multi-csv'
 
 export type ManagedSourceDatasetPreviewResult = {
   sourcePath: string

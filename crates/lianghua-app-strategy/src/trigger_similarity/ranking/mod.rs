@@ -166,6 +166,8 @@ pub struct StrategyTriggerRankingRow {
     pub name: Option<String>,
     pub industry: Option<String>,
     pub concept: Option<String>,
+    #[serde(default)]
+    pub core_concept: Option<String>,
     pub board: Option<String>,
     pub original_score: Option<f64>,
     pub original_rank: Option<i64>,

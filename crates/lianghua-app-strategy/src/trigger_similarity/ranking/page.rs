@@ -13,8 +13,9 @@ use crate::trigger_similarity::load::resolve_benchmark_index_code;
 use crate::utils::utils::board_category;
 use duckdb::Connection;
 use duckdb::params;
-use lianghua_app_shared::build_name_map;
-use lianghua_app_shared::build_total_mv_map;
+use lianghua_app_shared::{
+    build_concepts_map, build_core_concepts_map, build_name_map, build_total_mv_map,
+};
 #[allow(clippy::too_many_arguments)]
 pub fn get_strategy_trigger_similarity_ranking_page(
     source_path: String,
@@ -417,6 +418,7 @@ pub fn get_strategy_trigger_similarity_ranking_page(
                     name: row.get(3).map_err(|e| format!("读取名称失败: {e}"))?,
                     industry: row.get(4).map_err(|e| format!("读取行业失败: {e}"))?,
                     concept: row.get(5).map_err(|e| format!("读取概念失败: {e}"))?,
+                    core_concept: None,
                     board: None,
                     original_score: row.get(6).map_err(|e| format!("读取原始分失败: {e}"))?,
                     original_rank: row.get(7).map_err(|e| format!("读取原始排名失败: {e}"))?,
@@ -491,6 +493,8 @@ pub fn get_strategy_trigger_similarity_ranking_page(
     };
     let name_map = build_name_map(&source_path).unwrap_or_default();
     let total_mv_map = build_total_mv_map(&source_path).unwrap_or_default();
+    let concept_map = build_concepts_map(&source_path).unwrap_or_default();
+    let core_concept_map = build_core_concepts_map(&source_path).unwrap_or_default();
     let exclude_st_board = exclude_st_board.unwrap_or(false);
     let board_filters: Vec<String> = boards
         .unwrap_or_default()
@@ -526,6 +530,10 @@ pub fn get_strategy_trigger_similarity_ranking_page(
             }
             row.board = Some(board_value);
             row.total_mv_yi = total_mv;
+            if let Some(active_concept) = concept_map.get(&row.ts_code) {
+                row.concept = Some(active_concept.clone());
+            }
+            row.core_concept = core_concept_map.get(&row.ts_code).cloned();
             Some(row)
         })
         .collect();

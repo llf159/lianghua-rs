@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::{
     DataReader, IndsData,
-    concept_performance_data::{rebuild_concept_performance_all, rebuild_most_related_concept_csv},
+    concept_performance_data::rebuild_concept_performance_all,
     concept_performance_db_path,
     cyq_chen_data::{
         maintain_cyq_chen_incremental_if_db_exists, query_cyq_chen_strategy_maintenance_status,
@@ -32,7 +32,8 @@ use crate::data::{
     },
     dragon_tiger_db_path,
     five_day_intraday_data::query_five_day_intraday_db_summary,
-    ind_toml_path, load_stock_list, load_ths_concepts_list, load_trade_date_list, source_db_path,
+    ind_toml_path, load_stock_list, load_ths_concepts_list, load_trade_date_list,
+    multi_concepts_path, sector_fields::load_active_concept_source, source_db_path,
     stock_list_path, ths_concepts_path, trade_calendar_path,
 };
 
@@ -117,6 +118,17 @@ pub struct FiveDayIntradayDbStatus {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MultiConceptFileStatus {
+    pub file_name: String,
+    pub exists: bool,
+    pub row_count: u64,
+    pub cls_count: u64,
+    pub ths_count: u64,
+    pub eastmoney_count: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DataDownloadStatus {
     pub source_path: String,
     pub source_db: DataDownloadDbRange,
@@ -128,6 +140,8 @@ pub struct DataDownloadStatus {
     pub stock_list: DataDownloadFileStatus,
     pub trade_calendar: DataDownloadFileStatus,
     pub ths_concepts: DataDownloadFileStatus,
+    pub multi_concepts: MultiConceptFileStatus,
+    pub active_concept_source: String,
     pub missing_stock_repair: DataDownloadMissingStockRepairStatus,
     pub pending_derived_rebuilds: Vec<crate::data::download_state::PendingDerivedRebuild>,
     pub ranking_results_invalidated: bool,
@@ -241,12 +255,6 @@ pub struct ThsConceptDownloadRunInput {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConceptPerformanceRepairRunInput {
-    pub source_path: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConceptMostRelatedRepairRunInput {
     pub source_path: String,
 }
 
@@ -460,13 +468,6 @@ pub struct PreparedThsConceptDownloadRun {
 
 #[derive(Clone)]
 pub struct PreparedConceptPerformanceRepairRun {
-    pub source_path: String,
-    pub action: String,
-    pub action_label: String,
-}
-
-#[derive(Clone)]
-pub struct PreparedConceptMostRelatedRepairRun {
     pub source_path: String,
     pub action: String,
     pub action_label: String,
@@ -1208,6 +1209,53 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
             max_trade_date: None,
         })
     })(trimmed)?;
+    let multi_concepts = (|source_path: &str| -> MultiConceptFileStatus {
+        let file_path = multi_concepts_path(source_path);
+        if !file_path.exists() {
+            return MultiConceptFileStatus {
+                file_name: "stock_concepts_multi.csv".to_string(),
+                exists: false,
+                row_count: 0,
+                cls_count: 0,
+                ths_count: 0,
+                eastmoney_count: 0,
+            };
+        }
+        let mut row_count = 0u64;
+        let mut cls_count = 0u64;
+        let mut ths_count = 0u64;
+        let mut eastmoney_count = 0u64;
+        if let Ok(content) = std::fs::read_to_string(&file_path) {
+            for line in content.lines().skip(1) {
+                let trimmed_line = line.trim();
+                if trimmed_line.is_empty() {
+                    continue;
+                }
+                row_count += 1;
+                let src = trimmed_line
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                match src.to_ascii_lowercase().as_str() {
+                    "cls" => cls_count += 1,
+                    "ths" => ths_count += 1,
+                    "eastmoney" | "em" => eastmoney_count += 1,
+                    _ => {}
+                }
+            }
+        }
+        MultiConceptFileStatus {
+            file_name: "stock_concepts_multi.csv".to_string(),
+            exists: true,
+            row_count,
+            cls_count,
+            ths_count,
+            eastmoney_count,
+        }
+    })(trimmed);
+    let active_concept_source = load_active_concept_source(trimmed);
     let (_, missing_stock_repair) =
         scan_missing_stock_codes(trimmed, &source_db, &stock_list, &trade_calendar)?;
     let cyq_chen_maintenance =
@@ -1278,6 +1326,8 @@ pub fn get_data_download_status(source_path: &str) -> Result<DataDownloadStatus,
         stock_list,
         trade_calendar,
         ths_concepts,
+        multi_concepts,
+        active_concept_source,
         missing_stock_repair,
         pending_derived_rebuilds,
         ranking_results_invalidated,
@@ -1675,40 +1725,16 @@ pub fn prepare_concept_performance_repair_run(
     if !status.stock_list.exists || status.stock_list.row_count == 0 {
         return Err("股票列表不存在或为空，请先完成基础数据刷新。".to_string());
     }
-    if !status.ths_concepts.exists || status.ths_concepts.row_count == 0 {
-        return Err("概念文件不存在或为空，请先完成概念数据下载。".to_string());
+    let has_ths = status.ths_concepts.exists && status.ths_concepts.row_count > 0;
+    let has_multi = status.multi_concepts.exists && status.multi_concepts.row_count > 0;
+    if !has_ths && !has_multi {
+        return Err("概念文件不存在或为空，请先完成概念数据下载或同步。".to_string());
     }
 
     Ok(PreparedConceptPerformanceRepairRun {
         source_path,
         action: "rebuild-concept-performance".to_string(),
         action_label: "概念表现补全".to_string(),
-    })
-}
-
-pub fn prepare_concept_most_related_repair_run(
-    input: ConceptMostRelatedRepairRunInput,
-) -> Result<PreparedConceptMostRelatedRepairRun, String> {
-    let source_path = input.source_path.trim().to_string();
-    if source_path.is_empty() {
-        return Err("数据目录为空，请先到数据管理页确认当前目录".to_string());
-    }
-
-    let status = get_data_download_status(&source_path)?;
-    if !status.source_db.exists || status.source_db.row_count == 0 {
-        return Err("原始库不存在或为空，请先完成 qfq 行情下载。".to_string());
-    }
-    if !status.ths_concepts.exists || status.ths_concepts.row_count == 0 {
-        return Err("概念文件不存在或为空，请先完成概念数据下载。".to_string());
-    }
-    if !status.concept_performance_db.exists || status.concept_performance_db.row_count == 0 {
-        return Err("概念表现库不存在或为空，请先执行概念表现补全。".to_string());
-    }
-
-    Ok(PreparedConceptMostRelatedRepairRun {
-        source_path,
-        action: "repair-concept-most-related".to_string(),
-        action_label: "最相关概念补算".to_string(),
     })
 }
 
@@ -2394,50 +2420,6 @@ pub fn run_prepared_concept_performance_repair(
             success_count: 1,
             failed_count: 0,
             saved_rows: saved_rows as u64,
-            concept_performance_rows: 0,
-            failed_items: Vec::new(),
-        },
-        completion_details: Vec::new(),
-        status,
-    })
-}
-
-pub fn run_prepared_concept_most_related_repair(
-    prepared: &PreparedConceptMostRelatedRepairRun,
-    progress_cb: Option<&DownloadProgressCallback<'_>>,
-) -> Result<DataDownloadRunResult, String> {
-    if let Some(cb) = progress_cb {
-        cb(lianghua_download::download::runner::DownloadProgress {
-            phase: "repair_concept_most_related".to_string(),
-            finished: 0,
-            total: 1,
-            current_label: None,
-            message: "开始补算每只股票的最相关概念。".to_string(),
-        });
-    }
-
-    let updated_rows = rebuild_most_related_concept_csv(&prepared.source_path)?;
-
-    if let Some(cb) = progress_cb {
-        cb(lianghua_download::download::runner::DownloadProgress {
-            phase: "repair_concept_most_related".to_string(),
-            finished: 1,
-            total: 1,
-            current_label: None,
-            message: format!("最相关概念补算完成，共更新 {} 行。", updated_rows),
-        });
-    }
-
-    let status = get_data_download_status(&prepared.source_path)?;
-
-    Ok(DataDownloadRunResult {
-        action: prepared.action.clone(),
-        action_label: prepared.action_label.clone(),
-        elapsed_ms: 0,
-        summary: DataDownloadSummary {
-            success_count: updated_rows as u64,
-            failed_count: 0,
-            saved_rows: updated_rows as u64,
             concept_performance_rows: 0,
             failed_items: Vec::new(),
         },

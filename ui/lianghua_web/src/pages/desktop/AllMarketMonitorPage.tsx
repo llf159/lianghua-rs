@@ -35,6 +35,7 @@ import GlobalStockSearch from "../../shared/GlobalStockSearch";
 import {
   formatConceptText,
   filterConceptItems,
+  ConceptText,
   splitConceptText,
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
@@ -2964,7 +2965,11 @@ export default function AllMarketMonitorPage() {
                             className="all-market-concept-cell all-market-concept-col all-market-basic-col"
                             title={conceptText}
                           >
-                            {conceptText}
+                            <ConceptText
+                              concept={row.concept}
+                              coreConcept={row.core_concept}
+                              excludedConcepts={excludedConcepts}
+                            />
                           </td>
                         );
                     }
@@ -2998,7 +3003,12 @@ export default function AllMarketMonitorPage() {
                       className="all-market-compact-item all-market-compact-concept"
                       title={conceptText}
                     >
-                      概念 {conceptText || "--"}
+                      概念{" "}
+                      <ConceptText
+                        concept={row.concept}
+                        coreConcept={row.core_concept}
+                        excludedConcepts={excludedConcepts}
+                      />
                     </span>
                   </div>
                 </td>
@@ -3590,10 +3600,6 @@ export default function AllMarketMonitorPage() {
                   />
                   <div className="m-stock-card-list">
                     {displayRows.map((row) => {
-                      const conceptText = formatConceptText(
-                        row.concept ?? "",
-                        excludedConcepts,
-                      );
                       const triggerLabel = formatStrategyTriggerLabel(row);
                       const triggerTitle = formatStrategyTriggerTitle(row);
                       const templateHits = templateEnabled
@@ -3708,7 +3714,12 @@ export default function AllMarketMonitorPage() {
                                 均线 {formatAboveAvgPrice(row)}
                               </span>
                               <span className="all-market-mobile-concept">
-                                {conceptText || "暂无概念"}
+                                <ConceptText
+                                  concept={row.concept}
+                                  coreConcept={row.core_concept}
+                                  excludedConcepts={excludedConcepts}
+                                  emptyText="暂无概念"
+                                />
                               </span>
                             </>
                           }
@@ -3728,7 +3739,11 @@ export default function AllMarketMonitorPage() {
                               ) : null}
                               <div>
                                 <strong>概念：</strong>
-                                {conceptText || "--"}
+                                <ConceptText
+                                  concept={row.concept}
+                                  coreConcept={row.core_concept}
+                                  excludedConcepts={excludedConcepts}
+                                />
                               </div>
                             </div>
                           }

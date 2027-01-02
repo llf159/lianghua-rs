@@ -55,7 +55,7 @@ use lianghua_app_expression::{
     RT_SEC_INDUSTRY_RANK, RT_TRADING_MINUTES, RT_VIRTUAL_AMOUNT, RT_VIRTUAL_VOLUME,
     RT_VIRTUAL_VOLUME_RATIO, RT_VOLUME_RATIO,
 };
-use lianghua_app_shared::{build_concepts_map, concept_source_stamp};
+use lianghua_app_shared::{build_concepts_map, build_core_concepts_map, concept_source_stamp};
 use lianghua_data::data::sector_fields::is_pseudo_concept;
 
 #[derive(Debug, Clone)]
@@ -66,6 +66,7 @@ struct StockMeta {
     industry: String,
     total_mv_yi: Option<f64>,
     concept: String,
+    core_concept: String,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +171,7 @@ pub struct AllMarketMonitorRow {
     pub board: String,
     pub industry: String,
     pub concept: String,
+    pub core_concept: String,
     pub strategy_triggers: Vec<AllMarketStrategyTrigger>,
     pub max_trigger_progress: Option<f64>,
     pub max_intraday_watch: Option<f64>,
@@ -2041,6 +2043,7 @@ fn build_rows(
                 board: stock.board.clone(),
                 industry: stock.industry.clone(),
                 concept: stock.concept.clone(),
+                core_concept: stock.core_concept.clone(),
                 strategy_triggers: rank
                     .map(|item| item.strategy_triggers.clone())
                     .unwrap_or_default(),
@@ -2147,6 +2150,7 @@ pub fn get_all_market_monitor_snapshot(
                     Some(format!("读取概念资料失败，概念榜暂不可用: {error}")),
                 ),
             };
+            let core_concepts_map = build_core_concepts_map(source_path).unwrap_or_default();
             for cols in load_stock_list(source_path)? {
                 if lianghua_data::data::stock_list_row_is_delisted(&cols) {
                     continue;
@@ -2175,6 +2179,7 @@ pub fn get_all_market_monitor_snapshot(
                             .map(|value| value / 1e4)
                     })(cols.get(9)),
                     concept: concepts_map.get(ts_code).cloned().unwrap_or_default(),
+                    core_concept: core_concepts_map.get(ts_code).cloned().unwrap_or_default(),
                 });
             }
             Ok(SourceMetaCacheEntry { stocks, warning })
@@ -3643,6 +3648,7 @@ mod tests {
                             industry: "银行".to_string(),
                             total_mv_yi: Some(100.0),
                             concept: "银行;互联金融".to_string(),
+                            core_concept: String::new(),
                         },
                         StockMeta {
                             ts_code: "300001.SZ".to_string(),
@@ -3651,6 +3657,7 @@ mod tests {
                             industry: "电气设备".to_string(),
                             total_mv_yi: None,
                             concept: String::new(),
+                            core_concept: String::new(),
                         },
                     ],
                     warning: None,
@@ -3949,6 +3956,7 @@ mod tests {
             industry: "银行".to_string(),
             total_mv_yi: Some(100.0),
             concept: String::new(),
+            core_concept: String::new(),
         }];
         let templates = vec![IntradayMonitorTemplate {
             id: "w1".to_string(),
@@ -4064,6 +4072,7 @@ mod tests {
             industry: String::new(),
             total_mv_yi: Some(2000.0),
             concept: String::new(),
+            core_concept: String::new(),
         }];
         let templates = vec![IntradayMonitorTemplate {
             id: "w_ref_ma".to_string(),
@@ -4210,6 +4219,7 @@ mod tests {
                 board: "主板".to_string(),
                 industry: ind.to_string(),
                 concept: con.to_string(),
+                core_concept: String::new(),
                 strategy_triggers: Vec::new(),
                 max_trigger_progress: None,
                 max_intraday_watch: None,

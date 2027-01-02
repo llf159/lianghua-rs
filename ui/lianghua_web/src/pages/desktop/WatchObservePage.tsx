@@ -23,6 +23,7 @@ import {
 import IndexKlineModal from "./components/IndexKlineModal";
 import { readStoredRealtimeQuoteProvider } from "../../shared/realtimeSettings";
 import {
+  ConceptText,
   formatConceptText,
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
@@ -1015,10 +1016,6 @@ export default function WatchObservePage() {
 
             <div className="m-stock-card-list">
               {displayRows.map((row, index) => {
-                const conceptText = formatConceptText(
-                  row.concept,
-                  excludedConcepts,
-                );
                 const watchDate = row.watchDate || "未记录";
                 const isGroupStart =
                   index === 0 ||
@@ -1100,7 +1097,12 @@ export default function WatchObservePage() {
                           </button>
                         ) : (
                           <span className="watch-observe-mobile-concept-preview">
-                            {conceptText || "暂无概念"}
+                            <ConceptText
+                              concept={row.concept}
+                              coreConcept={row.coreConcept}
+                              excludedConcepts={excludedConcepts}
+                              emptyText="暂无概念"
+                            />
                           </span>
                         )
                       }
@@ -1200,7 +1202,13 @@ export default function WatchObservePage() {
 
                             <div className="watch-observe-mobile-extra-concept">
                               <span>概念</span>
-                              <p>{conceptText || "--"}</p>
+                              <p>
+                                <ConceptText
+                                  concept={row.concept}
+                                  coreConcept={row.coreConcept}
+                                  excludedConcepts={excludedConcepts}
+                                />
+                              </p>
                             </div>
                           </div>
                         )
@@ -1539,7 +1547,13 @@ export default function WatchObservePage() {
                               </button>
                             )}
                           </td>
-                          <td title={conceptText}>{conceptText}</td>
+                          <td title={conceptText}>
+                            <ConceptText
+                              concept={row.concept}
+                              coreConcept={row.coreConcept}
+                              excludedConcepts={excludedConcepts}
+                            />
+                          </td>
                         </tr>
                       </Fragment>
                     );

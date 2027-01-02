@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use duckdb::{Connection, params};
 use lianghua_app_shared::{
-    build_concepts_map, build_industry_map, build_name_map, build_total_mv_map, filter_mv,
-    open_result_conn,
+    build_concepts_map, build_core_concepts_map, build_industry_map, build_name_map,
+    build_total_mv_map, filter_mv, open_result_conn,
 };
 use lianghua_model::scoring::TriggerFieldValue;
 use serde::Serialize;
@@ -43,6 +43,7 @@ pub struct StrategyTriggerViewRow {
     pub total_mv_yi: Option<f64>,
     pub industry: String,
     pub concept: String,
+    pub core_concept: String,
     pub cyq_q: Option<f64>,
     pub cyq_g: Option<f64>,
     pub cyq_u: Option<f64>,
@@ -222,6 +223,7 @@ pub fn get_strategy_trigger_overview_page(
     let name_map = build_name_map(source_path)?;
     let industry_map = build_industry_map(source_path).unwrap_or_default();
     let concepts_map = build_concepts_map(source_path)?;
+    let core_concepts_map = build_core_concepts_map(source_path).unwrap_or_default();
     let total_mv_map = build_total_mv_map(source_path)?;
     let cyq_map = load_cyq_snapshot_map(source_path, &resolved_date);
 
@@ -321,6 +323,10 @@ pub fn get_strategy_trigger_overview_page(
             .unwrap_or((None, None, None));
         let industry = industry_map.get(&item.ts_code).cloned().unwrap_or_default();
         let concept = concepts_map.get(&item.ts_code).cloned().unwrap_or_default();
+        let core_concept = core_concepts_map
+            .get(&item.ts_code)
+            .cloned()
+            .unwrap_or_default();
 
         out_rows.push(StrategyTriggerViewRow {
             ts_code: item.ts_code,
@@ -338,6 +344,7 @@ pub fn get_strategy_trigger_overview_page(
             total_mv_yi,
             industry,
             concept,
+            core_concept,
             cyq_q,
             cyq_g,
             cyq_u,

@@ -39,6 +39,7 @@ export type AllMarketMonitorRow = {
   board: string;
   industry?: string;
   concept?: string;
+  core_concept?: string;
   strategy_triggers?: AllMarketStrategyTrigger[];
   max_trigger_progress?: number | null;
   max_intraday_watch?: number | null;

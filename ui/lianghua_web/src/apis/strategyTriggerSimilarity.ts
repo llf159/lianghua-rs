@@ -5,6 +5,7 @@ export type StrategyTriggerSimilarityTarget = {
   name?: string | null
   industry?: string | null
   concept?: string | null
+  coreConcept?: string | null
   startTradeDate: string
   endTradeDate: string
   triggerCount: number
@@ -34,6 +35,7 @@ export type StrategyTriggerSimilarityRow = {
   name?: string | null
   industry?: string | null
   concept?: string | null
+  coreConcept?: string | null
   candidateStartTradeDate: string
   candidateEndTradeDate: string
   outcomeStartTradeDate: string
@@ -114,6 +116,7 @@ export type StrategyTriggerRankingRow = {
   name?: string | null
   industry?: string | null
   concept?: string | null
+  coreConcept?: string | null
   board?: string | null
   totalMvYi?: number | null
   originalScore?: number | null

@@ -9,8 +9,10 @@ use std::{
 use duckdb::params_from_iter;
 
 use crate::data::{
-    load_stock_list, load_ths_concepts_list, load_ths_concepts_named_map, multi_concepts_path,
-    sector_fields::{load_active_concept_source, load_multi_concept_maps},
+    load_stock_list, load_ths_concepts_list, multi_concepts_path,
+    sector_fields::{
+        load_active_concept_source, load_multi_concept_maps, load_multi_core_concept_map,
+    },
     source_db_path, stock_list_path, ths_concepts_path,
 };
 
@@ -217,18 +219,11 @@ pub fn build_concepts_map(source_dir: &str) -> Result<HashMap<String, String>, S
     })
 }
 
-pub fn build_most_related_concept_map(source_dir: &str) -> Result<HashMap<String, String>, String> {
+pub fn build_core_concepts_map(source_dir: &str) -> Result<HashMap<String, String>, String> {
     let stamp = concept_source_stamp(source_dir);
-    cached_string_map(format!("{source_dir}\0most_related_concept\0{stamp}"), || {
+    cached_string_map(format!("{source_dir}\0core_concepts\0{stamp}"), || {
         let active_source = load_active_concept_source(source_dir);
-        let (_, core_map) = load_multi_concept_maps(source_dir, &active_source);
-        if !core_map.is_empty() {
-            return Ok(core_map
-                .into_iter()
-                .map(|(ts_code, items)| (ts_code, items.join(";")))
-                .collect());
-        }
-        load_ths_concepts_named_map(source_dir, &["most_related_concept"])
+        Ok(load_multi_core_concept_map(source_dir, &active_source))
     })
 }
 

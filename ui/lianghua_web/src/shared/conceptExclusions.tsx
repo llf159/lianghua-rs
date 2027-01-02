@@ -1,4 +1,5 @@
 import {
+  Fragment,
   createContext,
   useContext,
   useEffect,
@@ -143,6 +144,41 @@ export function formatConceptText(
 ) {
   const filteredItems = filterConceptItems(splitConceptText(value), excludedConcepts)
   return filteredItems.length > 0 ? filteredItems.join('、') : emptyText
+}
+
+export function ConceptText({
+  concept,
+  coreConcept,
+  excludedConcepts,
+  emptyText = '--',
+}: {
+  concept: unknown
+  coreConcept?: unknown
+  excludedConcepts: readonly string[]
+  emptyText?: string
+}) {
+  const filteredItems = filterConceptItems(splitConceptText(concept), excludedConcepts)
+  if (filteredItems.length === 0) {
+    return <>{emptyText}</>
+  }
+  const coreItems = splitConceptText(coreConcept)
+  if (coreItems.length === 0) {
+    return <>{filteredItems.join('、')}</>
+  }
+  const coreSet = new Set(coreItems.map(toConceptMatchKey))
+  return (
+    <>
+      {filteredItems.map((item, idx) => {
+        const isCore = coreSet.has(toConceptMatchKey(item))
+        return (
+          <Fragment key={`${item}-${idx}`}>
+            {idx > 0 ? '、' : null}
+            {isCore ? <strong>{item}</strong> : item}
+          </Fragment>
+        )
+      })}
+    </>
+  )
 }
 
 export function ConceptExclusionProvider({ children }: PropsWithChildren) {

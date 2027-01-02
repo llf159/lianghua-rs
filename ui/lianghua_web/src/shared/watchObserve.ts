@@ -14,6 +14,7 @@ export type WatchObserveRow = {
   postWatchReturnPct: number | null;
   tag: string;
   concept: string;
+  coreConcept?: string;
   markedDate: string | null;
 };
 
@@ -37,6 +38,7 @@ function mergeWatchObserveRow(
       primary.postWatchReturnPct ?? secondary.postWatchReturnPct,
     tag: primary.tag || secondary.tag,
     concept: primary.concept || secondary.concept,
+    coreConcept: primary.coreConcept || secondary.coreConcept,
     markedDate: primary.markedDate ?? secondary.markedDate,
   };
 }
@@ -120,8 +122,9 @@ function buildWatchRowFromCacheRecord(record: Record<string, unknown>) {
     postWatchReturnPct: normalizeNumberValue(record.post_watch_return_pct),
     tag: normalizeTextValue(record.tag),
     concept: normalizeTextValue(record.concept),
+    coreConcept: normalizeTextValue(record.coreConcept ?? record.core_concept),
     markedDate: markedDate === "" ? null : markedDate,
-  } satisfies WatchObserveRow;
+  } as WatchObserveRow;
 }
 
 function parseWatchRows(raw: string) {

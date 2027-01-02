@@ -12,6 +12,7 @@ import {
   filterConceptItems,
   formatConceptText,
   isStBoard,
+  ConceptText,
   splitConceptText,
   useConceptExclusions,
 } from "../../shared/conceptExclusions";
@@ -988,10 +989,6 @@ export default function StrategyTriggersPage() {
           />
           <div className="m-stock-card-list">
             {rows.map((row, index) => {
-              const displayConcept = formatConceptText(
-                row.concept,
-                excludedConcepts,
-              );
               const progressRaw = row.fields[PROGRESS_FIELD_KEY];
               const metrics: StockCardMetric[] = [
                 {
@@ -1106,7 +1103,11 @@ export default function StrategyTriggersPage() {
                       ) : null}
                       <div>
                         <strong>概念：</strong>
-                        {displayConcept || "--"}
+                        <ConceptText
+                          concept={row.concept}
+                          coreConcept={row.coreConcept}
+                          excludedConcepts={excludedConcepts}
+                        />
                       </div>
                     </div>
                   }
@@ -1237,7 +1238,11 @@ export default function StrategyTriggersPage() {
                   </td>
                   <td>{row.board}</td>
                   <td title={displayConcept || undefined}>
-                    {displayConcept || "--"}
+                    <ConceptText
+                      concept={row.concept}
+                      coreConcept={row.coreConcept}
+                      excludedConcepts={excludedConcepts}
+                    />
                   </td>
                 </tr>
               );

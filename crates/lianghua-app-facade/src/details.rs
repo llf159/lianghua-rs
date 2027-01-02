@@ -24,10 +24,7 @@ use crate::{
     },
     data::tools::{SimilarityRankFieldInjector, inject_stock_extra_fields, load_st_list},
     data::{RowData, ScoreConfig},
-    data::{
-        cyq_chen_db_path, cyq_db_path, result_db_path, source_db_path, stock_list_path,
-        ths_concepts_path,
-    },
+    data::{cyq_chen_db_path, cyq_db_path, result_db_path, source_db_path, stock_list_path},
     download::ind_calc::{cache_ind_build, calc_inds_with_cache},
     utils::utils::board_category,
 };
@@ -58,8 +55,8 @@ pub struct DetailOverview {
     pub total: Option<i64>,
     pub total_mv_yi: Option<f64>,
     pub circ_mv_yi: Option<f64>,
-    pub most_related_concept: Option<String>,
     pub concept: Option<String>,
+    pub core_concept: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -351,7 +348,7 @@ struct DetailSourceMeta {
     total_mv_yi: Option<f64>,
     circ_mv_yi: Option<f64>,
     concept: Option<String>,
-    most_related_concept: Option<String>,
+    core_concept: Option<String>,
 }
 
 impl DetailSourceMeta {
@@ -375,34 +372,19 @@ impl DetailSourceMeta {
             }
         }
 
-        if let Ok(mut reader) = csv::ReaderBuilder::new()
-            .has_headers(true)
-            .from_path(ths_concepts_path(source_path))
-        {
-            let (ts_code_index, concept_index, related_index) = reader
-                .headers()
-                .map(|headers| {
-                    let find = |name: &str| {
-                        headers
-                            .iter()
-                            .position(|header| header.trim().eq_ignore_ascii_case(name))
-                    };
-                    (
-                        find("ts_code").unwrap_or(0),
-                        find("concept").or(Some(2)),
-                        find("most_related_concept"),
-                    )
-                })
-                .unwrap_or((0, Some(2), None));
-            for row in reader.records().flatten() {
-                if row.get(ts_code_index).map(str::trim) != Some(ts_code) {
-                    continue;
-                }
-                meta.concept = concept_index.and_then(|index| detail_csv_text(&row, index));
-                meta.most_related_concept =
-                    related_index.and_then(|index| detail_csv_text(&row, index));
-                break;
-            }
+        if let Ok(concepts_map) = lianghua_app_shared::build_concepts_map(source_path) {
+            meta.concept = concepts_map
+                .get(ts_code)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+        }
+        if let Ok(core_map) = lianghua_app_shared::build_core_concepts_map(source_path) {
+            meta.core_concept = core_map
+                .get(ts_code)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
         }
 
         meta
@@ -488,8 +470,8 @@ fn build_basic_detail_overview(
         total: None,
         total_mv_yi: source_meta.total_mv_yi,
         circ_mv_yi: source_meta.circ_mv_yi,
-        most_related_concept: source_meta.most_related_concept.clone(),
         concept: source_meta.concept.clone(),
+        core_concept: source_meta.core_concept.clone(),
     }
 }
 

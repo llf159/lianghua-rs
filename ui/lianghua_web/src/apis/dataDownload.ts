@@ -76,6 +76,15 @@ export type FiveDayIntradayDbStatus = {
   lastSyncedAt: string | null
 }
 
+export type MultiConceptFileStatus = {
+  fileName: string
+  exists: boolean
+  rowCount: number
+  clsCount: number
+  thsCount: number
+  eastmoneyCount: number
+}
+
 export type DataDownloadStatus = {
   sourcePath: string
   sourceDb: RankComputeDbRange
@@ -87,6 +96,8 @@ export type DataDownloadStatus = {
   stockList: DataDownloadFileStatus
   tradeCalendar: DataDownloadFileStatus
   thsConcepts: DataDownloadFileStatus
+  multiConcepts: MultiConceptFileStatus
+  activeConceptSource: ConceptSourceKey
   missingStockRepair: DataDownloadMissingStockRepairStatus
   pendingDerivedRebuilds: Array<{ component: string; startDate: string; endDate: string }>
   rankingResultsInvalidated: boolean
@@ -213,12 +224,6 @@ export type ThsConceptDownloadRequest = {
 }
 
 export type ConceptPerformanceRepairRequest = {
-  downloadId: string
-  taskGroup?: string
-  sourcePath: string
-}
-
-export type ConceptMostRelatedRepairRequest = {
   downloadId: string
   taskGroup?: string
   sourcePath: string
@@ -375,10 +380,6 @@ export interface SingleSourceConceptSyncSummary {
   non_empty_rows: number
   skipped_empty_count: number
   total_csv_rows: number
-}
-
-export async function runConceptMostRelatedRepair(request: ConceptMostRelatedRepairRequest) {
-  return invoke<DataDownloadRunResult>('run_concept_most_related_repair', { request })
 }
 
 export async function runMultiSourceConceptSync(sourcePath: string, source: ConceptSourceKey) {

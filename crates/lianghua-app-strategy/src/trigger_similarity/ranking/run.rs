@@ -1461,6 +1461,7 @@ fn finalize_ranking_row(
         name: name_map.get(&target.anchor.ts_code).cloned(),
         industry: industry_map.get(&target.anchor.ts_code).cloned(),
         concept: concept_map.get(&target.anchor.ts_code).cloned(),
+        core_concept: None,
         board: None,
         total_mv_yi: None,
         original_score: target.total_score,
