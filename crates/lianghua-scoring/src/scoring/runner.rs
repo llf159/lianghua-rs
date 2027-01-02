@@ -388,7 +388,11 @@ pub fn scoring_all_to_db(
             CyqChenFieldInjector::new(source_dir, &used_cyq_chen_keys),
             FundamentalFieldInjector::new(source_dir, &used_fundamental_keys),
             FiveDayFieldInjector::new(source_dir, &used_five_day_keys),
-            SectorFieldInjector::new(source_dir, &used_sector_keys),
+            SectorFieldInjector::new_for_date_range(
+                source_dir,
+                &used_sector_keys,
+                Some(&query_start_date),
+            ),
         ));
         let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
         let res = compute_pool.install(|| {

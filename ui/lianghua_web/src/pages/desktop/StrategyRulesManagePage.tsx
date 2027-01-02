@@ -24,6 +24,35 @@ import "./css/StrategyRulesManagePage.css";
 
 type FieldRow = { key: string; expr: string };
 type EnabledFilter = "all" | "enabled" | "disabled";
+type EditorTab = "trigger" | "layers" | "composite";
+
+const DIMENSION_META = [
+  { key: "progress", label: "推进分", short: "触发" },
+  { key: "watch", label: "盘中观察", short: "观察" },
+  { key: "sim", label: "策略相似", short: "相似" },
+  { key: "fiveDay", label: "五日排雷", short: "五日" },
+  { key: "sector", label: "板块共振", short: "共振" },
+] as const;
+
+const CORE_FIELD_ORDER = ["progress", "ind_progress", "mkt_coef"];
+
+function sortFieldRows(fields: Record<string, string>): FieldRow[] {
+  return Object.entries(fields)
+    .sort(([a], [b]) => {
+      const ia = CORE_FIELD_ORDER.indexOf(a);
+      const ib = CORE_FIELD_ORDER.indexOf(b);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    })
+    .map(([key, expr]) => ({ key, expr }));
+}
+
+function estimateTextareaRows(text: string, minRows: number, maxRows: number) {
+  const lineCount = text ? text.split("\n").length : 1;
+  return Math.max(minRows, Math.min(maxRows, lineCount + 1));
+}
 
 function emptyDraft(): {
   id: string;
@@ -92,6 +121,7 @@ export default function StrategyRulesManagePage() {
     null,
   );
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editorTab, setEditorTab] = useState<EditorTab>("trigger");
   const [form, setForm] = useState(emptyDraft);
   const [rawDraft, setRawDraft] = useState("");
   const [syntaxGuideOpen, setSyntaxGuideOpen] = useState(false);
@@ -172,6 +202,7 @@ export default function StrategyRulesManagePage() {
   const startCreate = () => {
     setEditingOriginalName(null);
     setForm(emptyDraft());
+    setEditorTab("trigger");
     setMessage(null);
     setError(null);
     setEditorOpen(true);
@@ -179,6 +210,7 @@ export default function StrategyRulesManagePage() {
 
   const startEdit = (rule: StrategyManageRuleItem) => {
     setEditingOriginalName(rule.name);
+    setEditorTab("trigger");
     setForm({
       id: rule.id ?? "",
       name: rule.name,
@@ -186,10 +218,7 @@ export default function StrategyRulesManagePage() {
       tagsText: rule.tags.join(", "),
       explain: rule.explain,
       when: rule.when,
-      fieldRows: Object.entries(rule.fields).map(([key, expr]) => ({
-        key,
-        expr,
-      })),
+      fieldRows: sortFieldRows(rule.fields),
       intradayWatch: rule.intradayWatch ?? "",
       intradayWatchHint: rule.intradayWatchHint ?? "",
       similarityScore: rule.similarityScore ?? "",
@@ -223,6 +252,7 @@ export default function StrategyRulesManagePage() {
 
   const startClone = (rule: StrategyManageRuleItem) => {
     setEditingOriginalName(null);
+    setEditorTab("trigger");
     setForm({
       id: "",
       name: `${rule.name}_副本`,
@@ -230,10 +260,7 @@ export default function StrategyRulesManagePage() {
       tagsText: rule.tags.join(", "),
       explain: rule.explain,
       when: rule.when,
-      fieldRows: Object.entries(rule.fields).map(([key, expr]) => ({
-        key,
-        expr,
-      })),
+      fieldRows: sortFieldRows(rule.fields),
       intradayWatch: rule.intradayWatch ?? "",
       intradayWatchHint: rule.intradayWatchHint ?? "",
       similarityScore: rule.similarityScore ?? "",
@@ -432,6 +459,43 @@ export default function StrategyRulesManagePage() {
     }
   };
 
+  const editorWeightPreview = useMemo(() => {
+    const raw = [
+      form.compositeWeightProgress.trim(),
+      form.compositeWeightWatch.trim(),
+      form.compositeWeightSim.trim(),
+      form.compositeWeightFiveDay.trim(),
+      form.compositeWeightSector.trim(),
+    ];
+    const hasAny = raw.some((item) => item.length > 0);
+    const nums = hasAny
+      ? [
+          Number(raw[0] || 0),
+          Number(raw[1] || 0),
+          Number(raw[2] || 0),
+          Number(raw[3] || 0),
+          Number(raw[4] || 0),
+        ]
+      : [1, 1, 1, 0, 0];
+    const sum = nums.reduce((acc, v) => acc + (Number.isFinite(v) && v > 0 ? v : 0), 0);
+    const configured = [
+      form.fieldRows.some((row) => row.key.trim() === "progress" && row.expr.trim().length > 0),
+      form.intradayWatch.trim().length > 0,
+      form.similarityScore.trim().length > 0,
+      form.fiveDayScore.trim().length > 0,
+      form.sectorScore.trim().length > 0,
+    ];
+    return {
+      hasAny,
+      nums,
+      sum,
+      configured,
+      percents: nums.map((v) =>
+        sum > 0 && Number.isFinite(v) && v > 0 ? Math.round((v / sum) * 100) : 0,
+      ),
+    };
+  }, [form]);
+
   return (
     <div className="rules-manage-page">
       <section className="rules-manage-card">
@@ -439,8 +503,7 @@ export default function StrategyRulesManagePage() {
           <div className="rules-manage-head-title">
             <h2>机会策略管理</h2>
             <span>
-              定义客观触发条件 `when` 与可选附加列
-              `fields`，引擎如实记录触发与连触天数
+              触发骨架 when（需重算）+ 五维评分层（推进 / 观察 / 相似 / 五日 / 共振）与综合权重配置
             </span>
           </div>
           <div className="rules-manage-actions">
@@ -660,44 +723,91 @@ export default function StrategyRulesManagePage() {
                     <div className="rules-manage-item-explain">{r.explain}</div>
                   )}
                   <StrategyExpressionPreview expression={r.when} />
-                  {(Object.keys(r.fields).length > 0 ||
-                    r.similarityScore ||
-                    r.fiveDayScore ||
-                    r.sectorScore ||
-                    r.compositeWeights) && (
-                    <div className="rules-manage-item-fields">
-                      {Object.keys(r.fields).length > 0 && (
-                        <>
-                          <span>输出列：</span>
-                          {Object.keys(r.fields).map((k) => (
-                            <span key={k} className="rules-manage-field-chip">
-                              {k}
+                  {(() => {
+                    const weights = r.compositeWeights ?? [1, 1, 1, 0, 0];
+                    const dimBadges = [
+                      {
+                        label: "推进",
+                        active: Boolean(r.fields.progress),
+                        weight: weights[0] ?? 0,
+                        hint: r.progressHint,
+                      },
+                      {
+                        label: "观察",
+                        active: Boolean(r.intradayWatch),
+                        weight: weights[1] ?? 0,
+                        hint: r.intradayWatchHint,
+                      },
+                      {
+                        label: "相似",
+                        active: Boolean(r.similarityScore),
+                        weight: weights[2] ?? 0,
+                        hint: r.similarityScoreHint,
+                      },
+                      {
+                        label: "五日",
+                        active: Boolean(r.fiveDayScore),
+                        weight: weights[3] ?? 0,
+                        hint: r.fiveDayScoreHint,
+                      },
+                      {
+                        label: "共振",
+                        active: Boolean(r.sectorScore),
+                        weight: weights[4] ?? 0,
+                        hint: r.sectorScoreHint,
+                      },
+                    ];
+                    const extraFields = Object.keys(r.fields).filter(
+                      (k) => k !== "progress",
+                    );
+                    return (
+                      <div className="rules-manage-dim-strip">
+                        <div className="rules-manage-dim-chips">
+                          {dimBadges.map((dim) => (
+                            <span
+                              key={dim.label}
+                              className={`rules-manage-dim-chip${
+                                dim.active
+                                  ? dim.weight > 0
+                                    ? " is-weighted"
+                                    : " is-configured"
+                                  : " is-empty"
+                              }`}
+                              title={
+                                dim.active
+                                  ? `${dim.label}：权重 ${dim.weight}${dim.hint ? ` · 建议 ${dim.hint}` : ""}`
+                                  : `${dim.label}：未配置`
+                              }
+                            >
+                              <span className="rules-manage-dim-name">
+                                {dim.label}
+                              </span>
+                              <span className="rules-manage-dim-meta">
+                                {dim.active ? `×${dim.weight}` : "未配"}
+                              </span>
+                              {dim.hint ? (
+                                <span className="rules-manage-dim-hint">
+                                  {dim.hint}
+                                </span>
+                              ) : null}
                             </span>
                           ))}
-                        </>
-                      )}
-                      {r.similarityScore && (
-                        <span className="rules-manage-field-chip">
-                          相似层: {r.similarityScore}
-                        </span>
-                      )}
-                      {r.fiveDayScore && (
-                        <span className="rules-manage-field-chip">
-                          五日层: {r.fiveDayScore}
-                        </span>
-                      )}
-                      {r.sectorScore && (
-                        <span className="rules-manage-field-chip">
-                          共振层: {r.sectorScore}
-                        </span>
-                      )}
-                      {r.compositeWeights && (
-                        <span className="rules-manage-field-chip">
-                          合成权重 {r.compositeWeights.join(":")}
-                        </span>
-                      )}
-                    </div>
-                  )}
+                        </div>
+                        <div className="rules-manage-dim-extra">
+                          {r.compositeHint ? (
+                            <span className="rules-manage-field-chip">
+                              综合 {r.compositeHint}
+                            </span>
+                          ) : null}
+                          {extraFields.length > 0 ? (
+                            <span className="rules-manage-field-chip">
+                              附加列: {extraFields.join(" / ")}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </article>
               ))}
             </div>
@@ -724,8 +834,7 @@ export default function StrategyRulesManagePage() {
                     : "新建机会策略"}
                 </h3>
                 <p>
-                  定义触发条件 when 与命中后计算的
-                  fields，保存前会校验整份策略文件。
+                  按现行 v3 五维架构分区编辑；保存前自动校验整份 score_rule.toml。
                 </p>
               </div>
               <label className="rules-manage-editor-toggle">
@@ -740,330 +849,595 @@ export default function StrategyRulesManagePage() {
               </label>
             </div>
 
+            <div className="rules-manage-editor-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={editorTab === "trigger"}
+                className={`rules-manage-editor-tab${editorTab === "trigger" ? " is-active" : ""}`}
+                onClick={() => setEditorTab("trigger")}
+              >
+                <span>1. 触发骨架 &amp; 推进列</span>
+                <small>修改影响历史触发库</small>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={editorTab === "layers"}
+                className={`rules-manage-editor-tab${editorTab === "layers" ? " is-active" : ""}`}
+                onClick={() => setEditorTab("layers")}
+              >
+                <span>
+                  2. 四维叠加层（
+                  {
+                    editorWeightPreview.configured.slice(1).filter(Boolean)
+                      .length
+                  }
+                  /4）
+                </span>
+                <small>零重算 · 即时生效</small>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={editorTab === "composite"}
+                className={`rules-manage-editor-tab${editorTab === "composite" ? " is-active" : ""}`}
+                onClick={() => setEditorTab("composite")}
+              >
+                <span>
+                  3. 综合权重（{editorWeightPreview.nums.join(":")}）
+                </span>
+                <small>零重算 · 门槛汇总</small>
+              </button>
+            </div>
+
             <div className="strategy-rule-editor-body">
               <div className="rules-manage-editor-fields">
-                <section className="strategy-rule-editor-section">
-                  <div className="strategy-rule-editor-section-head">
-                    <h4>基本信息</h4>
-                    <span>名称用于列表与触发结果展示</span>
-                  </div>
-                  <div className="rules-manage-form-grid">
-                    <div className="rules-manage-field">
-                      <label>策略名称（必填）</label>
-                      <input
-                        className="rules-manage-input"
-                        placeholder="例如：缩量回踩支撑"
-                        value={form.name}
-                        onChange={(e) =>
-                          setForm({ ...form, name: e.target.value })
-                        }
-                      />
-                    </div>
-                    <div className="rules-manage-field">
-                      <label>可选 ID（留空默认同名称）</label>
-                      <input
-                        className="rules-manage-input"
-                        placeholder="例如：pullback_support"
-                        value={form.id}
-                        onChange={(e) =>
-                          setForm({ ...form, id: e.target.value })
-                        }
-                      />
-                    </div>
-                    <div className="rules-manage-field">
-                      <label>标签 tags（逗号或斜杠分隔）</label>
-                      <input
-                        className="rules-manage-input"
-                        placeholder="例如：抄底, 低指标洗盘"
-                        value={form.tagsText}
-                        onChange={(e) =>
-                          setForm({ ...form, tagsText: e.target.value })
-                        }
-                      />
-                    </div>
-                    <div className="rules-manage-field">
-                      <label>说明 explain</label>
-                      <input
-                        className="rules-manage-input"
-                        placeholder="简要说明策略逻辑与适用条件"
-                        value={form.explain}
-                        onChange={(e) =>
-                          setForm({ ...form, explain: e.target.value })
-                        }
-                      />
-                    </div>
-                  </div>
-                </section>
-
-                <section className="strategy-rule-editor-section">
-                  <div className="strategy-rule-editor-section-head">
-                    <h4>触发条件</h4>
-                    <span>布尔表达式，命中时记录触发与连触天数</span>
-                  </div>
-                  <div className="rules-manage-field">
-                    <label>when</label>
-                    <textarea
-                      className="rules-manage-textarea"
-                      rows={7}
-                      spellCheck={false}
-                      placeholder="例如：C > MA(C, 20) AND VOL < REF(VOL, 1) * 0.7"
-                      value={form.when}
-                      onChange={(e) =>
-                        setForm({ ...form, when: e.target.value })
-                      }
-                    />
-                  </div>
-                </section>
-
-                <section className="strategy-rule-editor-section">
-                  <div className="strategy-rule-editor-section-head">
-                    <div>
-                      <h4>自定义输出列</h4>
-                      <span>可选，只在策略命中时计算</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="rules-manage-btn rules-manage-btn-sm"
-                      onClick={() =>
-                        setForm({
-                          ...form,
-                          fieldRows: [...form.fieldRows, { key: "", expr: "" }],
-                        })
-                      }
-                    >
-                      + 添加列
-                    </button>
-                  </div>
-                  {form.fieldRows.length === 0 ? (
-                    <div className="rules-manage-editor-empty">
-                      未添加输出列
-                    </div>
-                  ) : (
-                    <div className="rules-manage-field-list">
-                      {form.fieldRows.map((row, idx) => (
-                        <div key={idx} className="rules-manage-field-row">
+                {editorTab === "trigger" ? (
+                  <>
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <h4>基本信息</h4>
+                        <span>名称用于列表、触发库与实时监控展示</span>
+                      </div>
+                      <div className="rules-manage-form-grid">
+                        <div className="rules-manage-field">
+                          <label>策略名称（必填）</label>
                           <input
                             className="rules-manage-input"
-                            placeholder="列名"
-                            value={row.key}
-                            onChange={(e) => {
-                              const next = [...form.fieldRows];
-                              next[idx] = { ...next[idx], key: e.target.value };
-                              setForm({ ...form, fieldRows: next });
-                            }}
+                            placeholder="例如：缩量回踩支撑"
+                            value={form.name}
+                            onChange={(e) =>
+                              setForm({ ...form, name: e.target.value })
+                            }
                           />
+                        </div>
+                        <div className="rules-manage-field">
+                          <label>可选 ID（留空默认同名称）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：pullback_support"
+                            value={form.id}
+                            onChange={(e) =>
+                              setForm({ ...form, id: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="rules-manage-field">
+                          <label>标签 tags（逗号或斜杠分隔）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：中短波段, 恐慌反抽"
+                            value={form.tagsText}
+                            onChange={(e) =>
+                              setForm({ ...form, tagsText: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="rules-manage-field">
+                          <label>推进分建议（progress_hint，零重算）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：≥30 优≥45"
+                            value={form.progressHint}
+                            onChange={(e) =>
+                              setForm({ ...form, progressHint: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="rules-manage-field rules-manage-field-span-full">
+                          <label>说明 explain</label>
                           <textarea
-                            className="rules-manage-textarea"
+                            className="rules-manage-textarea rules-manage-textarea-prose"
                             rows={2}
-                            spellCheck={false}
-                            placeholder="输出表达式"
-                            value={row.expr}
-                            onChange={(e) => {
-                              const next = [...form.fieldRows];
-                              next[idx] = {
-                                ...next[idx],
-                                expr: e.target.value,
-                              };
-                              setForm({ ...form, fieldRows: next });
-                            }}
+                            placeholder="简要说明策略逻辑、适用板块与预期持有周期"
+                            value={form.explain}
+                            onChange={(e) =>
+                              setForm({ ...form, explain: e.target.value })
+                            }
                           />
-                          <button
-                            type="button"
-                            className="rules-manage-btn rules-manage-btn-sm rules-manage-btn-danger"
-                            onClick={() =>
+                        </div>
+                      </div>
+                    </section>
+
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>触发条件（when）</h4>
+                          <span>布尔表达式，命中时写入触发库并累计连触天数</span>
+                        </div>
+                        <span className="rules-manage-scope-badge is-recalc">
+                          改动触发历史重算
+                        </span>
+                      </div>
+                      <div className="rules-manage-field">
+                        <textarea
+                          className="rules-manage-textarea"
+                          rows={estimateTextareaRows(form.when, 5, 10)}
+                          spellCheck={false}
+                          placeholder="例如：C > MA(C, 20) AND VOL < REF(VOL, 1) * 0.7"
+                          value={form.when}
+                          onChange={(e) =>
+                            setForm({ ...form, when: e.target.value })
+                          }
+                        />
+                      </div>
+                    </section>
+
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>触发输出列（[rule.fields]）</h4>
+                          <span>
+                            第 1 维推进分（progress）及拆分项（ind_progress / mkt_coef）在此维护，各列独立求值无共享局部变量
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="rules-manage-btn rules-manage-btn-sm"
+                          onClick={() =>
+                            setForm({
+                              ...form,
+                              fieldRows: [
+                                ...form.fieldRows,
+                                { key: "", expr: "" },
+                              ],
+                            })
+                          }
+                        >
+                          + 添加输出列
+                        </button>
+                      </div>
+                      {form.fieldRows.length === 0 ? (
+                        <div className="rules-manage-editor-empty">
+                          未添加输出列（通常包含 progress / ind_progress / mkt_coef）
+                        </div>
+                      ) : (
+                        <div className="rules-manage-field-list">
+                          {form.fieldRows.map((row, idx) => {
+                            const isCoreField = CORE_FIELD_ORDER.includes(
+                              row.key.trim(),
+                            );
+                            return (
+                              <div
+                                key={idx}
+                                className={`rules-manage-field-card${isCoreField ? " is-core" : ""}`}
+                              >
+                                <div className="rules-manage-field-card-head">
+                                  <input
+                                    className="rules-manage-input rules-manage-field-key-input"
+                                    placeholder="列名（如 progress）"
+                                    value={row.key}
+                                    onChange={(e) => {
+                                      const next = [...form.fieldRows];
+                                      next[idx] = {
+                                        ...next[idx],
+                                        key: e.target.value,
+                                      };
+                                      setForm({ ...form, fieldRows: next });
+                                    }}
+                                  />
+                                  {isCoreField ? (
+                                    <span className="rules-manage-scope-badge">
+                                      推进核心列
+                                    </span>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    className="rules-manage-btn rules-manage-btn-sm rules-manage-btn-danger"
+                                    onClick={() =>
+                                      setForm({
+                                        ...form,
+                                        fieldRows: form.fieldRows.filter(
+                                          (_, i) => i !== idx,
+                                        ),
+                                      })
+                                    }
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                                <textarea
+                                  className="rules-manage-textarea"
+                                  rows={estimateTextareaRows(row.expr, 4, 14)}
+                                  spellCheck={false}
+                                  placeholder="输出表达式"
+                                  value={row.expr}
+                                  onChange={(e) => {
+                                    const next = [...form.fieldRows];
+                                    next[idx] = {
+                                      ...next[idx],
+                                      expr: e.target.value,
+                                    };
+                                    setForm({ ...form, fieldRows: next });
+                                  }}
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+                  </>
+                ) : editorTab === "layers" ? (
+                  <>
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>第 2 维 · 盘中观察层（intraday_watch）</h4>
+                          <span>
+                            实时监控对触发股计算，支持 RT_MINS、RT_VVR、RT_AVG、RT_MKT_AVG、RT_SEC_CON_CHG 等
+                          </span>
+                        </div>
+                        <span
+                          className={`rules-manage-scope-badge${form.intradayWatch.trim() ? " is-ok" : ""}`}
+                        >
+                          {form.intradayWatch.trim()
+                            ? `已配置 · 权重 ${editorWeightPreview.nums[1]}`
+                            : "未配置"}
+                        </span>
+                      </div>
+                      <div className="rules-manage-field">
+                        <textarea
+                          className="rules-manage-textarea"
+                          rows={estimateTextareaRows(form.intradayWatch, 8, 18)}
+                          spellCheck={false}
+                          placeholder="留空则不参与盘中观察"
+                          value={form.intradayWatch}
+                          onChange={(e) =>
+                            setForm({ ...form, intradayWatch: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="rules-manage-field" style={{ marginTop: 10 }}>
+                        <label>盘中观察参考建议（intraday_watch_hint）</label>
+                        <input
+                          className="rules-manage-input"
+                          placeholder="例如：≥46 优≥50"
+                          value={form.intradayWatchHint}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              intradayWatchHint: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                    </section>
+
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>第 3 维 · 策略相似层（similarity_score）</h4>
+                          <span>
+                            支持 S_ADV_SCORE、S_DEF_SCORE、S_BMV、S_DD8、S_S15、S_PEAK、S_RANK、S_DEF_RANK
+                          </span>
+                        </div>
+                        <span
+                          className={`rules-manage-scope-badge${form.similarityScore.trim() ? " is-ok" : ""}`}
+                        >
+                          {form.similarityScore.trim()
+                            ? `已配置 · 权重 ${editorWeightPreview.nums[2]}`
+                            : "未配置"}
+                        </span>
+                      </div>
+                      <div className="rules-manage-field">
+                        <textarea
+                          className="rules-manage-textarea"
+                          rows={estimateTextareaRows(form.similarityScore, 3, 8)}
+                          spellCheck={false}
+                          placeholder="例如：IF(S_DEF_SCORE < 30, S_ADV_SCORE * 0.5, S_ADV_SCORE)"
+                          value={form.similarityScore}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              similarityScore: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="rules-manage-field" style={{ marginTop: 10 }}>
+                        <label>相似分参考建议（similarity_score_hint）</label>
+                        <input
+                          className="rules-manage-input"
+                          placeholder="例如：≥50"
+                          value={form.similarityScoreHint}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              similarityScoreHint: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                    </section>
+
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>第 4 维 · 五日排雷层（five_day_score）</h4>
+                          <span>
+                            支持 F5_* 五日分钟指标与 ATR20_PCT 等日线字段，低于门槛自动标红提醒
+                          </span>
+                        </div>
+                        <span
+                          className={`rules-manage-scope-badge${form.fiveDayScore.trim() ? " is-ok" : ""}`}
+                        >
+                          {form.fiveDayScore.trim()
+                            ? `已配置 · 权重 ${editorWeightPreview.nums[3]}`
+                            : "未配置"}
+                        </span>
+                      </div>
+                      <div className="rules-manage-field">
+                        <textarea
+                          className="rules-manage-textarea"
+                          rows={estimateTextareaRows(form.fiveDayScore, 6, 12)}
+                          spellCheck={false}
+                          placeholder="留空则不计算五日排雷分"
+                          value={form.fiveDayScore}
+                          onChange={(e) =>
+                            setForm({ ...form, fiveDayScore: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="rules-manage-field" style={{ marginTop: 10 }}>
+                        <label>五日排雷参考建议（five_day_score_hint）</label>
+                        <input
+                          className="rules-manage-input"
+                          placeholder="例如：≥40 优≥50"
+                          value={form.fiveDayScoreHint}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              fiveDayScoreHint: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                    </section>
+
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>第 5 维 · 板块/概念共振层（sector_score）</h4>
+                          <span>
+                            支持 SEC_RESON_MIX、SEC_IND_RESON、SEC_CON_RESON 及 22 项 SEC_* 懒加载字段
+                          </span>
+                        </div>
+                        <span
+                          className={`rules-manage-scope-badge${form.sectorScore.trim() ? " is-ok" : ""}`}
+                        >
+                          {form.sectorScore.trim()
+                            ? `已配置 · 权重 ${editorWeightPreview.nums[4]}`
+                            : "未配置"}
+                        </span>
+                      </div>
+                      <div className="rules-manage-field">
+                        <textarea
+                          className="rules-manage-textarea"
+                          rows={estimateTextareaRows(form.sectorScore, 3, 8)}
+                          spellCheck={false}
+                          placeholder="例如：SEC_RESON_MIX * 0.70"
+                          value={form.sectorScore}
+                          onChange={(e) =>
+                            setForm({ ...form, sectorScore: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="rules-manage-field" style={{ marginTop: 10 }}>
+                        <label>板块共振参考建议（sector_score_hint）</label>
+                        <input
+                          className="rules-manage-input"
+                          placeholder="例如：≥35 优≥45"
+                          value={form.sectorScoreHint}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              sectorScoreHint: e.target.value,
+                            })
+                          }
+                        />
+                      </div>
+                    </section>
+                  </>
+                ) : (
+                  <>
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>五维综合分权重（composite_weights）</h4>
+                          <span>
+                            全部留空默认 1:1:1:0:0；任意维度权重设为 0 表示仅展示不参与综合分加权
+                          </span>
+                        </div>
+                        <span className="rules-manage-scope-badge is-ok">
+                          总权重 {editorWeightPreview.sum}
+                        </span>
+                      </div>
+
+                      <div className="rules-manage-weights-grid">
+                        {(
+                          [
+                            {
+                              idx: 0,
+                              value: form.compositeWeightProgress,
+                              onChange: (v: string) =>
+                                setForm({ ...form, compositeWeightProgress: v }),
+                            },
+                            {
+                              idx: 1,
+                              value: form.compositeWeightWatch,
+                              onChange: (v: string) =>
+                                setForm({ ...form, compositeWeightWatch: v }),
+                            },
+                            {
+                              idx: 2,
+                              value: form.compositeWeightSim,
+                              onChange: (v: string) =>
+                                setForm({ ...form, compositeWeightSim: v }),
+                            },
+                            {
+                              idx: 3,
+                              value: form.compositeWeightFiveDay,
+                              onChange: (v: string) =>
+                                setForm({ ...form, compositeWeightFiveDay: v }),
+                            },
+                            {
+                              idx: 4,
+                              value: form.compositeWeightSector,
+                              onChange: (v: string) =>
+                                setForm({ ...form, compositeWeightSector: v }),
+                            },
+                          ] as const
+                        ).map(({ idx, value, onChange }) => {
+                          const meta = DIMENSION_META[idx];
+                          const isConfigured =
+                            editorWeightPreview.configured[idx];
+                          const pct = editorWeightPreview.percents[idx];
+                          const warnEmpty =
+                            editorWeightPreview.nums[idx] > 0 && !isConfigured;
+                          return (
+                            <div
+                              key={meta.key}
+                              className={`rules-manage-weight-card${warnEmpty ? " is-warn" : ""}`}
+                            >
+                              <div className="rules-manage-weight-head">
+                                <strong>{meta.label}</strong>
+                                <span>{pct}%</span>
+                              </div>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                className="rules-manage-input"
+                                placeholder={idx < 3 ? "如 2" : "如 1"}
+                                value={value}
+                                onChange={(e) => onChange(e.target.value)}
+                              />
+                              <small>
+                                {warnEmpty
+                                  ? "已设权重但表达式为空"
+                                  : isConfigured
+                                    ? "表达式已配置"
+                                    : "未配置表达式"}
+                              </small>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    <section className="strategy-rule-editor-section">
+                      <div className="strategy-rule-editor-section-head">
+                        <div>
+                          <h4>参考门槛汇总（*_hint）</h4>
+                          <span>
+                            显示在实时监控表头/单元格下方，低于下限自动标红提醒，零重算即时生效
+                          </span>
+                        </div>
+                      </div>
+                      <div className="rules-manage-form-grid">
+                        <div className="rules-manage-field">
+                          <label>综合分建议（composite_hint）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：≥35 优≥40"
+                            value={form.compositeHint}
+                            onChange={(e) =>
+                              setForm({ ...form, compositeHint: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="rules-manage-field">
+                          <label>推进分建议（progress_hint）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：≥30 优≥45"
+                            value={form.progressHint}
+                            onChange={(e) =>
+                              setForm({ ...form, progressHint: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="rules-manage-field">
+                          <label>盘中观察建议（intraday_watch_hint）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：≥46 优≥50"
+                            value={form.intradayWatchHint}
+                            onChange={(e) =>
                               setForm({
                                 ...form,
-                                fieldRows: form.fieldRows.filter(
-                                  (_, i) => i !== idx,
-                                ),
+                                intradayWatchHint: e.target.value,
                               })
                             }
-                          >
-                            删除
-                          </button>
+                          />
                         </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="rules-manage-field" style={{ marginTop: 8 }}>
-                    <label>推进分参考建议（progress_hint，可选）</label>
-                    <input
-                      className="rules-manage-input"
-                      placeholder="例如：≥30 优≥40（显示在实时监控策略列，不触发历史重算）"
-                      value={form.progressHint}
-                      onChange={(e) =>
-                        setForm({ ...form, progressHint: e.target.value })
-                      }
-                    />
-                  </div>
-                </section>
-                <section className="rules-manage-editor-section">
-                  <div className="rules-manage-editor-section-head">
-                    <span>盘中观察（intraday_watch，可选）</span>
-                  </div>
-                  <textarea
-                    className="rules-manage-textarea"
-                    rows={3}
-                    spellCheck={false}
-                    placeholder="留空则不参与盘中观察；仅在实时监控中对本策略触发股计算，支持 RT_VVR、RT_RL、RT_MKT_AVG、RT_SEC_CON_CHG、RT_SEC_CON_RK 等"
-                    value={form.intradayWatch}
-                    onChange={(e) =>
-                      setForm({ ...form, intradayWatch: e.target.value })
-                    }
-                  />
-                  <input
-                    className="rules-manage-input"
-                    style={{ marginTop: 6 }}
-                    placeholder="盘中观察建议（intraday_watch_hint，例如：45~60）"
-                    value={form.intradayWatchHint}
-                    onChange={(e) =>
-                      setForm({ ...form, intradayWatchHint: e.target.value })
-                    }
-                  />
-                </section>
-                <section className="rules-manage-editor-section">
-                  <div className="rules-manage-editor-section-head">
-                    <span>策略相似层（similarity_score，可选）</span>
-                  </div>
-                  <textarea
-                    className="rules-manage-textarea"
-                    rows={2}
-                    spellCheck={false}
-                    placeholder="留空则不计算策略相似分；支持 S_ADV_SCORE（同波优势分）、S_DEF_SCORE（防守排雷分）、S_BMV、S_DD8、S_S15、S_PEAK、S_RANK、S_DEF_RANK 等（不触发历史策略库重算）"
-                    value={form.similarityScore}
-                    onChange={(e) =>
-                      setForm({ ...form, similarityScore: e.target.value })
-                    }
-                  />
-                  <input
-                    className="rules-manage-input"
-                    style={{ marginTop: 6 }}
-                    placeholder="相似分建议（similarity_score_hint，可选，例如：≥50）"
-                    value={form.similarityScoreHint}
-                    onChange={(e) =>
-                      setForm({ ...form, similarityScoreHint: e.target.value })
-                    }
-                  />
-                </section>
-                <section className="rules-manage-editor-section">
-                  <div className="rules-manage-editor-section-head">
-                    <span>五日排雷层（five_day_score，可选）</span>
-                  </div>
-                  <textarea
-                    className="rules-manage-textarea"
-                    rows={2}
-                    spellCheck={false}
-                    placeholder="留空则不计算五日排雷分；可自由使用 F5_* 分时指标及 ATR20_PCT 等日线字段（不触发历史策略库重算）"
-                    value={form.fiveDayScore}
-                    onChange={(e) =>
-                      setForm({ ...form, fiveDayScore: e.target.value })
-                    }
-                  />
-                  <input
-                    className="rules-manage-input"
-                    style={{ marginTop: 6 }}
-                    placeholder="五日排雷建议（five_day_score_hint，例如：≥30；低于门槛自动标红提醒）"
-                    value={form.fiveDayScoreHint}
-                    onChange={(e) =>
-                      setForm({ ...form, fiveDayScoreHint: e.target.value })
-                    }
-                  />
-                </section>
-                <section className="rules-manage-editor-section">
-                  <div className="rules-manage-editor-section-head">
-                    <span>板块/概念共振层（sector_score，可选）</span>
-                  </div>
-                  <textarea
-                    className="rules-manage-textarea"
-                    rows={2}
-                    spellCheck={false}
-                    placeholder="留空则不计算板块共振分；可使用 SEC_RESON_MIX / SEC_IND_RESON / SEC_CON_RESON 等字段（不触发历史策略库重算）"
-                    value={form.sectorScore}
-                    onChange={(e) =>
-                      setForm({ ...form, sectorScore: e.target.value })
-                    }
-                  />
-                  <input
-                    className="rules-manage-input"
-                    style={{ marginTop: 6 }}
-                    placeholder="板块共振建议（sector_score_hint，例如：≥35 优≥45）"
-                    value={form.sectorScoreHint}
-                    onChange={(e) =>
-                      setForm({ ...form, sectorScoreHint: e.target.value })
-                    }
-                  />
-                </section>
-                <section className="rules-manage-editor-section">
-                  <div className="rules-manage-editor-section-head">
-                    <span>综合分合成权重（触发 : 观察 : 相似 : 五日 : 共振，留空默认 1:1:1:0:0）</span>
-                  </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 8 }}>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      className="rules-manage-input"
-                      placeholder="触发（如 2）"
-                      value={form.compositeWeightProgress}
-                      onChange={(e) =>
-                        setForm({ ...form, compositeWeightProgress: e.target.value })
-                      }
-                    />
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      className="rules-manage-input"
-                      placeholder="观察（如 2）"
-                      value={form.compositeWeightWatch}
-                      onChange={(e) =>
-                        setForm({ ...form, compositeWeightWatch: e.target.value })
-                      }
-                    />
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      className="rules-manage-input"
-                      placeholder="相似（如 0）"
-                      value={form.compositeWeightSim}
-                      onChange={(e) =>
-                        setForm({ ...form, compositeWeightSim: e.target.value })
-                      }
-                    />
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      className="rules-manage-input"
-                      placeholder="五日（如 1）"
-                      value={form.compositeWeightFiveDay}
-                      onChange={(e) =>
-                        setForm({ ...form, compositeWeightFiveDay: e.target.value })
-                      }
-                    />
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      className="rules-manage-input"
-                      placeholder="共振（如 1）"
-                      value={form.compositeWeightSector}
-                      onChange={(e) =>
-                        setForm({ ...form, compositeWeightSector: e.target.value })
-                      }
-                    />
-                  </div>
-                  <input
-                    className="rules-manage-input"
-                    style={{ marginTop: 6 }}
-                    placeholder="综合分建议（composite_hint，例如：≥40）"
-                    value={form.compositeHint}
-                    onChange={(e) =>
-                      setForm({ ...form, compositeHint: e.target.value })
-                    }
-                  />
-                </section>
+                        <div className="rules-manage-field">
+                          <label>相似分建议（similarity_score_hint）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：≥50"
+                            value={form.similarityScoreHint}
+                            onChange={(e) =>
+                              setForm({
+                                ...form,
+                                similarityScoreHint: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="rules-manage-field">
+                          <label>五日排雷建议（five_day_score_hint）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：≥40 优≥50"
+                            value={form.fiveDayScoreHint}
+                            onChange={(e) =>
+                              setForm({
+                                ...form,
+                                fiveDayScoreHint: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="rules-manage-field">
+                          <label>板块共振建议（sector_score_hint）</label>
+                          <input
+                            className="rules-manage-input"
+                            placeholder="例如：≥35 优≥45"
+                            value={form.sectorScoreHint}
+                            onChange={(e) =>
+                              setForm({
+                                ...form,
+                                sectorScoreHint: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    </section>
+                  </>
+                )}
               </div>
             </div>
 

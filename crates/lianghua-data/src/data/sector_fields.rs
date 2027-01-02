@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 use duckdb::params;
 
 use super::{
-    RowData, concept_performance_db_path, load_ths_concepts_list, multi_concepts_path,
-    open_db_readonly, source_db_path, stock_list_path,
+    RowData, concept_performance_db_path, load_ths_concepts_list, load_trade_date_list,
+    multi_concepts_path, open_db_readonly, source_db_path, stock_list_path,
 };
 use crate::expr::parser::Stmts;
 
@@ -250,23 +250,29 @@ pub fn load_multi_core_concept_map(source_dir: &str, source: &str) -> HashMap<St
     out
 }
 
+/// trade_date -> sector_name -> (val, rk_0_100)
+type SectorRankTable = HashMap<String, HashMap<String, (f64, f64)>>;
+
+#[inline]
+fn table_get(table: &SectorRankTable, name: &str, dt: &str) -> Option<(f64, f64)> {
+    table.get(dt).and_then(|by_name| by_name.get(name)).copied()
+}
+
 #[derive(Default)]
 struct SectorCache {
     stock_industry: HashMap<String, String>,
     stock_concepts: HashMap<String, Vec<String>>,
     stock_core_concepts: HashMap<String, Vec<String>>,
-    // (sector_name, trade_date) -> (ret_pct, rk_0_100)
-    ind_5: HashMap<(String, String), (f64, f64)>,
-    ind_20: HashMap<(String, String), (f64, f64)>,
-    ind_60: HashMap<(String, String), (f64, f64)>,
-    con_5: HashMap<(String, String), (f64, f64)>,
-    con_20: HashMap<(String, String), (f64, f64)>,
-    con_60: HashMap<(String, String), (f64, f64)>,
-    // (sector_name, trade_date) -> (mf_ratio_pct, rk_0_100)
-    ind_mf5: HashMap<(String, String), (f64, f64)>,
-    ind_mf10: HashMap<(String, String), (f64, f64)>,
-    con_mf5: HashMap<(String, String), (f64, f64)>,
-    con_mf10: HashMap<(String, String), (f64, f64)>,
+    ind_5: SectorRankTable,
+    ind_20: SectorRankTable,
+    ind_60: SectorRankTable,
+    con_5: SectorRankTable,
+    con_20: SectorRankTable,
+    con_60: SectorRankTable,
+    ind_mf5: SectorRankTable,
+    ind_mf10: SectorRankTable,
+    con_mf5: SectorRankTable,
+    con_mf10: SectorRankTable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -276,6 +282,65 @@ struct CacheKey {
     perf_sig: (u64, u64),
     multi_sig: (u64, u64),
     stock_list_sig: (u64, u64),
+    /// `None` 表示全历史；`Some(yyyymmdd)` 表示只加载该日期及之后的数据（已含预热缓冲）
+    min_trade_date: Option<String>,
+}
+
+fn required_sector_warmup_trading_days(used_keys: &HashSet<String>) -> usize {
+    let mut need = 0usize;
+    for key in used_keys {
+        let days = match key.as_str() {
+            "SEC_IND_RK60" | "SEC_CON_MEAN_RK60" | "SEC_REL_IND60" | "SEC_IND_RESON"
+            | "SEC_CON_RESON" | "SEC_RESON_MIX" => 60,
+            "SEC_IND_RK20" | "SEC_CON_MEAN_RK20" | "SEC_REL_IND20" | "SEC_CON_RK20"
+            | "SEC_CORE_CON_RK20" | "SEC_REL_CON20" | "SEC_CON_MF5_RK" | "SEC_REL_CON_MF5" => 20,
+            "SEC_IND_MF10_RK" | "SEC_CON_MEAN_MF10_RK" => 10,
+            "SEC_IND_RK5" | "SEC_CON_MEAN_RK5" | "SEC_IND_MF5_RK" | "SEC_CON_MEAN_MF5_RK"
+            | "SEC_REL_IND_MF5" => 5,
+            _ => 0,
+        };
+        if days > need {
+            need = days;
+        }
+    }
+    need
+}
+
+fn resolve_warmup_min_trade_date(
+    source_dir: &str,
+    start_date: &str,
+    warmup_trading_days: usize,
+) -> Option<String> {
+    let digits: String = start_date.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 8 {
+        return None;
+    }
+    let normalized = &digits[0..8];
+    if warmup_trading_days == 0 {
+        return Some(normalized.to_string());
+    }
+    // 优先按 trade_calendar.csv 精确倒推所需交易日数
+    if let Ok(mut trade_dates) = load_trade_date_list(source_dir) {
+        trade_dates.sort();
+        if !trade_dates.is_empty() {
+            let pos = match trade_dates.binary_search_by(|d| d.as_str().cmp(normalized)) {
+                Ok(idx) => idx,
+                Err(idx) => idx.saturating_sub(1),
+            };
+            let target_idx = pos.saturating_sub(warmup_trading_days);
+            return Some(trade_dates[target_idx].clone());
+        }
+    }
+    // 兜底：无交易日历时按所需交易日数动态折算自然日（约 2 倍 + 15 天节假日缓冲）
+    let y: i32 = normalized[0..4].parse().ok()?;
+    let m: i32 = normalized[4..6].parse().ok()?;
+    let d: i32 = normalized[6..8].parse().ok()?;
+    let approx_months = ((warmup_trading_days as i32 * 2 + 15) + 29) / 30;
+    let total_months = y * 12 + (m - 1) - approx_months;
+    let ny = total_months.div_euclid(12);
+    let nm = total_months.rem_euclid(12) + 1;
+    let nd = d.min(28);
+    Some(format!("{ny:04}{nm:02}{nd:02}"))
 }
 
 fn file_sig(path: &Path) -> (u64, u64) {
@@ -296,7 +361,42 @@ fn global_sector_cache() -> &'static RwLock<HashMap<CacheKey, Arc<SectorCache>>>
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn get_or_build_sector_cache(source_dir: &str) -> Arc<SectorCache> {
+fn sector_cache_build_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn lookup_compatible_cache(
+    guard: &HashMap<CacheKey, Arc<SectorCache>>,
+    key: &CacheKey,
+) -> Option<Arc<SectorCache>> {
+    if let Some(hit) = guard.get(key) {
+        return Some(Arc::clone(hit));
+    }
+    // 若已有覆盖范围更宽（如全历史 None 或更早起始日）的同签名缓存，直接复用
+    for (k, v) in guard {
+        if k.source_dir == key.source_dir
+            && k.active_source == key.active_source
+            && k.perf_sig == key.perf_sig
+            && k.multi_sig == key.multi_sig
+            && k.stock_list_sig == key.stock_list_sig
+        {
+            match (&k.min_trade_date, &key.min_trade_date) {
+                (None, _) => return Some(Arc::clone(v)),
+                (Some(cached_min), Some(req_min)) if cached_min <= req_min => {
+                    return Some(Arc::clone(v));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn get_or_build_sector_cache(
+    source_dir: &str,
+    min_trade_date: Option<&str>,
+) -> Arc<SectorCache> {
     let active_source = load_active_concept_source(source_dir);
     let key = CacheKey {
         source_dir: source_dir.to_string(),
@@ -304,18 +404,48 @@ fn get_or_build_sector_cache(source_dir: &str) -> Arc<SectorCache> {
         perf_sig: file_sig(&concept_performance_db_path(source_dir)),
         multi_sig: file_sig(&multi_concepts_path(source_dir)),
         stock_list_sig: file_sig(&stock_list_path(source_dir)),
+        min_trade_date: min_trade_date.map(str::to_string),
     };
 
     if let Ok(guard) = global_sector_cache().read() {
-        if let Some(hit) = guard.get(&key) {
-            return Arc::clone(hit);
+        if let Some(hit) = lookup_compatible_cache(&guard, &key) {
+            return hit;
         }
     }
 
-    let built = Arc::new(build_full_sector_cache(source_dir, &active_source));
+    // 单飞锁：防止实时监控轮询并发触发多次 209 万行重算雪崩
+    let _build_guard = sector_cache_build_lock().lock();
+
+    if let Ok(guard) = global_sector_cache().read() {
+        if let Some(hit) = lookup_compatible_cache(&guard, &key) {
+            return hit;
+        }
+    }
+
+    let built = Arc::new(build_full_sector_cache(
+        source_dir,
+        &active_source,
+        key.min_trade_date.as_deref(),
+    ));
     if let Ok(mut guard) = global_sector_cache().write() {
-        // 清理同一 source_dir 的旧签名条目，避免切换概念源或重算后残留内存
-        guard.retain(|k, _| k.source_dir != key.source_dir);
+        // 清理同一 source_dir 的旧签名或被当前更宽范围覆盖的缓存
+        guard.retain(|k, _| {
+            if k.source_dir != key.source_dir {
+                return true;
+            }
+            if k.active_source != key.active_source
+                || k.perf_sig != key.perf_sig
+                || k.multi_sig != key.multi_sig
+                || k.stock_list_sig != key.stock_list_sig
+            {
+                return false;
+            }
+            match (&key.min_trade_date, &k.min_trade_date) {
+                (None, _) => false,
+                (Some(new_min), Some(old_min)) if new_min <= old_min => false,
+                _ => true,
+            }
+        });
         guard.insert(key, Arc::clone(&built));
     }
     built
@@ -399,18 +529,19 @@ fn compute_rolling_compounded_returns(
     by_date
 }
 
-fn assign_percentile_ranks(
-    by_date: HashMap<String, Vec<(String, f64)>>,
-) -> HashMap<(String, String), (f64, f64)> {
-    let mut out = HashMap::new();
+fn assign_percentile_ranks(by_date: HashMap<String, Vec<(String, f64)>>) -> SectorRankTable {
+    let mut out: SectorRankTable = HashMap::with_capacity(by_date.len());
     for (trade_date, mut items) in by_date {
         let n = items.len();
         if n == 0 {
             continue;
         }
         items.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut day_map = HashMap::with_capacity(n);
         if n == 1 {
-            out.insert((items[0].0.clone(), trade_date), (items[0].1, 50.0));
+            let (name, val) = items.into_iter().next().unwrap();
+            day_map.insert(name, (val, 50.0));
+            out.insert(trade_date, day_map);
             continue;
         }
         let denom = (n - 1) as f64;
@@ -423,10 +554,11 @@ fn assign_percentile_ranks(
             let avg_rank = ((idx + end - 1) as f64) * 0.5;
             let pct_rank = (avg_rank / denom) * 100.0;
             for item in &items[idx..end] {
-                out.insert((item.0.clone(), trade_date.clone()), (item.1, pct_rank));
+                day_map.insert(item.0.clone(), (item.1, pct_rank));
             }
             idx = end;
         }
+        out.insert(trade_date, day_map);
     }
     out
 }
@@ -434,7 +566,7 @@ fn assign_percentile_ranks(
 fn compute_rolling_mf_ratios(
     daily_totals: &HashMap<String, Vec<(String, f64, f64)>>,
     window: usize,
-) -> HashMap<(String, String), (f64, f64)> {
+) -> SectorRankTable {
     let mut by_date: HashMap<String, Vec<(String, f64)>> = HashMap::new();
     let min_periods = if window >= 10 {
         5
@@ -478,6 +610,7 @@ fn fallback_load_mf_from_stock_db(
     source_dir: &str,
     stock_industry: &HashMap<String, String>,
     stock_concepts: &HashMap<String, Vec<String>>,
+    min_trade_date: Option<&str>,
 ) -> (
     HashMap<String, Vec<(String, f64, f64)>>,
     HashMap<String, Vec<(String, f64, f64)>>,
@@ -488,26 +621,42 @@ fn fallback_load_mf_from_stock_db(
     let sdb_path = source_db_path(source_dir);
     if sdb_path.is_file() {
         if let Ok(conn) = open_db_readonly(&sdb_path) {
-            if let Ok(mut stmt) = conn.prepare(
+            let date_filter = if min_trade_date.is_some() {
+                " AND trade_date >= ?"
+            } else {
+                ""
+            };
+            let sql = format!(
                 "SELECT ts_code, trade_date,
                         CAST(amount AS DOUBLE) / 10.0 AS amt_wan,
                         (CAST(b_lg_a AS DOUBLE) - CAST(s_lg_a AS DOUBLE)
                          + CAST(b_elg_a AS DOUBLE) - CAST(s_elg_a AS DOUBLE)) AS main_net_wan
                  FROM stock_data
-                 WHERE adj_type = 'qfq'
+                 WHERE adj_type = 'qfq'{date_filter}
                    AND b_lg_a IS NOT NULL AND s_lg_a IS NOT NULL
                    AND b_elg_a IS NOT NULL AND s_elg_a IS NOT NULL
-                   AND amount > 0",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, f64>(2)?,
-                        row.get::<_, f64>(3)?,
-                    ))
-                }) {
-                    for (code, dt, amt_wan, net_wan) in rows.flatten() {
+                   AND amount > 0"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                let mut rows_opt = if let Some(min_dt) = min_trade_date {
+                    stmt.query(params![min_dt]).ok()
+                } else {
+                    stmt.query(params![]).ok()
+                };
+                if let Some(ref mut rows) = rows_opt {
+                    while let Ok(Some(row)) = rows.next() {
+                        let Ok(code) = row.get::<_, String>(0) else {
+                            continue;
+                        };
+                        let Ok(dt) = row.get::<_, String>(1) else {
+                            continue;
+                        };
+                        let Ok(amt_wan) = row.get::<_, f64>(2) else {
+                            continue;
+                        };
+                        let Ok(net_wan) = row.get::<_, f64>(3) else {
+                            continue;
+                        };
                         if !(amt_wan.is_finite() && net_wan.is_finite() && amt_wan > 0.0) {
                             continue;
                         }
@@ -552,7 +701,11 @@ fn fallback_load_mf_from_stock_db(
     (by_ind, by_con)
 }
 
-fn build_full_sector_cache(source_dir: &str, active_source: &str) -> SectorCache {
+fn build_full_sector_cache(
+    source_dir: &str,
+    active_source: &str,
+    min_trade_date: Option<&str>,
+) -> SectorCache {
     let mut cache = SectorCache::default();
     cache.stock_industry = load_stock_industry_map(source_dir);
 
@@ -592,30 +745,49 @@ fn build_full_sector_cache(source_dir: &str, active_source: &str) -> SectorCache
                 )
                 .unwrap_or(false);
 
-            let sql = if has_l2_cols {
-                "SELECT performance_type, concept, trade_date, performance_pct, main_net_wan, amt_wan
-                 FROM concept_performance
-                 WHERE performance_pct IS NOT NULL
-                 ORDER BY performance_type, concept, trade_date"
+            let date_filter = if min_trade_date.is_some() {
+                " AND trade_date >= ?"
             } else {
-                "SELECT performance_type, concept, trade_date, performance_pct, NULL::DOUBLE, NULL::DOUBLE
-                 FROM concept_performance
-                 WHERE performance_pct IS NOT NULL
-                 ORDER BY performance_type, concept, trade_date"
+                ""
+            };
+            let sql = if has_l2_cols {
+                format!(
+                    "SELECT performance_type, concept, trade_date, performance_pct, main_net_wan, amt_wan
+                     FROM concept_performance
+                     WHERE performance_pct IS NOT NULL{date_filter}
+                     ORDER BY performance_type, concept, trade_date"
+                )
+            } else {
+                format!(
+                    "SELECT performance_type, concept, trade_date, performance_pct, NULL::DOUBLE, NULL::DOUBLE
+                     FROM concept_performance
+                     WHERE performance_pct IS NOT NULL{date_filter}
+                     ORDER BY performance_type, concept, trade_date"
+                )
             };
 
-            if let Ok(mut stmt) = conn.prepare(sql) {
-                if let Ok(rows) = stmt.query_map(params![], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, f64>(3)?,
-                        row.get::<_, Option<f64>>(4)?,
-                        row.get::<_, Option<f64>>(5)?,
-                    ))
-                }) {
-                    for (ptype, name, dt, pct, net_opt, amt_opt) in rows.flatten() {
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                let mut rows_opt = if let Some(min_dt) = min_trade_date {
+                    stmt.query(params![min_dt]).ok()
+                } else {
+                    stmt.query(params![]).ok()
+                };
+                if let Some(ref mut rows) = rows_opt {
+                    while let Ok(Some(row)) = rows.next() {
+                        let Ok(ptype) = row.get::<_, String>(0) else {
+                            continue;
+                        };
+                        let Ok(name) = row.get::<_, String>(1) else {
+                            continue;
+                        };
+                        let Ok(dt) = row.get::<_, String>(2) else {
+                            continue;
+                        };
+                        let Ok(pct) = row.get::<_, f64>(3) else {
+                            continue;
+                        };
+                        let net_opt = row.get::<_, Option<f64>>(4).ok().flatten();
+                        let amt_opt = row.get::<_, Option<f64>>(5).ok().flatten();
                         if !pct.is_finite() {
                             continue;
                         }
@@ -661,6 +833,7 @@ fn build_full_sector_cache(source_dir: &str, active_source: &str) -> SectorCache
             source_dir,
             &cache.stock_industry,
             &cache.stock_concepts,
+            min_trade_date,
         );
         ind_mf_daily = fb_ind;
         con_mf_daily = fb_con;
@@ -711,6 +884,15 @@ pub struct SectorFieldInjector {
 
 impl SectorFieldInjector {
     pub fn new(source_dir: &str, used_keys: &HashSet<String>) -> Self {
+        Self::new_for_date_range(source_dir, used_keys, None)
+    }
+
+    /// 按 `used_keys` 所需最大滚动窗口与 `trade_calendar.csv` 精确倒推预热起始日，避免多读无关历史。
+    pub fn new_for_date_range(
+        source_dir: &str,
+        used_keys: &HashSet<String>,
+        start_date: Option<&str>,
+    ) -> Self {
         let filtered = used_keys
             .iter()
             .filter(|k| SECTOR_RUNTIME_FIELDS.contains(&k.as_str()))
@@ -719,7 +901,10 @@ impl SectorFieldInjector {
         let cache = if filtered.is_empty() {
             None
         } else {
-            Some(get_or_build_sector_cache(source_dir))
+            let warmup_days = required_sector_warmup_trading_days(&filtered);
+            let min_dt =
+                start_date.and_then(|dt| resolve_warmup_min_trade_date(source_dir, dt, warmup_days));
+            Some(get_or_build_sector_cache(source_dir, min_dt.as_deref()))
         };
         Self {
             used_keys: filtered,
@@ -737,12 +922,13 @@ impl SectorFieldInjector {
     fn best_concept_name_and_entry<'a>(
         concepts: Option<&'a Vec<String>>,
         dt: &str,
-        con_20: &HashMap<(String, String), (f64, f64)>,
+        con_20: &SectorRankTable,
     ) -> Option<(&'a String, f64, f64)> {
         let list = concepts?;
+        let day_map = con_20.get(dt)?;
         let mut best: Option<(&'a String, f64, f64)> = None;
         for name in list {
-            if let Some(&(ret20, rk20)) = con_20.get(&(name.clone(), dt.to_string())) {
+            if let Some(&(ret20, rk20)) = day_map.get(name.as_str()) {
                 match best {
                     Some((_, _, cur_rk)) if rk20 <= cur_rk => {}
                     _ => best = Some((name, ret20, rk20)),
@@ -755,7 +941,7 @@ impl SectorFieldInjector {
     fn best_concept_entry(
         concepts: Option<&Vec<String>>,
         dt: &str,
-        con_20: &HashMap<(String, String), (f64, f64)>,
+        con_20: &SectorRankTable,
     ) -> Option<(f64, f64)> {
         Self::best_concept_name_and_entry(concepts, dt, con_20).map(|(_, r, rk)| (r, rk))
     }
@@ -763,13 +949,14 @@ impl SectorFieldInjector {
     fn mean_concept_rank(
         concepts: Option<&Vec<String>>,
         dt: &str,
-        table: &HashMap<(String, String), (f64, f64)>,
+        table: &SectorRankTable,
     ) -> Option<f64> {
         let list = concepts?;
+        let day_map = table.get(dt)?;
         let mut sum = 0.0_f64;
         let mut cnt = 0usize;
         for name in list {
-            if let Some(&(_, rk)) = table.get(&(name.clone(), dt.to_string())) {
+            if let Some(&(_, rk)) = day_map.get(name.as_str()) {
                 sum += rk;
                 cnt += 1;
             }
@@ -855,7 +1042,7 @@ impl SectorFieldInjector {
                 let mut s = vec![None; n];
                 if let Some(ind) = industry {
                     for (i, dt) in row_data.trade_dates.iter().enumerate() {
-                        if let Some(&(_, rk)) = cache.ind_5.get(&(ind.clone(), dt.clone())) {
+                        if let Some((_, rk)) = table_get(&cache.ind_5, ind, dt) {
                             s[i] = Some(rk);
                         }
                     }
@@ -869,7 +1056,7 @@ impl SectorFieldInjector {
                 let mut s = vec![None; n];
                 if let Some(ind) = industry {
                     for (i, dt) in row_data.trade_dates.iter().enumerate() {
-                        if let Some(&(_, rk)) = cache.ind_20.get(&(ind.clone(), dt.clone())) {
+                        if let Some((_, rk)) = table_get(&cache.ind_20, ind, dt) {
                             s[i] = Some(rk);
                         }
                     }
@@ -883,7 +1070,7 @@ impl SectorFieldInjector {
                 let mut s = vec![None; n];
                 if let Some(ind) = industry {
                     for (i, dt) in row_data.trade_dates.iter().enumerate() {
-                        if let Some(&(_, rk)) = cache.ind_60.get(&(ind.clone(), dt.clone())) {
+                        if let Some((_, rk)) = table_get(&cache.ind_60, ind, dt) {
                             s[i] = Some(rk);
                         }
                     }
@@ -897,7 +1084,7 @@ impl SectorFieldInjector {
                 let mut s = vec![None; n];
                 if let Some(ind) = industry {
                     for (i, dt) in row_data.trade_dates.iter().enumerate() {
-                        if let Some(&(_, rk)) = cache.ind_mf5.get(&(ind.clone(), dt.clone())) {
+                        if let Some((_, rk)) = table_get(&cache.ind_mf5, ind, dt) {
                             s[i] = Some(rk);
                         }
                     }
@@ -911,7 +1098,7 @@ impl SectorFieldInjector {
                 let mut s = vec![None; n];
                 if let Some(ind) = industry {
                     for (i, dt) in row_data.trade_dates.iter().enumerate() {
-                        if let Some(&(_, rk)) = cache.ind_mf10.get(&(ind.clone(), dt.clone())) {
+                        if let Some((_, rk)) = table_get(&cache.ind_mf10, ind, dt) {
                             s[i] = Some(rk);
                         }
                     }
@@ -1069,9 +1256,7 @@ impl SectorFieldInjector {
                         if let (Some(c_now), Some(c_prev)) = (c_vec[i], c_vec[i - 20]) {
                             if c_now.is_finite() && c_prev.is_finite() && c_prev > 0.0 {
                                 let dt = &row_data.trade_dates[i];
-                                if let Some(&(ind_ret, _)) =
-                                    cache.ind_20.get(&(ind.clone(), dt.clone()))
-                                {
+                                if let Some((ind_ret, _)) = table_get(&cache.ind_20, ind, dt) {
                                     let stk_ret = (c_now / c_prev - 1.0) * 100.0;
                                     series[i] = Some(stk_ret - ind_ret);
                                 }
@@ -1089,9 +1274,7 @@ impl SectorFieldInjector {
                         if let (Some(c_now), Some(c_prev)) = (c_vec[i], c_vec[i - 60]) {
                             if c_now.is_finite() && c_prev.is_finite() && c_prev > 0.0 {
                                 let dt = &row_data.trade_dates[i];
-                                if let Some(&(ind_ret, _)) =
-                                    cache.ind_60.get(&(ind.clone(), dt.clone()))
-                                {
+                                if let Some((ind_ret, _)) = table_get(&cache.ind_60, ind, dt) {
                                     let stk_ret = (c_now / c_prev - 1.0) * 100.0;
                                     series[i] = Some(stk_ret - ind_ret);
                                 }
@@ -1170,8 +1353,8 @@ impl SectorFieldInjector {
                 let mut series = vec![None; n];
                 if let (Some(ind), Some(smf)) = (industry, stk_mf5.as_ref()) {
                     for (i, dt) in row_data.trade_dates.iter().enumerate() {
-                        if let (Some(s_val), Some(&(ind_val, _))) =
-                            (smf[i], cache.ind_mf5.get(&(ind.clone(), dt.clone())))
+                        if let (Some(s_val), Some((ind_val, _))) =
+                            (smf[i], table_get(&cache.ind_mf5, ind, dt))
                         {
                             series[i] = Some(s_val - ind_val);
                         }
@@ -1188,7 +1371,7 @@ impl SectorFieldInjector {
                             Self::best_concept_name_and_entry(all_concepts, dt, &cache.con_20)
                         });
                     if let Some((con_name, _, _)) = chosen {
-                        if let Some(&(_, rk)) = cache.con_mf5.get(&(con_name.clone(), dt.clone())) {
+                        if let Some((_, rk)) = table_get(&cache.con_mf5, con_name, dt) {
                             series[i] = Some(rk);
                         }
                     }
@@ -1213,9 +1396,7 @@ impl SectorFieldInjector {
                                     )
                                 });
                         if let Some((con_name, _, _)) = chosen {
-                            if let Some(&(con_val, _)) =
-                                cache.con_mf5.get(&(con_name.clone(), dt.clone()))
-                            {
+                            if let Some((con_val, _)) = table_get(&cache.con_mf5, con_name, dt) {
                                 series[i] = Some(s_val - con_val);
                             }
                         }

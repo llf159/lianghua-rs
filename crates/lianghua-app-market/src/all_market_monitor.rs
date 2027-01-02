@@ -56,7 +56,7 @@ use lianghua_app_expression::{
     RT_VIRTUAL_VOLUME_RATIO, RT_VOLUME_RATIO,
 };
 use lianghua_app_shared::{build_concepts_map, build_core_concepts_map, concept_source_stamp};
-use lianghua_data::data::sector_fields::is_pseudo_concept;
+use lianghua_data::data::sector_fields::{SECTOR_RUNTIME_FIELDS, is_pseudo_concept};
 
 #[derive(Debug, Clone)]
 struct StockMeta {
@@ -1267,13 +1267,25 @@ fn cached_template_runtime(
         return Ok(entry);
     }
 
-    let mut reader = DataReader::new_with_runtime_keys(source_path, &required_runtime_keys)
-        .map_err(|e| format!("模板预热初始化日K读取器失败: {e}"))?;
-    let (start_date, end_date) =
-        (|conn: &Connection, need_rows: usize| -> Result<(String, String), String> {
-            let mut stmt = conn
-                .prepare(
-                    r#"
+    let needs_stock_db_rows = data_mode == TemplateRuntimeDataMode::QuoteOnly
+        || template_warmup_need > 0
+        || !indicator_cache.is_empty()
+        || required_runtime_keys.iter().any(|k| {
+            !SECTOR_RUNTIME_FIELDS.contains(&k.as_str())
+                && !five_day_runtime_keys.contains(k)
+                && !cyq_chen_runtime_keys.contains(k)
+                && !fundamental_runtime_keys.contains(k)
+                && !similarity_rank_keys.contains(k.as_str())
+        });
+
+    let (start_date, mut prepared_rows) = if needs_stock_db_rows {
+        let mut reader = DataReader::new_with_runtime_keys(source_path, &required_runtime_keys)
+            .map_err(|e| format!("模板预热初始化日K读取器失败: {e}"))?;
+        let (start_date, end_date) =
+            (|conn: &Connection, need_rows: usize| -> Result<(String, String), String> {
+                let mut stmt = conn
+                    .prepare(
+                        r#"
             SELECT trade_date
             FROM (
                 SELECT DISTINCT trade_date
@@ -1284,61 +1296,91 @@ fn cached_template_runtime(
             ) recent_dates
             ORDER BY trade_date ASC
             "#,
-                )
-                .map_err(|e| format!("预编译模板预热交易日窗口失败: {e}"))?;
-            let mut rows = stmt
-                .query(params![DEFAULT_ADJ_TYPE, need_rows.max(1) as i64])
-                .map_err(|e| format!("查询模板预热交易日窗口失败: {e}"))?;
-            let mut dates = Vec::new();
+                    )
+                    .map_err(|e| format!("预编译模板预热交易日窗口失败: {e}"))?;
+                let mut rows = stmt
+                    .query(params![DEFAULT_ADJ_TYPE, need_rows.max(1) as i64])
+                    .map_err(|e| format!("查询模板预热交易日窗口失败: {e}"))?;
+                let mut dates = Vec::new();
 
-            while let Some(row) = rows
-                .next()
-                .map_err(|e| format!("读取模板预热交易日窗口失败: {e}"))?
-            {
-                let trade_date: String = row
-                    .get(0)
-                    .map_err(|e| format!("读取模板预热交易日失败: {e}"))?;
-                if !trade_date.trim().is_empty() {
-                    dates.push(trade_date);
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| format!("读取模板预热交易日窗口失败: {e}"))?
+                {
+                    let trade_date: String = row
+                        .get(0)
+                        .map_err(|e| format!("读取模板预热交易日失败: {e}"))?;
+                    if !trade_date.trim().is_empty() {
+                        dates.push(trade_date);
+                    }
                 }
-            }
 
-            let start_date = dates
-                .first()
-                .cloned()
-                .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())?;
-            let end_date = dates
-                .last()
-                .cloned()
-                .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())?;
-            Ok((start_date, end_date))
-        })(&reader.conn, need_rows)?;
-    reader.preload_market_cache(&start_date, &end_date)?;
-    let raw_rows = reader.load_batch(&ts_codes, DEFAULT_ADJ_TYPE, &start_date, &end_date)?;
-    let stock_board_map = stocks
-        .iter()
-        .map(|item| (item.ts_code.as_str(), item.board.as_str()))
-        .collect::<HashMap<_, _>>();
+                let start_date = dates
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())?;
+                let end_date = dates
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())?;
+                Ok((start_date, end_date))
+            })(&reader.conn, need_rows)?;
+        reader.preload_market_cache(&start_date, &end_date)?;
+        let raw_rows = reader.load_batch(&ts_codes, DEFAULT_ADJ_TYPE, &start_date, &end_date)?;
+        let stock_board_map = stocks
+            .iter()
+            .map(|item| (item.ts_code.as_str(), item.board.as_str()))
+            .collect::<HashMap<_, _>>();
+        let prepared = raw_rows
+            .into_par_iter()
+            .map(|(ts_code, row_data)| -> Result<(String, RowData), String> {
+                let mut row_data = normalize_runtime_row_data(row_data)?;
+                let is_st = stock_board_map
+                    .get(ts_code.as_str())
+                    .map(|board| board.trim() == "ST")
+                    .unwrap_or(false);
+                inject_stock_extra_fields(&mut row_data, &ts_code, is_st, None)?;
+                Ok((ts_code, row_data))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (start_date, prepared)
+    } else {
+        // 纯外部特征层（如仅用 SEC_RESON_MIX 或 F5_* 且无需日K预热）直接跳过 6GB stock_data.db 扫描，
+        // 仅读取最新交易日构造单行骨架供特征注入器填充。
+        let latest_trade_date = (|source_path: &str| -> Result<String, String> {
+            let conn = lianghua_app_shared::open_source_conn(source_path)?;
+            let dt: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(trade_date) FROM stock_data WHERE adj_type = ?",
+                    params![DEFAULT_ADJ_TYPE],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("读取最新交易日失败: {e}"))?;
+            dt.filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| "stock_data 没有可用于模板预热的交易日".to_string())
+        })(source_path)?;
+        let prepared = ts_codes
+            .iter()
+            .map(|ts_code| {
+                (
+                    ts_code.clone(),
+                    RowData {
+                        trade_dates: vec![latest_trade_date.clone()],
+                        cols: HashMap::new(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        (latest_trade_date, prepared)
+    };
     let cyq_injector = CyqChenFieldInjector::new(source_path, &cyq_chen_runtime_keys);
     let fundamental_injector =
         FundamentalFieldInjector::new(source_path, &fundamental_runtime_keys);
-    let sector_injector = SectorFieldInjector::new(source_path, &sector_runtime_keys);
+    let sector_injector =
+        SectorFieldInjector::new_for_date_range(source_path, &sector_runtime_keys, Some(&start_date));
     let five_day_injector = FiveDayFieldInjector::new(source_path, &five_day_runtime_keys);
     let similarity_rank_injector =
         SimilarityRankFieldInjector::new(source_path, uses_similarity_rank);
-
-    let mut prepared_rows: Vec<(String, RowData)> = raw_rows
-        .into_par_iter()
-        .map(|(ts_code, row_data)| -> Result<(String, RowData), String> {
-            let mut row_data = normalize_runtime_row_data(row_data)?;
-            let is_st = stock_board_map
-                .get(ts_code.as_str())
-                .map(|board| board.trim() == "ST")
-                .unwrap_or(false);
-            inject_stock_extra_fields(&mut row_data, &ts_code, is_st, None)?;
-            Ok((ts_code, row_data))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
 
     if uses_similarity_rank {
         similarity_rank_injector.inject_batch(&mut prepared_rows)?;

@@ -498,7 +498,11 @@ pub fn run_expression_stock_pick(
         SimilarityRankFieldInjector::new(source_path, needs_similarity_rank),
         FundamentalFieldInjector::new(source_path, &used_fundamental_keys),
         FiveDayFieldInjector::new(source_path, &used_five_day_keys),
-        SectorFieldInjector::new(source_path, &used_sector_keys),
+        SectorFieldInjector::new_for_date_range(
+            source_path,
+            &used_sector_keys,
+            Some(&query_start_date),
+        ),
     ));
     let compute_pool = crate::data::resource::compute_pool(128 << 20)?;
     let rows = compute_pool
