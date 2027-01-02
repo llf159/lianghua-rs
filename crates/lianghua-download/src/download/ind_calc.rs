@@ -806,19 +806,18 @@ pub fn calc_inds_for_rows_with_cache(
     )
 }
 
-pub fn calc_one_stock_inds(
+pub fn calc_one_stock_inds_with_cache(
     source_dir: &str,
+    inds_cache: &[IndsCache],
     rows: &[ProBarRow],
 ) -> Result<HashMap<String, Vec<Option<f64>>>, String> {
     if rows.is_empty() {
         return Err("单股指标计算失败: rows为空".to_string());
     }
-
-    let inds_cache = cache_ind_build(source_dir)?;
     if inds_cache.is_empty() {
         return Ok(HashMap::new());
     }
-    let field_indices = select_required_field_indices(&inds_cache);
+    let field_indices = select_required_field_indices(inds_cache);
     let mut data = pro_bar_rows_to_row_data_for_fields(rows, &field_indices)?;
     if inds_cache
         .iter()
@@ -830,7 +829,19 @@ pub fn calc_one_stock_inds(
             data.cols.insert("TOR_R".into(), vec![None; rows.len()]);
         }
     }
-    calc_inds_with_cache(&inds_cache, data)
+    calc_inds_with_cache(inds_cache, data)
+}
+
+pub fn calc_one_stock_inds(
+    source_dir: &str,
+    rows: &[ProBarRow],
+) -> Result<HashMap<String, Vec<Option<f64>>>, String> {
+    if rows.is_empty() {
+        return Err("单股指标计算失败: rows为空".to_string());
+    }
+
+    let inds_cache = cache_ind_build(source_dir)?;
+    calc_one_stock_inds_with_cache(source_dir, &inds_cache, rows)
 }
 
 #[cfg(test)]

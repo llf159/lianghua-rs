@@ -147,12 +147,49 @@ pub fn sync_confirmed_empty_delisted_stocks(
             "CREATE TABLE IF NOT EXISTS confirmed_empty_delisted_stock(ts_code VARCHAR PRIMARY KEY, start_date VARCHAR NOT NULL)",
         )
         .map_err(|e| format!("创建已确认无行情退市股记录表失败: {e}"))?;
+        let pending_stock_table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'pending_stock_repair')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("检查待补救行情表失败: {e}"))?;
+        let pending_chip_table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'pending_chip_repair')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("检查待修复筹码表失败: {e}"))?;
         for (ts_code, start_date) in empty_entries {
             conn.execute(
                 "INSERT INTO confirmed_empty_delisted_stock(ts_code, start_date) VALUES (?, ?) ON CONFLICT(ts_code) DO UPDATE SET start_date = LEAST(confirmed_empty_delisted_stock.start_date, excluded.start_date)",
                 duckdb::params![ts_code, start_date],
             )
             .map_err(|e| format!("记录已确认无行情退市股失败: {e}"))?;
+            if pending_stock_table_exists {
+                conn.execute(
+                    "DELETE FROM pending_stock_repair WHERE ts_code = ? AND start_date >= ?",
+                    duckdb::params![ts_code, start_date],
+                )
+                .map_err(|e| format!("清除无行情退市股待补救记录失败: {e}"))?;
+            }
+            if pending_chip_table_exists {
+                let has_qfq: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM stock_data WHERE ts_code = ? AND adj_type = 'qfq')",
+                        [ts_code],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_qfq {
+                    conn.execute(
+                        "DELETE FROM pending_chip_repair WHERE ts_code = ?",
+                        [ts_code],
+                    )
+                    .map_err(|e| format!("清除无行情退市股筹码待修记录失败: {e}"))?;
+                }
+            }
         }
     }
     if !non_empty_codes.is_empty() {

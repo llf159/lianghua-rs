@@ -23,7 +23,9 @@ pub use lianghua_model::{
 };
 
 use crate::data::download_data::{write_stock_list_csv, write_trade_calendar_csv};
-use crate::download::ind_calc::calc_one_stock_inds;
+use crate::download::ind_calc::{
+    IndsCache, cache_ind_build, calc_one_stock_inds, calc_one_stock_inds_with_cache,
+};
 use crate::utils::utils::round_f64_to_scale;
 
 pub struct DownloadConfig {
@@ -695,16 +697,65 @@ impl TushareClient {
         })
     }
 
+    fn prepare_one_stock_download_with_cache(
+        &self,
+        source_dir: &str,
+        inds_cache: &[IndsCache],
+        ts_code: String,
+        start_date: String,
+        end_date: String,
+        freq: BarFreq,
+        adj_type: AdjType,
+        with_factors: bool,
+    ) -> Result<PreparedStockDownload, String> {
+        let rows = self.fetch_single_pro_bar(
+            &ts_code,
+            &start_date,
+            &end_date,
+            freq,
+            adj_type,
+            with_factors,
+        )?;
+        let indicators = if rows.is_empty() {
+            HashMap::new()
+        } else {
+            calc_one_stock_inds_with_cache(source_dir, inds_cache, &rows)?
+        };
+
+        println!("下载完成:{:?}", &ts_code);
+        Ok(PreparedStockDownload {
+            ts_code,
+            start_date,
+            end_date,
+            adj_type,
+            rows,
+            indicators,
+        })
+    }
+
     pub fn prepare_stock_downloads(
         &self,
         source_dir: &str,
         tasks: &[DownloadTask],
     ) -> PreparedDownloadBatch {
+        let inds_cache = match cache_ind_build(source_dir) {
+            Ok(cache) => cache,
+            Err(err) => {
+                return PreparedDownloadBatch {
+                    prepared_items: Vec::new(),
+                    failed_items: tasks
+                        .iter()
+                        .map(|task| (task.ts_code.clone(), err.clone()))
+                        .collect(),
+                };
+            }
+        };
         let results = tasks
             .par_iter()
             .map(|task| {
-                self.prepare_one_stock_download(
-                    source_dir.to_string(),
+                self.prepare_one_stock_download_with_cache(
+                    source_dir,
+                    &inds_cache,
                     task.ts_code.to_string(),
                     task.fetch_start_date
                         .as_ref()
@@ -744,16 +795,39 @@ impl TushareClient {
         ranges: &[(String, String)],
         end_date: &str,
     ) -> PreparedDownloadBatch {
+        let inds_cache = match cache_ind_build(source_dir) {
+            Ok(cache) => cache,
+            Err(err) => {
+                return PreparedDownloadBatch {
+                    prepared_items: Vec::new(),
+                    failed_items: ranges
+                        .iter()
+                        .map(|(ts_code, _)| (ts_code.clone(), err.clone()))
+                        .collect(),
+                };
+            }
+        };
         let results = ranges
             .par_iter()
             .map(|(ts_code, start_date)| {
-                self.prepare_one_index_download(
-                    source_dir.to_string(),
-                    ts_code.to_string(),
-                    start_date.to_string(),
-                    end_date.to_string(),
-                )
-                .map_err(|err| (ts_code.to_string(), err))
+                let rows = self
+                    .fetch_single_index_bar(ts_code, start_date, end_date)
+                    .map_err(|err| (ts_code.to_string(), err))?;
+                let indicators = if rows.is_empty() {
+                    HashMap::new()
+                } else {
+                    calc_one_stock_inds_with_cache(source_dir, &inds_cache, &rows)
+                        .map_err(|err| (ts_code.to_string(), err))?
+                };
+                println!("指数下载完成:{:?}", ts_code);
+                Ok(PreparedStockDownload {
+                    ts_code: ts_code.to_string(),
+                    start_date: start_date.to_string(),
+                    end_date: end_date.to_string(),
+                    adj_type: AdjType::Ind,
+                    rows,
+                    indicators,
+                })
             })
             .collect::<Vec<_>>();
 

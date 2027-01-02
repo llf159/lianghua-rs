@@ -1230,16 +1230,15 @@ fn write_prepared_stock_batch(
                 let pending = pending_repairs
                     .iter()
                     .find(|pending| pending.ts_code == item.ts_code);
-                let overwrites_history = if mark_chip_repair || pending.is_some() {
-                    true
-                } else {
-                    tx.query_row(
+                let has_existing_history: bool = tx
+                    .query_row(
                         "SELECT EXISTS(SELECT 1 FROM stock_data WHERE ts_code=? AND adj_type='qfq' AND trade_date BETWEEN ? AND ?)",
                         duckdb::params![item.ts_code, item.start_date, item.end_date],
                         |row| row.get(0),
                     )
-                    .map_err(|e| format!("检查股票历史覆盖状态失败: {e}"))?
-                };
+                    .map_err(|e| format!("检查股票历史覆盖状态失败: {e}"))?;
+                let overwrites_history =
+                    has_existing_history || (!item.rows.is_empty() && (mark_chip_repair || pending.is_some()));
                 if overwrites_history {
                     chip_repairs.insert(item.ts_code.clone());
                 }
@@ -1797,100 +1796,49 @@ fn download_selected_stocks_with_mode(
     let conn = Connection::open(db_path_str).map_err(|e| format!("数据库连接错误:{e}"))?;
 
     if repair_history {
-        // 先持久记录整个计划；旧行情保留到单只写入事务里按输入差异替换，未完成计划阻断派生计算。
+        // 先持久记录整个计划；按批并发拉取并分批事务提交，未完成计划阻断派生计算。
+        let repair_code_set: HashSet<String> = ts_codes.iter().cloned().collect();
         prepare_stock_repairs(
             &conn,
-            &ts_codes.iter().cloned().collect(),
+            &repair_code_set,
             adj_type,
             start_date,
             end_date,
             false,
         )?;
-        checkpoint_stock_data(&conn)?;
-        let mut total = DownloadSummary::default();
-        emit_progress(
+        let total = download_selected_stocks_with_context(
+            source_dir,
+            &effective_trade_date,
+            &client,
+            &pool,
+            &conn,
+            ts_codes,
+            start_date,
+            end_date,
+            adj_type,
+            with_factors,
+            config.retry_times,
+            "针对性股票修复开始",
+            "针对性股票修复结束",
             progress_cb,
-            "download_bars",
-            0,
-            ts_codes.len(),
-            None,
-            format!("针对性股票修复开始，共 {} 只股票待处理。", ts_codes.len()),
-        );
-        for (finished, code) in ts_codes.iter().enumerate() {
-            lianghua_model::task::checkpoint()?;
-            prepare_stock_repairs(
-                &conn,
-                &HashSet::from([code.clone()]),
-                adj_type,
-                start_date,
-                end_date,
-                true,
-            )?;
-            checkpoint_stock_data(&conn)?;
-            let callback = |mut progress: DownloadProgress| {
-                if progress.phase == "done" {
-                    return;
-                }
-                // 内层只处理一只股票，提示也要转换为整轮进度，不能反复显示“共 1 只”。
-                progress.message =
-                    if progress.phase == "download_bars" && progress.current_label.is_none() {
-                        format!(
-                            "正在下载 {code} 的完整历史（第 {} / {} 只）。",
-                            finished + 1,
-                            ts_codes.len()
-                        )
-                    } else {
-                        format!(
-                            "当前股票 {code}（第 {} / {} 只）：{}",
-                            finished + 1,
-                            ts_codes.len(),
-                            progress.message
-                        )
-                    };
-                progress.finished = finished;
-                progress.total = ts_codes.len();
-                progress.current_label = Some(code.clone());
-                if let Some(cb) = progress_cb {
-                    cb(progress);
-                }
-            };
-            let batch = download_selected_stocks_with_context(
-                source_dir,
-                &effective_trade_date,
-                &client,
-                &pool,
-                &conn,
-                std::slice::from_ref(code),
-                start_date,
-                end_date,
-                adj_type,
-                with_factors,
-                config.retry_times,
-                "针对性股票修复开始",
-                "针对性股票修复结束",
-                Some(&callback),
-            )?;
-            if load_pending_stock_repairs(&conn)?
+        )?;
+        let still_pending: Vec<String> = load_pending_stock_repairs(&conn)?
+            .into_iter()
+            .filter(|item| repair_code_set.contains(&item.ts_code))
+            .map(|item| item.ts_code)
+            .collect();
+        if !still_pending.is_empty() {
+            let preview = still_pending
                 .iter()
-                .any(|item| &item.ts_code == code)
-            {
-                return Err(format!(
-                    "{code} 未返回完整历史，待补救记录已保留，请复查后继续修复。"
-                ));
-            }
-            merge_summary(&mut total, batch);
-            emit_progress(
-                progress_cb,
-                "download_bars",
-                finished + 1,
-                ts_codes.len(),
-                Some(code.clone()),
-                format!(
-                    "{code} 修复已提交，累计完成 {} / {} 只股票。",
-                    finished + 1,
-                    ts_codes.len()
-                ),
-            );
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(format!(
+                "{} 等 {} 只股票未返回完整历史，待补救记录已保留，请复查后继续修复。",
+                preview,
+                still_pending.len()
+            ));
         }
         if adj_type == AdjType::Qfq {
             maintain_panel_indicators(&conn, source_dir, progress_cb)?;
@@ -2294,6 +2242,13 @@ fn recover_pending_stock_repairs(
         ),
     );
 
+    let delisted_codes = load_stock_list(source_dir)?
+        .into_iter()
+        .filter(|row| crate::data::stock_list_row_is_delisted(row))
+        .filter_map(|row| row.first().map(|code| code.trim().to_string()))
+        .filter(|code| !code.is_empty())
+        .collect::<HashSet<_>>();
+
     let recovered = crate::data::bulk_write::BulkWriteSettings::run(conn, || {
         let mut total = DownloadSummary::default();
         let mut remaining_tasks = tasks;
@@ -2341,6 +2296,29 @@ fn recover_pending_stock_repairs(
                 let one_summary = one_batch.summary();
                 if !one_batch.prepared_items.is_empty() {
                     write_prepared_stock_batch(conn, &one_batch.prepared_items, true)?;
+                    if adj_type == AdjType::Qfq && !delisted_codes.is_empty() {
+                        let empty_entries = one_batch
+                            .prepared_items
+                            .iter()
+                            .filter(|item| {
+                                item.rows.is_empty() && delisted_codes.contains(&item.ts_code)
+                            })
+                            .map(|item| (item.ts_code.as_str(), item.start_date.as_str()))
+                            .collect::<Vec<_>>();
+                        let non_empty_codes = one_batch
+                            .prepared_items
+                            .iter()
+                            .filter(|item| {
+                                !item.rows.is_empty() && delisted_codes.contains(&item.ts_code)
+                            })
+                            .map(|item| item.ts_code.as_str())
+                            .collect::<Vec<_>>();
+                        crate::data::download_state::sync_confirmed_empty_delisted_stocks(
+                            conn,
+                            &empty_entries,
+                            &non_empty_codes,
+                        )?;
+                    }
                     total.recovered_stock_count += one_batch.prepared_items.len();
                     total.success_count += one_summary.success_count;
                     total.saved_rows += one_summary.saved_rows;
